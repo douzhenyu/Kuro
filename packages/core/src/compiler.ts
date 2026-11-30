@@ -411,11 +411,13 @@ function renderHandoff(
     "",
     "### Active habits",
     "",
+    // Full Habit bodies are already emitted once in the static prefix above;
+    // list the included IDs + titles here to avoid doubling static tokens.
     ...(activeHabits.length > 0
       ? activeHabits
           .slice()
           .sort(compareRulesForEmission)
-          .map((rule) => `- [${rule.id}] ${rule.title}: ${rule.body.trim()}`)
+          .map((rule) => `- [${rule.id}] ${rule.title}`)
       : ["- none"]),
     "",
     "### Attached skills",

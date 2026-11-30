@@ -253,7 +253,7 @@ export function cliInvocationFor(
           "read,grep,find,ls",
           "--append-system-prompt",
           input.agentInstructions,
-          input.objective,
+          input.prompt ?? input.objective,
         ],
         env: {},
       };

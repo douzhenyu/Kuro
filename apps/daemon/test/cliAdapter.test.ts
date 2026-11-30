@@ -795,3 +795,23 @@ test("CliHarnessAdapter flags resumeFailed when a native_resume run fails before
     assert.match(events[0].reason, /conversation handle not found/);
   }
 });
+
+test("Pi invocation delivers compiled contextPrompt (including Handoff Packets) instead of dropping it", async () => {
+  const fake = fakeSpawn({
+    stdout: `${JSON.stringify({ type: "agent_settled" })}\n`,
+  });
+  const adapter = adapterFor("pi", fake.spawnImpl);
+  const handoffPrompt = "# Agent role: Solo\n\n## Handoff Packet\n\n### Pins\n\n- Never edit auth\n\n## Current request\n\nContinue.";
+  await collect(adapter, {
+    ...requestFor("pi"),
+    contextPrompt: handoffPrompt,
+  });
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(
+    call.args.at(-1),
+    handoffPrompt,
+    "Pi must receive the compiled contextPrompt rather than only the raw objective",
+  );
+});

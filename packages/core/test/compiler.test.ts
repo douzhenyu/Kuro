@@ -202,7 +202,13 @@ test("handoff mode renders included active Habit bodies and excludes budget-evic
 
   assert.deepEqual(compiled.includedRuleIds, ["high-rule"]);
   assert.deepEqual(compiled.excludedRuleIds, ["normal-rule"]);
-  assert.ok(compiled.prompt.includes("- [high-rule] Strict Types: No any."));
+  assert.ok(compiled.staticPrefix.includes("No any."));
+  assert.ok(compiled.prompt.includes("- [high-rule] Strict Types"));
+  assert.equal(
+    compiled.prompt.split("No any.").length - 1,
+    1,
+    "active Habit body is emitted once in the static prefix rather than doubled in the handoff suffix",
+  );
   assert.ok(!compiled.prompt.includes("normal-rule"));
   assert.ok(compiled.staticPrefix.includes("Write a failing test first."));
 });
