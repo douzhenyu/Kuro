@@ -8,6 +8,12 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
  */
 export interface CommanderSession {
   missionId: string;
+  /**
+   * Identity of this one Leader turn. Every tool call is bound to it, so a
+   * request authenticated during Turn 1 can never execute after Turn 1 exited
+   * — even while Turn 2 has re-opened Mission admission.
+   */
+  sessionId: string;
   token: string;
   /** Ready-to-use `Authorization` header value. */
   authorization: string;
@@ -47,9 +53,11 @@ export class CommanderSessionAuth {
 
   /** Mints one Leader Session token for a Mission. */
   mint(missionId: string): CommanderSession {
+    const sessionId = randomBytes(16).toString("hex");
     const token = randomBytes(32).toString("hex");
     const session: StoredSession = {
       missionId,
+      sessionId,
       token,
       authorization: `Bearer ${token}`,
       expiresAt: this.now() + this.ttlMs,
@@ -57,7 +65,12 @@ export class CommanderSessionAuth {
     const missionSessions = this.sessions.get(missionId) ?? new Map();
     missionSessions.set(token, session);
     this.sessions.set(missionId, missionSessions);
-    return { missionId, token, authorization: session.authorization };
+    return {
+      missionId,
+      sessionId,
+      token,
+      authorization: session.authorization,
+    };
   }
 
   /** Revokes exactly one Leader Session, leaving any other turn untouched. */
@@ -71,6 +84,18 @@ export class CommanderSessionAuth {
   /** True while at least one Leader Session of the Mission is still active. */
   hasActiveSession(missionId: string): boolean {
     return this.pruneExpired(missionId).size > 0;
+  }
+
+  /**
+   * True while THIS Leader turn is still the active one. A tool call binds to
+   * the session that authenticated its HTTP request, so a later turn re-opening
+   * admission can never revive an earlier turn's authority.
+   */
+  isSessionActive(missionId: string, sessionId: string): boolean {
+    for (const stored of this.pruneExpired(missionId).values()) {
+      if (constantTimeEquals(stored.sessionId, sessionId)) return true;
+    }
+    return false;
   }
 
   /**
@@ -102,6 +127,7 @@ export class CommanderSessionAuth {
           ok: true,
           session: {
             missionId: stored.missionId,
+            sessionId: stored.sessionId,
             token: stored.token,
             authorization: stored.authorization,
           },

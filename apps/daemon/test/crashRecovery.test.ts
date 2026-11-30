@@ -556,3 +556,134 @@ test("a Daemon boot reclaims the worktree and branch of an interrupted Worker Ru
     "the abandoned branch must be deleted",
   );
 });
+
+test("a crash during the setup hook still lets the next boot reclaim the checkout, its Git registration, and the branch", async (t) => {
+  const root = await makeTempDir("crash-during-setup");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const worktreesRoot = path.join(root, "worktrees");
+  const businessRepo = await makeGitRepository(root, "business-repo");
+  const markerPath = path.join(root, "hook-ran");
+  const hookPidPath = path.join(root, "hook.pid");
+  const readyPath = path.join(root, "ready.json");
+  const fixture = path.join(
+    import.meta.dirname,
+    "fixtures",
+    "provisionUntilSetupHook.ts",
+  );
+
+  const child = spawn(
+    process.execPath,
+    [
+      fixture,
+      homeRepoPath,
+      stateDbPath,
+      worktreesRoot,
+      businessRepo,
+      markerPath,
+      hookPidPath,
+      readyPath,
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let childStderr = "";
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    childStderr = `${childStderr}${chunk.toString()}`;
+  });
+  const childExited = once(child, "exit");
+
+  let message = "";
+  const ready = await Promise.race([
+    waitFor(
+      async () => {
+        try {
+          return JSON.parse(await readFile(readyPath, "utf8")) as {
+            workerRunId: string;
+            worktreePath: string;
+            branch: string;
+          };
+        } catch {
+          return null;
+        }
+      },
+      { label: "the child Daemon to crash mid-setup", timeoutMs: 30_000 },
+    ),
+    childExited.then(() => {
+      throw new Error(`the child exited before readiness: ${childStderr}`);
+    }),
+  ]).catch((error: unknown) => {
+    message = error instanceof Error ? error.message : String(error);
+    return null;
+  });
+  assert.ok(ready, message);
+
+  const hookPid = Number.parseInt((await readFile(hookPidPath, "utf8")).trim(), 10);
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    try {
+      process.kill(hookPid, "SIGKILL");
+    } catch {
+      // The hook already exited.
+    }
+  });
+  assert.ok(Number.isInteger(hookPid) && hookPid > 0);
+
+  // Git really created the checkout and the branch BEFORE the crash: the hook
+  // is still blocked, and the registration is visible in the repository.
+  await access(ready.worktreePath);
+  const branchesBefore = (
+    await runGit(businessRepo, ["branch", "--format=%(refname:short)"])
+  )
+    .split("\n")
+    .filter((line) => line.length > 0);
+  assert.ok(branchesBefore.includes(ready.branch));
+  assert.match(
+    await runGit(businessRepo, ["worktree", "list", "--porcelain"]),
+    new RegExp(ready.worktreePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+  );
+
+  // Simulate an abrupt crash in the middle of the setup hook.
+  child.kill("SIGKILL");
+  await childExited;
+
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    worktreesRoot,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => daemon.stop());
+
+  assert.deepEqual(daemon.recovery, {
+    missions: 1,
+    tasks: 1,
+    workerRuns: 1,
+  });
+  assert.equal(daemon.store.getWorkerRun(ready.workerRunId)?.state, "interrupted");
+  assert.equal(
+    daemon.store.getChangeSetByWorkerRun(ready.workerRunId),
+    null,
+    "a crash mid-setup never produced a ChangeSet",
+  );
+  assert.equal(
+    await access(ready.worktreePath).then(() => true).catch(() => false),
+    false,
+    "the interrupted checkout must be removed",
+  );
+  assert.equal(
+    (
+      await runGit(businessRepo, ["branch", "--format=%(refname:short)"])
+    )
+      .split("\n")
+      .includes(ready.branch),
+    false,
+    "the undelivered branch must be deleted",
+  );
+  assert.doesNotMatch(
+    await runGit(businessRepo, ["worktree", "list", "--porcelain"]),
+    new RegExp(ready.worktreePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+    "the Git worktree registration must be gone",
+  );
+});

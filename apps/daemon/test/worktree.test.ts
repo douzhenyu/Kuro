@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -7,6 +7,7 @@ import {
   WorktreeIsolationError,
   WorktreeManager,
   WorktreeRootError,
+  WorktreeSetupError,
   defaultWorktreesRoot,
 } from "../src/commander/worktree.ts";
 import { canonicalPath } from "../src/paths.ts";
@@ -32,12 +33,36 @@ test("the default worktrees root is unique per SQLite runtime store", () => {
   const first = defaultWorktreesRoot(path.join(stateDirectory, "state.db"));
   const second = defaultWorktreesRoot(path.join(stateDirectory, "other.db"));
   assert.notEqual(first, second);
-  assert.equal(first, path.join(stateDirectory, "worktrees", "state"));
-  assert.equal(second, path.join(stateDirectory, "worktrees", "other"));
+  assert.match(
+    path.basename(first),
+    /^worktrees-state\.db-[0-9a-f]{12}$/,
+    "the root carries the full store basename and a stable digest",
+  );
+  assert.equal(
+    path.dirname(first),
+    path.join(stateDirectory, "worktrees"),
+    "the root stays inside the state directory",
+  );
   // The same store always derives the same root.
   assert.equal(
     defaultWorktreesRoot(path.join(stateDirectory, "state.db")),
     first,
+  );
+});
+
+test("a database named `profile.db` and one named `profile` never share a worktrees root", () => {
+  const stateDirectory = path.join("/tmp", "kuro-state-profiles");
+  const withExtension = defaultWorktreesRoot(
+    path.join(stateDirectory, "profile.db"),
+  );
+  const withoutExtension = defaultWorktreesRoot(
+    path.join(stateDirectory, "profile"),
+  );
+  assert.notEqual(withExtension, withoutExtension);
+  assert.notEqual(
+    // The old derivation stripped `.db`, so both landed on `worktrees/profile`.
+    path.basename(withExtension),
+    path.basename(withoutExtension),
   );
 });
 
@@ -97,10 +122,10 @@ test("sweep clears managed subdirectories of a marked root and keeps the root it
   await manager.sweep({ projectPaths: [] });
 
   assert.equal(await exists(path.join(managedRoot, "mission-a")), false);
-  assert.equal(
+  assert.match(
     await readFile(path.join(managedRoot, WORKTREES_ROOT_MARKER), "utf8"),
-    "kuro-worktrees-root\nversion: 1\n",
-    "the ownership marker must survive a sweep",
+    /^kuro-worktrees-root\nversion: 2\nowner: [0-9a-f]{64}\n$/,
+    "the ownership marker must survive a sweep and name its owner",
   );
 });
 
@@ -253,9 +278,11 @@ test("two Daemons sharing one state directory never sweep each other's worktrees
   const stateDirectory = path.join(root, ".kuro");
   const first = new WorktreeManager({
     root: defaultWorktreesRoot(path.join(stateDirectory, "first.db")),
+    owner: path.join(stateDirectory, "first.db"),
   });
   const second = new WorktreeManager({
     root: defaultWorktreesRoot(path.join(stateDirectory, "second.db")),
+    owner: path.join(stateDirectory, "second.db"),
   });
   assert.notEqual(first.root, second.root);
 
@@ -271,5 +298,149 @@ test("two Daemons sharing one state directory never sweep each other's worktrees
     await readFile(path.join(firstCheckout, "delivery.txt"), "utf8"),
     "keep",
     "a sweep is scoped to its own runtime store's root",
+  );
+});
+
+test("a timed-out setup hook kills a descendant that ignores SIGTERM before failing", async (t) => {
+  const root = await makeTempDir("worktree-setup-sigterm");
+  t.after(() => removeDir(root));
+  const repo = await makeGitRepository(root, "business-repo");
+  const pidFile = path.join(root, "descendant.pid");
+  const manager = new WorktreeManager({
+    root: path.join(root, "worktrees"),
+    setupTimeoutMs: 200,
+    setupKillEscalationMs: 100,
+  });
+
+  await assert.rejects(
+    () =>
+      manager.provision({
+        repoPath: repo,
+        missionId: "mission-1",
+        workerRunId: "worker-run-a",
+        setupHook: `sh -c 'trap "" TERM; echo $$ > "${pidFile}"; sleep 300' & wait`,
+      }),
+    WorktreeSetupError,
+  );
+
+  const descendantPid = Number.parseInt(
+    (await readFile(pidFile, "utf8")).trim(),
+    10,
+  );
+  assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
+  // A killed orphan can linger briefly as a zombie while the OS reaps it.
+  const deadline = Date.now() + 2_000;
+  let gone = false;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(descendantPid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        gone = true;
+        break;
+      }
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    gone,
+    true,
+    "the setup hook timeout must reap a SIGTERM-ignoring descendant",
+  );
+  assert.deepEqual(
+    (await gitBranches(repo)).filter((branch) => branch.startsWith("kuro/")),
+    [],
+  );
+});
+
+test("a worktrees root stamped by another runtime store is refused instead of swept", async (t) => {
+  const root = await makeTempDir("worktree-foreign-owner");
+  t.after(() => removeDir(root));
+  const shared = path.join(root, "shared-worktrees");
+  const first = new WorktreeManager({
+    root: shared,
+    owner: path.join(root, ".kuro", "first.db"),
+  });
+  await first.ensureManagedRoot();
+  const checkout = path.join(shared, "mission-a", "worker-run-a");
+  await mkdir(checkout, { recursive: true });
+  await writeFile(path.join(checkout, "delivery.txt"), "first store", "utf8");
+
+  // A second store pointed at the same directory must not adopt or sweep it.
+  const second = new WorktreeManager({
+    root: shared,
+    owner: path.join(root, ".kuro", "second.db"),
+  });
+  await assert.rejects(
+    () => second.ensureManagedRoot(),
+    (error: unknown) =>
+      error instanceof WorktreeRootError &&
+      /different runtime store/.test(error.detail),
+  );
+  await second.sweep({ projectPaths: [] });
+
+  assert.equal(
+    await readFile(path.join(checkout, "delivery.txt"), "utf8"),
+    "first store",
+    "a foreign store's checkout must survive an unrelated sweep",
+  );
+});
+
+test("a symlinked ancestor that escapes the managed root is refused by sweep, release, and discard", async (t) => {
+  const root = await makeTempDir("worktree-symlink-escape");
+  t.after(() => removeDir(root));
+  const repo = await makeGitRepository(root, "business-repo");
+  const managedRoot = path.join(root, "worktrees");
+  const outside = path.join(root, "outside");
+  await mkdir(outside, { recursive: true });
+  await writeFile(path.join(outside, "victim.txt"), "must survive", "utf8");
+
+  const manager = new WorktreeManager({ root: managedRoot });
+  await manager.ensureManagedRoot();
+  // A link inside the verified root that resolves outside it would redirect a
+  // recursive delete onto the user's files.
+  await symlink(outside, path.join(managedRoot, "escape"), "dir");
+
+  await assert.rejects(
+    () => manager.sweep({ projectPaths: [repo] }),
+    WorktreeIsolationError,
+    "sweep must refuse an entry whose real path leaves the root",
+  );
+  assert.equal(
+    await readFile(path.join(outside, "victim.txt"), "utf8"),
+    "must survive",
+    "sweep must not delete a file outside the managed root",
+  );
+
+  const escapedCheckout = path.join(managedRoot, "escape", "checkout");
+  await assert.rejects(
+    () =>
+      manager.release({ repoPath: repo, worktreePath: escapedCheckout }),
+    WorktreeIsolationError,
+  );
+  await assert.rejects(
+    () =>
+      manager.discard({
+        repoPath: repo,
+        worktreePath: escapedCheckout,
+        branch: "kuro/mission-a/worker-run-a",
+      }),
+    WorktreeIsolationError,
+  );
+  // A stale stored path that is merely `..` outside the root is refused too.
+  await assert.rejects(
+    () =>
+      manager.discard({
+        repoPath: repo,
+        worktreePath: path.join(managedRoot, "..", "outside"),
+        branch: "kuro/mission-a/worker-run-b",
+      }),
+    WorktreeIsolationError,
+  );
+  assert.equal(
+    await readFile(path.join(outside, "victim.txt"), "utf8"),
+    "must survive",
+    "no cleanup path may delete outside the managed root",
   );
 });

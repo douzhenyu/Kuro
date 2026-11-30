@@ -344,6 +344,7 @@ export async function createDaemon(
     const projects = await homeRepo.listProjects();
     const worktrees = new WorktreeManager({
       root: options.worktreesRoot ?? defaultWorktreesRoot(paths.stateDbPath),
+      owner: paths.stateDbPath,
       ...(options.worktreeSetupTimeoutMs !== undefined
         ? { setupTimeoutMs: options.worktreeSetupTimeoutMs }
         : {}),

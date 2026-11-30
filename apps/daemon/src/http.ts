@@ -28,6 +28,7 @@ import {
 } from "./homeRepo.ts";
 import {
   COMMANDER_MCP_PATH,
+  isLoopbackOrigin,
   type CommanderMcpEndpoint,
 } from "./commander/mcp.ts";
 import {
@@ -66,6 +67,26 @@ export interface HttpDependencies {
  */
 export function createHttpApp(deps: HttpDependencies): Hono {
   const app = new Hono();
+
+  // Browser-originated mutations are only trusted from the local machine. A
+  // hostile page on a non-loopback origin could otherwise POST a `setupHook`
+  // (which runs with local developer privileges) or mutate Mission state on
+  // `127.0.0.1`. Requests without an `Origin` header (CLI, desktop app, tests)
+  // are unaffected.
+  const mutatingMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+  app.use("/api/*", async (c, next) => {
+    if (!mutatingMethods.has(c.req.method.toUpperCase())) return next();
+    const origin = c.req.header("origin");
+    if (origin !== undefined && !isLoopbackOrigin(origin)) {
+      return jsonError(
+        c,
+        403,
+        "forbidden_origin",
+        `Requests from non-loopback Origin ${origin} are rejected`,
+      );
+    }
+    return next();
+  });
 
   app.onError((error, c) => {
     if (error instanceof ProjectNotFoundError) {

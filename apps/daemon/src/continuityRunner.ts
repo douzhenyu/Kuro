@@ -145,6 +145,18 @@ export class ContinuityRunner {
     const targetHarness = input.harnessId ?? previous?.harnessId ?? agent.harness;
     const adapter = this.adapters.find(targetHarness);
     if (!adapter) throw new HarnessUnavailableError(targetHarness);
+    // A Squad follow-up turn is another Leader Session: a Harness that cannot
+    // host the Commander MCP tools would run with no way to delegate, so the
+    // switch is refused instead of silently starting a dead-end turn.
+    if (
+      mission.mode === "squad" &&
+      !adapter.descriptor.capabilities.mcpTools
+    ) {
+      throw new HarnessUnavailableError(
+        targetHarness,
+        "cannot host a Squad Leader Session: it does not support MCP tools",
+      );
+    }
 
     const sameHarness = previous?.harnessId === targetHarness;
     const sessionId = sameHarness
@@ -342,6 +354,11 @@ export class ContinuityRunner {
     });
 
     if (commander !== null && this.workerDispatch) {
+      // The Leader Harness has exited, so its Commander token is revoked BEFORE
+      // the drain: no tool call may be admitted while already-dispatched Worker
+      // Runs are still settling. The outer `finally` revokes idempotently on
+      // any earlier failure path too.
+      this.commanderAuth?.revoke(commander);
       // No further dispatch may be admitted for this turn, and every Worker Run
       // it started must settle before the follow-up turn completes. A failed
       // Leader turn also signals those Worker Runs instead of leaving them.

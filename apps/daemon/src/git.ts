@@ -284,6 +284,30 @@ export async function gitCommit(
   return head;
 }
 
+/**
+ * Commits exactly the current index, with no pathspec. Used for disposable
+ * worker checkouts, where a deleted path (the source side of a rename) makes a
+ * pathspec commit fail with `pathspec ... did not match any files` — which would
+ * silently drop the deletion from the delivery.
+ */
+export async function gitCommitStaged(
+  cwd: string,
+  message: string,
+): Promise<string> {
+  await git(cwd, [
+    ...COMMIT_IDENTITY,
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "commit",
+    "--no-verify",
+    "-m",
+    message,
+  ]);
+  const head = await gitHead(cwd);
+  if (!head) throw new Error(`git commit did not produce a HEAD in ${cwd}`);
+  return head;
+}
+
 export async function gitPathsChanged(
   cwd: string,
   paths: readonly string[],
@@ -373,6 +397,47 @@ export interface GitWorkspaceState {
   statusSummary: string;
 }
 
+/** One record of `git status --porcelain=v1 -z`. */
+export interface GitPorcelainEntry {
+  /** The two-letter `XY` status code. */
+  status: string;
+  /** The working-tree path; the destination of a rename or copy. */
+  path: string;
+  /** The source of a rename or copy, when Git recorded one. */
+  originalPath: string | null;
+}
+
+/**
+ * The single decoder for `git status --porcelain[=v1] -z` output. In `-z` mode a
+ * rename or copy is TWO NUL-terminated tokens (`XY <new-path>\0<old-path>\0`),
+ * so a parser that only looks at the first token silently turns a staged rename
+ * into an unrelated copy and loses the deleted source path. Both `git.ts` and
+ * the worktree manager decode through this function so they can never drift.
+ */
+export function parseGitPorcelainZ(output: string): GitPorcelainEntry[] {
+  if (!output) return [];
+  const tokens = output.split("\0");
+  const entries: GitPorcelainEntry[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    // `XY <path>` is the shortest well-formed record.
+    if (!token || token.length < 4) continue;
+    const status = token.slice(0, 2);
+    const path = token.slice(3);
+    if (!path) continue;
+    let originalPath: string | null = null;
+    if (status.includes("R") || status.includes("C")) {
+      const original = tokens[index + 1];
+      if (original !== undefined && original !== "") {
+        originalPath = original;
+        index += 1;
+      }
+    }
+    entries.push({ status, path, originalPath });
+  }
+  return entries;
+}
+
 const MAX_WORKSPACE_MODIFIED_FILES = 20;
 
 /**
@@ -401,7 +466,9 @@ export async function gitWorkspaceState(
     const porcelain = await git(cwd, ["status", "--porcelain", "-z"], {
       trim: false,
     });
-    const modifiedFiles = parsePorcelainPaths(porcelain);
+    const modifiedFiles = parseGitPorcelainZ(porcelain).map(
+      (entry) => entry.path,
+    );
     const total = modifiedFiles.length;
     const capped = modifiedFiles.slice(0, MAX_WORKSPACE_MODIFIED_FILES);
     const statusSummary =
@@ -418,26 +485,6 @@ export async function gitWorkspaceState(
       statusSummary: "unavailable",
     };
   }
-}
-
-/** Parses `git status --porcelain -z` entries, skipping rename source paths. */
-function parsePorcelainPaths(output: string): string[] {
-  if (!output) return [];
-  const tokens = output.split("\0");
-  const paths: string[] = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const entry = tokens[i];
-    if (!entry || entry.length < 4) continue;
-    const status = entry.slice(0, 2);
-    const filePath = entry.slice(3);
-    if (filePath) paths.push(filePath);
-    // In `-z` mode, rename/copy entries are followed by an extra NUL-terminated
-    // original path token that must be skipped.
-    if (status.includes("R") || status.includes("C")) {
-      i += 1;
-    }
-  }
-  return paths;
 }
 
 function readStderr(error: unknown): string {

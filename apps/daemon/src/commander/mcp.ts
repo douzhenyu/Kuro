@@ -137,7 +137,7 @@ export class CommanderMcpEndpoint {
       );
     }
 
-    const server = this.buildServer(missionId);
+    const server = this.buildServer(missionId, authorized.session.sessionId);
     const transport = new WebStandardStreamableHTTPServerTransport({
       // Stateless: no session id is issued, so nothing survives a request.
       sessionIdGenerator: undefined,
@@ -153,11 +153,25 @@ export class CommanderMcpEndpoint {
     }
   }
 
-  private buildServer(missionId: string): McpServer {
+  private buildServer(missionId: string, sessionId: string): McpServer {
     const server = new McpServer({
       name: COMMANDER_MCP_SERVER_NAME,
       version: "0.1.0",
     });
+
+    /**
+     * Every tool action re-proves that the Leader turn which authenticated this
+     * request is still the active session. The HTTP bearer check happens once
+     * at entry, but a slow/in-flight call can outlive its turn; binding each
+     * action to `sessionId` keeps Turn 1 from executing under Turn 2.
+     */
+    const requireActiveSession = (): void => {
+      if (!this.auth.isSessionActive(missionId, sessionId)) {
+        throw new Error(
+          `Commander session for Mission ${missionId} is no longer active`,
+        );
+      }
+    };
 
     server.registerTool(
       "squad_list",
@@ -168,6 +182,7 @@ export class CommanderMcpEndpoint {
         inputSchema: {},
       },
       async () => {
+        requireActiveSession();
         const result = await this.dispatch.squadList(missionId);
         return toolResult(result);
       },
@@ -182,8 +197,9 @@ export class CommanderMcpEndpoint {
         inputSchema: workerDispatchInputSchema.shape,
       },
       async (args) => {
+        requireActiveSession();
         const input = workerDispatchInputSchema.parse(args);
-        const result = await this.dispatch.dispatch(missionId, input);
+        const result = await this.dispatch.dispatch(missionId, input, sessionId);
         return toolResult(result);
       },
     );
@@ -197,6 +213,7 @@ export class CommanderMcpEndpoint {
         inputSchema: workerStatusInputSchema.shape,
       },
       async (args) => {
+        requireActiveSession();
         const input = workerStatusInputSchema.parse(args);
         const result = await this.dispatch.status(missionId, input.workerRunId);
         return toolResult(result);
@@ -212,6 +229,7 @@ export class CommanderMcpEndpoint {
         inputSchema: workerCancelInputSchema.shape,
       },
       async (args) => {
+        requireActiveSession();
         const input = workerCancelInputSchema.parse(args);
         const result = await this.dispatch.cancel(
           missionId,
@@ -231,6 +249,7 @@ export class CommanderMcpEndpoint {
         inputSchema: artifactInspectInputSchema.shape,
       },
       async (args) => {
+        requireActiveSession();
         // The schema itself requires changeSetId, workerRunId, or taskId.
         const input = artifactInspectInputSchema.parse(args);
         const result = this.dispatch.inspect(missionId, input);

@@ -204,17 +204,22 @@ export class WorkerDispatchService {
    * an invalid dispatch never leaves an orphaned `pending` Task behind. The call
    * returns as soon as the attempt is registered; the Leader observes progress
    * through `worker_status`.
+   *
+   * `sessionId` is the Leader turn that authorized the call. It is re-verified
+   * inside the registration transaction, so a request authenticated during one
+   * turn can never register work after that turn exited.
    */
   async dispatch(
     missionId: string,
     input: WorkerDispatchInput,
+    sessionId: string | null = null,
   ): Promise<WorkerRunView> {
     this.assertAdmitting(missionId);
     this.beginAdmission(missionId);
     try {
       const admission = await this.admit(missionId, input);
       this.assertAdmitting(missionId);
-      return this.register(admission);
+      return this.register(admission, sessionId);
     } finally {
       this.endAdmission(missionId);
     }
@@ -468,20 +473,112 @@ export class WorkerDispatchService {
     return { mission, project, agent, adapter, task, dependsOn, input };
   }
 
+  /**
+   * Re-verifies every admission invariant against SQLite inside the
+   * registration transaction. `admit()` awaits the Home Repo, so its checks can
+   * go stale; these are the authoritative ones.
+   */
+  private assertRegistrationInvariants(
+    missionId: string,
+    existingTask: TaskRecord | null,
+    dependsOn: readonly string[],
+    sessionId: string | null,
+  ): void {
+    const mission = this.store.getMission(missionId);
+    if (!mission) throw new Error(`Mission not found: ${missionId}`);
+
+    // The Leader turn that authorized this call must still be the active one.
+    // The MCP surface always supplies its session id; internal callers without
+    // one fall back to "some session is active", exactly like `admit()`.
+    const authorized = this.auth?.hasActiveSession(missionId) ?? false;
+    if (
+      this.auth !== null &&
+      sessionId !== null &&
+      !this.auth.isSessionActive(missionId, sessionId)
+    ) {
+      throw new SquadDispatchError(
+        missionId,
+        "its Leader Session is no longer active",
+      );
+    }
+    if (isTerminalMissionState(mission.state) && !authorized) {
+      throw new SquadDispatchError(
+        missionId,
+        `it is ${mission.state} and cannot accept new Worker Runs`,
+      );
+    }
+
+    if (existingTask !== null) {
+      const task = this.store.getTask(existingTask.id);
+      if (!task) {
+        throw new SquadDispatchError(
+          missionId,
+          `Task ${existingTask.id} no longer exists`,
+        );
+      }
+      if (task.missionId !== missionId) {
+        throw new CommanderScopeError(
+          missionId,
+          `Task ${task.id} belongs to another Mission`,
+        );
+      }
+      const activeRun = this.store
+        .listWorkerRunsForTask(task.id)
+        .find((workerRun) => isInflightWorkerRunState(workerRun.state));
+      if (activeRun) throw new TaskAlreadyRunningError(task.id);
+    }
+
+    for (const dependencyId of dependsOn) {
+      const dependency = this.store.getTask(dependencyId);
+      if (!dependency) {
+        throw new SquadDispatchError(
+          missionId,
+          `dependency Task ${dependencyId} does not exist`,
+        );
+      }
+      if (dependency.missionId !== missionId) {
+        throw new CommanderScopeError(
+          missionId,
+          `dependency Task ${dependencyId} belongs to another Mission`,
+        );
+      }
+      if (dependency.state !== "completed") {
+        throw new SquadDispatchError(
+          missionId,
+          `dependency Task ${dependencyId} is ${dependency.state}, not completed`,
+        );
+      }
+    }
+  }
+
   /** Registers the Task attempt and its Worker Run in one durable step. */
-  private register(admission: {
-    mission: MissionRecord;
-    project: ProjectBinding;
-    agent: AgentDefinition;
-    adapter: HarnessAdapter;
-    task: TaskRecord | null;
-    dependsOn: string[];
-    input: WorkerDispatchInput;
-  }): WorkerRunView {
+  private register(
+    admission: {
+      mission: MissionRecord;
+      project: ProjectBinding;
+      agent: AgentDefinition;
+      adapter: HarnessAdapter;
+      task: TaskRecord | null;
+      dependsOn: string[];
+      input: WorkerDispatchInput;
+    },
+    sessionId: string | null,
+  ): WorkerRunView {
     const { mission, agent, adapter, dependsOn, input } = admission;
     const harnessId = adapter.descriptor.id;
+    const writable = agent.permissionMode === "workspace-write";
 
     const { task, workerRun } = this.commit(mission.id, (append) => {
+      // admit() awaited Home Repo I/O, so every invariant it checked is
+      // re-verified against SQLite inside this `BEGIN IMMEDIATE` transaction.
+      // Two concurrent retries of one Task can no longer both be admitted.
+      this.assertRegistrationInvariants(
+        mission.id,
+        admission.task,
+        dependsOn,
+        sessionId,
+      );
+
       const task =
         admission.task ??
         this.store.createTask({
@@ -513,6 +610,15 @@ export class WorkerDispatchService {
         attempt,
         permissionMode: agent.permissionMode,
       });
+      if (writable) {
+        // Persist the deterministic checkout and branch BEFORE Git creates
+        // either of them: a crash during the setup hook must still leave enough
+        // evidence for the next boot to reclaim the registration and branch.
+        this.store.setWorkerRunWorkspace(workerRun.id, {
+          worktreePath: this.worktrees.worktreePathFor(mission.id, workerRun.id),
+          branch: this.worktrees.branchFor(mission.id, workerRun.id),
+        });
+      }
       append("worker_run.started", {
         workerRunId: workerRun.id,
         taskId: task.id,
@@ -640,27 +746,25 @@ export class WorkerDispatchService {
         },
       };
 
-      let outcome;
-      try {
-        outcome = await consumeHarnessStream({
-          adapter,
-          request,
-          store: this.store,
-          signal: handle.controller.signal,
-          eventScope: {
-            workerRunId: workerRun.id,
-            taskId: task.id,
-            attempt: workerRun.attempt,
-            agentId: agent.id,
-          },
-          record: (missionId, type, payload) =>
-            this.record(missionId, type, payload),
-          // A Worker Run must never overwrite the Leader's native resume handle.
-          persistSession: false,
-        });
-      } finally {
-        this.clearTimer(handle);
-      }
+      // The deadline is deliberately NOT cleared here: Git commit and capture
+      // are part of the attempt, so a run that blows its deadline while
+      // delivering must still settle as `timed_out`.
+      const outcome = await consumeHarnessStream({
+        adapter,
+        request,
+        store: this.store,
+        signal: handle.controller.signal,
+        eventScope: {
+          workerRunId: workerRun.id,
+          taskId: task.id,
+          attempt: workerRun.attempt,
+          agentId: agent.id,
+        },
+        record: (missionId, type, payload) =>
+          this.record(missionId, type, payload),
+        // A Worker Run must never overwrite the Leader's native resume handle.
+        persistSession: false,
+      });
 
       const afterRun = this.terminalFailure(handle, input.timeoutMs);
       if (afterRun !== null) {
@@ -744,10 +848,16 @@ export class WorkerDispatchService {
           };
         }
         // The branch keeps the delivery; the checkout itself is disposable.
-        await this.worktrees.release({
-          repoPath: project.path,
-          worktreePath: provision.worktreePath,
-        });
+        // A cleanup failure must never turn a fully captured delivery into a
+        // failed attempt, so it is logged instead of thrown.
+        try {
+          await this.worktrees.release({
+            repoPath: project.path,
+            worktreePath: provision.worktreePath,
+          });
+        } catch (error) {
+          this.reportCleanupFailure("release", provision.worktreePath, error);
+        }
       }
 
       // Re-check the terminal reason inside the same turn as the final
@@ -765,7 +875,7 @@ export class WorkerDispatchService {
         });
       }
 
-      return this.commit(mission.id, (append) => {
+      const completed = this.commit(mission.id, (append) => {
         // The delivery, the terminal Worker Run, the Task, and every event that
         // describes them commit together, or not at all.
         let changeSetId: string | null = null;
@@ -805,6 +915,10 @@ export class WorkerDispatchService {
         });
         return completed;
       });
+      // Only now, after the terminal transaction committed, does the deadline
+      // stop applying to this attempt.
+      this.clearTimer(handle);
+      return completed;
     } catch (error) {
       this.clearTimer(handle);
       const failure = this.terminalFailure(handle, input.timeoutMs);
@@ -845,11 +959,21 @@ export class WorkerDispatchService {
   }): Promise<WorkerRunRecord> {
     this.clearTimer(this.active.get(input.workerRun.id) ?? null);
     if (input.provision !== null) {
-      await this.worktrees.discard({
-        repoPath: input.project.path,
-        worktreePath: input.provision.worktreePath,
-        branch: input.provision.branch,
-      });
+      // Cleanup is best-effort: a repository removed out from under the Daemon
+      // must never skip the terminal SQLite transaction or its Friction record.
+      try {
+        await this.worktrees.discard({
+          repoPath: input.project.path,
+          worktreePath: input.provision.worktreePath,
+          branch: input.provision.branch,
+        });
+      } catch (error) {
+        this.reportCleanupFailure(
+          "discard",
+          input.provision.worktreePath,
+          error,
+        );
+      }
     }
     return this.commit(input.mission.id, (append) => {
       const failed = this.store.updateWorkerRunState(
@@ -930,6 +1054,21 @@ export class WorkerDispatchService {
     if (handle === null || handle.timer === null) return;
     clearTimeout(handle.timer);
     handle.timer = null;
+  }
+
+  /**
+   * Records a cleanup failure without letting it replace the authoritative
+   * terminal state a Worker Run is about to commit.
+   */
+  private reportCleanupFailure(
+    action: "discard" | "release",
+    worktreePath: string,
+    error: unknown,
+  ): void {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(
+      `Worker Run worktree ${action} failed for ${worktreePath}: ${detail}`,
+    );
   }
 
   private assertAdmitting(missionId: string): void {

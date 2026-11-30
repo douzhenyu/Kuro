@@ -123,17 +123,23 @@ const OPENCODE_READ_ONLY_PERMISSION = {
 
 /**
  * A writable Worker Run is already inside a disposable Daemon worktree, so
- * OpenCode may edit files and run the Project's own checks there. Web access,
- * sub-agents, and writes outside the worktree stay denied.
+ * OpenCode may edit files there. Host-authority shell execution, network access,
+ * sub-agents, and writes outside the worktree stay denied: Issue #7 introduces
+ * explicit command/permission gating before any shell tool is exposed.
  */
 const OPENCODE_WRITABLE_PERMISSION = {
+  read: "allow",
+  glob: "allow",
+  grep: "allow",
+  list: "allow",
   edit: "allow",
-  bash: { "*": "allow" },
+  write: "allow",
+  bash: "deny",
   webfetch: "deny",
   websearch: "deny",
   task: "deny",
   todowrite: "deny",
-  external_directory: { "*": "deny" },
+  external_directory: "deny",
 } as const;
 
 /**
@@ -153,10 +159,12 @@ export const CLAUDE_PLANS_DIRECTORY = path.join(
 export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 
 /**
- * Tools a writable Worker Run may use inside its disposable Daemon worktree:
- * the read set plus file mutation and local shell execution for tests/builds.
+ * Tools a writable Worker Run may use inside its disposable Daemon worktree.
+ * Shell execution is deliberately absent: a writable worker is confined to
+ * workspace file edits until Issue #7 adds explicit command gating, so it can
+ * never acquire host authority or hang on an unapproved approval prompt.
  */
-export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash";
+export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep";
 
 /**
  * The five Commander tools a Squad Leader Session may call. They are passed as
@@ -355,7 +363,7 @@ export function cliInvocationFor(
           "--no-skills",
           "--tools",
           input.permissionMode === "workspace-write"
-            ? "read,edit,write,bash,grep,find,ls"
+            ? "read,edit,write,grep,find,ls"
             : "read,grep,find,ls",
           "--append-system-prompt",
           input.agentInstructions,

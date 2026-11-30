@@ -13,7 +13,14 @@ import {
 import { devNull } from "node:os";
 import path from "node:path";
 import type { ChangeSetRecord } from "@kuro/core";
-import { git, gitCommit, gitEnvironment, gitHead, gitTopLevel } from "../git.ts";
+import {
+  git,
+  gitCommitStaged,
+  gitEnvironment,
+  gitHead,
+  gitTopLevel,
+  parseGitPorcelainZ,
+} from "../git.ts";
 import { canonicalPath, isPathInside } from "../paths.ts";
 
 /** The Daemon-owned directory tree a worktree checkout may live in. */
@@ -84,6 +91,8 @@ export class WorkerBranchError extends Error {
 export interface WorktreeArtifact {
   path: string;
   fingerprint: string;
+  /** False when Git reported the entry as untracked (`??`). */
+  tracked: boolean;
 }
 
 /** An isolated checkout the Daemon prepared for one writable Worker Run. */
@@ -118,30 +127,68 @@ export interface AbandonedWorktree {
 export interface WorktreeManagerOptions {
   /** Daemon-owned root; never inside a Project repository. */
   root: string;
+  /**
+   * Identity of the runtime store that owns this root. Two stores pointing at
+   * the same directory must never sweep each other's checkouts, so the marker
+   * records this identity and a mismatch is refused. Defaults to the root path
+   * itself when no store identity is supplied.
+   */
+  owner?: string;
   setupTimeoutMs?: number;
+  /** Grace period between `SIGTERM` and repeated `SIGKILL` for a setup hook. */
+  setupKillEscalationMs?: number;
   env?: NodeJS.ProcessEnv;
 }
 
 const DEFAULT_SETUP_TIMEOUT_MS = 120_000;
-const SETUP_KILL_ESCALATION_MS = 2_000;
+const DEFAULT_SETUP_KILL_ESCALATION_MS = 2_000;
+/** Upper bound for reaping a detached process group after termination. */
+const GROUP_DEATH_TIMEOUT_MS = 5_000;
+const GROUP_DEATH_POLL_MS = 20;
 
 /** Marker proving a directory tree is Daemon-owned and safe to sweep. */
 export const WORKTREES_ROOT_MARKER = ".kuro-worktrees-root";
-const WORKTREES_ROOT_MARKER_CONTENT = "kuro-worktrees-root\nversion: 1\n";
+const WORKTREES_ROOT_MARKER_PREFIX = "kuro-worktrees-root";
+const WORKTREES_ROOT_MARKER_VERSION = 2;
+
+/**
+ * The ownership identity stored in `.kuro-worktrees-root`: a SHA-256 digest of
+ * the owning runtime store, so `profile.db` and `profile` never share a root and
+ * a store can recognize (and refuse) a root another store created.
+ */
+function worktreesRootMarker(ownerDigest: string): string {
+  return `${WORKTREES_ROOT_MARKER_PREFIX}\nversion: ${WORKTREES_ROOT_MARKER_VERSION}\nowner: ${ownerDigest}\n`;
+}
+
+function markerOwner(content: string): string | null {
+  const match = new RegExp(
+    `^${WORKTREES_ROOT_MARKER_PREFIX}\\nversion: ${WORKTREES_ROOT_MARKER_VERSION}\\nowner: ([0-9a-f]{64})\\n$`,
+  ).exec(content);
+  return match?.[1] ?? null;
+}
 
 /** `git worktree add` must never run a repository's `post-checkout` hook. */
 const SUPPRESS_REPOSITORY_HOOKS = `core.hooksPath=${devNull}`;
 
 /**
- * The default Daemon-owned worktree root for one runtime store. It is derived
- * from the SQLite file itself, so two Daemons in the same state directory (for
- * example two profiles) never share — or sweep — each other's checkouts.
+ * The default Daemon-owned worktree root for one runtime store. Both the full
+ * basename and a hash of the canonical store path feed the name, so two stores
+ * in the same state directory (`profile.db` and a database literally named
+ * `profile`) can never derive the same root and sweep each other's checkouts.
  */
 export function defaultWorktreesRoot(stateDbPath: string): string {
   const directory = path.dirname(stateDbPath);
-  const name = path.basename(stateDbPath);
-  const storeName = name.endsWith(".db") ? name.slice(0, -".db".length) : name;
-  return path.join(directory, "worktrees", storeName);
+  const storeName =
+    path
+      .basename(stateDbPath)
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^[.-]+|[.-]+$/g, "")
+      .slice(0, 60) || "store";
+  const digest = createHash("sha256")
+    .update(canonicalPath(stateDbPath))
+    .digest("hex")
+    .slice(0, 12);
+  return path.join(directory, "worktrees", `worktrees-${storeName}-${digest}`);
 }
 
 /** A branch component must be a valid, shell-safe Git ref segment. */
@@ -163,12 +210,19 @@ function refComponent(value: string): string {
  */
 export class WorktreeManager {
   readonly root: string;
+  private readonly ownerDigest: string;
   private readonly setupTimeoutMs: number;
+  private readonly setupKillEscalationMs: number;
   private readonly env: NodeJS.ProcessEnv;
 
   constructor(options: WorktreeManagerOptions) {
     this.root = path.resolve(options.root);
+    this.ownerDigest = createHash("sha256")
+      .update(canonicalPath(options.owner ?? this.root))
+      .digest("hex");
     this.setupTimeoutMs = options.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS;
+    this.setupKillEscalationMs =
+      options.setupKillEscalationMs ?? DEFAULT_SETUP_KILL_ESCALATION_MS;
     this.env = options.env ?? process.env;
   }
 
@@ -211,24 +265,21 @@ export class WorktreeManager {
   /**
    * Creates the Daemon-owned root and stamps it with the ownership marker. A
    * pre-existing directory without the marker is refused rather than adopted:
-   * sweeping it later would delete files Kuro did not create.
+   * sweeping it later would delete files Kuro did not create. A marker written
+   * by a different runtime store is refused too, so two stores can never sweep
+   * each other's checkouts even when they point at the same root.
    */
   async ensureManagedRoot(): Promise<void> {
     await mkdir(this.root, { recursive: true });
     const markerPath = path.join(this.root, WORKTREES_ROOT_MARKER);
-    let marker: string | null = null;
-    try {
-      marker = await readFile(markerPath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    const marker = await readFile(markerPath, "utf8").catch(
+      (error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      },
+    );
     if (marker !== null) {
-      if (marker !== WORKTREES_ROOT_MARKER_CONTENT) {
-        throw new WorktreeRootError(
-          this.root,
-          `marker ${WORKTREES_ROOT_MARKER} is not Kuro's`,
-        );
-      }
+      this.assertMarkerOwner(marker);
       return;
     }
     // A non-empty directory without the marker is somebody else's. Adopting it
@@ -240,7 +291,9 @@ export class WorktreeManager {
         `directory is not empty and has no ${WORKTREES_ROOT_MARKER} marker`,
       );
     }
-    await writeFile(markerPath, WORKTREES_ROOT_MARKER_CONTENT, { flag: "wx" });
+    await writeFile(markerPath, worktreesRootMarker(this.ownerDigest), {
+      flag: "wx",
+    });
   }
 
   /**
@@ -307,7 +360,12 @@ export class WorktreeManager {
       } catch (error) {
         // A hook that fails must not leave a half-prepared checkout or branch:
         // the attempt never reaches the Agent, so nothing here is a delivery.
-        await this.discard({ repoPath: repoRoot, worktreePath, branch });
+        // Cleanup is best-effort so the hook's own failure stays the reason.
+        await this.discard({ repoPath: repoRoot, worktreePath, branch }).catch(
+          () => {
+            // Nothing safe to reclaim; the failure below is authoritative.
+          },
+        );
         throw error;
       }
     }
@@ -367,27 +425,51 @@ export class WorktreeManager {
     const workerPaths = await this.workerOwnedPaths(provision);
     let headCommit = (await gitHead(provision.worktreePath)) ?? provision.baseCommit;
     if (workerPaths.length > 0) {
+      // A fresh checkout starts with an index equal to `baseCommit`, so
+      // resetting it only discards the worker's (and setup hook's) staging.
+      // Everything the Agent actually owns is then re-staged from the working
+      // tree; committing the index (no pathspec) is what lets a rename's
+      // deleted source path be part of the delivery.
+      await git(provision.worktreePath, ["reset", "--quiet"]);
       await git(provision.worktreePath, ["add", "--all", "--", ...workerPaths]);
-      headCommit = await gitCommit(
-        provision.worktreePath,
+      headCommit = await gitCommitStaged(provision.worktreePath, message);
+    }
+
+    // A Worker Run that commits its own work with `git add -A` can sweep the
+    // setup hook's still-untracked output into its commit. Those entries are
+    // not the Agent's work, so they are stripped from the worker branch before
+    // the ChangeSet is computed.
+    if (headCommit !== provision.baseCommit) {
+      headCommit = await this.stripUntouchedSetupArtifacts(
+        provision,
+        headCommit,
         message,
-        workerPaths,
       );
     }
 
     if (headCommit === provision.baseCommit) return null;
 
     const base = provision.baseCommit;
+    // `--no-renames` reports BOTH sides of a committed rename, so a deletion
+    // whose source path is outside the write scope is still checked.
     const listed = await git(
       provision.worktreePath,
-      ["diff", "--name-only", "-z", base, headCommit],
+      [
+        "diff",
+        "--no-renames",
+        "--no-ext-diff",
+        "--name-only",
+        "-z",
+        base,
+        headCommit,
+      ],
       { trim: false },
     );
     const changedFiles = listed.split("\0").filter((entry) => entry !== "");
 
     const numstat = await git(
       provision.worktreePath,
-      ["diff", "--numstat", base, headCommit],
+      ["diff", "--no-renames", "--no-ext-diff", "--numstat", base, headCommit],
       { trim: false },
     );
     let insertions = 0;
@@ -399,11 +481,13 @@ export class WorktreeManager {
       deletions += Number.parseInt(removed, 10) || 0;
     }
 
-    // `--no-ext-diff` bypasses any configured diff helper and `--binary` keeps
-    // binary edits reproducible instead of reducing them to "Binary files differ".
+    // `--no-textconv` refuses a repository-local textconv driver (which would
+    // render a binary edit as text), `--no-ext-diff` bypasses configured diff
+    // helpers, and `--binary` keeps a binary edit reproducible instead of
+    // reducing it to "Binary files differ".
     const patch = await git(
       provision.worktreePath,
-      ["diff", "--no-ext-diff", "--binary", base, headCommit],
+      ["diff", "--no-textconv", "--no-ext-diff", "--binary", base, headCommit],
       { trim: false },
     );
 
@@ -417,6 +501,93 @@ export class WorktreeManager {
       },
       patch,
     };
+  }
+
+  /**
+   * Removes setup-hook output that a worker committed untouched, so an
+   * `git add -A && git commit` inside the checkout cannot smuggle the hook's
+   * own files into the Agent's ChangeSet.
+   */
+  private async stripUntouchedSetupArtifacts(
+    provision: WorktreeProvision,
+    headCommit: string,
+    message: string,
+  ): Promise<string> {
+    const untrackedBaseline = provision.setupArtifacts.filter(
+      (artifact) => !artifact.tracked,
+    );
+    if (untrackedBaseline.length === 0) return headCommit;
+
+    const changed = new Set(
+      (
+        await git(
+          provision.worktreePath,
+          [
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--name-only",
+            "-z",
+            provision.baseCommit,
+            headCommit,
+          ],
+          { trim: false },
+        )
+      )
+        .split("\0")
+        .filter((entry) => entry !== ""),
+    );
+
+    const leaked: string[] = [];
+    for (const artifact of untrackedBaseline) {
+      if (!changed.has(artifact.path)) continue;
+      const current = await fingerprintPath(
+        provision.worktreePath,
+        artifact.path,
+      );
+      // A setup artifact the Agent actually modified is genuine work.
+      if (current !== artifact.fingerprint) continue;
+      leaked.push(artifact.path);
+    }
+    if (leaked.length === 0) return headCommit;
+
+    await git(provision.worktreePath, [
+      "rm",
+      "-r",
+      "--force",
+      "--quiet",
+      "--",
+      ...leaked,
+    ]);
+    const stripped = await gitCommitStaged(
+      provision.worktreePath,
+      `${message} (excluding untouched setup artifacts)`,
+    );
+
+    const remaining = (
+      await git(
+        provision.worktreePath,
+        [
+          "diff",
+          "--no-renames",
+          "--no-ext-diff",
+          "--name-only",
+          "-z",
+          provision.baseCommit,
+          stripped,
+        ],
+        { trim: false },
+      )
+    )
+      .split("\0")
+      .filter((entry) => entry !== "");
+    if (remaining.length === 0) {
+      throw new WorkerBranchError(
+        provision.worktreePath,
+        "its only commit contained untouched setup-hook artifacts",
+      );
+    }
+    return stripped;
   }
 
   /**
@@ -459,12 +630,25 @@ export class WorktreeManager {
     // Defense in depth: a root that overlaps a knowledge repository is never
     // swept, whatever the caller believes about it.
     this.assertSafeRoot(input.projectPaths);
+    // Ownership is proven BEFORE any stored path is touched: a root that is
+    // missing or belongs to another runtime store is left exactly as it is.
+    if (!(await directoryExists(this.root))) return;
+    try {
+      await this.assertManagedRoot();
+    } catch (error) {
+      // An unmarked or foreign directory is not Kuro's, so it is left alone.
+      if (error instanceof WorktreeRootError) return;
+      throw error;
+    }
+
     for (const abandoned of input.abandoned ?? []) {
       let repoRoot: string;
       try {
         repoRoot = await this.assertRepositoryIdentity(abandoned.repoPath);
       } catch {
-        // The Project is no longer a repository; its checkout is still removable.
+        // The Project is no longer a repository; its checkout is still removable
+        // when it is provably inside the verified Daemon-owned root.
+        this.assertManagedContainment(abandoned.worktreePath);
         await rm(abandoned.worktreePath, { recursive: true, force: true }).catch(
           () => {
             // Already gone; nothing to reclaim.
@@ -476,18 +660,14 @@ export class WorktreeManager {
       await this.deleteBranchIfPresent(repoRoot, abandoned.branch);
     }
 
-    if (!(await directoryExists(this.root))) return;
-    try {
-      await this.assertManagedRoot();
-    } catch (error) {
-      // An unmarked directory is not Kuro's, so it is left exactly as it is.
-      if (error instanceof WorktreeRootError) return;
-      throw error;
-    }
     const entries = await readdir(this.root, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.name === WORKTREES_ROOT_MARKER) continue;
-      await rm(path.join(this.root, entry.name), {
+      const target = path.join(this.root, entry.name);
+      // A symlinked ancestor could otherwise redirect this recursive delete
+      // outside the verified root.
+      this.assertManagedContainment(target);
+      await rm(target, {
         recursive: true,
         force: true,
       });
@@ -509,11 +689,39 @@ export class WorktreeManager {
         `marker ${WORKTREES_ROOT_MARKER} is missing`,
       );
     }
-    if (marker !== WORKTREES_ROOT_MARKER_CONTENT) {
+    this.assertMarkerOwner(marker);
+  }
+
+  /** Proves the marker was written by THIS runtime store, not another one. */
+  private assertMarkerOwner(marker: string): void {
+    const owner = markerOwner(marker);
+    if (owner === null) {
       throw new WorktreeRootError(
         this.root,
         `marker ${WORKTREES_ROOT_MARKER} is not Kuro's`,
       );
+    }
+    if (owner !== this.ownerDigest) {
+      throw new WorktreeRootError(
+        this.root,
+        `marker ${WORKTREES_ROOT_MARKER} belongs to a different runtime store`,
+      );
+    }
+  }
+
+  /**
+   * Proves a path the manager is about to delete is physically inside the
+   * verified root. Canonical containment resolves every symlinked ancestor, so
+   * a link that points outside the root is refused before `rm -r` runs.
+   */
+  private assertManagedContainment(targetPath: string): void {
+    const canonicalManagedRoot = canonicalPath(this.root);
+    const canonicalTarget = canonicalPath(targetPath);
+    if (
+      canonicalTarget === canonicalManagedRoot ||
+      !isPathInside(canonicalTarget, canonicalManagedRoot)
+    ) {
+      throw new WorktreeIsolationError(targetPath, canonicalManagedRoot);
     }
   }
 
@@ -560,6 +768,9 @@ export class WorktreeManager {
     repoRoot: string,
     worktreePath: string,
   ): Promise<void> {
+    // Never let a stored path (or a symlinked ancestor) redirect a recursive
+    // delete outside the verified root.
+    this.assertManagedContainment(worktreePath);
     await git(repoRoot, [
       "worktree",
       "remove",
@@ -601,21 +812,39 @@ export class WorktreeManager {
       .map((artifact) => artifact.path);
   }
 
-  /** Every non-ignored dirty entry, with a fingerprint of its current bytes. */
+  /**
+   * Every dirty entry, with a fingerprint of its current bytes. `-uall` lists
+   * each file inside an untracked directory individually, so adding one worker
+   * file under a setup-created directory never makes the whole directory look
+   * changed (and never stages untouched setup siblings).
+   */
   private async snapshotWorkingTree(
     worktreePath: string,
   ): Promise<WorktreeArtifact[]> {
-    const status = await git(worktreePath, ["status", "--porcelain", "-z"], {
-      trim: false,
-    });
-    const artifacts: WorktreeArtifact[] = [];
-    for (const entry of parsePorcelainEntries(status)) {
-      artifacts.push({
-        path: entry.path,
-        fingerprint: await fingerprintPath(worktreePath, entry.path),
-      });
+    const status = await git(
+      worktreePath,
+      ["status", "--porcelain=v1", "-z", "-uall"],
+      { trim: false },
+    );
+    const artifacts = new Map<string, WorktreeArtifact>();
+    for (const entry of parseGitPorcelainZ(status)) {
+      const tracked = !entry.status.startsWith("??");
+      // A rename/copy has two paths: the destination carries the content and
+      // the source records the deletion, so both belong in the fingerprint.
+      const paths =
+        entry.originalPath === null
+          ? [entry.path]
+          : [entry.path, entry.originalPath];
+      for (const entryPath of paths) {
+        if (artifacts.has(entryPath)) continue;
+        artifacts.set(entryPath, {
+          path: entryPath,
+          fingerprint: await fingerprintPath(worktreePath, entryPath),
+          tracked,
+        });
+      }
     }
-    return artifacts;
+    return [...artifacts.values()];
   }
 
   /**
@@ -653,7 +882,17 @@ export class WorktreeManager {
       child.stderr?.on("data", capture);
 
       let settled = false;
+      let terminated = false;
       let escalation: NodeJS.Timeout | null = null;
+      const groupAlive = (): boolean => {
+        if (child.pid === undefined) return false;
+        try {
+          process.kill(-child.pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
       const killGroup = (sig: NodeJS.Signals): void => {
         if (child.pid === undefined) return;
         try {
@@ -666,10 +905,39 @@ export class WorktreeManager {
           }
         }
       };
-      const kill = (): void => {
-        killGroup("SIGTERM");
-        escalation ??= setTimeout(() => killGroup("SIGKILL"), SETUP_KILL_ESCALATION_MS);
+      /**
+       * Keeps sending `SIGKILL` to the whole group until it is gone. The direct
+       * hook process exiting is NOT evidence that its descendants are dead: a
+       * child that ignores `SIGTERM` would otherwise survive the hook.
+       */
+      const escalate = (): void => {
+        if (settled) return;
+        killGroup("SIGKILL");
+        if (!groupAlive()) {
+          if (escalation !== null) clearTimeout(escalation);
+          escalation = null;
+          return;
+        }
+        escalation = setTimeout(escalate, this.setupKillEscalationMs);
         escalation.unref?.();
+      };
+      const kill = (): void => {
+        terminated = true;
+        killGroup("SIGTERM");
+        escalation ??= setTimeout(escalate, this.setupKillEscalationMs);
+        escalation.unref?.();
+      };
+      /** Resolves only once every process in the hook's group is gone. */
+      const waitForGroupDeath = async (): Promise<void> => {
+        if (child.pid === undefined) return;
+        const deadline = Date.now() + GROUP_DEATH_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+          if (!groupAlive()) return;
+          killGroup("SIGKILL");
+          await new Promise<void>((resolveWait) => {
+            setTimeout(resolveWait, GROUP_DEATH_POLL_MS);
+          });
+        }
       };
       const timer = setTimeout(kill, this.setupTimeoutMs);
       timer.unref?.();
@@ -680,12 +948,18 @@ export class WorktreeManager {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (escalation) clearTimeout(escalation);
         signal?.removeEventListener("abort", onAbort);
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        if (error) reject(error);
-        else resolve();
+        void (async () => {
+          // A terminated hook must not resolve while a surviving descendant is
+          // still running in the checked-out worktree.
+          if (terminated) await waitForGroupDeath();
+          if (escalation !== null) clearTimeout(escalation);
+          escalation = null;
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          if (error) reject(error);
+          else resolve();
+        })();
       };
 
       child.once("error", (error) => {
@@ -697,7 +971,9 @@ export class WorktreeManager {
       // `close` pending forever, and the hook itself is already done.
       child.once("exit", (code, exitSignal) => {
         // Reap the whole group so a background child cannot survive the hook.
-        killGroup("SIGKILL");
+        // When the hook was terminated, `finish` keeps escalating until the
+        // group is provably gone instead of trusting this one `SIGKILL`.
+        if (!terminated) killGroup("SIGKILL");
         if (signal?.aborted) {
           finish(new WorktreeSetupError(worktreePath, hook, output));
           return;
@@ -710,27 +986,6 @@ export class WorktreeManager {
       });
     });
   }
-}
-
-interface PorcelainEntry {
-  path: string;
-}
-
-/** Parses `git status --porcelain -z`, skipping rename/copy source tokens. */
-function parsePorcelainEntries(output: string): PorcelainEntry[] {
-  const tokens = output.split("\0");
-  const entries: PorcelainEntry[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (!token || token.length < 4) continue;
-    const status = token.slice(0, 2);
-    const entryPath = token.slice(3).replace(/\/$/, "");
-    if (entryPath) entries.push({ path: entryPath });
-    if (status.includes("R") || status.includes("C")) {
-      index += 1;
-    }
-  }
-  return entries;
 }
 
 /**

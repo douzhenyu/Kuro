@@ -153,6 +153,8 @@ interface SetupOptions {
   claudeAdapter?: HarnessAdapter;
   defaultWorkerTimeoutMs?: number;
   worktreeSetupTimeoutMs?: number;
+  /** Configure the business repository (e.g. Git attributes) before boot. */
+  prepareRepo?: (repo: string) => Promise<void>;
 }
 
 async function setup(t: TestContext, options: SetupOptions = {}) {
@@ -187,6 +189,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     "chore: add worktree setup script",
   ]);
   await writeFile(path.join(businessRepo, ".env"), "SECRET=1\n", "utf8");
+  if (options.prepareRepo) await options.prepareRepo(businessRepo);
 
   const defaultHook =
     options.setupHook === undefined
@@ -609,14 +612,47 @@ test("cancelling and timing out a Worker Run terminates it, cleans up, and recor
     timedOut?: WorkerStatusBody;
   } = {};
 
+  let workerStarted!: () => void;
+  const workerRunning = new Promise<void>((resolve) => {
+    workerStarted = resolve;
+  });
+
   const { url, project, businessRepo, businessBefore } = await setup(t, {
-    codex: hangingWorker(),
+    // A deterministic readiness signal: the leader waits until the Worker Run's
+    // harness has actually started instead of guessing with a fixed sleep.
+    codex: async (_request, { signal }) => {
+      workerStarted();
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error("aborted"));
+          return;
+        }
+        const timer = setTimeout(resolve, 30_000);
+        signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            reject(new Error("aborted"));
+          },
+          { once: true },
+        );
+      });
+    },
     leader: leaderScript(async (tools) => {
       const run = (await tools.call("worker_dispatch", {
         objective: "Work that the Leader will cancel",
         agentId: "coder",
       })) as { workerRunId: string };
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      // The registration transaction persists the deterministic worktree path
+      // before Git provisioning, so it is already visible here.
+      const registered = (await tools.call("worker_status", {
+        workerRunId: run.workerRunId,
+      })) as WorkerStatusBody;
+      assert.ok(
+        registered.workerRun.worktreePath,
+        "the worktree path must be persisted before the harness starts",
+      );
+      await workerRunning;
       const inFlight = (await tools.call("worker_status", {
         workerRunId: run.workerRunId,
       })) as WorkerStatusBody;
@@ -1597,4 +1633,503 @@ test("a Worker Run never overwrites the Leader's native session handle, and a fo
     2,
     "the follow-up turn waited for the Worker Run it dispatched",
   );
+});
+
+test("two simultaneous retries of one Task admit exactly one Worker Run", async (t) => {
+  let releaseRetry!: () => void;
+  const retryGate = new Promise<void>((resolve) => {
+    releaseRetry = resolve;
+  });
+  let invocations = 0;
+  const observed: {
+    fulfilled: number;
+    rejected: string[];
+    runningRuns: number;
+  } = { fulfilled: 0, rejected: [], runningRuns: 0 };
+
+  const { url, project } = await setup(t, {
+    codex: async (request) => {
+      invocations += 1;
+      if (invocations === 1) {
+        throw new Error("first attempt failed on purpose");
+      }
+      // Hold the winning retry open so the losing retry's admission is
+      // guaranteed to race a genuinely in-flight Worker Run.
+      await retryGate;
+      await writeFile(
+        path.join(request.projectPath, "retried.txt"),
+        "retried\n",
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const first = (await tools.call("worker_dispatch", {
+        objective: "Task admitted exactly once",
+        agentId: "coder",
+      })) as { taskId: string; workerRunId: string };
+      const firstStatus = await awaitWorkerTerminal(tools, first.workerRunId);
+      assert.equal(firstStatus.workerRun.state, "failed");
+
+      // Two simultaneous retries of the SAME Task. `admit()` awaits the Home
+      // Repo, so both can pass it; the registration transaction is what keeps
+      // exactly one of them.
+      const results = await Promise.allSettled([
+        tools.call("worker_dispatch", {
+          taskId: first.taskId,
+          objective: "Task admitted exactly once",
+          agentId: "coder",
+        }),
+        tools.call("worker_dispatch", {
+          taskId: first.taskId,
+          objective: "Task admitted exactly once",
+          agentId: "coder",
+        }),
+      ]);
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          observed.fulfilled += 1;
+        } else {
+          observed.rejected.push(
+            result.reason instanceof Error
+              ? result.reason.message
+              : String(result.reason),
+          );
+        }
+      }
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "One retry wins");
+  // Release the winner only once SQLite shows the retry attempt in flight.
+  await waitFor(
+    async () => {
+      const detail = await getJson<MissionDetail>(
+        `${url}/api/missions/${mission.id}`,
+      );
+      const running = detail.body.workerRuns.filter(
+        (workerRun) => workerRun.state === "running",
+      );
+      observed.runningRuns = running.length;
+      return running.length > 0 && detail.body.workerRuns.length === 2
+        ? detail.body
+        : null;
+    },
+    { label: "the winning retry to be in flight" },
+  );
+  releaseRetry();
+  const detail = await waitForMission(url, mission.id);
+
+  assert.equal(observed.fulfilled, 1, "exactly one retry may be admitted");
+  assert.equal(observed.rejected.length, 1, "the other retry must be rejected");
+  assert.match(
+    observed.rejected[0] ?? "",
+    /already has an active Worker Run/,
+    "the rejection must come from the in-transaction attempt check",
+  );
+  assert.equal(
+    detail.workerRuns.length,
+    2,
+    "the rejected retry must not insert a Worker Run",
+  );
+  assert.deepEqual(
+    detail.workerRuns.map((workerRun) => workerRun.state),
+    ["failed", "completed"],
+  );
+  assert.equal(detail.tasks.length, 1, "both retries target the same Task");
+  assert.equal(detail.tasks[0]?.state, "completed");
+  assert.deepEqual(
+    detail.changeSets.map((changeSet) => changeSet.changedFiles),
+    [["retried.txt"]],
+  );
+});
+
+test("a Commander token from an earlier Leader turn cannot execute tools after that turn exits", async (t) => {
+  const observed: {
+    turn1?: { url: string; token: string; sessionId: string };
+    turn2Status?: number;
+    turn2Body?: string;
+    dispatched?: boolean;
+  } = {};
+  let leaderTurns = 0;
+
+  const leaderAdapter: HarnessAdapter = {
+    descriptor: descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "test",
+      binaryPath: null,
+    }),
+    async *run(request, signal) {
+      if (request.workerRunId !== null) {
+        yield { type: "session_started", sessionId: "worker-session" };
+        await writeFile(
+          path.join(request.projectPath, "turn-two.txt"),
+          "delivered by turn two\n",
+          "utf8",
+        );
+        yield { type: "completed", summary: "worker done" };
+        return;
+      }
+      leaderTurns += 1;
+      const turn = leaderTurns;
+      yield { type: "session_started", sessionId: "leader-session" };
+      const script = leaderScript(async (tools, leaderRequest) => {
+        const server = leaderRequest.mcpServers?.[0];
+        assert.ok(server?.url);
+        const authorization = server.headers?.Authorization ?? "";
+        if (turn === 1) {
+          observed.turn1 = {
+            url: server.url,
+            token: authorization.replace(/^Bearer /, ""),
+            sessionId: authorization,
+          };
+          // End Turn 1 without dispatching anything.
+          return;
+        }
+        assert.ok(observed.turn1, "Turn 1 must have captured its token");
+        // Turn 2 is active and has re-opened admission. Turn 1's token must
+        // still be dead, both at the HTTP entry and at the tool handler.
+        const replayed = await commanderRequest(
+          observed.turn1.url,
+          observed.turn1.token,
+        );
+        observed.turn2Status = replayed.status;
+        observed.turn2Body = await replayed.text();
+        const dispatched = (await tools.call("worker_dispatch", {
+          objective: "Turn two work",
+          agentId: "coder",
+          harnessId: "claude",
+        })) as { workerRunId: string };
+        await awaitWorkerTerminal(tools, dispatched.workerRunId);
+        observed.dispatched = true;
+      });
+      await script(request, { signal });
+      yield { type: "completed", summary: "leader turn done" };
+    },
+  };
+
+  const { url, project } = await setup(t, {
+    claudeAdapter: leaderAdapter,
+  });
+
+  const mission = await startMission(url, project.id, "Session-bound tools");
+  await waitForMission(url, mission.id);
+
+  const followUp = await postJson<{ failure: string | null }>(
+    `${url}/api/missions/${mission.id}/turns`,
+    { message: "Second Leader turn" },
+  );
+  assert.equal(followUp.status, 200);
+  assert.equal(followUp.body.failure, null);
+  assert.equal(leaderTurns, 2);
+  assert.equal(observed.dispatched, true);
+  assert.equal(
+    observed.turn2Status,
+    401,
+    `Turn 1's token must be rejected during Turn 2: ${observed.turn2Body ?? ""}`,
+  );
+  assert.match(observed.turn2Body ?? "", /Invalid or expired Commander token/);
+  assert.ok(observed.turn1?.sessionId);
+});
+
+test("a Squad follow-up cannot switch to a Harness that does not support MCP tools", async (t) => {
+  const { url, project } = await setup(t, {
+    leader: leaderScript(async () => {}),
+  });
+
+  const mission = await startMission(url, project.id, "Squad follow-up guard");
+  await waitForMission(url, mission.id);
+  const before = await getJson<{ turns: unknown[] }>(
+    `${url}/api/missions/${mission.id}/turns`,
+  );
+
+  const rejected = await postJson<{ error: { code: string; message: string } }>(
+    `${url}/api/missions/${mission.id}/turns`,
+    { message: "Switch to Codex", harnessId: "codex" },
+  );
+  assert.equal(rejected.status, 400);
+  assert.equal(rejected.body.error.code, "harness_unavailable");
+  assert.match(rejected.body.error.message, /does not support MCP tools/);
+
+  // The rejected switch never starts a dead-end turn.
+  const after = await getJson<{ turns: unknown[] }>(
+    `${url}/api/missions/${mission.id}/turns`,
+  );
+  assert.equal(after.body.turns.length, before.body.turns.length);
+});
+
+test("a committed rename from an out-of-scope source into the write scope is rejected", async (t) => {
+  const observed: { status?: WorkerStatusBody } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    codex: async (request) => {
+      await runGit(request.projectPath, ["mv", "src.ts", "renamed.ts"]);
+      await gitCommit(request.projectPath, "worker: rename into the write scope");
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Rename the source into the write scope",
+        writeScope: ["renamed.ts"],
+        agentId: "coder",
+      })) as { workerRunId: string };
+      observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Rename scope enforcement");
+  const detail = await waitForMission(url, mission.id, "failed");
+
+  assert.equal(observed.status?.workerRun.state, "failed");
+  assert.match(
+    observed.status?.friction[0]?.message ?? "",
+    /outside its write scope: src\.ts/,
+    "the deleted rename source must be checked against the write scope",
+  );
+  assert.equal(detail.changeSets.length, 0);
+  assert.equal(
+    (await gitBranches(businessRepo)).filter((branch) => branch.startsWith("kuro/"))
+      .length,
+    0,
+  );
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("a staged rename is preserved with both paths in the ChangeSet", async (t) => {
+  const observed: { artifact?: { changeSet: ChangeSetRecord } } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    codex: async (request) => {
+      // Staged only: the Daemon must commit BOTH sides of the rename.
+      await runGit(request.projectPath, ["mv", "src.ts", "moved.ts"]);
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Rename the source file",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      await awaitWorkerTerminal(tools, dispatched.workerRunId);
+      observed.artifact = (await tools.call("artifact_inspect", {
+        workerRunId: dispatched.workerRunId,
+      })) as { changeSet: ChangeSetRecord };
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Staged rename delivery");
+  await waitForMission(url, mission.id);
+
+  const changeSet = observed.artifact?.changeSet;
+  assert.ok(changeSet);
+  assert.deepEqual([...changeSet.changedFiles].sort(), ["moved.ts", "src.ts"]);
+  assert.equal(changeSet.diffStat.filesChanged, 2);
+  assert.match(
+    changeSet.patch,
+    /rename from src\.ts/,
+    "the rename source deletion must be in the patch",
+  );
+  assert.match(changeSet.patch, /rename to moved\.ts/);
+  assert.equal(
+    await runGit(businessRepo, ["show", `${changeSet.headCommit}:moved.ts`]),
+    "export const answer = 42;",
+    "the renamed file keeps its content on the worker branch",
+  );
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("a worker file inside a setup-created untracked directory never stages its untouched siblings", async (t) => {
+  const observed: { artifact?: { changeSet: ChangeSetRecord } } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    setupHook:
+      "mkdir -p generated && printf 'setup one\\n' > generated/one.txt && printf 'setup two\\n' > generated/two.txt",
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, "generated", "worker.txt"),
+        "worker delivery\n",
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Only the new file is delivered",
+        writeScope: ["generated/worker.txt"],
+        agentId: "coder",
+      })) as { workerRunId: string };
+      await awaitWorkerTerminal(tools, dispatched.workerRunId);
+      observed.artifact = (await tools.call("artifact_inspect", {
+        workerRunId: dispatched.workerRunId,
+      })) as { changeSet: ChangeSetRecord };
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Untracked directory baseline");
+  const detail = await waitForMission(url, mission.id);
+
+  const changeSet = observed.artifact?.changeSet;
+  assert.ok(changeSet);
+  assert.deepEqual(changeSet.changedFiles, ["generated/worker.txt"]);
+  assert.doesNotMatch(changeSet.patch, /setup one/);
+  assert.doesNotMatch(changeSet.patch, /setup two/);
+  assert.match(changeSet.patch, /\+worker delivery/);
+  assert.equal(detail.tasks[0]?.state, "completed");
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("a worker that commits everything itself cannot leak untouched setup artifacts into the ChangeSet", async (t) => {
+  const observed: { artifact?: { changeSet: ChangeSetRecord } } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    setupHook:
+      "mkdir -p generated && printf 'setup artifact\\n' > generated/setup.txt",
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, "generated", "worker.txt"),
+        "worker delivery\n",
+        "utf8",
+      );
+      await runGit(request.projectPath, ["add", "--all"]);
+      await gitCommit(request.projectPath, "worker: commit everything");
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Commit only the worker's own file",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      await awaitWorkerTerminal(tools, dispatched.workerRunId);
+      observed.artifact = (await tools.call("artifact_inspect", {
+        workerRunId: dispatched.workerRunId,
+      })) as { changeSet: ChangeSetRecord };
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Setup artifact self-commit");
+  await waitForMission(url, mission.id);
+
+  const changeSet = observed.artifact?.changeSet;
+  assert.ok(changeSet);
+  assert.deepEqual(changeSet.changedFiles, ["generated/worker.txt"]);
+  assert.doesNotMatch(
+    changeSet.patch,
+    /setup artifact/,
+    "an untouched setup artifact must be stripped from the worker branch",
+  );
+  assert.match(changeSet.patch, /\+worker delivery/);
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("a repository-local textconv driver cannot turn a binary edit into a text patch", async (t) => {
+  const observed: { artifact?: { changeSet: ChangeSetRecord } } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    prepareRepo: async (repo) => {
+      await writeFile(path.join(repo, ".gitattributes"), "*.bin diff=kurobinary\n", "utf8");
+      await runGit(repo, ["add", ".gitattributes"]);
+      await gitCommit(repo, "chore: configure a textconv driver");
+      await runGit(repo, ["config", "diff.kurobinary.textconv", "cat"]);
+    },
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, "blob.bin"),
+        Buffer.from([0x00, 0x01, 0x02, 0xff, 0x00, 0x10]),
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Deliver a binary artifact",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      await awaitWorkerTerminal(tools, dispatched.workerRunId);
+      observed.artifact = (await tools.call("artifact_inspect", {
+        workerRunId: dispatched.workerRunId,
+      })) as { changeSet: ChangeSetRecord };
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Textconv-resistant delivery");
+  await waitForMission(url, mission.id);
+
+  const changeSet = observed.artifact?.changeSet;
+  assert.ok(changeSet);
+  assert.deepEqual(changeSet.changedFiles, ["blob.bin"]);
+  assert.match(
+    changeSet.patch,
+    /GIT binary patch/,
+    "--no-textconv must keep a repo-local textconv driver out of the patch",
+  );
+  assert.doesNotMatch(changeSet.patch, /--- \/dev\/null/);
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("a Worker Run that exceeds its deadline during commit/capture settles as timed out", async (t) => {
+  const observed: { status?: WorkerStatusBody } = {};
+
+  const { url, project, daemon } = await setup(t, {
+    codex: writingWorker("slow-commit.txt", "too late\n"),
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Deliver just before the deadline",
+        agentId: "coder",
+        timeoutMs: 200,
+      })) as { workerRunId: string };
+      observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
+    }),
+  });
+
+  // Git commit/capture is slower than the Worker Run's deadline. The deadline
+  // must stay live through delivery instead of being cleared when the Harness
+  // stream ends.
+  const originalCommit = daemon.worktrees.commit.bind(daemon.worktrees);
+  daemon.worktrees.commit = async (...args) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return originalCommit(...args);
+  };
+
+  const mission = await startMission(url, project.id, "Slow capture");
+  const detail = await waitForMission(url, mission.id, "failed");
+
+  assert.equal(observed.status?.workerRun.state, "timed_out");
+  assert.equal(observed.status?.workerRun.changeSetId, null);
+  assert.deepEqual(
+    observed.status?.friction.map((entry) => entry.kind),
+    ["worker_timed_out"],
+  );
+  assert.match(
+    observed.status?.friction[0]?.message ?? "",
+    /timed out after 200ms/,
+  );
+  assert.equal(detail.changeSets.length, 0, "a timed-out capture persists no ChangeSet");
+});
+
+test("a failing attempt still commits failed state and Friction when worktree cleanup itself fails", async (t) => {
+  const observed: { status?: WorkerStatusBody } = {};
+
+  const { url, project, daemon } = await setup(t, {
+    codex: async () => {
+      throw new Error("worker blew up");
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Work that fails and cannot be cleaned up",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
+    }),
+  });
+
+  // The Project repository disappears mid-run, so discarding the checkout
+  // throws. The terminal transaction and its Friction record must still land.
+  daemon.worktrees.discard = async () => {
+    throw new Error("simulated repository removal during discard");
+  };
+
+  const mission = await startMission(url, project.id, "Resilient failure settlement");
+  const detail = await waitForMission(url, mission.id, "failed");
+
+  assert.equal(observed.status?.workerRun.state, "failed");
+  assert.match(observed.status?.friction[0]?.message ?? "", /worker blew up/);
+  assert.deepEqual(
+    observed.status?.friction.map((entry) => entry.kind),
+    ["worker_failed"],
+  );
+  assert.equal(detail.friction.length, 1);
+  assert.equal(detail.workerRuns[0]?.state, "failed");
+  assert.equal(detail.tasks[0]?.state, "failed");
 });

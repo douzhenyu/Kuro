@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -611,18 +611,25 @@ function isSqliteBusy(error: unknown): boolean {
  * idle transaction, which drops the cross-process lock even though the handle
  * stays open — the second Daemon then wins and corrupts recovery. An open write
  * transaction on a dedicated file cannot be released that way.
+ *
+ * The sidecar path never ends in `.db`, so it can never collide with another
+ * profile's database file (`state.db.lock.db` was exactly such a collision), and
+ * the file is **never unlinked**. Removing a lock file after closing it splits
+ * the inode: a contender that opened the old inode keeps "owning" a file no
+ * longer reachable at that path, while a third process creates a fresh inode at
+ * the same path and believes it owns the store too. Leaving the inode in place
+ * forever means every process always contends for the same kernel object.
  */
+const OWNERSHIP_LOCK_SUFFIX = ".kuro-lock";
 class StoreOwnershipLock {
   private readonly db: DatabaseSync;
-  private readonly lockPath: string;
 
-  private constructor(db: DatabaseSync, lockPath: string) {
+  private constructor(db: DatabaseSync) {
     this.db = db;
-    this.lockPath = lockPath;
   }
 
   static acquire(dbPath: string): StoreOwnershipLock {
-    const lockPath = `${dbPath}.lock.db`;
+    const lockPath = `${dbPath}${OWNERSHIP_LOCK_SUFFIX}`;
     let db: DatabaseSync | null = null;
     try {
       db = new DatabaseSync(lockPath);
@@ -634,7 +641,7 @@ class StoreOwnershipLock {
         "CREATE TABLE IF NOT EXISTS owner (id INTEGER PRIMARY KEY, pid INTEGER);",
       );
       db.prepare("INSERT INTO owner (pid) VALUES (?)").run(process.pid);
-      return new StoreOwnershipLock(db, lockPath);
+      return new StoreOwnershipLock(db);
     } catch (error) {
       db?.close();
       if (isSqliteBusy(error)) throw new DaemonAlreadyRunningError(dbPath);
@@ -642,7 +649,11 @@ class StoreOwnershipLock {
     }
   }
 
-  /** Rolls back (releasing the OS lock) and removes the lock database. */
+  /**
+   * Rolls back and closes the lock connection, releasing the OS lock. The lock
+   * file itself is deliberately kept: unlinking it would split the inode and
+   * let two processes believe they own the runtime store at the same time.
+   */
   release(): void {
     try {
       this.db.exec("ROLLBACK");
@@ -654,8 +665,6 @@ class StoreOwnershipLock {
     } catch {
       // Closing an already-closed handle is not an ownership failure.
     }
-    rmSync(this.lockPath, { force: true });
-    rmSync(`${this.lockPath}-journal`, { force: true });
   }
 }
 

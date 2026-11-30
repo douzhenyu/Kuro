@@ -49,15 +49,19 @@ inside Kuro — `/dev/null` is a character device and can never become a hooks
 directory.
 
 Exactly one Daemon may own a runtime store at a time. Ownership is SQLite-native
-and kernel-enforced (ADR-0009): `<state.db>.lock.db` is a tiny second database
+and kernel-enforced (ADR-0009): `<state.db>.kuro-lock` is a tiny second database
 whose only job is to hold one `BEGIN EXCLUSIVE` transaction for the life of the
-Daemon. A second Daemon — same process, separate process, or symlink alias —
-fails fast with `DaemonAlreadyRunningError` before in-flight work is marked
-interrupted, and an abruptly killed Daemon releases the OS lock immediately with
-no PID file to reap and no stale-lock race to lose. `PRAGMA locking_mode =
-EXCLUSIVE` on the state database itself is deliberately not used: WAL mode under
-Node 26 checkpoints an idle connection and drops that cross-process lock while the
-handle is still open.
+Daemon. The sidecar never ends in `.db` (so it can never collide with a profile
+database literally named `state.db.lock.db`) and is deliberately **never
+unlinked**: removing a lock file after closing it splits the inode, letting one
+process hold the old inode while another "acquires" a fresh one at the same path.
+A second Daemon — same process, separate process, or symlink alias — fails fast
+with `DaemonAlreadyRunningError` before in-flight work is marked interrupted, and
+an abruptly killed Daemon releases the OS lock immediately with no PID file to
+reap and no stale-lock race to lose. `PRAGMA locking_mode = EXCLUSIVE` on the
+state database itself is deliberately not used: WAL mode under Node 26
+checkpoints an idle connection and drops that cross-process lock while the handle
+is still open.
 
 Harness discovery runs before Home Repo seeding, so the starter Agents bind to a
 locally usable Harness (Solo Engineer prefers `claude`, Code Reviewer prefers
@@ -91,7 +95,17 @@ fallback). Existing Agent documents are never rewritten.
 | GET | `/api/missions/:id/events` | SSE replay + live structured events |
 
 All request bodies are validated with Zod. `404`/`400`/`409` responses use a consistent
-`{ error: { code, message, issues? } }` shape.
+`{ error: { code, message, issues? } }` shape. Every mutating `/api/*` request
+(`POST`/`PUT`/`PATCH`/`DELETE`) that carries an `Origin` header must come from a
+loopback origin (`http://localhost[:port]`, `http://127.0.0.1[:port]`, or
+`http://[::1][:port]`); anything else is rejected with `403 forbidden_origin`
+before Zod parsing. Requests without `Origin` (the desktop app, CLI clients,
+tests) are unaffected.
+
+A Project's `setupHook` runs inside the disposable worktree with the Daemon's own
+local developer privileges. Registering one is therefore a trusted-loopback
+operation: the loopback `Origin` guard above stops a hostile web page from
+POSTing a hook that would execute arbitrary commands on the developer's machine.
 
 ## Execution boundary
 
@@ -103,28 +117,43 @@ work itself. Every writable Worker Run executes in a Daemon-managed Git worktree
 Project's optional `setupHook`, and delivers a commit-bounded ChangeSet on
 `kuro/<missionId>/<workerRunId>`; the Project's own checkout and HEAD are never
 touched. Worktrees and branches are keyed by **Worker Run**, so two Tasks
-dispatched to the same Agent can never collide. A setup hook's non-ignored files
-and symlinks are fingerprinted after it runs, so an untouched setup artifact is
-never staged into the Agent's ChangeSet, and a non-empty `writeScope` is enforced
-before anything is persisted. Cancelled, failed, timed-out, and out-of-scope
-attempts release their checkout and branch and append a Friction record.
-Interactive approval gates arrive in a later ticket.
+dispatched to the same Agent can never collide.
+
+A setup hook's non-ignored files and symlinks are fingerprinted after it runs
+(`git status --porcelain=v1 -z -uall`, so every file of a setup-created untracked
+directory is captured individually), and an untouched setup artifact is never
+staged into the Agent's ChangeSet — even when the worker runs
+`git add -A && git commit`, in which case the untouched artifacts are stripped
+from the worker branch before the ChangeSet is computed. `changedFiles` and
+`writeScope` validation use `git diff --no-renames --name-only`, so both the
+deleted source and the added destination of a committed rename are checked, and
+the patch is generated with `git diff --no-textconv --binary` so a repo-local
+textconv driver can never fake a binary edit. A non-empty `writeScope` is
+enforced before anything is persisted. Cancelled, failed, timed-out, and
+out-of-scope attempts release their checkout and branch and append a Friction
+record; a cleanup failure is logged but never skips the terminal state or its
+Friction evidence. Interactive approval gates arrive in a later ticket.
 
 The Commander endpoint (`/mcp/missions/:missionId`) is closed by default: each
-Leader turn mints a cryptographically random bearer token into the Leader's
-generated MCP config and revokes it when that turn ends, requests are matched
-against the token of *their* Mission in constant time, non-loopback `Origin`
-headers are refused, and Solo or settled Missions expose no Commander surface.
+Leader turn mints a cryptographically random bearer token and a per-turn session
+id into the Leader's generated MCP config, requests are matched against the token
+of *their* Mission in constant time, and non-loopback `Origin` headers are
+refused. Every tool action re-verifies that the Leader turn which authenticated
+the request is still active, and the token is revoked the moment the Leader
+Harness exits — before dispatched Worker Runs are drained — so a slow or
+in-flight call from an earlier turn can never register work under a later one.
+Solo or settled Missions expose no Commander surface, and a Squad follow-up turn
+may not switch to a Harness that declares `mcpTools: false`.
 Same-Harness follow-up turns prefer native session resume when the Harness declares
 `sessionResume: true`; switching Harnesses or failing to resume automatically compiles
 and injects a `Handoff Packet` from the Daemon's canonical transcript.
 
 | Harness | Command shape | Read-only boundary |
 | --- | --- | --- |
-| Claude Code | `-p --verbose --output-format stream-json --permission-mode <plan\|acceptEdits> --tools <Read,Grep,Glob\|Read,Edit,Write,Glob,Grep,Bash> [--safe-mode --disallowedTools mcp__* \| --strict-mcp-config --mcp-config <Commander> --allowedTools <5 mcp__kuro-commander__* tools>] --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Read-only turns use plan mode plus the read-only tool allowlist and `--safe-mode`; every `mcp__*` tool is additionally denied. A Squad Leader Session pins exactly Kuro's Commander with `--strict-mcp-config --mcp-config` (bearer header included) and pre-approves its five tools; a writable Worker Run uses `acceptEdits` and the file/shell tool set inside its disposable worktree. `plansDirectory` is pinned outside any repository and no project slash commands/skills load. Declares `sessionResume: true` and `mcpTools: true` |
+| Claude Code | `-p --verbose --output-format stream-json --permission-mode <plan\|acceptEdits> --tools <Read,Grep,Glob\|Read,Edit,Write,Glob,Grep> [--safe-mode --disallowedTools mcp__* \| --strict-mcp-config --mcp-config <Commander> --allowedTools <5 mcp__kuro-commander__* tools>] --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Read-only turns use plan mode plus the read-only tool allowlist and `--safe-mode`; every `mcp__*` tool is additionally denied. A Squad Leader Session pins exactly Kuro's Commander with `--strict-mcp-config --mcp-config` (bearer header included) and pre-approves its five tools; a writable Worker Run uses `acceptEdits` with **workspace file tools only** (no `Bash`) inside its disposable worktree. `plansDirectory` is pinned outside any repository and no project slash commands/skills load. Declares `sessionResume: true` and `mcpTools: true` |
 | Codex | `exec --sandbox <read-only\|workspace-write> --json <prompt>` | Read-only sandbox for read-only turns; a writable Worker Run gets Codex's `workspace-write` sandbox inside its disposable worktree |
-| OpenCode | `run --pure --format json --agent <plan\|build> <prompt>` | `--pure` disables external/project plugins; `OPENCODE_PERMISSION` denies every mutating tool for `plan` and allows edit/shell only for `build` (still no web, task, or external-directory access) |
-| Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools <read,grep,find,ls\|read,edit,write,bash,grep,find,ls> --append-system-prompt <instructions> <prompt>` | Read-only tool allowlist for read-only turns; the writable set for a Worker Run. No session files, MCP, extensions, or skills |
+| OpenCode | `run --pure --format json --agent <plan\|build> <prompt>` | `--pure` disables external/project plugins; `OPENCODE_PERMISSION` denies every mutating tool for `plan`, and for `build` allows only workspace file tools (`read`, `glob`, `grep`, `list`, `edit`, `write`) with `bash`, `external_directory`, web, and task access denied |
+| Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools <read,grep,find,ls\|read,edit,write,grep,find,ls> --append-system-prompt <instructions> <prompt>` | Read-only tool allowlist for read-only turns; the writable set adds file edits but **no host `bash`**. No session files, MCP, extensions, or skills |
 
 No CLI can load project-local executable plugins, hooks, extensions, skills, or
 MCP servers during read-only Solo/follow-up runs: Claude runs with both
@@ -138,8 +167,9 @@ removes every tool that can write. A terminal `completed`/`failed` event is
 yielded only after the child process has actually exited: the adapter tracks
 `exit` separately from `close`, so a descendant process that inherits stderr can
 neither mask a voluntary non-zero exit nor hang the Worker Run. Aborting or
-breaking out of `run()` sends `SIGTERM` (escalating to `SIGKILL`) and awaits the
-exit, so no orphan CLI process outlives a Mission.
+breaking out of `run()` sends `SIGTERM` to the CLI's own process group and keeps
+escalating `SIGKILL` until the group reports `ESRCH`, so a descendant that
+ignores `SIGTERM` cannot outlive the cancellation that reported the run settled.
 
 Each CLI's line-delimited JSON is parsed into structured `HarnessStreamEvent`
 items (`output`, `session_started`, `tool`, `token_usage`, terminal `completed`/`failed`),
@@ -160,11 +190,19 @@ though interactive approval is still not offered).
   human-readable commits. Target business repositories are read-only, and
   Context Budget filtering never deletes Habits from the Home Repo.
 - **Daemon worktrees** (`git worktree`, disposable): one tree per writable Worker
-  Run attempt under `<state dir>/worktrees/<storeName>/<missionId>/<workerRunId>`,
-  prepared by the Project's `setupHook`. A Daemon-owned marker file proves the
-  root is Kuro's before it is swept, only managed subdirectories are removed, and
-  interrupted attempts without a persisted ChangeSet have their checkout and
-  branch reclaimed on boot.
+  Run attempt under
+  `<state dir>/worktrees/worktrees-<storeName>-<hash12>/<missionId>/<workerRunId>`,
+  where the digest is a SHA-256 of the canonical runtime store path (so
+  `profile.db` and a database literally named `profile` never share a root),
+  prepared by the Project's `setupHook`. The `.kuro-worktrees-root` marker records
+  the owning store; a root stamped by a different store is refused rather than
+  swept. Ownership is verified before any stored path is touched, and `sweep`,
+  `release`, and `discard` all re-prove canonical containment inside the root
+  before a recursive delete, so a symlinked ancestor can never redirect cleanup
+  outside it. Interrupted attempts without a persisted ChangeSet have their
+  checkout, Git registration, and branch reclaimed on boot — including a crash
+  during `setupHook`, because the deterministic worktree path and branch are
+  persisted in the registration transaction *before* Git provisions them.
 - **Runtime store** (`node:sqlite`): Missions, Tasks, Worker Runs, ChangeSets,
   Friction evidence, ordered
   execution events, canonical Mission turns, Mission Briefs, Mission Pins,

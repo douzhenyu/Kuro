@@ -130,6 +130,42 @@ test("a Project path whose repository name ends in a space survives HTTP validat
   assert.equal(path.basename(persisted.path), nameWithTrailingSpace);
 });
 
+test("a non-loopback Origin cannot register a Project or mutate API state", async (t) => {
+  const { daemon, businessRepo, url } = await setup(t);
+  const headBefore = await daemon.homeRepo.headCommit();
+
+  const register = (origin: string): Promise<Response> =>
+    fetch(`${url}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({
+        name: "Cross Origin Project",
+        path: businessRepo,
+        setupHook: "touch pwned-by-the-browser",
+      }),
+    });
+
+  const foreign = await register("https://evil.example");
+  assert.equal(foreign.status, 403);
+  const body = (await foreign.json()) as { error: { code: string } };
+  assert.equal(body.error.code, "forbidden_origin");
+  assert.equal(
+    await daemon.homeRepo.headCommit(),
+    headBefore,
+    "a rejected cross-origin request must write nothing",
+  );
+
+  // A browser on the local machine (a local dev UI) is a trusted caller.
+  const loopback = await register("http://localhost:5173");
+  assert.equal(loopback.status, 201);
+  const created = (await loopback.json()) as { id: string };
+  assert.equal(
+    (await daemon.homeRepo.findProject(created.id))?.setupHook,
+    "touch pwned-by-the-browser",
+    "loopback callers may register a setup hook",
+  );
+});
+
 test("invalid Project registrations are rejected before any Home Repo write", async (t) => {
   const { daemon, businessRepo, url } = await setup(t);
   const headBefore = await daemon.homeRepo.headCommit();

@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { canonicalPath } from "../src/paths.ts";
 import { RuntimeStore } from "../src/store.ts";
 
 function createStore(): RuntimeStore {
@@ -102,6 +112,106 @@ test("a nested withTransaction joins the outer transaction instead of failing", 
   } finally {
     store.close();
   }
+});
+
+test("closing the runtime store keeps its lock sidecar inode stable and never deletes a user's .lock.db file", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "kuro-store-lock-sidecar-"));
+  try {
+    const dbPath = path.join(root, "state.db");
+    // A user database literally named `state.db.lock.db` must never be swept by
+    // Daemon ownership bookkeeping.
+    const userDatabase = path.join(root, "state.db.lock.db");
+    writeFileSync(userDatabase, "user database, do not touch", "utf8");
+
+    const lockPath = `${path.join(canonicalPath(root), "state.db")}.kuro-lock`;
+    assert.equal(existsSync(lockPath), false, "the sidecar is created on demand");
+
+    const store = new RuntimeStore({ path: dbPath });
+    const inode = statSync(lockPath).ino;
+    store.close();
+
+    assert.equal(
+      existsSync(lockPath),
+      true,
+      "releasing ownership must never unlink the lock inode",
+    );
+    assert.equal(
+      statSync(lockPath).ino,
+      inode,
+      "the next owner must contend for the same inode, not a fresh one",
+    );
+    assert.equal(
+      readFileSync(userDatabase, "utf8"),
+      "user database, do not touch",
+      "a .lock.db profile database must survive a Daemon close",
+    );
+
+    const reopened = new RuntimeStore({ path: dbPath });
+    assert.equal(
+      statSync(lockPath).ino,
+      inode,
+      "reopening the store reuses the stable lock inode",
+    );
+    reopened.close();
+    assert.equal(statSync(lockPath).ino, inode);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rapid overlapping lock handoff across processes keeps exactly one owner", async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "kuro-store-lock-handoff-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDbPath = path.join(root, "state.db");
+  const ownerFile = path.join(root, "owner.txt");
+  const reportFile = path.join(root, "report.jsonl");
+  writeFileSync(reportFile, "", "utf8");
+  writeFileSync(ownerFile, "", "utf8");
+  const fixture = path.join(import.meta.dirname, "fixtures", "lockHandoff.ts");
+
+  const children = Array.from({ length: 4 }, () =>
+    spawn(
+      process.execPath,
+      [fixture, stateDbPath, ownerFile, reportFile, "1000"],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    ),
+  );
+  const stderr: string[] = children.map(() => "");
+  children.forEach((child, index) => {
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr[index] = `${stderr[index]}${chunk.toString()}`;
+    });
+  });
+  const exits = await Promise.all(children.map((child) => once(child, "exit")));
+  exits.forEach(([code], index) => {
+    assert.equal(
+      code,
+      0,
+      `contender ${index} exited with ${String(code)}: ${stderr[index]}`,
+    );
+  });
+
+  const reports = readFileSync(reportFile, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as { pid: number; result: string });
+  assert.equal(reports.length, 4, "every contender must report exactly once");
+  assert.deepEqual(
+    reports.map((entry) => entry.result),
+    ["ok", "ok", "ok", "ok"],
+    "no contender may ever observe another owner while it holds the store",
+  );
+  assert.equal(
+    new Set(reports.map((entry) => entry.pid)).size,
+    4,
+    "all four handoffs came from distinct processes",
+  );
+
+  const lockPath = `${canonicalPath(stateDbPath)}.kuro-lock`;
+  assert.equal(existsSync(lockPath), true, "the lock inode survives every handoff");
+  // A final owner can still acquire the store after the churn.
+  const finalStore = new RuntimeStore({ path: stateDbPath });
+  finalStore.close();
 });
 
 test("Context Snapshots are immutable even for a direct SQLite writer", () => {

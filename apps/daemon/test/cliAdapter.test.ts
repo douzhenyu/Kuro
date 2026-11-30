@@ -840,7 +840,15 @@ test("every Harness switches between read-only and workspace-write invocations h
   });
   const claudeArgs = claude.calls[0]?.args ?? [];
   assert.equal(claudeArgs[claudeArgs.indexOf("--permission-mode") + 1], "acceptEdits");
-  assert.equal(claudeArgs[claudeArgs.indexOf("--tools") + 1], "Read,Edit,Write,Glob,Grep,Bash");
+  assert.equal(
+    claudeArgs[claudeArgs.indexOf("--tools") + 1],
+    "Read,Edit,Write,Glob,Grep",
+    "a writable Claude worker is confined to workspace file edits",
+  );
+  assert.ok(
+    !(claudeArgs[claudeArgs.indexOf("--tools") + 1] ?? "").includes("Bash"),
+    "no host-authority shell tool is exposed to a writable worker",
+  );
 
   const claudeReadOnly = fakeSpawn({
     stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
@@ -890,7 +898,17 @@ test("every Harness switches between read-only and workspace-write invocations h
     opencodeCall.options.env?.OPENCODE_PERMISSION ?? "{}",
   ) as Record<string, unknown>;
   assert.equal(writablePermission.edit, "allow");
-  assert.deepEqual(writablePermission.bash, { "*": "allow" });
+  assert.equal(writablePermission.write, "allow");
+  assert.equal(writablePermission.read, "allow");
+  assert.equal(writablePermission.glob, "allow");
+  assert.equal(writablePermission.grep, "allow");
+  assert.equal(writablePermission.list, "allow");
+  assert.equal(
+    writablePermission.bash,
+    "deny",
+    "a writable OpenCode worker must not run host shell commands",
+  );
+  assert.equal(writablePermission.external_directory, "deny");
 
   const opencodeReadOnly = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
   await collect(adapterFor("opencode", opencodeReadOnly.spawnImpl), {
@@ -917,7 +935,8 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.ok(piCall);
   assert.equal(
     piCall.args[piCall.args.indexOf("--tools") + 1],
-    "read,edit,write,bash,grep,find,ls",
+    "read,edit,write,grep,find,ls",
+    "a writable Pi worker gets file tools but no unrestricted host bash",
   );
 
   const piReadOnly = fakeSpawn({ stdout: lines({ type: "message_update" }) });
@@ -1017,4 +1036,92 @@ test("a Harness child process never inherits Git repository locators and owns it
       "the CLI must own its process group so cancellation can kill descendants",
     );
   }
+});
+
+test("cancelling a CLI kills a descendant that ignores SIGTERM before the run resolves", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-sigterm-group-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const cliPidFile = path.join(directory, "cli.pid");
+  const descendantPidFile = path.join(directory, "descendant.pid");
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `echo $$ > ${JSON.stringify(cliPidFile)}`,
+      // The descendant ignores SIGTERM and inherits that disposition across the
+      // exec into `sleep`, so only a repeated SIGKILL escalation reaps it.
+      `sh -c 'trap "" TERM; echo $$ > ${JSON.stringify(descendantPidFile)}; sleep 300' &`,
+      "wait",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    {
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      abortEscalationMs: 100,
+    },
+  );
+
+  const controller = new AbortController();
+  const eventsPromise = collect(
+    adapter,
+    { ...requestFor("claude"), projectPath: directory },
+    controller.signal,
+  );
+
+  // Wait until the SIGTERM-ignoring descendant is actually running.
+  const descendantDeadline = Date.now() + 10_000;
+  let descendantPid = Number.NaN;
+  while (Date.now() < descendantDeadline) {
+    try {
+      const raw = (await readFile(descendantPidFile, "utf8")).trim();
+      descendantPid = Number.parseInt(raw, 10);
+      if (Number.isInteger(descendantPid) && descendantPid > 0) break;
+    } catch {
+      // Not spawned yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(
+    Number.isInteger(descendantPid) && descendantPid > 0,
+    "the CLI must have spawned its descendant",
+  );
+
+  controller.abort("cancelled by the test");
+  const events = await eventsPromise;
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.type, "failed");
+  // Termination only resolves after the whole group is gone, so the descendant
+  // that ignored SIGTERM must be dead. Allow a short poll for the OS to reap
+  // an already-killed orphan (a killed process can linger briefly as a zombie).
+  const gone = async (pid: number): Promise<boolean> => {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return false;
+  };
+  assert.equal(
+    await gone(descendantPid),
+    true,
+    "a SIGTERM-ignoring descendant must not outlive the cancellation",
+  );
+  const cliPid = Number.parseInt((await readFile(cliPidFile, "utf8")).trim(), 10);
+  assert.equal(await gone(cliPid), true);
 });

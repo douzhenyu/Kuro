@@ -30,8 +30,12 @@ import type { RuntimeStore } from "./store.ts";
 export class HarnessUnavailableError extends Error {
   readonly harnessId: string;
 
-  constructor(harnessId: string) {
-    super(`Harness is not installed or has no adapter: ${harnessId}`);
+  constructor(harnessId: string, detail?: string) {
+    super(
+      detail
+        ? `Harness ${harnessId} ${detail}`
+        : `Harness is not installed or has no adapter: ${harnessId}`,
+    );
     this.name = "HarnessUnavailableError";
     this.harnessId = harnessId;
   }
@@ -465,6 +469,9 @@ export class MissionRunner {
           this.record(missionId, type, payload),
       });
     } finally {
+      // The Leader Harness has exited (or failed to start): its Commander token
+      // dies here, BEFORE the `dispatch.settled()` drain below, so no tool call
+      // can be admitted while already-dispatched Worker Runs are settling.
       this.commanderAuth.revoke(session);
     }
 

@@ -65,3 +65,24 @@ test("revoking one Leader Session leaves another active session usable", () => {
   // Revocation is idempotent.
   auth.revoke(second);
 });
+
+test("each Leader turn gets a distinct session id that dies with that turn", () => {
+  const auth = new CommanderSessionAuth();
+  const first = auth.mint("mission-a");
+  const second = auth.mint("mission-a");
+  assert.match(first.sessionId, /^[0-9a-f]{32}$/);
+  assert.notEqual(first.sessionId, second.sessionId);
+  assert.equal(auth.isSessionActive("mission-a", first.sessionId), true);
+  assert.equal(auth.isSessionActive("mission-a", second.sessionId), true);
+
+  // Turn 1 ends while Turn 2 is still authenticated: Turn 1's session id must
+  // never work again, even though the Mission has an active session.
+  auth.revoke(first);
+  assert.equal(auth.hasActiveSession("mission-a"), true);
+  assert.equal(auth.isSessionActive("mission-a", first.sessionId), false);
+  assert.equal(auth.isSessionActive("mission-a", second.sessionId), true);
+
+  // A session id from another Mission never authorizes this one.
+  const foreign = auth.mint("mission-b");
+  assert.equal(auth.isSessionActive("mission-a", foreign.sessionId), false);
+});
