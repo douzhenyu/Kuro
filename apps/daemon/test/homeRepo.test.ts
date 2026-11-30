@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { access, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { devNull } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createDaemon, RuntimeStoreIsolationError } from "../src/daemon.ts";
+import { gitEnvironment } from "../src/git.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
 import {
+  HomeRepo,
   HomeRepoNestedInRepositoryError,
   HomeRepoSymlinkEscapeError,
   ProjectPathConflictError,
 } from "../src/homeRepo.ts";
+import { starterFiles } from "../src/starter.ts";
 import { canonicalPath } from "../src/paths.ts";
 import {
   makeGitRepository,
@@ -20,6 +24,80 @@ import {
 } from "./helpers.ts";
 
 const fakeAdapters = (): FakeHarnessAdapter[] => [new FakeHarnessAdapter()];
+
+test("gitEnvironment isolates config overrides, user/system config, and hooks", () => {
+  const env = gitEnvironment({
+    PATH: "/usr/local/bin:/usr/bin",
+    GIT_CONFIG_PARAMETERS: "'core.hooksPath=/tmp/evil-hooks'",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.hooksPath",
+    GIT_CONFIG_VALUE_0: "/tmp/evil-hooks",
+    GIT_CONFIG_GLOBAL: "/tmp/evil-global-config",
+    GIT_CONFIG_SYSTEM: "/tmp/evil-system-config",
+    GIT_CONFIG_NOSYSTEM: "0",
+  });
+
+  for (const name of [
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_SYSTEM",
+  ]) {
+    assert.equal(env[name], undefined, `${name} must not reach a Kuro Git call`);
+  }
+  assert.equal(
+    env.GIT_CONFIG_GLOBAL,
+    devNull,
+    "user-level Git config must be replaced by an empty file",
+  );
+  assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+  assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(env.GIT_OPTIONAL_LOCKS, "0");
+  assert.equal(env.PATH, "/usr/local/bin:/usr/bin");
+});
+
+test("registering a Project never runs a repository post-commit hook", async (t) => {
+  const root = await makeTempDir("home-hooks");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const businessRepo = await makeGitRepository(root);
+
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: fakeAdapters(),
+  });
+  t.after(() => daemon.stop());
+  const headBefore = await daemon.homeRepo.headCommit();
+
+  const markerPath = path.join(root, "post-commit-marker");
+  const hookPath = path.join(homeRepoPath, ".git", "hooks", "post-commit");
+  await writeFile(
+    hookPath,
+    ["#!/bin/sh", `echo ran > ${JSON.stringify(markerPath)}`, ""].join("\n"),
+    "utf8",
+  );
+  await chmod(hookPath, 0o755);
+
+  await daemon.homeRepo.registerProject({
+    name: "Hook Project",
+    path: businessRepo,
+  });
+
+  assert.notEqual(
+    await daemon.homeRepo.headCommit(),
+    headBefore,
+    "the registration must still commit inside the Home Repo",
+  );
+  await assert.rejects(
+    access(markerPath),
+    /ENOENT/,
+    "a repository post-commit hook must never execute during a Kuro commit",
+  );
+});
 
 test("starting the Daemon initializes a clean Home Repo with starter Global Habits, Agents, and a Squad", async (t) => {
   const root = await makeTempDir("home-bootstrap");
@@ -480,6 +558,93 @@ test("the Home Repo itself cannot be registered as a Project", async (t) => {
 
   assert.equal(await daemon.homeRepo.headCommit(), headBefore);
   assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "");
+});
+
+test("init() commits starter files left behind by an interrupted first boot", async (t) => {
+  const root = await makeTempDir("home-interrupted-init");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await mkdir(homeRepoPath, { recursive: true });
+  await runGit(homeRepoPath, ["init", "--initial-branch=main"]);
+
+  // Simulate a boot interrupted between writing the seeds and committing them.
+  const files = starterFiles();
+  for (const [relativePath, content] of Object.entries(files)) {
+    const target = path.join(homeRepoPath, relativePath);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, content, "utf8");
+  }
+  await assert.rejects(
+    runGit(homeRepoPath, ["rev-parse", "--verify", "HEAD"]),
+    "the interrupted boot must leave no HEAD behind",
+  );
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+
+  assert.match(
+    (await homeRepo.headCommit()) ?? "",
+    /^[0-9a-f]{40}$/,
+    "a boot after an interrupted seed must still produce an initial commit",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "starter files left uncommitted by the interrupted boot must end committed",
+  );
+  assert.deepEqual(
+    (await runGit(homeRepoPath, ["ls-files"])).split("\n").sort(),
+    Object.keys(files).sort(),
+    "every starter asset must be tracked by the initial commit",
+  );
+});
+
+test("registerProject() rolls back when the second binding write fails", async (t) => {
+  const root = await makeTempDir("home-register-write-failure");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+  const projectId = "fixed-project-id";
+  const homeRepo = new HomeRepo({
+    path: homeRepoPath,
+    idFactory: () => projectId,
+  });
+  await homeRepo.init();
+  const headBefore = await homeRepo.headCommit();
+
+  // A directory at the Squad document's path makes the second write fail after
+  // the Project document was already written.
+  const squadPath = path.join(
+    homeRepoPath,
+    "squads",
+    `squad-${projectId}.md`,
+  );
+  await mkdir(squadPath, { recursive: true });
+
+  await assert.rejects(
+    homeRepo.registerProject({ name: "Orphan", path: businessRepo }),
+  );
+
+  assert.equal(
+    await homeRepo.headCommit(),
+    headBefore,
+    "a failed registration must not commit a binding",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "a failed registration must leave no staged or untracked leftovers",
+  );
+  await assert.rejects(
+    access(path.join(homeRepoPath, "projects", projectId)),
+    /ENOENT/,
+    "the created Project directory must be removed on rollback",
+  );
+  assert.deepEqual(
+    await homeRepo.listProjects(),
+    [],
+    "no partial Project binding may survive a failed write",
+  );
 });
 
 test("registering a Project that contains the runtime store is rejected", async (t) => {

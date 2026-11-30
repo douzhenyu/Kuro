@@ -181,9 +181,11 @@ export function cliInvocationFor(
           "--settings",
           claudeSettingsJson(),
           // Keep the run read-only beyond the plan permission mode: no session
-          // files, no project MCP servers, and no project slash commands/skills.
+          // files and no project slash commands/skills. `--strict-mcp-config` is
+          // intentionally absent: Claude exits at startup on machines with an
+          // enterprise `managed-mcp.json`, and the read-only tool allowlist
+          // already leaves no MCP tool reachable.
           "--no-session-persistence",
-          "--strict-mcp-config",
           "--disable-slash-commands",
           // Only user-level settings may load. `project` and `local` sources
           // would execute `.claude/settings*.json` startup hooks inside the

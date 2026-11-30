@@ -180,6 +180,7 @@ export class HomeRepo {
     const files = starterFiles({
       availableHarnesses: options.availableHarnesses,
     });
+    const allStarterPaths = Object.keys(files);
 
     // Validate every pending target before any write so a symlinked seed
     // directory can never redirect a partial Home Repo seed into a business
@@ -204,14 +205,22 @@ export class HomeRepo {
       written.push(relativePath);
     }
 
-    if (written.length > 0 && (await gitPathsChanged(this.path, written))) {
-      await gitAdd(this.path, written);
+    // A boot interrupted before its first commit can leave the seeds on disk
+    // with no HEAD; commit every starter path then so `init()` always ends on a
+    // clean initial commit. Once a HEAD exists only the seeds written by this
+    // boot are staged, so user edits to existing seeds stay uncommitted.
+    const seedPaths = hadHead ? written : allStarterPaths;
+    if (
+      seedPaths.length > 0 &&
+      (await gitPathsChanged(this.path, seedPaths))
+    ) {
+      await gitAdd(this.path, seedPaths);
       await gitCommit(
         this.path,
         hadHead
           ? "chore: add missing starter Home Repo assets"
           : "chore: initialize Kuro Home Repo",
-        written,
+        seedPaths,
       );
     }
 
@@ -344,21 +353,13 @@ export class HomeRepo {
       await this.assertNoSymlinkEscape(path.join(this.path, relativePath));
     }
 
-    await mkdir(path.join(this.path, "projects", projectId), {
-      recursive: true,
-    });
-    await writeFile(
-      path.join(this.path, projectRelativePath),
-      projectContent,
-      "utf8",
-    );
-    await writeFile(
-      path.join(this.path, squadRelativePath),
-      squadContent,
-      "utf8",
-    );
-
+    const projectDirectory = path.join(this.path, "projects", projectId);
+    const projectFile = path.join(this.path, projectRelativePath);
+    const squadFile = path.join(this.path, squadRelativePath);
     try {
+      await mkdir(projectDirectory, { recursive: true });
+      await writeFile(projectFile, projectContent, "utf8");
+      await writeFile(squadFile, squadContent, "utf8");
       await gitAdd(this.path, [projectRelativePath, squadRelativePath]);
       await gitCommit(
         this.path,
@@ -366,8 +367,10 @@ export class HomeRepo {
         [projectRelativePath, squadRelativePath],
       );
     } catch (error) {
-      await rm(path.join(this.path, projectRelativePath), { force: true });
-      await rm(path.join(this.path, squadRelativePath), { force: true });
+      // A failed second write or Git step must never leave an orphaned binding:
+      // both files and the directory created for them are rolled back together.
+      await rm(projectDirectory, { recursive: true, force: true });
+      await rm(squadFile, { force: true });
       await gitResetPaths(this.path, [projectRelativePath, squadRelativePath]);
       throw error;
     }

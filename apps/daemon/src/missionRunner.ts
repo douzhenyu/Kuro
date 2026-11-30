@@ -4,6 +4,7 @@ import {
   type AgentDefinition,
   type HarnessAdapter,
   type HarnessRunRequest,
+  type MissionDetail,
   type MissionEvent,
   type MissionEventType,
   type MissionRecord,
@@ -55,9 +56,20 @@ export interface MissionRunnerOptions {
   now?: () => Date;
 }
 
-interface ExecutionState {
-  task?: TaskRecord;
-  workerRun?: WorkerRunRecord;
+/** Worker Runs that a terminated Mission must still settle. */
+function inFlightWorkerRuns(
+  detail: MissionDetail,
+): WorkerRunRecord[] {
+  return detail.workerRuns.filter(
+    (workerRun) => workerRun.state === "pending" || workerRun.state === "running",
+  );
+}
+
+/** Tasks that a terminated Mission must still settle. */
+function inFlightTasks(detail: MissionDetail): TaskRecord[] {
+  return detail.tasks.filter(
+    (task) => task.state === "pending" || task.state === "running",
+  );
 }
 
 /**
@@ -128,7 +140,6 @@ export class MissionRunner {
   ): Promise<void> {
     const controller = new AbortController();
     this.controllers.set(created.id, controller);
-    const state: ExecutionState = {};
 
     try {
       const squad = await this.homeRepo.findSquad(project.squad);
@@ -142,7 +153,6 @@ export class MissionRunner {
         missionId: created.id,
         objective: created.objective,
       });
-      state.task = task;
       this.record(created.id, "task.created", {
         taskId: task.id,
         objective: task.objective,
@@ -161,7 +171,6 @@ export class MissionRunner {
         agentId: agent.id,
         harnessId: agent.harness,
       });
-      state.workerRun = workerRun;
       this.record(created.id, "worker_run.started", {
         workerRunId: workerRun.id,
         taskId: task.id,
@@ -182,9 +191,9 @@ export class MissionRunner {
         objective: created.objective,
       };
 
-      await this.consume(adapter, request, controller.signal, state);
+      await this.consume(adapter, request, controller.signal);
     } catch (error) {
-      this.fail(created.id, state, error);
+      this.fail(created.id, error);
     } finally {
       this.controllers.delete(created.id);
     }
@@ -194,7 +203,6 @@ export class MissionRunner {
     adapter: HarnessAdapter,
     request: HarnessRunRequest,
     signal: AbortSignal,
-    state: ExecutionState,
   ): Promise<void> {
     let terminal = false;
 
@@ -224,7 +232,7 @@ export class MissionRunner {
         case "failed":
           throw new MissionExecutionError(event.reason);
         case "completed": {
-          this.complete(request.missionId, state, event.summary);
+          this.complete(request.missionId, event.summary);
           terminal = true;
           break;
         }
@@ -239,82 +247,73 @@ export class MissionRunner {
     }
   }
 
-  private complete(
-    missionId: string,
-    state: ExecutionState,
-    summary: string | undefined,
-  ): void {
-    const { task, workerRun } = state;
+  /**
+   * Completes every still-inflight Task, Worker Run, and the Mission itself.
+   * Row state is read inside the transaction instead of from execution-local
+   * memory, so a rolled-back completion can never leave the runner believing a
+   * Task or Worker Run is already terminal.
+   */
+  private complete(missionId: string, summary: string | undefined): void {
     this.commitTerminal(missionId, (append) => {
-      if (workerRun) {
-        state.workerRun = this.store.updateWorkerRunState(
-          workerRun.id,
-          "completed",
-        );
+      const detail = this.store.getMissionDetail(missionId);
+      if (!detail) return;
+      for (const workerRun of inFlightWorkerRuns(detail)) {
+        this.store.updateWorkerRunState(workerRun.id, "completed");
         append("worker_run.completed", {
           workerRunId: workerRun.id,
           summary: summary ?? null,
         });
       }
-      if (task) {
+      for (const task of inFlightTasks(detail)) {
         const updated = this.store.updateTaskState(task.id, "completed");
         append("task.state_changed", {
           taskId: task.id,
           from: task.state,
           to: updated.state,
         });
-        state.task = updated;
       }
-      const before = this.store.getMission(missionId);
-      if (!before) throw new Error(`Mission not found: ${missionId}`);
+      if (!isInflightMissionState(detail.mission.state)) return;
       const after = this.store.updateMissionState(missionId, "completed", {
         completedAt: this.now().toISOString(),
       });
       append("mission.state_changed", {
-        from: before.state,
+        from: detail.mission.state,
         to: after.state,
       });
       append("mission.completed", { summary: summary ?? null });
     });
   }
 
-  private fail(
-    missionId: string,
-    state: ExecutionState,
-    error: unknown,
-  ): void {
+  /**
+   * Fails the Mission together with every Task and Worker Run SQLite still
+   * reports as in flight. The failure therefore survives a rolled-back
+   * completion: the authoritative rows, not stale execution memory, decide what
+   * still needs a terminal state.
+   */
+  private fail(missionId: string, error: unknown): void {
     const reason = error instanceof Error ? error.message : String(error);
     try {
-      const mission = this.store.getMission(missionId);
-      if (!mission) return;
-
       this.commitTerminal(missionId, (append) => {
-        const { workerRun } = state;
-        if (workerRun && workerRun.state === "running") {
-          state.workerRun = this.store.updateWorkerRunState(
-            workerRun.id,
-            "failed",
-            { failureReason: reason },
-          );
+        const detail = this.store.getMissionDetail(missionId);
+        if (!detail) return;
+        for (const workerRun of inFlightWorkerRuns(detail)) {
+          this.store.updateWorkerRunState(workerRun.id, "failed", {
+            failureReason: reason,
+          });
           append("worker_run.failed", {
             workerRunId: workerRun.id,
             reason,
           });
         }
-        const task = state.task;
-        if (task && (task.state === "pending" || task.state === "running")) {
+        for (const task of inFlightTasks(detail)) {
           const updated = this.store.updateTaskState(task.id, "failed");
           append("task.state_changed", {
             taskId: task.id,
             from: task.state,
             to: updated.state,
           });
-          state.task = updated;
         }
-        // Re-read inside the transaction: the Mission may have become terminal
-        // while the Worker Run was being recorded.
-        const latest = this.store.getMission(missionId);
-        if (!latest || !isInflightMissionState(latest.state)) return;
+        if (!isInflightMissionState(detail.mission.state)) return;
         this.store.updateMissionState(missionId, "failed", {
           failureReason: reason,
         });

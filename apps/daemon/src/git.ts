@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { devNull } from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -45,14 +47,41 @@ const GIT_REPOSITORY_LOCATOR_ENV = [
 ] as const;
 
 /**
- * Sanitized environment for every Git child process: repository overrides are
- * removed before the non-interactive, lock-free settings are applied.
+ * Config-injection variables. `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT` let an
+ * inherited environment override any `-c` option, and the global/system files
+ * would apply a user's hooks and settings to Kuro's own commits. They are all
+ * removed, then user/system config is replaced by the empty device so every
+ * Kuro Git call is hermetic.
+ */
+const GIT_CONFIG_OVERRIDE_ENV = [
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+] as const;
+const GIT_CONFIG_ENTRY_ENV = /^GIT_CONFIG_(?:KEY|VALUE)_/;
+
+/**
+ * Sanitized environment for every Git child process: repository and config
+ * overrides are removed before the non-interactive, lock-free settings are
+ * applied.
  */
 export function gitEnvironment(
   env: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const sanitized: NodeJS.ProcessEnv = { ...env };
   for (const name of GIT_REPOSITORY_LOCATOR_ENV) delete sanitized[name];
+  for (const name of Object.keys(sanitized)) {
+    if (
+      GIT_CONFIG_ENTRY_ENV.test(name) ||
+      (GIT_CONFIG_OVERRIDE_ENV as readonly string[]).includes(name)
+    ) {
+      delete sanitized[name];
+    }
+  }
+  sanitized.GIT_CONFIG_NOSYSTEM = "1";
+  sanitized.GIT_CONFIG_GLOBAL = devNull;
   sanitized.GIT_TERMINAL_PROMPT = "0";
   sanitized.GIT_OPTIONAL_LOCKS = "0";
   return sanitized;
@@ -84,6 +113,15 @@ const COMMIT_IDENTITY = [
   "-c",
   "commit.gpgsign=false",
 ];
+
+/**
+ * `--no-verify` only skips `pre-commit` and `commit-msg`, so a repository's
+ * `post-commit` hook would still execute arbitrary code inside Kuro. Pointing
+ * `core.hooksPath` at a directory that never exists disables every hook.
+ */
+function disabledHooksPath(cwd: string): string {
+  return `core.hooksPath=${path.join(cwd, ".git", "kuro-disabled-hooks")}`;
+}
 
 export async function gitInit(cwd: string): Promise<void> {
   await git(cwd, ["init", "--initial-branch=main"]);
@@ -121,6 +159,8 @@ export async function gitCommit(
   const pathspec = paths.length > 0 ? ["--only", "--", ...paths] : [];
   await git(cwd, [
     ...COMMIT_IDENTITY,
+    "-c",
+    disabledHooksPath(cwd),
     "commit",
     "--no-verify",
     "-m",

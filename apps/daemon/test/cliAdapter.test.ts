@@ -224,10 +224,15 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
     "--permission-mode",
     "plan",
   ]);
-  // Ticket #2 must not persist sessions, load project MCP servers, or run
-  // project-local slash commands/skills during a read-only Solo run.
+  // Ticket #2 must not persist sessions or run project-local slash commands and
+  // skills during a read-only Solo run. `--strict-mcp-config` is deliberately
+  // absent: Claude exits at startup with an enterprise `managed-mcp.json`, and
+  // the read-only tool allowlist already keeps MCP tools unreachable.
   assert.ok(call.args.includes("--no-session-persistence"));
-  assert.ok(call.args.includes("--strict-mcp-config"));
+  assert.ok(
+    !call.args.includes("--strict-mcp-config"),
+    "--strict-mcp-config must not be passed so enterprise managed MCP config cannot abort startup",
+  );
   assert.ok(call.args.includes("--disable-slash-commands"));
   // `project` and `local` setting sources can run startup hooks that write into
   // the target business repository, so only user-level settings may load.
@@ -626,6 +631,53 @@ test("a voluntary non-zero exit is honoured while a descendant keeps stderr open
   assert.ok(
     elapsedMs < 1500,
     `the run must not wait for the descendant to release the pipes (took ${elapsedMs}ms)`,
+  );
+});
+
+test("an exit without a terminal event releases stdout held open by a descendant", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-stdout-descendant-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      "# A descendant inherits stdout, so Node's `close` (and a naive stdout read)",
+      "# would wait 5s even though the CLI itself exited immediately.",
+      "( sleep 5 ) &",
+      "exit 7",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+
+  const startedAt = Date.now();
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(
+    event?.type === "failed",
+    "an exit without a terminal event must be reported as a failure",
+  );
+  assert.match(event.reason, /exited with code 7/);
+  assert.ok(
+    elapsedMs < 500,
+    `the run must not wait for the descendant to release stdout (took ${elapsedMs}ms)`,
   );
 });
 

@@ -186,6 +186,60 @@ test("a failing Harness Run marks the Worker Run, Task, and Mission failed with 
   assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
 });
 
+test("a completion transaction that rolls back still fails Mission, Task, and Worker Run", async (t) => {
+  const { daemon, url, projectId } = await setup(t);
+
+  // Fail the `completed` transition *after* the Task and Worker Run rows were
+  // updated inside the same transaction, so the whole completion rolls back
+  // while the in-memory execution state may already claim success.
+  const originalUpdateMissionState = daemon.store.updateMissionState.bind(
+    daemon.store,
+  );
+  daemon.store.updateMissionState = (missionId, to, options) => {
+    if (to === "completed") throw new Error("simulated commit failure");
+    return originalUpdateMissionState(missionId, to, options);
+  };
+
+  const started = await postJson<{ mission: MissionRecord }>(
+    `${url}/api/missions`,
+    { projectId, objective: "Complete then lose the commit" },
+  );
+  assert.equal(started.status, 202);
+  const missionId = started.body.mission.id;
+
+  const detail = await waitFor(
+    async () => {
+      const response = await getJson<MissionDetail>(
+        `${url}/api/missions/${missionId}`,
+      );
+      const state = response.body.mission.state;
+      return state === "failed" || state === "completed"
+        ? response.body
+        : null;
+    },
+    { label: "failed Mission after a rolled-back completion" },
+  );
+
+  assert.equal(detail.mission.state, "failed");
+  assert.match(detail.mission.failureReason ?? "", /simulated commit failure/);
+  assert.equal(
+    detail.tasks[0]?.state,
+    "failed",
+    "a Task the rollback returned to pending must still be failed",
+  );
+  assert.equal(
+    detail.workerRuns[0]?.state,
+    "failed",
+    "a Worker Run the rollback returned to running must still be failed",
+  );
+
+  const types = detail.events.map((event) => event.type);
+  assert.ok(types.includes("worker_run.failed"));
+  assert.ok(types.includes("task.state_changed"));
+  assert.ok(types.includes("mission.failed"));
+  assertMissionSequence(detail.events);
+});
+
 test("a Mission fails cleanly when the Agent's Harness has no installed adapter", async (t) => {
   const { url, projectId } = await setup(t, { adapters: [] });
 

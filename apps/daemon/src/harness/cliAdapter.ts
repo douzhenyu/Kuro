@@ -22,6 +22,12 @@ const TERMINAL_EXIT_GRACE_MS = 200;
  * this window expires instead of hanging the Worker Run.
  */
 const STDIO_DRAIN_MS = 100;
+/**
+ * Window between the CLI's `exit` and the forced release of its stdio pipes. A
+ * descendant that inherits stdout keeps `for await (child.stdout)` pending, so
+ * the read loop would otherwise wait for a process that may never end.
+ */
+const POST_EXIT_DRAIN_MS = 100;
 
 interface ChildOutcome {
   code: number | null;
@@ -83,6 +89,16 @@ export class CliHarnessAdapter implements HarnessAdapter {
       stderr = `${stderr}${chunk.toString()}`.slice(-8000);
     });
 
+    /**
+     * Releases the child's stdout/stderr pipes. A descendant that inherited them
+     * can keep Node's `close` pending indefinitely, so they are dropped once the
+     * drain window expires instead of blocking the Worker Run.
+     */
+    const releasePipes = (): void => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+
     let spawnError: Error | null = null;
     // `exit` is the authoritative outcome of the CLI process itself. A descendant
     // that inherits stderr delays `close` (and the pipe drain) long after the CLI
@@ -118,12 +134,34 @@ export class CliHarnessAdapter implements HarnessAdapter {
       settleExit(outcome);
       settleClose(outcome);
     });
-    child.once("exit", (code, exitSignal) =>
-      settleExit({ code, signal: exitSignal }),
-    );
-    child.once("close", (code, closeSignal) =>
-      settleClose({ code, signal: closeSignal }),
-    );
+    let postExitDrain: NodeJS.Timeout | null = null;
+    const clearPostExitDrain = (): void => {
+      if (postExitDrain === null) return;
+      clearTimeout(postExitDrain);
+      postExitDrain = null;
+    };
+    /**
+     * Drops the pipes shortly after the CLI process itself ended. Without this a
+     * pipe-holding descendant keeps `for await (child.stdout)` pending forever
+     * and a terminal-event-less run could never report its exit status.
+     */
+    const schedulePostExitDrain = (): void => {
+      if (closeOutcome !== null || postExitDrain !== null) return;
+      postExitDrain = setTimeout(() => {
+        postExitDrain = null;
+        if (closeOutcome === null) releasePipes();
+      }, POST_EXIT_DRAIN_MS);
+      postExitDrain.unref?.();
+    };
+
+    child.once("exit", (code, exitSignal) => {
+      settleExit({ code, signal: exitSignal });
+      schedulePostExitDrain();
+    });
+    child.once("close", (code, closeSignal) => {
+      settleClose({ code, signal: closeSignal });
+      clearPostExitDrain();
+    });
 
     let aborted = false;
     let escalation: NodeJS.Timeout | null = null;
@@ -165,16 +203,6 @@ export class CliHarnessAdapter implements HarnessAdapter {
       }
     };
 
-    /**
-     * Releases the child's stdout/stderr pipes. A descendant that inherited them
-     * can keep Node's `close` pending indefinitely, so they are dropped once the
-     * drain window expires instead of blocking the Worker Run.
-     */
-    const releasePipes = (): void => {
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-    };
-
     /** Lets the pipes drain, dropping them if a descendant still holds them. */
     const drainPipes = async (): Promise<void> => {
       if (closeOutcome !== null) return;
@@ -184,6 +212,32 @@ export class CliHarnessAdapter implements HarnessAdapter {
     const harnessId = this.descriptor.id;
     const lineBuffer = new JsonlLineBuffer();
     let lastOutput = "";
+
+    /**
+     * Converts an exit status into a terminal `failed` event, or `null` when the
+     * exit itself evidences a healthy run. Shared by the terminal-event and
+     * no-terminal-event paths so both report an exit identically.
+     */
+    const exitFailure = (
+      outcome: ChildOutcome,
+      stderrText: string,
+    ): HarnessStreamEvent | null => {
+      if (outcome.signal !== null) {
+        return {
+          type: "failed",
+          reason: `Harness ${harnessId} terminated by ${outcome.signal}`,
+        };
+      }
+      if (outcome.code !== 0) {
+        return {
+          type: "failed",
+          reason:
+            stderrText.trim() ||
+            `Harness ${harnessId} exited with code ${outcome.code ?? "unknown"}`,
+        };
+      }
+      return null;
+    };
 
     // Terminal events are captured here instead of yielded so the caller never
     // observes `completed`/`failed` while the CLI might still be running.
@@ -215,9 +269,14 @@ export class CliHarnessAdapter implements HarnessAdapter {
             if (terminal || signal?.aborted) break;
           }
         } catch (error) {
-          // Abort destroys the pipe on purpose; only genuine read failures
-          // escape to the caller.
-          if (!aborted && !signal?.aborted) throw error;
+          // Abort and the post-exit pipe release destroy stdout on purpose; only
+          // genuine read failures escape to the caller.
+          const releasedDeliberately =
+            aborted ||
+            signal?.aborted ||
+            exitOutcome !== null ||
+            closeOutcome !== null;
+          if (!releasedDeliberately) throw error;
         }
       }
 
@@ -246,22 +305,12 @@ export class CliHarnessAdapter implements HarnessAdapter {
           // A CLI that announces `completed` and then exits on its own with a
           // failure status is reporting a broken run (e.g. a crash during
           // cleanup), so its voluntary exit status wins over the event.
-          const { code, signal: exitSignal } = voluntaryExit ??
-            exitOutcome ?? { code: null, signal: null };
-          if (exitSignal !== null) {
-            yield {
-              type: "failed",
-              reason: `Harness ${this.descriptor.id} terminated by ${exitSignal}`,
-            };
-            return;
-          }
-          if (code !== 0) {
-            yield {
-              type: "failed",
-              reason:
-                stderr.trim() ||
-                `Harness ${this.descriptor.id} exited with code ${code ?? "unknown"}`,
-            };
+          const failure = exitFailure(
+            voluntaryExit ?? exitOutcome ?? { code: null, signal: null },
+            stderr,
+          );
+          if (failure) {
+            yield failure;
             return;
           }
         }
@@ -294,20 +343,9 @@ export class CliHarnessAdapter implements HarnessAdapter {
         };
         return;
       }
-      if (exitSignal) {
-        yield {
-          type: "failed",
-          reason: `Harness ${this.descriptor.id} terminated by ${exitSignal}`,
-        };
-        return;
-      }
-      if (code !== 0) {
-        yield {
-          type: "failed",
-          reason:
-            stderr.trim() ||
-            `Harness ${this.descriptor.id} exited with code ${code ?? "unknown"}`,
-        };
+      const failure = exitFailure({ code, signal: exitSignal }, stderr);
+      if (failure) {
+        yield failure;
         return;
       }
       yield {
@@ -324,6 +362,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
       }
       releasePipes();
       if (escalation) clearTimeout(escalation);
+      clearPostExitDrain();
     }
   }
 }
