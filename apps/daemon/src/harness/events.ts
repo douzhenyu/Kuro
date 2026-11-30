@@ -69,6 +69,10 @@ export function parseHarnessLine(
 
 function parseClaude(record: JsonObject): HarnessStreamEvent[] {
   const type = asString(record.type);
+  if (type === "system" && asString(record.subtype) === "init") {
+    const sessionId = asString(record.session_id);
+    return sessionId ? [{ type: "session_started", sessionId }] : [];
+  }
   if (type === "assistant") {
     const message = asObject(record.message);
     return parseContentBlocks(message?.content, "name", "input");
@@ -101,6 +105,10 @@ function parseClaude(record: JsonObject): HarnessStreamEvent[] {
 
 function parseCodex(record: JsonObject): HarnessStreamEvent[] {
   const type = asString(record.type);
+  if (type === "thread.started") {
+    const threadId = asString(record.thread_id);
+    return threadId ? [{ type: "session_started", sessionId: threadId }] : [];
+  }
   if (
     type === "item.started" ||
     type === "item.updated" ||

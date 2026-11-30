@@ -6,6 +6,7 @@ import type {
   HarnessDescriptor,
   InterruptedRecoverySummary,
 } from "@kuro/core";
+import { ContinuityRunner } from "./continuityRunner.ts";
 import { MissionEventBus } from "./eventBus.ts";
 import { gitEnclosingRepository } from "./git.ts";
 import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
@@ -14,8 +15,10 @@ import { HarnessAdapterRegistry } from "./harness/registry.ts";
 import { HARNESS_SPECS, descriptorFor } from "./harness/specs.ts";
 import { HomeRepo } from "./homeRepo.ts";
 import { createHttpApp } from "./http.ts";
+import { MissionContextService } from "./missionContext.ts";
 import { DaemonShuttingDownError, MissionRunner } from "./missionRunner.ts";
 import {
+  assertValidContextCapTokens,
   assertValidPort,
   canonicalPath,
   isPathInside,
@@ -41,6 +44,8 @@ export interface CreateDaemonOptions {
   adapters?: readonly HarnessAdapter[];
   /** Replace host CLI discovery entirely (takes precedence over adapters). */
   discovery?: HarnessDiscovery;
+  /** Runtime Context Budget cap in tokens passed to the Context Compiler. */
+  contextCapTokens?: number;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -59,7 +64,9 @@ export interface DaemonAddress {
 export class KuroDaemon {
   readonly homeRepo: HomeRepo;
   readonly store: RuntimeStore;
+  readonly context: MissionContextService;
   readonly runner: MissionRunner;
+  readonly continuity: ContinuityRunner;
   readonly bus: MissionEventBus;
   readonly app: Hono;
   readonly descriptors: readonly HarnessDescriptor[];
@@ -78,7 +85,9 @@ export class KuroDaemon {
     homeRepo: HomeRepo;
     store: RuntimeStore;
     bus: MissionEventBus;
+    context: MissionContextService;
     runner: MissionRunner;
+    continuity: ContinuityRunner;
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
     recovery: InterruptedRecoverySummary;
@@ -87,7 +96,9 @@ export class KuroDaemon {
     this.homeRepo = params.homeRepo;
     this.store = params.store;
     this.bus = params.bus;
+    this.context = params.context;
     this.runner = params.runner;
+    this.continuity = params.continuity;
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
     this.recovery = params.recovery;
@@ -95,6 +106,7 @@ export class KuroDaemon {
       homeRepo: this.homeRepo,
       store: this.store,
       runner: this.runner,
+      continuity: this.continuity,
       descriptors: this.descriptors,
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
@@ -222,11 +234,17 @@ export async function createDaemon(
   options: CreateDaemonOptions = {},
 ): Promise<KuroDaemon> {
   const envPaths = resolveDaemonPaths();
+  const contextCapTokens =
+    options.contextCapTokens ?? envPaths.contextCapTokens;
+  if (contextCapTokens !== undefined) {
+    assertValidContextCapTokens(contextCapTokens);
+  }
   const paths: DaemonPaths = {
     homeRepoPath: path.resolve(options.homeRepoPath ?? envPaths.homeRepoPath),
     stateDbPath: path.resolve(options.stateDbPath ?? envPaths.stateDbPath),
     host: options.host ?? envPaths.host,
     port: options.port ?? envPaths.port,
+    ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
   };
 
   // The port is validated before anything touches the disk so an invalid port
@@ -280,13 +298,28 @@ export async function createDaemon(
     const recovery = store.markInflightAsInterrupted("daemon_restart");
 
     const bus = new MissionEventBus();
+    const context = new MissionContextService({
+      store,
+      homeRepo,
+      idFactory: options.idFactory,
+      capTokens: paths.contextCapTokens,
+    });
     const runner = new MissionRunner({
       store,
       homeRepo,
       adapters,
       bus,
+      context,
       idFactory: options.idFactory,
       now: options.now,
+    });
+    const continuity = new ContinuityRunner({
+      store,
+      homeRepo,
+      adapters,
+      bus,
+      context,
+      idFactory: options.idFactory,
     });
 
     return new KuroDaemon({
@@ -294,7 +327,9 @@ export async function createDaemon(
       homeRepo,
       store,
       bus,
+      context,
       runner,
+      continuity,
       adapters,
       descriptors,
       recovery,

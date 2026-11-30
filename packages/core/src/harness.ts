@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { HandoffReason, MissionResumeMode } from "./continuity.ts";
 import type { HarnessId } from "./domain.ts";
 
 /** Every Harness Kuro negotiates with (ADR-0008). */
@@ -57,11 +58,26 @@ export const harnessDescriptorSchema = z.object({
   capabilities: harnessCapabilitiesSchema,
 });
 
-/** Everything a Harness needs to execute one Worker Run for a Mission Task. */
+/** How a turn's continuity reaches its Harness (ADR-0008). */
+export type HarnessContinuityMode = MissionResumeMode;
+
+export interface HarnessContinuity {
+  mode: HarnessContinuityMode;
+  nativeSessionId: string | null;
+  handoffPacketId: string | null;
+  turnIndex: number;
+  reason: HandoffReason | null;
+}
+
+/** Everything a Harness needs to execute one Worker Run or Leader turn. */
 export interface HarnessRunRequest {
   missionId: string;
-  taskId: string;
-  workerRunId: string;
+  /** Present for Worker Runs tied to a Task; `null` for Leader-only turns. */
+  taskId: string | null;
+  /** Present for Worker Runs; `null` for Leader-only turns. */
+  workerRunId: string | null;
+  /** Canonical turn ID associated with this execution when tracked. */
+  turnId?: string | null;
   projectId: string;
   projectPath: string;
   agentId: string;
@@ -70,15 +86,24 @@ export interface HarnessRunRequest {
   agentInstructions: string;
   harnessId: HarnessId;
   objective: string;
+  /**
+   * The Context Compiler's prompt: cache-friendly static prefix first, volatile
+   * Mission state last. Adapters that need a free-form prompt use this instead
+   * of assembling their own from the fields above.
+   */
+  contextPrompt?: string;
+  /** Canonical continuity decision made by the Daemon, never by the Harness. */
+  continuity?: HarnessContinuity;
 }
 
 /** Structured stream emitted by a Harness adapter while a Worker Run executes. */
 export type HarnessStreamEvent =
   | { type: "output"; text: string }
+  | { type: "session_started"; sessionId: string }
   | { type: "tool"; tool: string; label: string; status: "running" | "done" }
   | { type: "token_usage"; inputTokens: number; outputTokens: number }
   | { type: "completed"; summary?: string }
-  | { type: "failed"; reason: string };
+  | { type: "failed"; reason: string; resumeFailed?: boolean };
 
 /**
  * The single execution seam between the authoritative Daemon and every

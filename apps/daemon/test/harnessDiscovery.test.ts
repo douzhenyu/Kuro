@@ -32,8 +32,8 @@ function assertDescriptorShape(descriptor: HarnessDescriptor): void {
   );
   assert.equal(
     descriptor.capabilities.sessionResume,
-    false,
-    "Ticket #2 does not resume sessions",
+    descriptor.id === "claude",
+    "only a Harness with a native resume flag declares sessionResume",
   );
   assert.equal(
     descriptor.capabilities.liveInterjection,

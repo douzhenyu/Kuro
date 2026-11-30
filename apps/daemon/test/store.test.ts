@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { RuntimeStore } from "../src/store.ts";
 
@@ -97,5 +101,62 @@ test("a nested withTransaction joins the outer transaction instead of failing", 
     assert.equal(store.getMission(missionId)?.state, "created");
   } finally {
     store.close();
+  }
+});
+
+test("Context Snapshots are immutable even for a direct SQLite writer", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "kuro-store-snapshot-"));
+  try {
+    const dbPath = path.join(root, "state.db");
+    const store = new RuntimeStore({ path: dbPath });
+    const missionId = createMission(store);
+    const snapshot = store.createContextSnapshot({
+      id: "snapshot-1",
+      missionId,
+      scope: "worker_run",
+      turnId: null,
+      workerRunId: "run-1",
+      homeCommit: "abc123",
+      includedRuleIds: ["verify-before-done"],
+      excludedRuleIds: ["project-conventions"],
+      skillVersions: {},
+      tokenEstimate: 120,
+      contentHash: "0123456789abcdef",
+      staticPrefixHash: "fedcba9876543210",
+      prompt: "compiled context",
+    });
+    store.close();
+
+    const direct = new DatabaseSync(dbPath);
+    try {
+      assert.throws(
+        () =>
+          direct
+            .prepare("UPDATE context_snapshots SET content_hash = ? WHERE id = ?")
+            .run("tampered", snapshot.id),
+        /immutable/i,
+      );
+      assert.throws(
+        () =>
+          direct
+            .prepare("DELETE FROM context_snapshots WHERE id = ?")
+            .run(snapshot.id),
+        /immutable/i,
+      );
+    } finally {
+      direct.close();
+    }
+
+    const reopened = new RuntimeStore({ path: dbPath });
+    try {
+      assert.equal(
+        reopened.getContextSnapshot(missionId, snapshot.id)?.contentHash,
+        "0123456789abcdef",
+      );
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

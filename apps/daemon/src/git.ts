@@ -392,6 +392,79 @@ export async function gitResetPaths(
   }
 }
 
+export interface GitWorkspaceState {
+  branch: string;
+  modifiedFiles: string[];
+  statusSummary: string;
+}
+
+const MAX_WORKSPACE_MODIFIED_FILES = 20;
+
+/**
+ * Read-only Git inspection of a Project's working tree for the Mission Brief
+ * and Handoff Packets. Runs with `GIT_OPTIONAL_LOCKS=0` so it never writes to
+ * or locks the target business repository.
+ */
+export async function gitWorkspaceState(
+  cwd: string,
+): Promise<GitWorkspaceState> {
+  let branch = "unknown";
+  try {
+    const resolved = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    branch = resolved === "HEAD" ? "detached" : resolved || "unknown";
+  } catch {
+    // An unborn repository (no commits yet) has no HEAD; read symbolic-ref.
+    try {
+      const symbolic = await git(cwd, ["symbolic-ref", "--short", "HEAD"]);
+      branch = symbolic || "unborn";
+    } catch {
+      branch = "unknown";
+    }
+  }
+
+  try {
+    const porcelain = await git(cwd, ["status", "--porcelain", "-z"], {
+      trim: false,
+    });
+    const modifiedFiles = parsePorcelainPaths(porcelain);
+    const total = modifiedFiles.length;
+    const capped = modifiedFiles.slice(0, MAX_WORKSPACE_MODIFIED_FILES);
+    const statusSummary =
+      total === 0
+        ? "clean"
+        : total === 1
+          ? "1 modified file"
+          : `${total} modified files`;
+    return { branch, modifiedFiles: capped, statusSummary };
+  } catch {
+    return {
+      branch,
+      modifiedFiles: [],
+      statusSummary: "unavailable",
+    };
+  }
+}
+
+/** Parses `git status --porcelain -z` entries, skipping rename source paths. */
+function parsePorcelainPaths(output: string): string[] {
+  if (!output) return [];
+  const tokens = output.split("\0");
+  const paths: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (filePath) paths.push(filePath);
+    // In `-z` mode, rename/copy entries are followed by an extra NUL-terminated
+    // original path token that must be skipped.
+    if (status.includes("R") || status.includes("C")) {
+      i += 1;
+    }
+  }
+  return paths;
+}
+
 function readStderr(error: unknown): string {
   if (
     typeof error === "object" &&
