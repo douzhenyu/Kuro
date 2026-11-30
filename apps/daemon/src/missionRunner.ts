@@ -73,6 +73,11 @@ function inFlightTasks(detail: MissionDetail): TaskRecord[] {
   );
 }
 
+/** The terminal state a Mission is being settled into, with its reason. */
+type MissionTermination =
+  | { state: "completed"; summary: string | undefined }
+  | { state: "failed"; reason: string };
+
 /**
  * Authoritative Mission execution (ADR-0007): the Daemon owns state transitions,
  * persistence, and event fan-out while the Harness adapter only streams output.
@@ -255,29 +260,7 @@ export class MissionRunner {
    * Task or Worker Run is already terminal.
    */
   private complete(missionId: string, summary: string | undefined): void {
-    this.commitTerminal(missionId, (append) => {
-      const detail = this.store.getMissionDetail(missionId);
-      if (!detail) return;
-      for (const workerRun of inFlightWorkerRuns(detail)) {
-        this.store.updateWorkerRunState(workerRun.id, "completed");
-        append("worker_run.completed", {
-          workerRunId: workerRun.id,
-          summary: summary ?? null,
-        });
-      }
-      for (const task of inFlightTasks(detail)) {
-        this.settleTask(task, "completed", append);
-      }
-      if (!isInflightMissionState(detail.mission.state)) return;
-      const after = this.store.updateMissionState(missionId, "completed", {
-        completedAt: this.now().toISOString(),
-      });
-      append("mission.state_changed", {
-        from: detail.mission.state,
-        to: after.state,
-      });
-      append("mission.completed", { summary: summary ?? null });
-    });
+    this.settleMission(missionId, { state: "completed", summary });
   }
 
   /**
@@ -289,31 +272,62 @@ export class MissionRunner {
   private fail(missionId: string, error: unknown): void {
     const reason = error instanceof Error ? error.message : String(error);
     try {
-      this.commitTerminal(missionId, (append) => {
-        const detail = this.store.getMissionDetail(missionId);
-        if (!detail) return;
-        for (const workerRun of inFlightWorkerRuns(detail)) {
-          this.store.updateWorkerRunState(workerRun.id, "failed", {
-            failureReason: reason,
-          });
-          append("worker_run.failed", {
-            workerRunId: workerRun.id,
-            reason,
-          });
-        }
-        for (const task of inFlightTasks(detail)) {
-          this.settleTask(task, "failed", append);
-        }
-        if (!isInflightMissionState(detail.mission.state)) return;
-        this.store.updateMissionState(missionId, "failed", {
-          failureReason: reason,
-        });
-        append("mission.failed", { reason });
-      });
+      this.settleMission(missionId, { state: "failed", reason });
     } catch {
       // Failure reporting is best-effort; the original error is already lost
       // only if the store itself is gone (simulated crash/corruption).
     }
+  }
+
+  /**
+   * Settles a Mission, its Tasks, and its Worker Runs into one terminal state.
+   * Completion and failure differ only in the state and reason they record, so
+   * the iteration order over the authoritative rows cannot drift between them.
+   */
+  private settleMission(
+    missionId: string,
+    termination: MissionTermination,
+  ): void {
+    this.commitTerminal(missionId, (append) => {
+      const detail = this.store.getMissionDetail(missionId);
+      if (!detail) return;
+      for (const workerRun of inFlightWorkerRuns(detail)) {
+        if (termination.state === "completed") {
+          this.store.updateWorkerRunState(workerRun.id, "completed");
+          append("worker_run.completed", {
+            workerRunId: workerRun.id,
+            summary: termination.summary ?? null,
+          });
+        } else {
+          this.store.updateWorkerRunState(workerRun.id, "failed", {
+            failureReason: termination.reason,
+          });
+          append("worker_run.failed", {
+            workerRunId: workerRun.id,
+            reason: termination.reason,
+          });
+        }
+      }
+      for (const task of inFlightTasks(detail)) {
+        this.settleTask(task, termination.state, append);
+      }
+      if (!isInflightMissionState(detail.mission.state)) return;
+      if (termination.state === "completed") {
+        const after = this.store.updateMissionState(missionId, "completed", {
+          completedAt: this.now().toISOString(),
+        });
+        append("mission.state_changed", {
+          from: detail.mission.state,
+          to: after.state,
+        });
+        append("mission.completed", { summary: termination.summary ?? null });
+        return;
+      }
+      this.store.updateMissionState(missionId, "failed", {
+        failureReason: termination.reason,
+      });
+      append("mission.failed", { reason: termination.reason });
+    });
   }
 
   /**

@@ -36,6 +36,7 @@ import {
   gitPathsChanged,
   gitResetPaths,
   gitTopLevel,
+  gitUntrackedPaths,
 } from "./git.ts";
 import { canonicalPath } from "./paths.ts";
 import { DEFAULT_AGENT_ID, starterFiles } from "./starter.ts";
@@ -235,9 +236,17 @@ export class HomeRepo {
 
     // A boot interrupted before its first commit can leave the seeds on disk
     // with no HEAD; commit every starter path then so `init()` always ends on a
-    // clean initial commit. Once a HEAD exists only the seeds written by this
-    // boot are staged, so user edits to existing seeds stay uncommitted.
-    const seedPaths = hadHead ? written : allStarterPaths;
+    // clean initial commit. Once a HEAD exists, only the seeds this boot wrote
+    // and the starter seeds an earlier interrupted boot left untracked are
+    // staged: a tracked seed the user has since edited stays uncommitted.
+    const seedPaths = hadHead
+      ? [
+          ...new Set([
+            ...written,
+            ...(await gitUntrackedPaths(this.path, allStarterPaths)),
+          ]),
+        ]
+      : allStarterPaths;
     if (
       seedPaths.length > 0 &&
       (await gitPathsChanged(this.path, seedPaths))
@@ -338,7 +347,22 @@ export class HomeRepo {
       (project) => canonicalPath(project.path) === canonicalPath(repoPath),
     );
     if (existing) {
+      // A crash between the binding writes and their commit leaves the documents
+      // on disk but outside Git, so a retried registration repairs the Solo Squad
+      // and then commits whatever the interrupted run left behind.
       await this.ensureSoloSquad(existing);
+      const bindingPaths = [
+        projectDocumentPath(existing.id),
+        squadDocumentPath(existing.squad),
+      ];
+      if (await gitPathsChanged(this.path, bindingPaths)) {
+        await gitAdd(this.path, bindingPaths);
+        await gitCommit(
+          this.path,
+          `fix: commit the interrupted registration of Project "${existing.name}"`,
+          bindingPaths,
+        );
+      }
       return { project: existing, created: false };
     }
 
@@ -349,12 +373,8 @@ export class HomeRepo {
     const projectId = this.idFactory();
     const squadId = `squad-${projectId}`;
     const registeredAt = this.now().toISOString();
-    const projectRelativePath = path.posix.join(
-      "projects",
-      projectId,
-      "project.md",
-    );
-    const squadRelativePath = path.posix.join("squads", `${squadId}.md`);
+    const projectRelativePath = projectDocumentPath(projectId);
+    const squadRelativePath = squadDocumentPath(squadId);
     const projectContent = serializeDocument(
       {
         id: projectId,
@@ -494,10 +514,7 @@ export class HomeRepo {
       );
     }
 
-    const squadRelativePath = path.posix.join(
-      "squads",
-      `${project.squad}.md`,
-    );
+    const squadRelativePath = squadDocumentPath(project.squad);
     await this.assertNoSymlinkEscape(path.join(this.path, squadRelativePath));
     await this.writeHomeRepoFile(
       squadRelativePath,
@@ -596,6 +613,16 @@ export class HomeRepo {
     }
     return documents;
   }
+}
+
+/** Committed Project binding document for a Project id. */
+function projectDocumentPath(projectId: string): string {
+  return path.posix.join("projects", projectId, "project.md");
+}
+
+/** Committed Squad document for a Squad id. */
+function squadDocumentPath(squadId: string): string {
+  return path.posix.join("squads", `${squadId}.md`);
 }
 
 async function resolveRepositoryPath(projectPath: string): Promise<string> {

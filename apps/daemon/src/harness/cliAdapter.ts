@@ -141,12 +141,12 @@ export class CliHarnessAdapter implements HarnessAdapter {
      * the child closes its pipes or the deadline force-releases them, so every
      * path that must not hang on an inherited pipe shares one schedule.
      */
-    const releasePipesAfter = (delayMs: number): Promise<void> => {
+    const releasePipesAfter = (): Promise<void> => {
       if (closeOutcome !== null) return Promise.resolve();
       pipeRelease ??= setTimeout(() => {
         pipeRelease = null;
         if (closeOutcome === null) releasePipes();
-      }, delayMs);
+      }, PIPE_RELEASE_DELAY_MS);
       pipeRelease.unref?.();
       return pipesSettled;
     };
@@ -154,7 +154,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
     child.once("exit", (code, exitSignal) => {
       settleExit({ code, signal: exitSignal });
       // `void`: the drain is awaited by whichever path still needs the pipes.
-      void releasePipesAfter(PIPE_RELEASE_DELAY_MS);
+      void releasePipesAfter();
     });
     child.once("close", (code, closeSignal) => {
       settleClose({ code, signal: closeSignal });
@@ -201,13 +201,6 @@ export class CliHarnessAdapter implements HarnessAdapter {
         if (timer) clearTimeout(timer);
       }
     };
-
-    /**
-     * Waits for the shared pipe-release deadline: the pipes either drained
-     * because the child closed, or were force-released by the deadline.
-     */
-    const drainPipes = (): Promise<void> =>
-      releasePipesAfter(PIPE_RELEASE_DELAY_MS);
 
     const harnessId = this.descriptor.id;
     const lineBuffer = new JsonlLineBuffer();
@@ -297,7 +290,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
           terminate();
           await exited;
         } else {
-          await drainPipes();
+          await releasePipesAfter();
         }
 
         const terminalEvent = terminal;
@@ -321,7 +314,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
       // No terminal event: `exit` still decides the outcome, so a CLI that
       // spawned a pipe-holding descendant cannot hang the run either.
       if (exitOutcome === null) await exited;
-      await drainPipes();
+      await releasePipesAfter();
       const { code, signal: exitSignal } = exitOutcome ?? {
         code: null,
         signal: null,

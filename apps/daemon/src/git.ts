@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { canonicalPath } from "./paths.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -132,16 +133,30 @@ export async function gitTopLevel(cwd: string): Promise<string> {
   return git(cwd, ["rev-parse", "--show-toplevel"]);
 }
 
+async function gitAbsoluteGitDir(cwd: string): Promise<string> {
+  return git(cwd, ["rev-parse", "--absolute-git-dir"]);
+}
+
 /**
  * Nearest Git repository containing `target`, walking up past path segments
  * that do not exist yet. Returns `null` when no ancestor is a repository.
+ *
+ * `--show-toplevel` only answers inside a work tree, so a `.git` metadata
+ * directory or a bare repository is resolved through `--absolute-git-dir`
+ * instead: both must still be reported as a repository, otherwise SQLite state
+ * could be written into Git-tracked data.
  */
 export async function gitEnclosingRepository(
   target: string,
 ): Promise<string | null> {
   const cwd = await nearestExistingDirectory(target);
   try {
-    return await gitTopLevel(cwd);
+    return canonicalPath(await gitTopLevel(cwd));
+  } catch {
+    // Not a work tree: fall through to the Git directory itself.
+  }
+  try {
+    return canonicalPath(await gitAbsoluteGitDir(cwd));
   } catch {
     return null;
   }
@@ -216,6 +231,26 @@ export async function gitPathsChanged(
 ): Promise<boolean> {
   if (paths.length === 0) return false;
   return (await git(cwd, ["status", "--porcelain", "--", ...paths])) !== "";
+}
+
+/**
+ * The subset of `paths` Git reports as untracked (`?? `). An interrupted write
+ * can leave a file on disk that no commit mentions, and only those leftovers
+ * may be swept into a repair commit: a tracked file the user edited stays
+ * theirs. Callers always pass explicit paths, so Git answers with file paths
+ * rather than collapsing wholly untracked directories into `dir/`.
+ */
+export async function gitUntrackedPaths(
+  cwd: string,
+  paths: readonly string[],
+): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const status = await git(cwd, ["status", "--porcelain", "--", ...paths]);
+  return status
+    .split("\n")
+    .filter((line) => line.startsWith("?? "))
+    .map((line) => line.slice(3).trimEnd())
+    .filter((line) => line !== "");
 }
 
 export async function gitResetPaths(

@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { access, chmod, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,6 +34,32 @@ import {
 } from "./helpers.ts";
 
 const fakeAdapters = (): FakeHarnessAdapter[] => [new FakeHarnessAdapter()];
+
+/**
+ * Leaves a registered Project's documents on disk but outside Git, exactly as a
+ * crash between the binding writes and their commit would.
+ */
+async function simulateCrashedRegistration(
+  homeRepoPath: string,
+  projectRelativePath: string,
+  squadRelativePath: string,
+  options: { keepSquad: boolean },
+): Promise<void> {
+  await runGit(homeRepoPath, [
+    "rm",
+    "--cached",
+    "--",
+    projectRelativePath,
+    squadRelativePath,
+  ]);
+  await gitCommit(
+    homeRepoPath,
+    "test: simulate a crash before the registration commit",
+  );
+  if (!options.keepSquad) {
+    await rm(path.join(homeRepoPath, squadRelativePath));
+  }
+}
 
 test("gitEnvironment isolates config overrides, user/system config, and hooks", () => {
   const env = gitEnvironment({
@@ -695,6 +730,58 @@ test("init() repairs a truncated starter file left by an interrupted first boot"
   );
 });
 
+test("init() commits an untracked starter file but never a user's edit to a tracked one", async (t) => {
+  const root = await makeTempDir("home-untracked-seed");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  // A previous boot restored a missing starter file and crashed before its
+  // commit: the file is on disk while HEAD already exists without it.
+  const untrackedRelativePath = "habits/global/verify-before-done.md";
+  const untrackedPath = path.join(homeRepoPath, untrackedRelativePath);
+  await runGit(homeRepoPath, ["rm", "--cached", "--", untrackedRelativePath]);
+  await gitCommit(
+    homeRepoPath,
+    "test: simulate a starter file left untracked",
+  );
+  assert.match(
+    await readFile(untrackedPath, "utf8"),
+    /verify-before-done/,
+    "the interrupted boot must have left the starter file on disk",
+  );
+
+  // A user's own edit to an already-tracked starter is not a crash leftover.
+  const editedRelativePath = "habits/global/reviewable-diffs.md";
+  const editedPath = path.join(homeRepoPath, editedRelativePath);
+  const userContent = `${await readFile(editedPath, "utf8")}\n- Prefer squashing fixups before merging.\n`;
+  await writeFile(editedPath, userContent, "utf8");
+
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  assert.equal(
+    await runGit(homeRepoPath, ["diff", "--cached", "--name-only"]),
+    "",
+    "nothing may be staged by a boot that only repairs starter assets",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["diff", "--name-only"]),
+    editedRelativePath,
+    "only the user's own edit may remain uncommitted",
+  );
+  assert.ok(
+    (await runGit(homeRepoPath, ["ls-files"])).split("\n").includes(
+      untrackedRelativePath,
+    ),
+    "the starter file left untracked by an interrupted boot must be committed",
+  );
+  assert.equal(
+    await readFile(editedPath, "utf8"),
+    userContent,
+    "the user's uncommitted edit must survive untouched",
+  );
+});
+
 test("a retried registration repairs a Project binding whose Solo Squad file never landed", async (t) => {
   const root = await makeTempDir("home-missing-squad");
   t.after(() => removeDir(root));
@@ -743,6 +830,112 @@ test("a retried registration repairs a Project binding whose Solo Squad file nev
   );
 });
 
+test("a retried registration commits a Project binding left uncommitted without its Solo Squad", async (t) => {
+  const root = await makeTempDir("home-uncommitted-project");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+  const { project } = await homeRepo.registerProject({
+    name: "Interrupted Project",
+    path: businessRepo,
+  });
+  const projectRelativePath = `projects/${project.id}/project.md`;
+  const squadRelativePath = `squads/${project.squad}.md`;
+
+  // Simulate a crash right after `project.md` was written: it is on disk but
+  // untracked, and the Squad document was never written at all.
+  await simulateCrashedRegistration(
+    homeRepoPath,
+    projectRelativePath,
+    squadRelativePath,
+    { keepSquad: false },
+  );
+
+  const retried = await homeRepo.registerProject({
+    name: "Interrupted Project",
+    path: businessRepo,
+  });
+
+  assert.equal(retried.created, false);
+  assert.equal(retried.project.id, project.id);
+  assert.ok(
+    await homeRepo.findSquad(project.squad),
+    "the retry must still repair the missing Solo Squad",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "a retried registration must commit the interrupted writes",
+  );
+  const tracked = (await runGit(homeRepoPath, ["ls-files"])).split("\n");
+  assert.ok(
+    tracked.includes(projectRelativePath),
+    "the Project binding left uncommitted by the crash must be tracked",
+  );
+  assert.ok(
+    tracked.includes(squadRelativePath),
+    "the repaired Solo Squad document must be tracked",
+  );
+});
+
+test("a retried registration commits both binding documents left uncommitted by a crash", async (t) => {
+  const root = await makeTempDir("home-uncommitted-binding");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+  const { project } = await homeRepo.registerProject({
+    name: "Interrupted Project",
+    path: businessRepo,
+  });
+  const projectRelativePath = `projects/${project.id}/project.md`;
+  const squadRelativePath = `squads/${project.squad}.md`;
+
+  // Simulate a crash after both documents were written but before their commit.
+  await simulateCrashedRegistration(
+    homeRepoPath,
+    projectRelativePath,
+    squadRelativePath,
+    { keepSquad: true },
+  );
+
+  const retried = await homeRepo.registerProject({
+    name: "Interrupted Project",
+    path: businessRepo,
+  });
+
+  assert.equal(retried.created, false);
+  assert.equal(retried.project.id, project.id);
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "a retried registration must commit both interrupted writes",
+  );
+  const tracked = (await runGit(homeRepoPath, ["ls-files"])).split("\n");
+  assert.ok(tracked.includes(projectRelativePath));
+  assert.ok(tracked.includes(squadRelativePath));
+  assert.deepEqual(
+    (
+      await runGit(homeRepoPath, [
+        "show",
+        "--name-only",
+        "--pretty=format:",
+        "HEAD",
+      ])
+    )
+      .split("\n")
+      .filter((file) => file !== "")
+      .sort(),
+    [projectRelativePath, squadRelativePath].sort(),
+    "both binding documents must land in one repair commit",
+  );
+});
+
 test("booting with the runtime store inside an unregistered business repository is rejected before any write", async (t) => {
   const root = await makeTempDir("home-unregistered-state-db");
   t.after(() => removeDir(root));
@@ -775,6 +968,80 @@ test("booting with the runtime store inside an unregistered business repository 
     await repositoryFingerprint(businessRepo),
     businessBefore,
     "an unregistered business repository must stay byte-for-byte untouched",
+  );
+});
+
+test("the runtime store may not live inside a repository's .git metadata directory", async (t) => {
+  const root = await makeTempDir("home-state-db-git-dir");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+  const gitDir = path.join(businessRepo, ".git");
+  const nestDirectory = path.join(gitDir, "kuro");
+  const stateDbPath = path.join(nestDirectory, "state.db");
+  const businessBefore = await repositoryFingerprint(businessRepo);
+
+  // `.git` is not a work tree, so only `--absolute-git-dir` names it as the
+  // repository the store would land inside.
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    (error: unknown) =>
+      error instanceof RuntimeStoreIsolationError &&
+      error.stateDbPath === stateDbPath &&
+      canonicalPath(error.containerPath) === canonicalPath(gitDir),
+  );
+
+  await assert.rejects(
+    access(nestDirectory),
+    /ENOENT/,
+    "no runtime store directory may be created inside .git",
+  );
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "the repository whose .git directory was targeted must stay untouched",
+  );
+});
+
+test("the runtime store may not live inside a bare Git repository", async (t) => {
+  const root = await makeTempDir("home-state-db-bare");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const bareRepo = path.join(root, "bare-origin.git");
+  await runGit(root, ["init", "--bare", "--initial-branch=main", bareRepo]);
+  const nestDirectory = path.join(bareRepo, "kuro");
+  const stateDbPath = path.join(nestDirectory, "state.db");
+  const bareBefore = (await readdir(bareRepo, { recursive: true })).sort();
+
+  // A bare repository has no work tree either, so `--absolute-git-dir` is the
+  // only way to learn that the store would be written into Git-tracked data.
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    (error: unknown) =>
+      error instanceof RuntimeStoreIsolationError &&
+      error.stateDbPath === stateDbPath &&
+      canonicalPath(error.containerPath) === canonicalPath(bareRepo),
+  );
+
+  await assert.rejects(
+    access(nestDirectory),
+    /ENOENT/,
+    "no runtime store directory may be created inside a bare repository",
+  );
+  assert.deepEqual(
+    (await readdir(bareRepo, { recursive: true })).sort(),
+    bareBefore,
+    "a bare repository must stay byte-for-byte untouched",
   );
 });
 
