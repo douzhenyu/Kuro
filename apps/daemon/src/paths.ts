@@ -125,18 +125,26 @@ function canonicalize(resolved: string, depth: number): string {
  * for an ephemeral local port; any other non-integer or out-of-range value could
  * never bind, so it must fail before the runtime store claims SQLite ownership.
  */
-export function assertValidPort(port: number): number {
+export function assertValidPort(
+  port: number,
+  label = "Daemon port",
+): number {
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error(`Invalid Daemon port: ${port}`);
+    throw new Error(`Invalid ${label}: ${port}`);
   }
   return port;
 }
 
+/**
+ * `Number.parseInt` silently accepts `"1.5"` and `"12abc"`, so the shape is
+ * checked first and only then delegated to the single range/integer validator
+ * every other entry point uses.
+ */
 function parsePort(value: string | undefined): number {
-  if (!value?.trim()) return DEFAULT_DAEMON_PORT;
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+  const trimmed = value?.trim();
+  if (!trimmed) return DEFAULT_DAEMON_PORT;
+  if (!/^\d+$/.test(trimmed)) {
     throw new Error(`Invalid KURO_PORT: ${value}`);
   }
-  return parsed;
+  return assertValidPort(Number.parseInt(trimmed, 10), "KURO_PORT");
 }

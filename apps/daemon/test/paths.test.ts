@@ -38,6 +38,13 @@ test("an invalid port fails fast instead of silently binding elsewhere", () => {
   assert.throws(() => resolveDaemonPaths({ KURO_PORT: "70000" }), /Invalid KURO_PORT/);
 });
 
+test("a partially numeric port is rejected instead of being truncated", () => {
+  // `Number.parseInt` would answer 1 and 12 for these: binding a port the user
+  // never named is worse than failing fast.
+  assert.throws(() => resolveDaemonPaths({ KURO_PORT: "1.5" }), /Invalid KURO_PORT/);
+  assert.throws(() => resolveDaemonPaths({ KURO_PORT: "12abc" }), /Invalid KURO_PORT/);
+});
+
 test("isPathInside rejects sibling-prefix paths", () => {
   assert.equal(isPathInside("/tmp/a/b", "/tmp/a"), true);
   assert.equal(isPathInside("/tmp/ab", "/tmp/a"), false);

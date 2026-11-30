@@ -24,7 +24,7 @@ import {
   HomeRepoSymlinkEscapeError,
   ProjectPathConflictError,
 } from "../src/homeRepo.ts";
-import { starterFiles } from "../src/starter.ts";
+import { KURO_HOME_MARKER_PATH, starterFiles } from "../src/starter.ts";
 import { canonicalPath } from "../src/paths.ts";
 import {
   gitCommit,
@@ -1812,5 +1812,304 @@ test("Git repository-override environment variables cannot redirect Home Repo wr
     await repositoryFingerprint(decoyRepo),
     decoyBefore,
     "the repository named by GIT_DIR/GIT_WORK_TREE must stay untouched",
+  );
+});
+
+test("an unborn repository holding a nested Git repository is refused before any write", async (t) => {
+  const root = await makeTempDir("home-unborn-nested-repo");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const nestedRepo = path.join(homeRepoPath, "agents");
+  await mkdir(nestedRepo, { recursive: true });
+  await runGit(homeRepoPath, ["init", "--initial-branch=main"]);
+  // A checkout at `agents/` is somebody else's repository. The knowledge walker
+  // deliberately never enters it, so an ownership check built on that walker
+  // would see an "empty" repository and seed Kuro's starter Agents over it.
+  await runGit(nestedRepo, ["init", "--initial-branch=main"]);
+  await writeFile(
+    path.join(nestedRepo, "roster.md"),
+    "# Business agent roster\n",
+    "utf8",
+  );
+  const entriesBefore = (
+    await readdir(homeRepoPath, { recursive: true })
+  ).sort();
+
+  await assert.rejects(
+    new HomeRepo({ path: homeRepoPath }).init(),
+    (error: unknown) =>
+      error instanceof HomeRepoForeignRepositoryError &&
+      canonicalPath(error.homeRepoPath) === canonicalPath(homeRepoPath),
+  );
+
+  assert.deepEqual(
+    (await readdir(homeRepoPath, { recursive: true })).sort(),
+    entriesBefore,
+    "an unborn repository with a nested checkout must gain no Kuro file",
+  );
+  await assert.rejects(
+    access(path.join(nestedRepo, "solo-engineer.md")),
+    /ENOENT/,
+    "no starter Agent may be written into the nested repository",
+  );
+  await assert.rejects(
+    access(path.join(homeRepoPath, KURO_HOME_MARKER_PATH)),
+    /ENOENT/,
+    "no marker may be written into the refused repository",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "?? agents/",
+    "nothing may be staged in the refused repository",
+  );
+});
+
+test("an unborn repository holding only an interrupted marker temp file is adopted and recovered", async (t) => {
+  const root = await makeTempDir("home-unborn-marker-temp");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await mkdir(homeRepoPath, { recursive: true });
+  await runGit(homeRepoPath, ["init", "--initial-branch=main"]);
+
+  // A first boot crashed between writing the marker's temp file and renaming it,
+  // so `kuro-home.yaml` itself never landed.
+  const markerContent = starterFiles()[KURO_HOME_MARKER_PATH] ?? "";
+  const markerTempPath = path.join(
+    homeRepoPath,
+    `${KURO_HOME_MARKER_PATH}.999.${randomUUID()}${TEMP_SUFFIX}`,
+  );
+  await writeFile(markerTempPath, markerContent, "utf8");
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+
+  assert.match(
+    (await homeRepo.headCommit()) ?? "",
+    /^[0-9a-f]{40}$/,
+    "an interrupted first boot must still produce an initial commit",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "recovery must end on a clean Home Repo",
+  );
+  await assert.rejects(
+    access(markerTempPath),
+    /ENOENT/,
+    "the marker temp file must be swept once it has been recovered",
+  );
+  assert.equal(
+    await readFile(path.join(homeRepoPath, KURO_HOME_MARKER_PATH), "utf8"),
+    markerContent,
+    "the recovered marker must be committed with Kuro's own content",
+  );
+  assert.ok(
+    (await runGit(homeRepoPath, ["ls-files"]))
+      .split("\n")
+      .includes(KURO_HOME_MARKER_PATH),
+    "the recovered marker must be tracked by the initial commit",
+  );
+});
+
+test("init() never sweeps a temp-looking file that HEAD still tracks", async (t) => {
+  const root = await makeTempDir("home-head-tracked-temp");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  const relativePath = `agents/foo.123.${randomUUID()}${TEMP_SUFFIX}`;
+  const target = path.join(homeRepoPath, relativePath);
+  await writeFile(target, "tracked before the sweep", "utf8");
+  await runGit(homeRepoPath, ["add", "--", relativePath]);
+  await gitCommit(homeRepoPath, "test: commit a temp-looking file");
+
+  // The user stages the removal and then recreates the file on disk: the index
+  // no longer lists it, while HEAD still does.
+  await runGit(homeRepoPath, ["rm", "--", relativePath]);
+  await writeFile(target, "recreated after the staged removal", "utf8");
+
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  assert.equal(
+    await readFile(target, "utf8"),
+    "recreated after the staged removal",
+    "a file HEAD still tracks must never be swept, even when the index does not list it",
+  );
+  assert.ok(
+    (await runGit(homeRepoPath, ["ls-tree", "-r", "--name-only", "HEAD"]))
+      .split("\n")
+      .includes(relativePath),
+    "the protected file must still be recorded in HEAD",
+  );
+});
+
+test("init() commits a starter file an interrupted boot regenerated without committing", async (t) => {
+  const root = await makeTempDir("home-regenerated-start");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+
+  const relativePath = "habits/global/verify-before-done.md";
+  const target = path.join(homeRepoPath, relativePath);
+  const starterContent = starterFiles()[relativePath] ?? "";
+
+  // The user customizes the tracked Habit and commits that edit.
+  await writeFile(target, `${starterContent}\nUser customization.\n`, "utf8");
+  await runGit(homeRepoPath, ["add", "--", relativePath]);
+  await gitCommit(homeRepoPath, "chore: customize a Global Habit");
+
+  // A boot then regenerated the starter and crashed before committing: the
+  // working tree holds Kuro's exact content while HEAD still holds the edit.
+  await writeFile(target, starterContent, "utf8");
+
+  // A user edit whose content differs from Kuro's is not a crash leftover.
+  const userEditedRelativePath = "habits/global/reviewable-diffs.md";
+  const userEditedPath = path.join(homeRepoPath, userEditedRelativePath);
+  const userContent = `${await readFile(userEditedPath, "utf8")}\n- Prefer squashing fixups before merging.\n`;
+  await writeFile(userEditedPath, userContent, "utf8");
+
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain", "--", relativePath]),
+    "",
+    "the regenerated starter must be committed instead of left dirty",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["diff", "--name-only"]),
+    userEditedRelativePath,
+    "only the user's own edit may remain uncommitted",
+  );
+  assert.equal(await readFile(target, "utf8"), starterContent);
+  assert.equal(await readFile(userEditedPath, "utf8"), userContent);
+});
+
+test("a retried registration commits a Solo Squad an interrupted retry regenerated", async (t) => {
+  const root = await makeTempDir("home-regenerated-squad-retry");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+  const { project } = await homeRepo.registerProject({
+    name: "Regenerated Solo Squad",
+    path: businessRepo,
+  });
+  const squadRelativePath = `squads/${project.squad}.md`;
+  const squadPath = path.join(homeRepoPath, squadRelativePath);
+  const canonicalSquadContent = await readFile(squadPath, "utf8");
+
+  // The user customizes the Zero-member Squad and commits that edit.
+  await writeFile(
+    squadPath,
+    `${canonicalSquadContent}\nUser customization.\n`,
+    "utf8",
+  );
+  await runGit(homeRepoPath, ["add", "--", squadRelativePath]);
+  await gitCommit(homeRepoPath, "chore: customize the Solo Squad");
+
+  // An earlier retry regenerated the Solo Squad and crashed before committing:
+  // the file on disk is exactly Kuro's generated Solo Squad, HEAD is the edit.
+  await writeFile(squadPath, canonicalSquadContent, "utf8");
+
+  const retried = await homeRepo.registerProject({
+    name: "Regenerated Solo Squad",
+    path: businessRepo,
+  });
+
+  assert.equal(retried.created, false);
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "the regenerated Solo Squad must be committed instead of left dirty",
+  );
+
+  // A later manual edit is the user's own work and must stay uncommitted.
+  const laterEdit = `${canonicalSquadContent}\nA later manual edit.\n`;
+  await writeFile(squadPath, laterEdit, "utf8");
+  const again = await homeRepo.registerProject({
+    name: "Regenerated Solo Squad",
+    path: businessRepo,
+  });
+
+  assert.equal(again.created, false);
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    `M ${squadRelativePath}`,
+    "a manual edit must stay uncommitted for the user to review",
+  );
+  assert.equal(await readFile(squadPath, "utf8"), laterEdit);
+});
+
+test("a Home Repo write whose path runs through a nested Git repository is refused", async (t) => {
+  const root = await makeTempDir("home-nested-write-path");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+  const projectId = "squatted-project";
+  const homeRepo = new HomeRepo({
+    path: homeRepoPath,
+    idFactory: () => projectId,
+  });
+  await homeRepo.init();
+
+  // A nested checkout squats on the exact directory the Project binding would
+  // be written into. The write path must be refused, never written through.
+  const squattedDirectory = path.join(homeRepoPath, "projects", projectId);
+  await mkdir(squattedDirectory, { recursive: true });
+  await runGit(squattedDirectory, ["init", "--initial-branch=main"]);
+  const entriesBefore = (
+    await readdir(squattedDirectory, { recursive: true })
+  ).sort();
+
+  await assert.rejects(
+    homeRepo.registerProject({ name: "Nested Checkout", path: businessRepo }),
+    (error: unknown) =>
+      error instanceof HomeRepoNestedInRepositoryError &&
+      canonicalPath(error.enclosingRepositoryPath) ===
+        canonicalPath(squattedDirectory),
+  );
+
+  assert.deepEqual(
+    (await readdir(squattedDirectory, { recursive: true })).sort(),
+    entriesBefore,
+    "the nested repository must gain no Project binding file",
+  );
+  assert.deepEqual(
+    await homeRepo.listProjects(),
+    [],
+    "no binding may be written through a nested repository",
+  );
+  assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "?? projects/");
+});
+
+test("a repository whose marker carries an unexpected key is refused as foreign", async (t) => {
+  const root = await makeTempDir("home-marker-extra-key");
+  t.after(() => removeDir(root));
+  const businessRepo = await makeGitRepository(root);
+  // The marker is an ownership proof, so it is validated strictly: an extra key
+  // means this document was not written by Kuro and proves nothing.
+  await writeFile(
+    path.join(businessRepo, KURO_HOME_MARKER_PATH),
+    "schema: kuro-home-repo\nversion: 1\nclaimedBy: someone-else\n",
+    "utf8",
+  );
+  await runGit(businessRepo, ["add", "--all"]);
+  await gitCommit(businessRepo, "chore: add a marker-shaped document");
+  const businessBefore = await repositoryFingerprint(businessRepo);
+
+  await assert.rejects(
+    new HomeRepo({ path: businessRepo }).init(),
+    (error: unknown) =>
+      error instanceof HomeRepoForeignRepositoryError &&
+      canonicalPath(error.homeRepoPath) === canonicalPath(businessRepo),
+  );
+
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "a repository with a marker-shaped document must stay untouched",
   );
 });

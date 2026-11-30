@@ -351,19 +351,34 @@ export async function gitPathsNotInHead(
 }
 
 /**
- * The subset of `paths` that Git tracks (they exist in the index). Used to
- * guarantee a sweep of leftover temp files never deletes a file that belongs to
- * Git — a tracked file is its owner's, whatever its name looks like.
+ * The subset of `paths` that Git already knows about — either through the index
+ * (`ls-files`) or through `HEAD` (`ls-tree`). Used to guarantee a sweep of
+ * leftover temp files never deletes a file that belongs to Git: a tracked file
+ * is its owner's, whatever its name looks like.
+ *
+ * Both sources are required: a committed file staged for removal
+ * (`git rm --cached`, or a `git rm` whose deletion the user then reverted by
+ * recreating the file) is absent from the index while still recorded in `HEAD`.
  */
 export async function gitTrackedPaths(
   cwd: string,
   paths: readonly string[],
 ): Promise<string[]> {
   if (paths.length === 0) return [];
-  const listed = await git(cwd, ["ls-files", "-z", "--", ...paths], {
+  const known = new Set<string>();
+  const indexed = await git(cwd, ["ls-files", "-z", "--", ...paths], {
     trim: false,
   });
-  return splitNulSeparated(listed);
+  for (const entry of splitNulSeparated(indexed)) known.add(entry);
+  if ((await gitHead(cwd)) !== null) {
+    const committed = await git(
+      cwd,
+      ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", ...paths],
+      { trim: false },
+    );
+    for (const entry of splitNulSeparated(committed)) known.add(entry);
+  }
+  return paths.filter((candidate) => known.has(candidate));
 }
 
 export async function gitResetPaths(

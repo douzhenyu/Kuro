@@ -1,5 +1,6 @@
 import type { HarnessId } from "@kuro/core";
 import { parse as parseYaml } from "yaml";
+import { z } from "zod";
 import { serializeDocument } from "./documents.ts";
 
 /**
@@ -18,6 +19,16 @@ export const KURO_HOME_MARKER_VERSION = 1;
 
 const kuroHomeMarker = `schema: ${KURO_HOME_MARKER_SCHEMA}\nversion: ${KURO_HOME_MARKER_VERSION}\n`;
 
+/**
+ * The marker is a machine-readable ownership proof, so it is validated against
+ * a strict schema rather than by loosely reading two keys (ADR-0010): an extra
+ * key or a stringified `version` is not Kuro's marker.
+ */
+const kuroHomeMarkerSchema = z.strictObject({
+  schema: z.literal(KURO_HOME_MARKER_SCHEMA),
+  version: z.literal(KURO_HOME_MARKER_VERSION),
+});
+
 /** True when `content` is a Kuro Home Repo marker document for this version. */
 export function isKuroHomeMarker(content: string): boolean {
   let parsed: unknown;
@@ -26,12 +37,7 @@ export function isKuroHomeMarker(content: string): boolean {
   } catch {
     return false;
   }
-  if (typeof parsed !== "object" || parsed === null) return false;
-  const marker = parsed as { schema?: unknown; version?: unknown };
-  return (
-    marker.schema === KURO_HOME_MARKER_SCHEMA &&
-    marker.version === KURO_HOME_MARKER_VERSION
-  );
+  return kuroHomeMarkerSchema.safeParse(parsed).success;
 }
 
 export const DEFAULT_AGENT_ID = "solo-engineer";

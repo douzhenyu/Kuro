@@ -18,7 +18,11 @@ import type { ProjectBinding } from "./workspace.ts";
 
 export const registerProjectInputSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  path: z.string().trim().min(1),
+  // A repository path is never trimmed: a trailing space is a meaningful part
+  // of a directory name, so only an entirely blank path is rejected.
+  path: z.string().refine((value) => value.trim().length > 0, {
+    message: "Project path must not be blank",
+  }),
   agentId: z.string().trim().min(1).optional(),
 });
 

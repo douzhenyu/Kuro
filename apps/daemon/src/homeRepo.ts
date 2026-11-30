@@ -91,7 +91,7 @@ const TEMP_FILE_SUFFIX = ".kuro-tmp";
  * the user named themselves is never Kuro's to delete.
  */
 const TEMP_FILE_NAME =
-  /^.+\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.kuro-tmp$/;
+  /^(.+)\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.kuro-tmp$/;
 
 export class ProjectPathNotRepositoryError extends Error {
   readonly projectPath: string;
@@ -279,7 +279,7 @@ export class HomeRepo {
       ) {
         continue;
       }
-      await this.assertNoSymlinkEscape(target);
+      await this.assertHomeRepoWriteTarget(target);
       pending.push({ relativePath, content });
     }
 
@@ -293,20 +293,29 @@ export class HomeRepo {
       written.push(relativePath);
     }
 
+    // A boot interrupted between regenerating a starter file and committing it
+    // leaves the file on disk with exactly Kuro's generated content while `HEAD`
+    // still records an older version (or a tracked customisation). Such a file
+    // is Kuro's own write and must end committed. A file the user edited by hand
+    // differs from the generated content, so it is never forced and stays
+    // uncommitted for review.
+    const regenerated = await this.starterPathsMatchingDisk(files, written);
+
     // A boot interrupted before its first commit can leave the seeds on disk
     // with no HEAD; commit every starter path then so `init()` always ends on a
     // clean initial commit. Once a HEAD exists, only the starter paths this boot
-    // wrote or that an earlier interrupted boot left outside HEAD are staged: a
-    // tracked seed the user has since edited stays uncommitted.
+    // wrote or regenerated, and those an earlier interrupted boot left outside
+    // HEAD, are staged: a tracked seed the user has since edited stays
+    // uncommitted.
     await this.commitPendingPaths(
       hadHead ? [...new Set([...written, ...allStarterPaths])] : allStarterPaths,
       hadHead
         ? "chore: add missing starter Home Repo assets"
         : "chore: initialize Kuro Home Repo",
-      // Seeding this boot rewrote these files, so they are Kuro's own writes
-      // even when `HEAD` already mentions them: a starter deleted from the
-      // working tree and regenerated must end committed, not dirty.
-      written,
+      // Seeding this boot rewrote or regenerated these files, so they are Kuro's
+      // own writes even when `HEAD` already mentions them: a starter deleted from
+      // the working tree and regenerated must end committed, not dirty.
+      [...new Set([...written, ...regenerated])],
     );
 
     // Pre-existing user changes are never committed implicitly: only the seed
@@ -399,16 +408,18 @@ export class HomeRepo {
       // on disk but outside Git, so a retried registration repairs the Solo Squad
       // and then commits whatever the interrupted run left behind — both
       // documents in ONE commit, so the binding is never half-committed.
-      const { squadPath, repaired } = await this.ensureSoloSquad(existing);
+      const { squadPath, regenerated } = await this.ensureSoloSquad(existing);
       const projectPath = projectDocumentPath(existing.id);
       // Both documents already in `HEAD` and untouched means nothing is
       // pending: a `project.md` or `squad-*.md` the user edited by hand is never
-      // committed implicitly. A Squad this retry just rewrote is an exception:
-      // it is Kuro's own write, so it is committed instead of left dirty.
+      // committed implicitly. A Squad this retry just wrote — or one an
+      // interrupted retry regenerated on disk but never committed — is an
+      // exception: it is Kuro's own write, so it is committed instead of left
+      // dirty.
       await this.commitPendingPaths(
         [projectPath, squadPath],
         `fix: commit the interrupted registration of Project "${existing.name}"`,
-        repaired ? [squadPath] : [],
+        regenerated ? [squadPath] : [],
       );
       return { project: existing, created: false };
     }
@@ -434,21 +445,16 @@ export class HomeRepo {
       },
       `# ${options.name}\n\nBound to the Solo Agent \`${agent.name}\` (${agent.id}).\nKuro never writes configuration into this repository.`,
     );
-    const squadContent = serializeDocument(
-      {
-        id: squadId,
-        name: `${options.name} Solo`,
-        leader: agent.id,
-        members: [],
-        description: `Zero-member Solo Squad for Project ${options.name}.`,
-      },
-      `# ${options.name} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
+    const squadContent = serializeSoloSquadDocument(
+      options.name,
+      squadId,
+      agent.id,
     );
 
     // Validate both targets before writing either file: a pre-existing symlink
     // inside the Home Repo must never redirect a Project binding outside it.
     for (const relativePath of [projectRelativePath, squadRelativePath]) {
-      await this.assertNoSymlinkEscape(path.join(this.path, relativePath));
+      await this.assertHomeRepoWriteTarget(path.join(this.path, relativePath));
     }
 
     try {
@@ -538,23 +544,32 @@ export class HomeRepo {
   /**
    * Refuses a repository without commits that holds anything other than a
    * brand-new `git init`, an interrupted first Kuro boot's marker, and that
-   * boot's starter or temp files. A business repository `git init`'d but not
-   * yet committed would otherwise be seeded and committed by Kuro.
+   * boot's starter or temp files. A business repository `git init`'d but not yet
+   * committed would otherwise be seeded and committed by Kuro.
+   *
+   * The scan is deliberately raw: the directory walk used for knowledge never
+   * enters a nested repository nor follows a symlink, so it would report an
+   * unborn repository holding `agents/` as its own nested checkout as empty.
+   * Ownership here is decided before a single write, so every entry is
+   * inspected and a symlink or nested repository is foreign by definition.
    */
   private async assertInitializableRepository(): Promise<void> {
-    const relativePaths = await listRegularFiles(this.path);
-    if (relativePaths.length === 0) return;
+    const entries = await listRawHomeRepoEntries(this.path);
+    if (entries.length === 0) return;
     const marker = await readFileIfExists(
       path.join(this.path, KURO_HOME_MARKER_PATH),
     );
-    if (marker === null || !isKuroHomeMarker(marker)) {
+    const hasMarker = marker !== null && isKuroHomeMarker(marker);
+    // A boot can crash between writing the marker's temp file and renaming it
+    // into place. A valid marker inside that temp file still proves ownership.
+    if (!hasMarker && !(await hasValidMarkerTempFile(this.path))) {
       throw new HomeRepoForeignRepositoryError(this.path);
     }
     const starterPaths = new Set(Object.keys(starterFiles()));
-    const foreign = relativePaths.some(
+    const foreign = entries.some(
       (relativePath) =>
         !starterPaths.has(relativePath) &&
-        !TEMP_FILE_NAME.test(path.basename(relativePath)),
+        !isStarterTempFile(relativePath, starterPaths),
     );
     if (foreign) throw new HomeRepoForeignRepositoryError(this.path);
   }
@@ -594,6 +609,7 @@ export class HomeRepo {
     content: string,
   ): Promise<void> {
     const target = path.join(this.path, relativePath);
+    await this.assertHomeRepoWriteTarget(target);
     const directory = path.dirname(target);
     await mkdir(directory, { recursive: true });
     const temporary = path.join(
@@ -636,19 +652,34 @@ export class HomeRepo {
   /**
    * A Project binding without its zero-member Solo Squad is unusable: a crash
    * between the two registration writes can leave `project.md` on disk without
-   * `squad-<id>.md`. The missing Squad is recreated on disk and reported back so
-   * the caller can commit it together with the Project document in one commit.
-   * A Squad that exists but has members is never overwritten — it may hold the
-   * user's own edits — and the binding is reported as invalid instead.
+   * `squad-<id>.md`. The missing Squad is recreated on disk and reported as
+   * `regenerated` so the caller can commit it together with the Project document
+   * in one commit. A Squad that exists but has members is never overwritten — it
+   * may hold the user's own edits — and the binding is reported as invalid
+   * instead. A zero-member Squad whose content already equals Kuro's generated
+   * Solo Squad is a regeneration an interrupted retry never committed, so it is
+   * reported as `regenerated` too; a different content is the user's own edit and
+   * is left uncommitted.
    */
   private async ensureSoloSquad(
     project: ProjectBinding,
-  ): Promise<{ squadPath: string; repaired: boolean }> {
+  ): Promise<{ squadPath: string; regenerated: boolean }> {
     const squadRelativePath = squadDocumentPath(project.squad);
+    const expectedContent = serializeSoloSquadDocument(
+      project.name,
+      project.squad,
+      project.leader,
+    );
     const squad = await this.findSquad(project.squad);
     if (squad) {
       if (squad.members.length === 0) {
-        return { squadPath: squadRelativePath, repaired: false };
+        const onDisk = await readFileIfExists(
+          path.join(this.path, squadRelativePath),
+        );
+        return {
+          squadPath: squadRelativePath,
+          regenerated: onDisk === expectedContent,
+        };
       }
       throw new ProjectSquadInvalidError(
         project.id,
@@ -657,32 +688,48 @@ export class HomeRepo {
       );
     }
 
-    await this.assertNoSymlinkEscape(path.join(this.path, squadRelativePath));
-    await this.writeHomeRepoFile(
-      squadRelativePath,
-      serializeDocument(
-        {
-          id: project.squad,
-          name: `${project.name} Solo`,
-          leader: project.leader,
-          members: [],
-          description: `Zero-member Solo Squad for Project ${project.name}.`,
-        },
-        `# ${project.name} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
-      ),
+    await this.assertHomeRepoWriteTarget(
+      path.join(this.path, squadRelativePath),
     );
-    return { squadPath: squadRelativePath, repaired: true };
+    await this.writeHomeRepoFile(squadRelativePath, expectedContent);
+    return { squadPath: squadRelativePath, regenerated: true };
+  }
+
+  /**
+   * The starter paths whose on-disk content is byte-identical to what this boot
+   * generates, excluding the ones it just wrote itself. These are regenerations
+   * an interrupted earlier boot left behind uncommitted.
+   */
+  private async starterPathsMatchingDisk(
+    files: Readonly<Record<string, string>>,
+    alreadyWritten: readonly string[],
+  ): Promise<string[]> {
+    const written = new Set(alreadyWritten);
+    const regenerated: string[] = [];
+    for (const [relativePath, expectedContent] of Object.entries(files)) {
+      if (written.has(relativePath)) continue;
+      const onDisk = await readFileIfExists(
+        path.join(this.path, relativePath),
+      );
+      if (onDisk === expectedContent) regenerated.push(relativePath);
+    }
+    return regenerated;
   }
 
   /**
    * True when a pre-existing seed still parses against its document schema.
    * Only consulted before the first commit, where nothing on disk can be user
-   * history yet.
+   * history yet. The marker is validated as a marker, so an interrupted first
+   * boot never commits an invalid ownership proof.
    */
   private async starterFileParses(
     target: string,
     relativePath: string,
   ): Promise<boolean> {
+    if (relativePath === KURO_HOME_MARKER_PATH) {
+      const marker = await readFileIfExists(target);
+      return marker !== null && isKuroHomeMarker(marker);
+    }
     const schema = starterSchemaFor(relativePath);
     if (!schema) return true;
     try {
@@ -694,13 +741,16 @@ export class HomeRepo {
   }
 
   /**
-   * Refuses any Home Repo write whose path traverses a symlink. `lstat` is used
-   * for every existing segment so a pre-existing symlinked subdirectory cannot
-   * redirect a write into a business repository before Git staging even runs.
+   * Refuses any Home Repo write whose path traverses a symlink or a nested Git
+   * repository. `lstat` is used for every existing segment so a pre-existing
+   * symlinked subdirectory cannot redirect a write into a business repository,
+   * and a nested checkout on the write path is never written into before Git
+   * staging even runs.
    */
-  private async assertNoSymlinkEscape(target: string): Promise<void> {
+  private async assertHomeRepoWriteTarget(target: string): Promise<void> {
     const root = path.resolve(this.path);
-    const relative = path.relative(root, path.resolve(target));
+    const resolvedTarget = path.resolve(target);
+    const relative = path.relative(root, resolvedTarget);
     let current = root;
     for (const segment of relative.split(path.sep)) {
       if (segment === "" || segment === ".") continue;
@@ -709,7 +759,11 @@ export class HomeRepo {
       try {
         info = await lstat(current);
       } catch (error) {
-        if (isErrno(error, "ENOENT")) continue;
+        if (isErrno(error, "ENOENT")) {
+          // The remaining segments do not exist yet, so none of them can hold a
+          // nested repository either.
+          break;
+        }
         throw error;
       }
       if (info.isSymbolicLink()) {
@@ -727,6 +781,18 @@ export class HomeRepo {
       path.isAbsolute(relativeCanonical)
     ) {
       throw new HomeRepoSymlinkEscapeError(root, target, target);
+    }
+
+    // The root is Kuro's own repository; every directory below it must be a plain
+    // documentation directory rather than somebody's checkout.
+    let directory = root;
+    for (const segment of relative.split(path.sep)) {
+      if (segment === "" || segment === ".") continue;
+      directory = path.join(directory, segment);
+      if (directory === resolvedTarget) break;
+      if (await pathEntryExists(path.join(directory, ".git"))) {
+        throw new HomeRepoNestedInRepositoryError(root, directory);
+      }
     }
   }
 
@@ -755,6 +821,29 @@ function projectDocumentPath(projectId: string): string {
 /** Committed Squad document for a Squad id. */
 function squadDocumentPath(squadId: string): string {
   return path.posix.join("squads", `${squadId}.md`);
+}
+
+/**
+ * The one and only serialization of a Zero-member Solo Squad (ADR-0006).
+ * Registration and repair both use it, so a Squad regenerated after a crash is
+ * byte-identical to a freshly registered one and can be recognized as Kuro's
+ * own write instead of the user's edit.
+ */
+function serializeSoloSquadDocument(
+  projectName: string,
+  squadId: string,
+  leaderId: string,
+): string {
+  return serializeDocument(
+    {
+      id: squadId,
+      name: `${projectName} Solo`,
+      leader: leaderId,
+      members: [],
+      description: `Zero-member Solo Squad for Project ${projectName}.`,
+    },
+    `# ${projectName} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
+  );
 }
 
 async function resolveRepositoryPath(projectPath: string): Promise<string> {
@@ -837,17 +926,99 @@ async function readFileIfExists(target: string): Promise<string | null> {
   }
 }
 
+/** True when `relativePath` is a Kuro temp file named after a starter path. */
+function isStarterTempFile(
+  relativePath: string,
+  starterPaths: ReadonlySet<string>,
+): boolean {
+  const directory = path.posix.dirname(relativePath);
+  const match = TEMP_FILE_NAME.exec(path.posix.basename(relativePath));
+  const base = match?.[1];
+  if (!base) return false;
+  const starterRelativePath = directory === "." ? base : `${directory}/${base}`;
+  return starterPaths.has(starterRelativePath);
+}
+
+/**
+ * True when the root holds a marker temp file whose content is a valid Kuro
+ * marker: a first boot that crashed between writing the marker's temp file and
+ * renaming it into place still proves ownership of the repository.
+ */
+async function hasValidMarkerTempFile(root: string): Promise<boolean> {
+  let names: string[];
+  try {
+    names = await readdir(root);
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return false;
+    throw error;
+  }
+  for (const name of names) {
+    if (TEMP_FILE_NAME.exec(name)?.[1] !== KURO_HOME_MARKER_PATH) continue;
+    const content = await readFileIfExists(path.join(root, name));
+    if (content !== null && isKuroHomeMarker(content)) return true;
+  }
+  return false;
+}
+
+/**
+ * Every entry under `root` except the root `.git` itself, relative to `root`.
+ * Nothing is skipped or followed: a symlink anywhere and a nested repository
+ * anywhere make the directory foreign, so the caller can refuse to adopt it.
+ */
+async function listRawHomeRepoEntries(root: string): Promise<string[]> {
+  const entries: string[] = [];
+  await walkRawEntries(root, root, entries);
+  return entries.sort();
+}
+
+async function walkRawEntries(
+  root: string,
+  directory: string,
+  into: string[],
+): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return;
+    throw error;
+  }
+  if (
+    directory !== root &&
+    entries.some((entry) => entry.name === ".git")
+  ) {
+    throw new HomeRepoForeignRepositoryError(root);
+  }
+  for (const entry of entries) {
+    if (directory === root && entry.name === ".git") continue;
+    const target = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new HomeRepoForeignRepositoryError(root);
+    }
+    if (entry.isDirectory()) {
+      await walkRawEntries(root, target, into);
+      continue;
+    }
+    into.push(path.relative(root, target));
+  }
+}
+
+/** True when `target` exists at all, whatever its type. */
+async function pathEntryExists(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return false;
+    throw error;
+  }
+}
+
 /**
  * Regular files under `root`, relative to it and sorted. Git metadata and nested
  * repositories are never entered: their contents belong to their own owner, so
  * Kuro neither inspects nor stages nor deletes anything inside them.
  */
-async function listRegularFiles(root: string): Promise<string[]> {
-  const files: string[] = [];
-  await walkRegularFiles(root, root, files);
-  return files.map((file) => path.relative(root, file)).sort();
-}
-
 async function walkRegularFiles(
   root: string,
   directory: string,

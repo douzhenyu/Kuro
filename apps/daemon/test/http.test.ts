@@ -102,6 +102,34 @@ test("registering a local Git repository as a Project returns a Zod-validated bi
   );
 });
 
+test("a Project path whose repository name ends in a space survives HTTP validation verbatim", async (t) => {
+  const { daemon, url } = await setup(t);
+  const root = await makeTempDir("http-trailing-space");
+  t.after(() => removeDir(root));
+  const nameWithTrailingSpace = "repo-with-space ";
+  const businessRepo = await makeGitRepository(root, nameWithTrailingSpace);
+
+  const created = await postJson<{ id: string; path: string }>(
+    `${url}/api/projects`,
+    { name: "Spaced Repository", path: businessRepo },
+  );
+
+  assert.equal(created.status, 201);
+  assert.equal(
+    path.basename(created.body.path),
+    nameWithTrailingSpace,
+    "the request path must be persisted byte-for-byte, trailing space included",
+  );
+  const persisted = await daemon.homeRepo.findProject(created.body.id);
+  assert.ok(persisted);
+  assert.equal(
+    persisted.path,
+    created.body.path,
+    "the committed Project binding must keep the trailing space",
+  );
+  assert.equal(path.basename(persisted.path), nameWithTrailingSpace);
+});
+
 test("invalid Project registrations are rejected before any Home Repo write", async (t) => {
   const { daemon, businessRepo, url } = await setup(t);
   const headBefore = await daemon.homeRepo.headCommit();
