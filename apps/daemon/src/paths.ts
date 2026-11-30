@@ -1,0 +1,150 @@
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+
+export interface DaemonPaths {
+  homeRepoPath: string;
+  stateDbPath: string;
+  host: string;
+  /** 0 asks the OS for an ephemeral local port (used by integration tests). */
+  port: number;
+}
+
+export const DEFAULT_DAEMON_HOST = "127.0.0.1";
+export const DEFAULT_DAEMON_PORT = 4317;
+
+/**
+ * The runtime store must stay physically separate from every Git-backed
+ * knowledge root (ADR-0009): it can never live inside the Home Repo or inside a
+ * registered Project repository.
+ */
+export class RuntimeStoreIsolationError extends Error {
+  readonly stateDbPath: string;
+  readonly containerPath: string;
+
+  constructor(
+    stateDbPath: string,
+    containerPath: string,
+    containerDescription = "the Home Repo",
+  ) {
+    super(
+      `Runtime store ${stateDbPath} must not live inside ${containerDescription} ${containerPath}`,
+    );
+    this.name = "RuntimeStoreIsolationError";
+    this.stateDbPath = stateDbPath;
+    this.containerPath = containerPath;
+  }
+}
+
+/**
+ * Resolves Kuro's two storage roots (ADR-0009):
+ * - Home Repo: human-readable Git-backed knowledge, default `~/kuro-home`.
+ * - Local runtime store: `~/.kuro/state.db`, never inside the Home Repo.
+ */
+export function resolveDaemonPaths(
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonPaths {
+  const homeRepoPath = path.resolve(
+    env.KURO_HOME_REPO?.trim() || path.join(homedir(), "kuro-home"),
+  );
+  const stateDbPath = path.resolve(
+    env.KURO_STATE_DB?.trim() || path.join(homedir(), ".kuro", "state.db"),
+  );
+  const port = parsePort(env.KURO_PORT);
+  return {
+    homeRepoPath,
+    stateDbPath,
+    host: env.KURO_HOST?.trim() || DEFAULT_DAEMON_HOST,
+    port,
+  };
+}
+
+export function isPathInside(candidate: string, parent: string): boolean {
+  const relative = path.relative(
+    canonicalPath(parent),
+    canonicalPath(candidate),
+  );
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+/**
+ * Resolves symlinks in as much of `candidate` as currently exists, then re-joins
+ * the remaining segments. This lets containment checks canonicalize paths that
+ * have not been created yet without losing the real ancestor identity.
+ */
+export function canonicalPath(candidate: string): string {
+  return canonicalize(path.resolve(candidate), 0);
+}
+
+function canonicalize(resolved: string, depth: number): string {
+  const missing: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return missing.length === 0 ? real : path.join(real, ...missing.reverse());
+    } catch {
+      // `realpath` cannot resolve a symlink whose target does not exist yet.
+      // Follow it manually so a dangling alias into the parent cannot bypass
+      // containment checks merely because the target file was never created.
+      if (depth < 40) {
+        try {
+          if (lstatSync(current).isSymbolicLink()) {
+            const target = path.resolve(
+              path.dirname(current),
+              readlinkSync(current),
+            );
+            const remainder = missing.reverse();
+            return canonicalize(
+              remainder.length === 0
+                ? target
+                : path.join(target, ...remainder),
+              depth + 1,
+            );
+          }
+        } catch {
+          // Not a symlink (or already gone): keep walking up.
+        }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Validates a resolved listening port before anything binds. `0` asks the OS
+ * for an ephemeral local port; any other non-integer or out-of-range value could
+ * never bind, so it must fail before the runtime store claims SQLite ownership.
+ */
+export function assertValidPort(
+  port: number,
+  label = "Daemon port",
+): number {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid ${label}: ${port}`);
+  }
+  return port;
+}
+
+/**
+ * `Number.parseInt` silently accepts `"1.5"` and `"12abc"`, so the shape is
+ * checked first and only then delegated to the single range/integer validator
+ * every other entry point uses.
+ */
+function parsePort(value: string | undefined): number {
+  const trimmed = value?.trim();
+  if (!trimmed) return DEFAULT_DAEMON_PORT;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid KURO_PORT: ${value}`);
+  }
+  return assertValidPort(Number.parseInt(trimmed, 10), "KURO_PORT");
+}

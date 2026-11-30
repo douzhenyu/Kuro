@@ -1,4 +1,4 @@
-import type { ContextBudget, Habit, HandoffPacket, HarnessId, Pin, Skill, ThreadBrief } from "./domain";
+import type { ContextBudget, Habit, HandoffPacket, HarnessId, Pin, Skill, ThreadBrief } from "./domain.ts";
 
 export const DEFAULT_CONTEXT_CAP_TOKENS = 4000;
 

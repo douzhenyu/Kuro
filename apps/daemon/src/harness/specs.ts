@@ -1,0 +1,261 @@
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type {
+  HarnessCapabilities,
+  HarnessDescriptor,
+  HarnessId,
+} from "@kuro/core";
+
+interface HarnessSpec {
+  id: HarnessId;
+  name: string;
+  command: string;
+  protocol: "ACP" | "CLI";
+  capabilities: HarnessCapabilities;
+}
+
+/**
+ * Capability declarations per Harness (ADR-0008). These describe what the
+ * adapter can actually do today; unsupported actions degrade in the UI rather
+ * than failing at call time.
+ *
+ * Ticket #2 executes a single read-only turn. Session resume, live interjection,
+ * and MCP tools therefore stay `false` until their tickets implement them.
+ */
+const READ_ONLY_CAPABILITIES: HarnessCapabilities = {
+  streaming: true,
+  sessionResume: false,
+  liveInterjection: false,
+  gracefulCancel: true,
+  structuredEvents: true,
+  tokenUsage: true,
+  permissionControl: true,
+  mcpTools: false,
+};
+
+export const HARNESS_SPECS: readonly HarnessSpec[] = [
+  {
+    id: "claude",
+    name: "Claude Code",
+    command: "claude",
+    protocol: "CLI",
+    capabilities: { ...READ_ONLY_CAPABILITIES },
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    command: "codex",
+    protocol: "CLI",
+    capabilities: { ...READ_ONLY_CAPABILITIES },
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    command: "opencode",
+    protocol: "CLI",
+    capabilities: { ...READ_ONLY_CAPABILITIES },
+  },
+  {
+    id: "pi",
+    name: "Pi",
+    command: "pi",
+    protocol: "CLI",
+    capabilities: { ...READ_ONLY_CAPABILITIES },
+  },
+];
+
+export function specFor(id: HarnessId): HarnessSpec {
+  const spec = HARNESS_SPECS.find((candidate) => candidate.id === id);
+  if (!spec) throw new Error(`Unknown Harness: ${id}`);
+  return spec;
+}
+
+export interface CliInvocationInput {
+  objective: string;
+  agentRole: string;
+  agentInstructions: string;
+}
+
+export interface CliInvocation {
+  args: string[];
+  /** Environment overrides merged over the Daemon's process environment. */
+  env: Record<string, string>;
+}
+
+/**
+ * OpenCode permissions are read from `OPENCODE_PERMISSION` as JSON. Deny every
+ * mutating tool and all shell execution so a Mission can never touch the target
+ * business repository during Ticket #2's read-only tracer bullet.
+ */
+const OPENCODE_READ_ONLY_PERMISSION = {
+  edit: "deny",
+  bash: { "*": "deny" },
+  webfetch: "deny",
+  websearch: "deny",
+  task: "deny",
+  todowrite: "deny",
+  external_directory: { "*": "deny" },
+} as const;
+
+/**
+ * Claude Code plan mode writes plans to `plansDirectory`, which a user-level
+ * setting can point into the target business repository. Every Kuro run pins it
+ * to a Daemon-owned directory outside any repository.
+ */
+export const CLAUDE_PLANS_DIRECTORY = path.join(
+  tmpdir(),
+  "kuro-claude-plans",
+);
+
+/**
+ * Read-only tool allowlist for Claude Code: without Write, Edit, NotebookEdit,
+ * or Bash nothing a plan-mode turn produces can be written into `projectPath`.
+ */
+export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
+
+/**
+ * Tools denied on top of the allowlist. MCP servers are a remote execution
+ * surface Kuro does not control, so every `mcp__*` tool is refused even when an
+ * enterprise policy re-enables a server that `--safe-mode` disabled.
+ */
+export const CLAUDE_DISALLOWED_TOOLS = "mcp__*";
+
+/** Settings applied on top of user-level settings for a read-only run. */
+export function claudeSettingsJson(
+  plansDirectory: string = CLAUDE_PLANS_DIRECTORY,
+): string {
+  return JSON.stringify({ disableAllHooks: true, plansDirectory });
+}
+
+/** Prompt for CLIs that have no separate system-prompt flag. */
+export function promptWithRoleAndInstructions(
+  input: CliInvocationInput,
+): string {
+  return [
+    input.agentRole.trim() ? `Agent role: ${input.agentRole.trim()}` : "",
+    input.agentInstructions.trim(),
+    `Mission objective:\n${input.objective.trim()}`,
+  ]
+    .filter((section) => section.length > 0)
+    .join("\n\n");
+}
+
+export function openCodePermissionEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let existing: Record<string, unknown> = {};
+  const raw = env.OPENCODE_PERMISSION?.trim();
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Invalid user configuration is replaced by the enforced read-only policy.
+    }
+  }
+  return JSON.stringify({ ...existing, ...OPENCODE_READ_ONLY_PERMISSION });
+}
+
+/**
+ * Non-interactive, read-only invocation for one single-turn Worker Run.
+ * Every Harness is pinned to a non-mutating mode; isolated worktrees and
+ * interactive approvals arrive in later tickets.
+ */
+export function cliInvocationFor(
+  id: HarnessId,
+  input: CliInvocationInput,
+  env: NodeJS.ProcessEnv = process.env,
+): CliInvocation {
+  const prompt = promptWithRoleAndInstructions(input);
+  switch (id) {
+    case "claude":
+      return {
+        args: [
+          "-p",
+          "--verbose",
+          "--output-format",
+          "stream-json",
+          "--permission-mode",
+          "plan",
+          // Plan mode alone still allows file writes, so the tool allowlist is
+          // the actual read-only boundary and no plan-file writer may run.
+          "--tools",
+          CLAUDE_READ_ONLY_TOOLS,
+          // `--safe-mode` disables every customisation a user or repository could
+          // inject — MCP servers, hooks, plugins, skills, and custom commands —
+          // while keeping auth and built-in tools intact. It succeeds on machines
+          // with an enterprise `managed-mcp.json`, which `--strict-mcp-config`
+          // would turn into a startup failure.
+          "--safe-mode",
+          // Belt and braces: deny every MCP tool so a policy-managed server can
+          // never become reachable during a read-only run.
+          "--disallowedTools",
+          CLAUDE_DISALLOWED_TOOLS,
+          // A user-level `plansDirectory` would let plan-mode writes land in the
+          // business repository; pin it outside and disable all hooks.
+          "--settings",
+          claudeSettingsJson(),
+          // Keep the run read-only beyond the plan permission mode: no session
+          // files and no project slash commands/skills.
+          "--no-session-persistence",
+          "--disable-slash-commands",
+          // Only user-level settings may load. `project` and `local` sources
+          // would execute `.claude/settings*.json` startup hooks inside the
+          // target business repository, which a read-only run must never do.
+          "--setting-sources",
+          "user",
+          "--append-system-prompt",
+          input.agentInstructions,
+          input.objective,
+        ],
+        env: {},
+      };
+    case "codex":
+      return {
+        args: ["exec", "--sandbox", "read-only", "--json", prompt],
+        env: {},
+      };
+    case "opencode":
+      return {
+        // `--pure` refuses external/project plugins so a target repository can
+        // never execute code inside the Daemon's read-only Solo run.
+        args: ["run", "--pure", "--format", "json", "--agent", "plan", prompt],
+        env: { OPENCODE_PERMISSION: openCodePermissionEnv(env) },
+      };
+    case "pi":
+      return {
+        args: [
+          "-p",
+          "--mode",
+          "json",
+          "--no-session",
+          "--no-mcp",
+          // No project extensions or skills may load during a read-only run.
+          "--no-extensions",
+          "--no-skills",
+          "--tools",
+          "read,grep,find,ls",
+          "--append-system-prompt",
+          input.agentInstructions,
+          input.objective,
+        ],
+        env: {},
+      };
+  }
+}
+
+export function descriptorFor(
+  spec: HarnessSpec,
+  observed: Pick<HarnessDescriptor, "installed" | "version" | "binaryPath">,
+): HarnessDescriptor {
+  return {
+    id: spec.id,
+    name: spec.name,
+    command: spec.command,
+    protocol: spec.protocol,
+    capabilities: spec.capabilities,
+    ...observed,
+  };
+}

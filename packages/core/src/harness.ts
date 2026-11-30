@@ -1,0 +1,94 @@
+import { z } from "zod";
+import type { HarnessId } from "./domain.ts";
+
+/** Every Harness Kuro negotiates with (ADR-0008). */
+export const HARNESS_IDS = ["claude", "codex", "opencode", "pi"] as const;
+
+export const harnessIdSchema = z.enum(HARNESS_IDS);
+
+/**
+ * Declared runtime capabilities of a Harness adapter. The Daemon degrades
+ * unavailable actions instead of assuming uniform ACP support (ADR-0008).
+ */
+export interface HarnessCapabilities {
+  streaming: boolean;
+  sessionResume: boolean;
+  liveInterjection: boolean;
+  gracefulCancel: boolean;
+  structuredEvents: boolean;
+  tokenUsage: boolean;
+  permissionControl: boolean;
+  mcpTools: boolean;
+}
+
+export const harnessCapabilitiesSchema = z.object({
+  streaming: z.boolean(),
+  sessionResume: z.boolean(),
+  liveInterjection: z.boolean(),
+  gracefulCancel: z.boolean(),
+  structuredEvents: z.boolean(),
+  tokenUsage: z.boolean(),
+  permissionControl: z.boolean(),
+  mcpTools: z.boolean(),
+});
+
+/** What local Harness discovery observed plus the adapter's declared capabilities. */
+export interface HarnessDescriptor {
+  id: HarnessId;
+  /** Human readable product name, e.g. "Claude Code". */
+  name: string;
+  /** Executable looked up on PATH. */
+  command: string;
+  installed: boolean;
+  version: string | null;
+  binaryPath: string | null;
+  protocol: "ACP" | "CLI";
+  capabilities: HarnessCapabilities;
+}
+
+export const harnessDescriptorSchema = z.object({
+  id: harnessIdSchema,
+  name: z.string().min(1),
+  command: z.string().min(1),
+  installed: z.boolean(),
+  version: z.string().min(1).nullable(),
+  binaryPath: z.string().min(1).nullable(),
+  protocol: z.enum(["ACP", "CLI"]),
+  capabilities: harnessCapabilitiesSchema,
+});
+
+/** Everything a Harness needs to execute one Worker Run for a Mission Task. */
+export interface HarnessRunRequest {
+  missionId: string;
+  taskId: string;
+  workerRunId: string;
+  projectId: string;
+  projectPath: string;
+  agentId: string;
+  agentRole: string;
+  /** Markdown role instructions from the Home Repo Agent document. */
+  agentInstructions: string;
+  harnessId: HarnessId;
+  objective: string;
+}
+
+/** Structured stream emitted by a Harness adapter while a Worker Run executes. */
+export type HarnessStreamEvent =
+  | { type: "output"; text: string }
+  | { type: "tool"; tool: string; label: string; status: "running" | "done" }
+  | { type: "token_usage"; inputTokens: number; outputTokens: number }
+  | { type: "completed"; summary?: string }
+  | { type: "failed"; reason: string };
+
+/**
+ * The single execution seam between the authoritative Daemon and every
+ * external coding CLI (ADR-0001, ADR-0008). Tests substitute
+ * FakeHarnessAdapter for this interface and nothing else.
+ */
+export interface HarnessAdapter {
+  readonly descriptor: HarnessDescriptor;
+  run(
+    request: HarnessRunRequest,
+    signal?: AbortSignal,
+  ): AsyncIterable<HarnessStreamEvent>;
+}

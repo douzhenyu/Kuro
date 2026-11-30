@@ -1,0 +1,713 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough, Readable } from "node:stream";
+import test from "node:test";
+import type {
+  HarnessId,
+  HarnessRunRequest,
+  HarnessStreamEvent,
+} from "@kuro/core";
+import { CliHarnessAdapter } from "../src/harness/cliAdapter.ts";
+import { descriptorFor, specFor } from "../src/harness/specs.ts";
+
+const INSTRUCTIONS =
+  "You are a pragmatic senior engineer. Never modify the target repository.";
+const OBJECTIVE = "Add a health check endpoint";
+const PROJECT_PATH = "/tmp/kuro-project";
+
+interface SpawnCall {
+  command: string;
+  args: readonly string[];
+  options: { cwd?: string; env?: NodeJS.ProcessEnv };
+}
+
+interface FakeSpawnOptions {
+  stdout?: string | Buffer | (string | Buffer)[];
+  stderr?: string;
+  code?: number | null;
+  exitSignal?: NodeJS.Signals | null;
+  error?: Error;
+  closeOnStdoutEnd?: boolean;
+  pendingStdout?: boolean;
+}
+
+interface FakeChild extends EventEmitter {
+  stdout: Readable;
+  stderr: Readable;
+  killedSignals: (NodeJS.Signals | number)[];
+  closed: boolean;
+  kill: (signal?: NodeJS.Signals | number) => boolean;
+}
+
+function toChunks(
+  value: string | Buffer | (string | Buffer)[] | undefined,
+): (string | Buffer)[] {
+  if (value === undefined) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function fakeSpawn(options: FakeSpawnOptions = {}) {
+  const calls: SpawnCall[] = [];
+  const children: FakeChild[] = [];
+
+  const spawnImpl = (
+    command: string,
+    args: readonly string[],
+    spawnOptions: { cwd?: string; env?: NodeJS.ProcessEnv },
+  ): ChildProcess => {
+    const child = new EventEmitter() as FakeChild;
+    child.killedSignals = [];
+    child.closed = false;
+    child.stdout = options.pendingStdout
+      ? new PassThrough()
+      : Readable.from(toChunks(options.stdout));
+    child.stderr = Readable.from(options.stderr ? [options.stderr] : []);
+    // Node emits `exit` as soon as the process ends and `close` once its stdio
+    // pipes are drained, so a faithful fake must emit both, in that order.
+    const finish = (
+      code: number | null,
+      exitSignal: NodeJS.Signals | null,
+    ): void => {
+      if (child.closed) return;
+      child.closed = true;
+      child.emit("exit", code, exitSignal);
+      child.emit("close", code, exitSignal);
+    };
+    child.kill = (signal) => {
+      const normalized = signal ?? "SIGTERM";
+      child.killedSignals.push(normalized);
+      const exitSignal =
+        typeof normalized === "string" ? normalized : "SIGTERM";
+      if (!child.closed) {
+        child.closed = true;
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.emit("exit", null, exitSignal);
+        child.emit("close", null, exitSignal);
+      }
+      return true;
+    };
+
+    calls.push({ command, args, options: spawnOptions });
+
+    if (options.error) {
+      setImmediate(() => {
+        if (child.closed) return;
+        child.closed = true;
+        child.emit("error", options.error);
+      });
+    } else if (!options.pendingStdout && (options.closeOnStdoutEnd ?? true)) {
+      child.stdout.on("end", () => {
+        setImmediate(() => {
+          finish(options.code ?? 0, options.exitSignal ?? null);
+        });
+      });
+    }
+
+    children.push(child);
+    return child as unknown as ChildProcess;
+  };
+
+  return { spawnImpl: spawnImpl as unknown as typeof spawn, calls, children };
+}
+
+function adapterFor(
+  id: HarnessId,
+  spawnImpl: typeof spawn,
+): CliHarnessAdapter {
+  return new CliHarnessAdapter(
+    descriptorFor(specFor(id), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: `/fake/${id}`,
+    }),
+    {
+      spawn: spawnImpl,
+      env: {
+        PATH: "/fake/bin",
+        KURO_TEST_ENV: "inherited",
+        OPENCODE_PERMISSION: '{"read":"allow"}',
+      },
+    },
+  );
+}
+
+function requestFor(id: HarnessId): HarnessRunRequest {
+  return {
+    missionId: "mission-1",
+    taskId: "task-1",
+    workerRunId: "worker-run-1",
+    projectId: "project-1",
+    projectPath: PROJECT_PATH,
+    agentId: "solo-engineer",
+    agentRole: "Solo Engineer",
+    agentInstructions: INSTRUCTIONS,
+    harnessId: id,
+    objective: OBJECTIVE,
+  };
+}
+
+async function collect(
+  adapter: CliHarnessAdapter,
+  request: HarnessRunRequest,
+  signal?: AbortSignal,
+): Promise<HarnessStreamEvent[]> {
+  const events: HarnessStreamEvent[] = [];
+  for await (const event of adapter.run(request, signal)) events.push(event);
+  return events;
+}
+
+function lines(...records: unknown[]): string {
+  return `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
+}
+
+test("Claude Code runs read-only stream-json with Agent instructions and parses split JSONL chunks", async () => {
+  const payload = lines(
+    {
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: "Inspecting 世界" },
+          {
+            type: "tool_use",
+            id: "tool-1",
+            name: "Read",
+            input: { file_path: "src/app.ts" },
+          },
+        ],
+      },
+    },
+    {
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "Mission complete",
+      usage: { input_tokens: 12, output_tokens: 34 },
+    },
+  );
+  const bytes = Buffer.from(payload, "utf8");
+  const chunks: Buffer[] = [];
+  for (let offset = 0; offset < bytes.length; offset += 5) {
+    chunks.push(bytes.subarray(offset, offset + 5));
+  }
+
+  const fake = fakeSpawn({ stdout: chunks });
+  const events = await collect(
+    adapterFor("claude", fake.spawnImpl),
+    requestFor("claude"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Inspecting 世界" },
+    {
+      type: "tool",
+      tool: "Read",
+      label: "src/app.ts",
+      status: "running",
+    },
+    { type: "token_usage", inputTokens: 12, outputTokens: 34 },
+    { type: "completed", summary: "Mission complete" },
+  ]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.command, "/fake/claude");
+  assert.deepEqual(call.args.slice(0, 6), [
+    "-p",
+    "--verbose",
+    "--output-format",
+    "stream-json",
+    "--permission-mode",
+    "plan",
+  ]);
+  // Ticket #2 must not persist sessions or run project-local slash commands and
+  // skills during a read-only Solo run. `--strict-mcp-config` is deliberately
+  // absent: Claude exits at startup with an enterprise `managed-mcp.json`.
+  // `--safe-mode` disables every user customization (including MCP servers)
+  // without that startup failure, and the denied-tool pattern keeps MCP tools
+  // unreachable even when a policy setting re-enables a server.
+  assert.ok(call.args.includes("--safe-mode"));
+  const disallowedIndex = call.args.indexOf("--disallowedTools");
+  assert.ok(disallowedIndex > 0, "MCP tools must be denied explicitly");
+  assert.deepEqual(
+    (call.args[disallowedIndex + 1] ?? "")
+      .split(",")
+      .map((tool) => tool.trim())
+      .filter((tool) => tool.length > 0),
+    ["mcp__*"],
+  );
+  assert.ok(call.args.includes("--no-session-persistence"));
+  assert.ok(
+    !call.args.includes("--strict-mcp-config"),
+    "--strict-mcp-config must not be passed so enterprise managed MCP config cannot abort startup",
+  );
+  assert.ok(call.args.includes("--disable-slash-commands"));
+  // `project` and `local` setting sources can run startup hooks that write into
+  // the target business repository, so only user-level settings may load.
+  const settingSourcesIndex = call.args.indexOf("--setting-sources");
+  assert.ok(settingSourcesIndex > 0);
+  assert.equal(call.args[settingSourcesIndex + 1], "user");
+  // Plan mode is not enough on its own: restrict Claude to read-only tools so
+  // no Write/Edit/NotebookEdit/Bash (or plan-file writer) can reach the target
+  // business repository.
+  const toolsIndex = call.args.indexOf("--tools");
+  assert.ok(toolsIndex > 0);
+  const tools = (call.args[toolsIndex + 1] ?? "")
+    .split(",")
+    .map((tool) => tool.trim())
+    .filter((tool) => tool.length > 0);
+  assert.deepEqual([...tools].sort(), ["Glob", "Grep", "Read"]);
+  for (const forbidden of ["Write", "Edit", "NotebookEdit", "Bash"]) {
+    assert.ok(
+      !tools.includes(forbidden),
+      `Claude must not be able to run ${forbidden} during a read-only run`,
+    );
+  }
+  // A user-level `plansDirectory` setting can redirect plan-mode file writes
+  // into the target business repository, so the Daemon pins it to its own
+  // directory outside any repository and disables all hooks.
+  const settingsIndex = call.args.indexOf("--settings");
+  assert.ok(settingsIndex > 0);
+  const settings = JSON.parse(call.args[settingsIndex + 1] ?? "{}") as {
+    disableAllHooks?: unknown;
+    plansDirectory?: unknown;
+  };
+  assert.equal(settings.disableAllHooks, true);
+  assert.equal(typeof settings.plansDirectory, "string");
+  const plansDirectory = settings.plansDirectory as string;
+  assert.ok(path.isAbsolute(plansDirectory), "plansDirectory must be absolute");
+  assert.equal(
+    plansDirectory === PROJECT_PATH ||
+      plansDirectory.startsWith(`${PROJECT_PATH}${path.sep}`),
+    false,
+    "plansDirectory must never point inside the target business repository",
+  );
+  assert.match(plansDirectory, /kuro-claude-plans$/);
+  const systemPromptIndex = call.args.indexOf("--append-system-prompt");
+  assert.ok(systemPromptIndex > 0);
+  assert.equal(call.args[systemPromptIndex + 1], INSTRUCTIONS);
+  assert.equal(call.args.at(-1), OBJECTIVE);
+  assert.equal(call.options.cwd, PROJECT_PATH);
+  assert.equal(call.options.env?.KURO_TEST_ENV, "inherited");
+});
+
+test("Codex runs exec with a read-only sandbox and parses items, usage, and completion", async () => {
+  const payload = lines(
+    {
+      type: "item.completed",
+      item: { id: "item-1", type: "agent_message", text: "Reviewed the code" },
+    },
+    {
+      type: "item.completed",
+      item: {
+        id: "item-2",
+        type: "command_execution",
+        command: "pnpm test",
+        status: "completed",
+      },
+    },
+    {
+      type: "turn.completed",
+      usage: { input_tokens: 7, output_tokens: 9 },
+    },
+  );
+
+  const fake = fakeSpawn({ stdout: payload });
+  const events = await collect(
+    adapterFor("codex", fake.spawnImpl),
+    requestFor("codex"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Reviewed the code" },
+    { type: "tool", tool: "shell", label: "pnpm test", status: "done" },
+    { type: "token_usage", inputTokens: 7, outputTokens: 9 },
+    { type: "completed" },
+  ]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.args[0], "exec");
+  assert.equal(call.args[1], "--sandbox");
+  assert.equal(call.args[2], "read-only");
+  assert.equal(call.args[3], "--json");
+  const prompt = call.args[4] ?? "";
+  assert.match(prompt, /Solo Engineer/);
+  assert.match(prompt, /pragmatic senior engineer/);
+  assert.match(prompt, /Add a health check endpoint/);
+});
+
+test("OpenCode runs in plan mode with a read-only permission env and parses JSON events", async () => {
+  const payload = lines(
+    { type: "text", part: { type: "text", text: "Searching" } },
+    {
+      type: "tool_use",
+      part: {
+        type: "tool",
+        tool: "grep",
+        state: {
+          status: "completed",
+          title: "Grep repository",
+          input: { pattern: "foo" },
+        },
+      },
+    },
+    {
+      type: "step_finish",
+      part: { type: "step-finish", tokens: { input: 11, output: 22 } },
+    },
+  );
+
+  const fake = fakeSpawn({ stdout: payload });
+  const events = await collect(
+    adapterFor("opencode", fake.spawnImpl),
+    requestFor("opencode"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Searching" },
+    { type: "tool", tool: "grep", label: "Grep repository", status: "done" },
+    { type: "token_usage", inputTokens: 11, outputTokens: 22 },
+    { type: "completed", summary: "Searching" },
+  ]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.deepEqual(call.args.slice(0, 6), [
+    "run",
+    "--pure",
+    "--format",
+    "json",
+    "--agent",
+    "plan",
+  ]);
+  assert.equal(
+    call.args[1],
+    "--pure",
+    "OpenCode must not load project-local plugins during a read-only run",
+  );
+  const prompt = call.args[6] ?? "";
+  assert.match(prompt, /pragmatic senior engineer/);
+
+  const permission = JSON.parse(
+    call.options.env?.OPENCODE_PERMISSION ?? "{}",
+  ) as Record<string, unknown>;
+  assert.equal(permission.read, "allow");
+  assert.equal(permission.edit, "deny");
+  assert.deepEqual(permission.bash, { "*": "deny" });
+  assert.equal(permission.webfetch, "deny");
+  assert.equal(permission.todowrite, "deny");
+});
+
+test("Pi runs print JSON without sessions or MCP and parses deltas, tools, usage, and settlement", async () => {
+  const payload = lines(
+    {
+      type: "message_update",
+      usage: { input: 1, output: 2 },
+      assistantMessageEvent: { type: "text_delta", delta: "Planning" },
+    },
+    {
+      type: "tool_execution_start",
+      toolCallId: "tool-1",
+      toolName: "read",
+      args: { path: "src/app.ts" },
+    },
+    {
+      type: "tool_execution_end",
+      toolCallId: "tool-1",
+      toolName: "read",
+      args: { path: "src/app.ts" },
+      isError: false,
+    },
+    {
+      type: "message_end",
+      message: { role: "assistant", usage: { input: 3, output: 4 } },
+    },
+    { type: "agent_settled", aborted: false },
+  );
+
+  const fake = fakeSpawn({ stdout: payload });
+  const events = await collect(
+    adapterFor("pi", fake.spawnImpl),
+    requestFor("pi"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Planning" },
+    { type: "tool", tool: "read", label: "src/app.ts", status: "running" },
+    { type: "tool", tool: "read", label: "src/app.ts", status: "done" },
+    { type: "token_usage", inputTokens: 3, outputTokens: 4 },
+    { type: "completed" },
+  ]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.deepEqual(call.args.slice(0, 10), [
+    "-p",
+    "--mode",
+    "json",
+    "--no-session",
+    "--no-mcp",
+    "--no-extensions",
+    "--no-skills",
+    "--tools",
+    "read,grep,find,ls",
+    "--append-system-prompt",
+  ]);
+  assert.ok(
+    call.args.includes("--no-skills"),
+    "Pi must not load project-local skills during a read-only run",
+  );
+  assert.equal(call.args[10], INSTRUCTIONS);
+  assert.equal(call.args.at(-1), OBJECTIVE);
+});
+
+test("plain text lines fall back to output and a nonzero exit fails with stderr evidence", async () => {
+  const fake = fakeSpawn({
+    stdout: "not json\n",
+    stderr: "compile error in src.ts\n",
+    code: 1,
+  });
+
+  const events = await collect(
+    adapterFor("codex", fake.spawnImpl),
+    requestFor("codex"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "not json\n" },
+    { type: "failed", reason: "compile error in src.ts" },
+  ]);
+});
+
+test("a structured error event becomes a failed Harness event without synthesizing completion", async () => {
+  const fake = fakeSpawn({
+    stdout: lines(
+      { type: "output", text: "ignored" },
+      { type: "turn.failed", error: { message: "sandbox denied write" } },
+    ),
+  });
+
+  const events = await collect(
+    adapterFor("codex", fake.spawnImpl),
+    requestFor("codex"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "failed", reason: "sandbox denied write" },
+  ]);
+});
+
+test("a spawn error fails the run with the underlying message", async () => {
+  const error = Object.assign(new Error("spawn /fake/codex ENOENT"), {
+    code: "ENOENT",
+  });
+  const fake = fakeSpawn({ error, closeOnStdoutEnd: false });
+
+  const events = await collect(
+    adapterFor("codex", fake.spawnImpl),
+    requestFor("codex"),
+  );
+
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(event?.type === "failed");
+  assert.match(event.reason, /ENOENT/);
+});
+
+test("a terminal event is yielded only after the CLI process has actually exited", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-terminal-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pidFile = path.join(directory, "child.pid");
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `echo $$ > ${JSON.stringify(pidFile)}`,
+      `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'`,
+      "exec sleep 30",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+  assert.deepEqual(events, [{ type: "completed", summary: "done" }]);
+
+  const childPid = Number.parseInt((await readFile(pidFile, "utf8")).trim(), 10);
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  assert.throws(
+    () => process.kill(childPid, 0),
+    (error: unknown) =>
+      (error as NodeJS.ErrnoException).code === "ESRCH",
+    "the CLI process must already be dead when the terminal event is yielded",
+  );
+});
+
+test("a completed event followed by a voluntary non-zero exit fails the run", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-exit-code-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'`,
+      "exit 1",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(event?.type === "failed", "a voluntary non-zero exit must win over `completed`");
+  assert.match(event.reason, /exited with code 1/);
+});
+
+test("a voluntary non-zero exit is honoured while a descendant keeps stderr open", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-descendant-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'`,
+      "# A descendant inherits stderr, so Node's `close` is delayed long after the",
+      "# CLI itself exited voluntarily with code 1.",
+      "( sleep 2 ) >&2 &",
+      "exit 1",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+
+  const startedAt = Date.now();
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(
+    event?.type === "failed",
+    "a voluntary non-zero exit must win over `completed` even when a descendant holds stderr open",
+  );
+  assert.match(event.reason, /exited with code 1/);
+  assert.ok(
+    elapsedMs < 1500,
+    `the run must not wait for the descendant to release the pipes (took ${elapsedMs}ms)`,
+  );
+});
+
+test("an exit without a terminal event releases stdout held open by a descendant", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-stdout-descendant-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      "# A descendant inherits stdout, so Node's `close` (and a naive stdout read)",
+      "# would wait 5s even though the CLI itself exited immediately.",
+      "( sleep 5 ) &",
+      "exit 7",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+
+  const startedAt = Date.now();
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(
+    event?.type === "failed",
+    "an exit without a terminal event must be reported as a failure",
+  );
+  assert.match(event.reason, /exited with code 7/);
+  assert.ok(
+    elapsedMs < 500,
+    `the run must not wait for the descendant to release stdout (took ${elapsedMs}ms)`,
+  );
+});
+
+test("aborting a run terminates the CLI and reports an aborted failure", async () => {
+  const fake = fakeSpawn({ pendingStdout: true });
+  const controller = new AbortController();
+  const adapter = adapterFor("claude", fake.spawnImpl);
+  const iterator = adapter
+    .run(requestFor("claude"), controller.signal)
+    [Symbol.asyncIterator]();
+
+  const pending = iterator.next();
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+
+  const result = await pending;
+  assert.equal(result.done, false);
+  assert.ok(result.value?.type === "failed");
+  assert.match(result.value.reason, /aborted/);
+  assert.deepEqual(fake.children[0]?.killedSignals, ["SIGTERM"]);
+});

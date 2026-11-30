@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  canonicalPath,
+  isPathInside,
+  resolveDaemonPaths,
+} from "../src/paths.ts";
+
+test("default Daemon paths separate the Home Repo from the local runtime store", () => {
+  const paths = resolveDaemonPaths({});
+  assert.equal(paths.homeRepoPath, path.join(homedir(), "kuro-home"));
+  assert.equal(paths.stateDbPath, path.join(homedir(), ".kuro", "state.db"));
+  assert.equal(paths.host, DEFAULT_DAEMON_HOST);
+  assert.equal(paths.port, DEFAULT_DAEMON_PORT);
+  assert.equal(isPathInside(paths.stateDbPath, paths.homeRepoPath), false);
+});
+
+test("Daemon paths honor environment overrides", () => {
+  const paths = resolveDaemonPaths({
+    KURO_HOME_REPO: "/tmp/custom-home",
+    KURO_STATE_DB: "/tmp/custom-state/state.db",
+    KURO_HOST: "127.0.0.2",
+    KURO_PORT: "0",
+  });
+  assert.equal(paths.homeRepoPath, "/tmp/custom-home");
+  assert.equal(paths.stateDbPath, "/tmp/custom-state/state.db");
+  assert.equal(paths.host, "127.0.0.2");
+  assert.equal(paths.port, 0);
+});
+
+test("an invalid port fails fast instead of silently binding elsewhere", () => {
+  assert.throws(() => resolveDaemonPaths({ KURO_PORT: "nope" }), /Invalid KURO_PORT/);
+  assert.throws(() => resolveDaemonPaths({ KURO_PORT: "70000" }), /Invalid KURO_PORT/);
+});
+
+test("a partially numeric port is rejected instead of being truncated", () => {
+  // `Number.parseInt` would answer 1 and 12 for these: binding a port the user
+  // never named is worse than failing fast.
+  assert.throws(() => resolveDaemonPaths({ KURO_PORT: "1.5" }), /Invalid KURO_PORT/);
+  assert.throws(() => resolveDaemonPaths({ KURO_PORT: "12abc" }), /Invalid KURO_PORT/);
+});
+
+test("isPathInside rejects sibling-prefix paths", () => {
+  assert.equal(isPathInside("/tmp/a/b", "/tmp/a"), true);
+  assert.equal(isPathInside("/tmp/ab", "/tmp/a"), false);
+  assert.equal(isPathInside("/tmp/a", "/tmp/a"), false);
+});
+
+test("isPathInside treats a child literally named ..kuro as inside its parent", () => {
+  assert.equal(isPathInside("/tmp/a/..kuro", "/tmp/a"), true);
+  assert.equal(isPathInside("/tmp/a/..kuro/state.db", "/tmp/a"), true);
+  assert.equal(isPathInside("/tmp/a/../outside", "/tmp/a"), false);
+  assert.equal(isPathInside("/tmp/a", "/tmp/a"), false);
+});
+
+test("isPathInside canonicalizes real symlinks pointing into the parent", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "kuro-paths-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const homeRepo = path.join(root, "kuro-home");
+  await mkdir(path.join(homeRepo, ".kuro"), { recursive: true });
+  await writeFile(path.join(homeRepo, ".kuro", "state.db"), "", "utf8");
+
+  const aliasDir = path.join(root, "state-alias");
+  await symlink(path.join(homeRepo, ".kuro"), aliasDir, "dir");
+
+  const aliasFile = path.join(root, "state-db-link");
+  await symlink(path.join(homeRepo, ".kuro", "state.db"), aliasFile, "file");
+
+  const outside = path.join(root, "outside");
+  await mkdir(outside);
+
+  assert.equal(isPathInside(aliasDir, homeRepo), true);
+  assert.equal(isPathInside(aliasFile, homeRepo), true);
+  assert.equal(
+    isPathInside(path.join(aliasDir, "state.db"), homeRepo),
+    true,
+  );
+  assert.equal(
+    canonicalPath(aliasDir),
+    canonicalPath(path.join(homeRepo, ".kuro")),
+  );
+  assert.equal(isPathInside(outside, homeRepo), false);
+});
+
+test("canonicalPath resolves existing symlinks and preserves missing suffixes", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "kuro-canonical-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const real = path.join(root, "real");
+  await mkdir(real);
+  const alias = path.join(root, "alias");
+  await symlink(real, alias, "dir");
+
+  assert.equal(canonicalPath(alias), canonicalPath(real));
+  assert.equal(
+    canonicalPath(path.join(alias, "not", "created", "file.db")),
+    path.join(canonicalPath(real), "not", "created", "file.db"),
+  );
+});
