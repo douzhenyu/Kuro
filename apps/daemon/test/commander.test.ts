@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type {
   ChangeSetRecord,
+  HarnessAdapter,
   HarnessRunRequest,
   MissionDetail,
   MissionRecord,
@@ -15,7 +16,9 @@ import type {
 } from "@kuro/core";
 import { createDaemon } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
+import { descriptorFor, specFor } from "../src/harness/specs.ts";
 import {
+  gitCommit,
   getJson,
   makeGitRepository,
   makeTempDir,
@@ -45,6 +48,8 @@ interface WorkerStatusBody {
     worktreePath: string | null;
     branch: string | null;
     contextSnapshotId: string | null;
+    permissionMode: string;
+    summary: string | null;
   };
   changeSet: ChangeSetRecord | null;
   friction: { kind: string; message: string }[];
@@ -74,7 +79,11 @@ function leaderScript(
     const server = request.mcpServers?.[0];
     assert.ok(server, "a Squad Leader Session must receive the Commander endpoint");
     const client = new Client({ name: "fake-leader", version: "0.0.0" });
-    const transport = new StreamableHTTPClientTransport(new URL(server.url));
+    // The Leader uses the bearer token the Daemon minted for this turn, exactly
+    // as a real Harness would from its generated MCP config.
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: server.headers ?? {} },
+    });
     await client.connect(transport);
     try {
       const tools: LeaderTools = {
@@ -140,7 +149,10 @@ interface SetupOptions {
   leader?: RunScript;
   codex?: RunScript;
   opencode?: RunScript;
+  /** Replaces the scripted Claude adapter (e.g. to observe session handles). */
+  claudeAdapter?: HarnessAdapter;
   defaultWorkerTimeoutMs?: number;
+  worktreeSetupTimeoutMs?: number;
 }
 
 async function setup(t: TestContext, options: SetupOptions = {}) {
@@ -187,11 +199,15 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     worktreesRoot: path.join(root, "worktrees"),
     port: 0,
     defaultWorkerTimeoutMs: options.defaultWorkerTimeoutMs ?? 5_000,
+    ...(options.worktreeSetupTimeoutMs !== undefined
+      ? { worktreeSetupTimeoutMs: options.worktreeSetupTimeoutMs }
+      : {}),
     adapters: [
-      new FakeHarnessAdapter({
-        id: "claude",
-        onRun: options.leader ?? leaderScript(async () => {}),
-      }),
+      options.claudeAdapter ??
+        new FakeHarnessAdapter({
+          id: "claude",
+          onRun: options.leader ?? leaderScript(async () => {}),
+        }),
       new FakeHarnessAdapter({
         id: "codex",
         onRun: options.codex ?? writingWorker("src.ts", "export const answer = 43;\n"),
@@ -297,7 +313,9 @@ async function gitBranches(repo: string): Promise<string[]> {
 
 async function exists(target: string): Promise<boolean> {
   try {
-    await readFile(target);
+    // `stat` (not `readFile`): a directory that still exists must be detected,
+    // otherwise a leaked worktree would look "removed" forever.
+    await stat(target);
     return true;
   } catch {
     return false;
@@ -339,14 +357,25 @@ test("a Squad Leader Session discovers and calls the Zod-validated Commander too
   assert.equal(observed.squad?.leaderAgentId, "solo-engineer");
   assert.deepEqual(
     observed.squad?.members.map((member) => `${member.agentId}:${member.harnessId}`),
-    ["solo-engineer:claude", "code-reviewer:codex"],
+    [
+      "solo-engineer:claude",
+      "coder:codex",
+      "code-reviewer:codex",
+      "researcher:opencode",
+    ],
   );
-  assert.equal(
-    observed.squad?.members.every(
-      (member) => member.permissionMode === "workspace-write",
-    ),
-    true,
+  const permissionModes = Object.fromEntries(
+    (observed.squad?.members ?? []).map((member) => [
+      member.agentId,
+      member.permissionMode,
+    ]),
   );
+  assert.deepEqual(permissionModes, {
+    "solo-engineer": "read-only",
+    coder: "workspace-write",
+    "code-reviewer": "read-only",
+    researcher: "read-only",
+  });
 
   // The Leader Session receives exactly one Mission-scoped Commander endpoint.
   assert.equal(observed.requests.length, 1);
@@ -355,6 +384,11 @@ test("a Squad Leader Session discovers and calls the Zod-validated Commander too
   assert.match(
     observed.requests[0]?.mcpServers?.[0]?.url ?? "",
     new RegExp(`/mcp/missions/${mission.id}$`),
+  );
+  assert.match(
+    observed.requests[0]?.mcpServers?.[0]?.headers?.Authorization ?? "",
+    /^Bearer [0-9a-f]{64}$/,
+    "the Leader must receive a cryptographically random bearer token",
   );
   assert.equal(detail.mission.mode, "squad");
 });
@@ -396,7 +430,7 @@ test("a writable Worker Run executes in a setup-hook worktree, commits a ChangeS
         objective: "Implement the delegated change",
         acceptanceCriteria: ["src.ts still exports answer"],
         writeScope: ["src.ts", "added.txt"],
-        agentId: "code-reviewer",
+        agentId: "coder",
       })) as { workerRunId: string };
       const workerRunId = observed.dispatched.workerRunId;
       observed.status = await awaitWorkerTerminal(tools, workerRunId);
@@ -417,6 +451,21 @@ test("a writable Worker Run executes in a setup-hook worktree, commits a ChangeS
   assert.equal(status?.workerRun.attempt, 1);
   assert.ok(status?.workerRun.contextSnapshotId);
   assert.ok(status?.workerRun.branch?.startsWith(`kuro/${mission.id}/`));
+
+  // The Context Snapshot was compiled against the provisioned worktree, not the
+  // Project's own checkout, and it carries the Task's scope and criteria.
+  const compiled = await getJson<{ snapshot: { prompt: string } }>(
+    `${url}/api/missions/${mission.id}/context-snapshots/${status?.workerRun.contextSnapshotId}`,
+  );
+  assert.equal(compiled.status, 200);
+  assert.match(
+    compiled.body.snapshot.prompt,
+    new RegExp(`Branch: kuro/${mission.id}/`),
+    "the attempt's snapshot must describe its own worktree",
+  );
+  assert.match(compiled.body.snapshot.prompt, /Write scope \(modify only these paths/);
+  assert.match(compiled.body.snapshot.prompt, /- src\.ts/);
+  assert.match(compiled.body.snapshot.prompt, /Acceptance criteria:/);
 
   const changeSet = observed.artifact?.changeSet;
   assert.ok(changeSet);
@@ -447,7 +496,14 @@ test("a writable Worker Run executes in a setup-hook worktree, commits a ChangeS
   // The delivery lives on a worker branch; the Project's own checkout and HEAD
   // were never touched and the disposable worktree is gone.
   assert.ok((await gitBranches(businessRepo)).includes(changeSet.branch));
-  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+  const after = await repositoryFingerprint(businessRepo);
+  assert.deepEqual(after, businessBefore);
+  assert.equal(after.status, "", "the primary checkout must stay clean");
+  assert.equal(
+    after.ignoredHashes[".env"],
+    businessBefore.ignoredHashes[".env"],
+    "an ignored file such as .env must keep byte-identical content",
+  );
   assert.equal(await exists(status?.workerRun.worktreePath ?? ""), false);
 
   assert.equal(detail.mission.state, "completed");
@@ -476,14 +532,16 @@ test("retrying and rerouting a Task records new Worker Run attempts with full hi
     leader: leaderScript(async (tools) => {
       const first = (await tools.call("worker_dispatch", {
         objective: "Deliver the rerouted change",
-        agentId: "code-reviewer",
+        agentId: "coder",
       })) as { workerRunId: string; taskId: string };
       const firstStatus = await awaitWorkerTerminal(tools, first.workerRunId);
 
+      // A reroute stays a subordinate Squad member and switches its Harness.
       const second = (await tools.call("worker_dispatch", {
         taskId: first.taskId,
         objective: "Deliver the rerouted change",
-        agentId: "researcher",
+        agentId: "coder",
+        harnessId: "opencode",
       })) as { workerRunId: string; taskId: string };
       const secondStatus = await awaitWorkerTerminal(tools, second.workerRunId);
       observed.artifact = (await tools.call("artifact_inspect", {
@@ -523,7 +581,7 @@ test("retrying and rerouting a Task records new Worker Run attempts with full hi
   );
   assert.deepEqual(
     detail.workerRuns.map((run) => run.agentId),
-    ["code-reviewer", "researcher"],
+    ["coder", "coder"],
   );
   assert.deepEqual(
     detail.workerRuns.map((run) => run.harnessId),
@@ -556,7 +614,7 @@ test("cancelling and timing out a Worker Run terminates it, cleans up, and recor
     leader: leaderScript(async (tools) => {
       const run = (await tools.call("worker_dispatch", {
         objective: "Work that the Leader will cancel",
-        agentId: "code-reviewer",
+        agentId: "coder",
       })) as { workerRunId: string };
       await new Promise((resolve) => setTimeout(resolve, 120));
       const inFlight = (await tools.call("worker_status", {
@@ -573,7 +631,7 @@ test("cancelling and timing out a Worker Run terminates it, cleans up, and recor
 
       const slow = (await tools.call("worker_dispatch", {
         objective: "Work that will exceed its timeout",
-        agentId: "code-reviewer",
+        agentId: "coder",
         timeoutMs: 150,
       })) as { workerRunId: string };
       observed.timedOut = await awaitWorkerTerminal(tools, slow.workerRunId);
@@ -638,7 +696,7 @@ test("concurrent Missions in one Project get isolated Leader Sessions, worktrees
     leader: leaderScript(async (tools, request) => {
       const dispatched = (await tools.call("worker_dispatch", {
         objective: `Write the file for ${request.objective}`,
-        agentId: "code-reviewer",
+        agentId: "coder",
       })) as { workerRunId: string };
       const status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
       assert.equal(status.workerRun.state, "completed");
@@ -717,7 +775,7 @@ test("Commander tools refuse to read a Worker Run from another Mission", async (
       }
       const dispatched = (await tools.call("worker_dispatch", {
         objective: "Mission one work",
-        agentId: "code-reviewer",
+        agentId: "coder",
       })) as { workerRunId: string };
       const status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
       assert.equal(status.workerRun.state, "completed");
@@ -748,7 +806,7 @@ test("a Leader that ends while a Worker Run is still in flight waits for it befo
     leader: leaderScript(async (tools) => {
       const dispatched = (await tools.call("worker_dispatch", {
         objective: "Slow delegated work",
-        agentId: "code-reviewer",
+        agentId: "coder",
       })) as { workerRunId: string };
       const status = (await tools.call("worker_status", {
         workerRunId: dispatched.workerRunId,
@@ -773,7 +831,7 @@ test("a failing setup hook fails the Run with worktree_setup_failed Friction and
     leader: leaderScript(async (tools) => {
       const dispatched = (await tools.call("worker_dispatch", {
         objective: "Work that cannot be prepared",
-        agentId: "code-reviewer",
+        agentId: "coder",
       })) as { workerRunId: string };
       const status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
       observed.state = status.workerRun.state;
@@ -809,7 +867,7 @@ test("the setup hook's .env symlink points at the Project's real file", async (t
     leader: leaderScript(async (tools) => {
       const dispatched = (await tools.call("worker_dispatch", {
         objective: "Prove the symlink",
-        agentId: "code-reviewer",
+        agentId: "coder",
       })) as { workerRunId: string };
       await awaitWorkerTerminal(tools, dispatched.workerRunId);
     }),
@@ -817,4 +875,726 @@ test("the setup hook's .env symlink points at the Project's real file", async (t
   const mission = await startMission(url, project.id, "Symlink proof");
   await waitForMission(url, mission.id);
   assert.equal(observed.linkTarget, path.join(businessRepo, ".env"));
+});
+
+/** A raw JSON-RPC POST, exactly as an unprivileged caller could send it. */
+async function commanderRequest(
+  url: string,
+  token: string | null,
+  options: { origin?: string; body?: unknown } = {},
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+  };
+  if (token !== null) headers.authorization = `Bearer ${token}`;
+  if (options.origin !== undefined) headers.origin = options.origin;
+  return fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(
+      options.body ?? { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    ),
+  });
+}
+
+test("the Commander endpoint rejects missing, wrong, non-loopback, and post-revocation requests", async (t) => {
+  const seen: {
+    url: string;
+    token: string;
+    statuses: Record<string, number>;
+  } = { url: "", token: "", statuses: {} };
+
+  const { url, project } = await setup(t, {
+    leader: leaderScript(async (tools, request) => {
+      const server = request.mcpServers?.[0];
+      assert.ok(server?.url);
+      const authorization = server.headers?.Authorization ?? "";
+      assert.match(authorization, /^Bearer [0-9a-f]{64}$/);
+      seen.url = server.url;
+      seen.token = authorization.replace(/^Bearer /, "");
+
+      seen.statuses.missing = (await commanderRequest(server.url, null)).status;
+      seen.statuses.wrong = (
+        await commanderRequest(server.url, "0".repeat(64))
+      ).status;
+      seen.statuses.foreignOrigin = (
+        await commanderRequest(server.url, seen.token, {
+          origin: "https://evil.example",
+        })
+      ).status;
+      seen.statuses.loopbackOrigin = (
+        await commanderRequest(server.url, seen.token, {
+          origin: "http://localhost:5173",
+        })
+      ).status;
+      seen.statuses.valid = (
+        await commanderRequest(server.url, seen.token)
+      ).status;
+
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Delegate one authenticated Task",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      await awaitWorkerTerminal(tools, dispatched.workerRunId);
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Authenticated delegation");
+  await waitForMission(url, mission.id);
+
+  assert.equal(seen.statuses.missing, 401, "a request without a token is rejected");
+  assert.equal(seen.statuses.wrong, 401, "a wrong token is rejected");
+  assert.equal(
+    seen.statuses.foreignOrigin,
+    403,
+    "a non-loopback Origin is rejected",
+  );
+  assert.equal(
+    seen.statuses.loopbackOrigin,
+    200,
+    "a loopback Origin is allowed",
+  );
+  assert.equal(seen.statuses.valid, 200);
+
+  // The Leader turn is over, so the token no longer opens the endpoint.
+  const afterTurn = await commanderRequest(seen.url, seen.token);
+  assert.equal(afterTurn.status, 403);
+  assert.match(await afterTurn.text(), /cannot accept Commander calls/);
+});
+
+test("a token minted for one Mission cannot authorize another Mission's Commander endpoint", async (t) => {
+  const first: { token: string } = { token: "" };
+  const observed: { crossMission?: number } = {};
+
+  const { url, project } = await setup(t, {
+    leader: leaderScript(async (tools, request) => {
+      const server = request.mcpServers?.[0];
+      assert.ok(server?.url);
+      if (request.objective.includes("first Mission")) {
+        first.token = (server.headers?.Authorization ?? "").replace(
+          /^Bearer /,
+          "",
+        );
+      } else {
+        // Mission B's URL, presented with Mission A's (still valid) token.
+        observed.crossMission = (
+          await commanderRequest(server.url, first.token)
+        ).status;
+      }
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: `Work for ${request.objective}`,
+        agentId: "coder",
+      })) as { workerRunId: string };
+      await awaitWorkerTerminal(tools, dispatched.workerRunId);
+    }),
+  });
+
+  const firstMission = await startMission(url, project.id, "the first Mission");
+  await waitForMission(url, firstMission.id);
+  const secondMission = await startMission(url, project.id, "the second Mission");
+  await waitForMission(url, secondMission.id);
+
+  assert.equal(observed.crossMission, 401);
+});
+
+test("a Solo Mission never exposes a Commander surface", async (t) => {
+  const root = await makeTempDir("commander-solo");
+  t.after(() => removeDir(root));
+  const businessRepo = await makeGitRepository(root, "solo-repo");
+  const daemon = await createDaemon({
+    homeRepoPath: path.join(root, "kuro-home"),
+    stateDbPath: path.join(root, ".kuro", "state.db"),
+    port: 0,
+    adapters: [new FakeHarnessAdapter({ id: "claude" })],
+  });
+  t.after(() => daemon.stop());
+  const { url } = await daemon.start();
+
+  const registered = await postJson<ProjectBinding>(`${url}/api/projects`, {
+    name: "Solo Project",
+    path: businessRepo,
+  });
+  assert.equal(registered.body.mode, "solo");
+
+  const mission = await startMission(url, registered.body.id, "Solo work");
+  await waitForMission(url, mission.id);
+
+  const response = await commanderRequest(
+    `${url}/mcp/missions/${mission.id}`,
+    "0".repeat(64),
+  );
+  assert.equal(response.status, 403);
+  assert.match(await response.text(), /Solo/);
+});
+
+test("a Worker that commits its own changes still produces a full verifiable ChangeSet", async (t) => {
+  const observed: {
+    status?: WorkerStatusBody;
+    artifact?: { changeSet: ChangeSetRecord };
+  } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, "self-committed.txt"),
+        "committed by the worker\n",
+        "utf8",
+      );
+      await runGit(request.projectPath, ["add", "--all"]);
+      await gitCommit(request.projectPath, "worker: commit inside its worktree");
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Commit the change directly",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
+      observed.artifact = (await tools.call("artifact_inspect", {
+        workerRunId: dispatched.workerRunId,
+      })) as { changeSet: ChangeSetRecord };
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Worker-authored commit");
+  const detail = await waitForMission(url, mission.id);
+
+  assert.equal(observed.status?.workerRun.state, "completed");
+  const changeSet = observed.artifact?.changeSet;
+  assert.ok(changeSet, "a clean working tree must not hide a Worker commit");
+  assert.notEqual(changeSet.headCommit, changeSet.baseCommit);
+  assert.deepEqual(changeSet.changedFiles, ["self-committed.txt"]);
+  assert.match(changeSet.patch, /\+committed by the worker/);
+  assert.equal(detail.changeSets.length, 1);
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("an untouched setup-hook file or symlink never leaks into the Worker's ChangeSet", async (t) => {
+  const observed: { artifact?: { changeSet: ChangeSetRecord } } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    // Both artifacts are non-ignored: a content-based baseline is the only
+    // thing that keeps them out of the Agent's delivery.
+    setupHook:
+      "printf 'from the setup hook\\n' > generated.txt && ln -s scripts-setup.sh setup-link.txt",
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, "src.ts"),
+        "export const answer = 1;\n",
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Only the worker's own file belongs to the delivery",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      await awaitWorkerTerminal(tools, dispatched.workerRunId);
+      observed.artifact = (await tools.call("artifact_inspect", {
+        workerRunId: dispatched.workerRunId,
+      })) as { changeSet: ChangeSetRecord };
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Setup artifact isolation");
+  const detail = await waitForMission(url, mission.id);
+
+  const changeSet = observed.artifact?.changeSet;
+  assert.ok(changeSet);
+  assert.deepEqual(changeSet.changedFiles, ["src.ts"]);
+  assert.doesNotMatch(changeSet.patch, /generated\.txt/);
+  assert.doesNotMatch(changeSet.patch, /setup-link\.txt/);
+  assert.equal(detail.tasks[0]?.state, "completed");
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("a binary file edit produces a binary-safe ChangeSet patch", async (t) => {
+  const observed: { artifact?: { changeSet: ChangeSetRecord } } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, "blob.bin"),
+        Buffer.from([0x00, 0x01, 0x02, 0xff, 0x00, 0x10]),
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Deliver a binary artifact",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      await awaitWorkerTerminal(tools, dispatched.workerRunId);
+      observed.artifact = (await tools.call("artifact_inspect", {
+        workerRunId: dispatched.workerRunId,
+      })) as { changeSet: ChangeSetRecord };
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Binary delivery");
+  await waitForMission(url, mission.id);
+
+  const changeSet = observed.artifact?.changeSet;
+  assert.ok(changeSet);
+  assert.deepEqual(changeSet.changedFiles, ["blob.bin"]);
+  assert.match(
+    changeSet.patch,
+    /GIT binary patch/,
+    "a binary edit must be preserved as a binary patch, not a placeholder",
+  );
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("a Worker Run that writes outside its write scope fails, records Friction, and persists no ChangeSet", async (t) => {
+  const observed: { status?: WorkerStatusBody } = {};
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, "src.ts"),
+        "export const inScope = true;\n",
+        "utf8",
+      );
+      await writeFile(
+        path.join(request.projectPath, "outside.txt"),
+        "not allowed\n",
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Stay inside the declared write scope",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      })) as { workerRunId: string };
+      observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Write scope enforcement");
+  const detail = await waitForMission(url, mission.id, "failed");
+
+  assert.equal(observed.status?.workerRun.state, "failed");
+  assert.equal(observed.status?.workerRun.changeSetId, null);
+  assert.match(
+    observed.status?.friction[0]?.message ?? "",
+    /outside its write scope: outside\.txt/,
+  );
+  const compiled = await getJson<{ snapshot: { prompt: string } }>(
+    `${url}/api/missions/${mission.id}/context-snapshots/${observed.status?.workerRun.contextSnapshotId}`,
+  );
+  assert.match(
+    compiled.body.snapshot.prompt,
+    /Write scope \(modify only these paths; any other change is rejected\):/,
+    "the Worker must be told its write scope up front",
+  );
+  assert.match(compiled.body.snapshot.prompt, /- src\.ts/);
+  assert.deepEqual(
+    detail.friction.map((entry) => entry.kind),
+    ["write_scope_violation"],
+  );
+  assert.equal(detail.changeSets.length, 0);
+  assert.equal(
+    (await gitBranches(businessRepo)).filter((branch) => branch.startsWith("kuro/"))
+      .length,
+    0,
+    "a rejected attempt must not leave a deliverable branch",
+  );
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("dispatch rejects the Leader, non-Squad Agents, active retries, and incomplete dependencies before writing rows", async (t) => {
+  const observed: {
+    leaderError?: string;
+    foreignError?: string;
+    retryError?: string;
+    dependencyError?: string;
+    dependentWorkerRunId?: string;
+  } = {};
+
+  const { url, project } = await setup(t, {
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, `task-${request.taskId}.txt`),
+        "done\n",
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const capture = async (run: () => Promise<unknown>): Promise<string> => {
+        try {
+          await run();
+          return "no error";
+        } catch (error) {
+          return error instanceof Error ? error.message : String(error);
+        }
+      };
+      observed.leaderError = await capture(() =>
+        tools.call("worker_dispatch", {
+          objective: "The Leader cannot self-dispatch",
+          agentId: "solo-engineer",
+        }),
+      );
+      observed.foreignError = await capture(() =>
+        tools.call("worker_dispatch", {
+          objective: "An Agent outside the Squad cannot run",
+          agentId: "outside-agent",
+        }),
+      );
+
+      const first = (await tools.call("worker_dispatch", {
+        objective: "First Task",
+        agentId: "coder",
+      })) as { workerRunId: string; taskId: string };
+      observed.retryError = await capture(() =>
+        tools.call("worker_dispatch", {
+          taskId: first.taskId,
+          objective: "First Task",
+          agentId: "coder",
+        }),
+      );
+      observed.dependencyError = await capture(() =>
+        tools.call("worker_dispatch", {
+          objective: "Dependent Task",
+          agentId: "coder",
+          dependsOn: [first.taskId],
+        }),
+      );
+      await awaitWorkerTerminal(tools, first.workerRunId);
+
+      const dependent = (await tools.call("worker_dispatch", {
+        objective: "Dependent Task",
+        agentId: "coder",
+        dependsOn: [first.taskId],
+      })) as { workerRunId: string };
+      observed.dependentWorkerRunId = dependent.workerRunId;
+      await awaitWorkerTerminal(tools, dependent.workerRunId);
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Admission validation");
+  const detail = await waitForMission(url, mission.id);
+
+  assert.match(observed.leaderError ?? "", /is the Leader/);
+  assert.match(observed.foreignError ?? "", /not a subordinate member/);
+  assert.match(observed.retryError ?? "", /already has an active Worker Run/);
+  assert.match(observed.dependencyError ?? "", /not completed/);
+
+  // Rejected dispatches leave no orphaned Task or Worker Run behind.
+  assert.equal(detail.tasks.length, 2);
+  assert.equal(detail.workerRuns.length, 2);
+  assert.ok(observed.dependentWorkerRunId);
+  assert.deepEqual(
+    detail.workerRuns.map((run) => run.state),
+    ["completed", "completed"],
+  );
+  const snapshots = await getJson<{ snapshots: { prompt: string }[] }>(
+    `${url}/api/missions/${mission.id}/context-snapshots`,
+  );
+  assert.ok(
+    snapshots.body.snapshots.some((snapshot) =>
+      snapshot.prompt.includes("Depends on completed Tasks:"),
+    ),
+    "a dependent Worker Run must be told which Tasks it waited on",
+  );
+  assert.deepEqual(
+    detail.changeSets.map((changeSet) => changeSet.changedFiles),
+    [["task-" + detail.tasks[0]?.id + ".txt"], ["task-" + detail.tasks[1]?.id + ".txt"]],
+  );
+});
+
+test("two Tasks dispatched to the same Agent get unique worktrees, branches, and ChangeSets", async (t) => {
+  const observed: {
+    runs: { workerRunId: string; branch: string; worktreePath: string }[];
+    changeSets: ChangeSetRecord[];
+  } = { runs: [], changeSets: [] };
+
+  const { url, project, businessRepo, businessBefore } = await setup(t, {
+    codex: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, `concurrent-${request.taskId}.txt`),
+        "same agent, different Task\n",
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const dispatches = (await Promise.all([
+        tools.call("worker_dispatch", {
+          objective: "Concurrent Task A",
+          agentId: "coder",
+        }),
+        tools.call("worker_dispatch", {
+          objective: "Concurrent Task B",
+          agentId: "coder",
+        }),
+      ])) as { workerRunId: string }[];
+
+      for (const dispatch of dispatches) {
+        const status = await awaitWorkerTerminal(tools, dispatch.workerRunId);
+        assert.equal(status.workerRun.state, "completed");
+        observed.runs.push({
+          workerRunId: dispatch.workerRunId,
+          branch: status.workerRun.branch ?? "",
+          worktreePath: status.workerRun.worktreePath ?? "",
+        });
+        observed.changeSets.push(
+          (
+            (await tools.call("artifact_inspect", {
+              workerRunId: dispatch.workerRunId,
+            })) as { changeSet: ChangeSetRecord }
+          ).changeSet,
+        );
+      }
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Same Agent concurrency");
+  await waitForMission(url, mission.id);
+
+  assert.equal(observed.runs.length, 2);
+  const [first, second] = observed.runs;
+  assert.ok(first && second);
+  assert.notEqual(first.branch, second.branch);
+  assert.notEqual(first.worktreePath, second.worktreePath);
+  for (const run of observed.runs) {
+    assert.match(run.branch, new RegExp(`^kuro/${mission.id}/`));
+    assert.ok(
+      run.branch.endsWith(run.workerRunId),
+      "the branch must be keyed by the Worker Run, not the Agent",
+    );
+  }
+  assert.equal(new Set(observed.changeSets.map((cs) => cs.id)).size, 2);
+  const branches = await gitBranches(businessRepo);
+  for (const run of observed.runs) assert.ok(branches.includes(run.branch));
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+});
+
+test("a setup hook that leaves a background child holding stdout is terminated by a short timeout", async (t) => {
+  const observed: { elapsedMs?: number; status?: WorkerStatusBody } = {};
+
+  const { url, project } = await setup(t, {
+    worktreeSetupTimeoutMs: 100,
+    // The background sleep inherits the hook's stdout pipe: resolving on
+    // `close` would wait for it, resolving on `exit` after a group kill must not.
+    setupHook: "sleep 30 & echo started; wait",
+    leader: leaderScript(async (tools) => {
+      const startedAt = Date.now();
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Setup that hangs on a descendant",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
+      observed.elapsedMs = Date.now() - startedAt;
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Setup hook termination");
+  await waitForMission(url, mission.id, "failed");
+
+  assert.equal(observed.status?.workerRun.state, "failed");
+  assert.deepEqual(
+    observed.status?.friction.map((entry) => entry.kind),
+    ["worktree_setup_failed"],
+  );
+  assert.ok(
+    (observed.elapsedMs ?? Number.POSITIVE_INFINITY) < 3_000,
+    `setup hook termination took ${observed.elapsedMs}ms; it must not wait for the descendant`,
+  );
+});
+
+test("worker_status keeps historical permissionMode and summary instead of live Home Repo state", async (t) => {
+  const observed: { before?: WorkerStatusBody; after?: WorkerStatusBody } = {};
+
+  const { url, project, daemon } = await setup(t, {
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Historical status evidence",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      observed.before = await awaitWorkerTerminal(tools, dispatched.workerRunId);
+
+      // The user edits the Agent document while the Mission is still running.
+      const agentPath = path.join(
+        daemon.homeRepo.path,
+        "agents",
+        "coder.md",
+      );
+      const raw = await readFile(agentPath, "utf8");
+      await writeFile(
+        agentPath,
+        raw.replace("permissionMode: workspace-write", "permissionMode: read-only"),
+        "utf8",
+      );
+      observed.after = (await tools.call("worker_status", {
+        workerRunId: dispatched.workerRunId,
+      })) as WorkerStatusBody;
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Immutable worker evidence");
+  await waitForMission(url, mission.id);
+
+  assert.equal(observed.before?.workerRun.state, "completed");
+  assert.ok(observed.before?.workerRun.summary, "the summary must be persisted");
+  assert.equal(observed.after?.workerRun.summary, observed.before?.workerRun.summary);
+  assert.equal(observed.after?.workerRun.permissionMode, "workspace-write");
+});
+
+test("every Worker Run attempt links to an immutable Context Snapshot, even when setup fails", async (t) => {
+  const observed: { status?: WorkerStatusBody } = {};
+
+  const { url, project } = await setup(t, {
+    setupHook: "exit 7",
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Attempt whose setup hook fails",
+        agentId: "coder",
+      })) as { workerRunId: string };
+      observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Setup failure provenance");
+  const detail = await waitForMission(url, mission.id, "failed");
+
+  assert.equal(observed.status?.workerRun.state, "failed");
+  const snapshotId = observed.status?.workerRun.contextSnapshotId;
+  assert.ok(snapshotId, "a failed attempt still carries its Context Snapshot");
+  const snapshots = await getJson<{ snapshots: { id: string }[] }>(
+    `${url}/api/missions/${mission.id}/context-snapshots`,
+  );
+  assert.ok(
+    snapshots.body.snapshots.some((snapshot) => snapshot.id === snapshotId),
+    "the attempt's snapshot must be exposed as Mission provenance",
+  );
+  assert.equal(detail.workerRuns[0]?.contextSnapshotId, snapshotId);
+});
+
+test("a cancellation clears the timeout so it is never recorded as timed out", async (t) => {
+  const observed: {
+    cancelResult?: { cancelled: boolean; workerRun: { state: string } };
+    status?: WorkerStatusBody;
+  } = {};
+
+  const { url, project } = await setup(t, {
+    codex: hangingWorker(),
+    leader: leaderScript(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Cancelled before its timeout",
+        agentId: "coder",
+        timeoutMs: 1_500,
+      })) as { workerRunId: string };
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      observed.cancelResult = (await tools.call("worker_cancel", {
+        workerRunId: dispatched.workerRunId,
+        reason: "the Leader cancelled first",
+      })) as { cancelled: boolean; workerRun: { state: string } };
+      observed.status = (await tools.call("worker_status", {
+        workerRunId: dispatched.workerRunId,
+      })) as WorkerStatusBody;
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Cancellation wins");
+  await waitForMission(url, mission.id, "failed");
+
+  assert.equal(observed.cancelResult?.cancelled, true);
+  assert.equal(observed.cancelResult?.workerRun.state, "cancelled");
+  assert.equal(observed.status?.workerRun.state, "cancelled");
+  assert.deepEqual(
+    observed.status?.friction.map((entry) => entry.kind),
+    ["worker_cancelled"],
+  );
+});
+
+test("a Worker Run never overwrites the Leader's native session handle, and a follow-up turn is authenticated and settled", async (t) => {
+  const observed: {
+    followUp?: { authorization?: string; dispatched?: boolean; squadLeader?: string };
+  } = {};
+  let leaderTurns = 0;
+
+  const leaderAdapter: HarnessAdapter = {
+    descriptor: descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "test",
+      binaryPath: null,
+    }),
+    async *run(request, signal) {
+      if (request.workerRunId !== null) {
+        // A Claude Worker Run reports its own session handle.
+        yield { type: "session_started", sessionId: "worker-session" };
+        await writeFile(
+          path.join(request.projectPath, "worker.txt"),
+          "worker\n",
+          "utf8",
+        );
+        yield { type: "completed", summary: "worker done" };
+        return;
+      }
+      leaderTurns += 1;
+      yield { type: "session_started", sessionId: "leader-session" };
+      const turn = leaderTurns;
+      const script = leaderScript(async (tools, leaderRequest) => {
+        if (turn === 1) {
+          const dispatched = (await tools.call("worker_dispatch", {
+            objective: "First delegated Task",
+            agentId: "coder",
+            harnessId: "claude",
+          })) as { workerRunId: string };
+          await awaitWorkerTerminal(tools, dispatched.workerRunId);
+          return;
+        }
+        observed.followUp = {
+          authorization: leaderRequest.mcpServers?.[0]?.headers?.Authorization,
+        };
+        const squad = (await tools.call("squad_list")) as SquadListBody;
+        observed.followUp.squadLeader = squad.leaderAgentId;
+        const dispatched = (await tools.call("worker_dispatch", {
+          objective: "Follow-up delegated Task",
+          agentId: "coder",
+          harnessId: "claude",
+        })) as { workerRunId: string };
+        await awaitWorkerTerminal(tools, dispatched.workerRunId);
+        observed.followUp.dispatched = true;
+      });
+      // The script opens its own MCP client with the request's bearer header.
+      await script(request, { signal });
+      yield { type: "completed", summary: "leader turn done" };
+    },
+  };
+
+  const { url, project, daemon } = await setup(t, {
+    claudeAdapter: leaderAdapter,
+    // The coder is rerouted onto Claude so a Claude Worker Run really runs.
+    codex: writingWorker("coder.txt", "coder\n"),
+  });
+
+  const mission = await startMission(url, project.id, "Leader session isolation");
+  await waitForMission(url, mission.id);
+
+  assert.equal(
+    daemon.store.getHarnessSession(mission.id, "claude"),
+    "leader-session",
+    "a Worker Run must never replace the Leader's cached session handle",
+  );
+
+  const followUp = await postJson<{ failure: string | null }>(
+    `${url}/api/missions/${mission.id}/turns`,
+    { message: "Follow up on the delivered work" },
+  );
+  assert.equal(followUp.status, 200);
+  assert.equal(followUp.body.failure, null);
+  assert.match(observed.followUp?.authorization ?? "", /^Bearer [0-9a-f]{64}$/);
+  assert.equal(observed.followUp?.squadLeader, "solo-engineer");
+  assert.equal(observed.followUp?.dispatched, true);
+  assert.equal(
+    daemon.store.getHarnessSession(mission.id, "claude"),
+    "leader-session",
+  );
+  assert.equal(
+    daemon.store
+      .listWorkerRuns(mission.id)
+      .filter((workerRun) => workerRun.state === "completed").length,
+    2,
+    "the follow-up turn waited for the Worker Run it dispatched",
+  );
 });

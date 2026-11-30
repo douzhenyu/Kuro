@@ -17,8 +17,10 @@ import { RuntimeStore } from "../src/store.ts";
 import {
   assertMissionSequence,
   getJson,
+  makeGitRepository,
   makeTempDir,
   removeDir,
+  runGit,
   waitFor,
 } from "./helpers.ts";
 
@@ -462,4 +464,95 @@ test("a bind failure after ownership acquisition releases the runtime store", as
   t.after(() => next.stop());
   assert.equal(next.paths.stateDbPath, stateDbPath);
   await access(stateDbPath);
+});
+
+test("a Daemon boot reclaims the worktree and branch of an interrupted Worker Run with no ChangeSet", async (t) => {
+  const root = await makeTempDir("crash-reclaim-worktree");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const businessRepo = await makeGitRepository(root, "business-repo");
+
+  const first = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  const { project } = await first.homeRepo.registerProject({
+    name: "Reclaim Project",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  const mission = first.store.createMission({
+    id: "mission-reclaim",
+    projectId: project.id,
+    objective: "Interrupted writable attempt",
+    mode: "squad",
+    squadId: project.squad,
+    leaderAgentId: project.leader,
+  });
+  first.store.updateMissionState(mission.id, "planning");
+  first.store.updateMissionState(mission.id, "executing");
+  const task = first.store.createTask({
+    id: "task-reclaim",
+    missionId: mission.id,
+    objective: mission.objective,
+  });
+  first.store.updateTaskState(task.id, "running");
+  const workerRun = first.store.createWorkerRun({
+    id: "worker-run-reclaim",
+    missionId: mission.id,
+    taskId: task.id,
+    agentId: "coder",
+    harnessId: "codex",
+    permissionMode: "workspace-write",
+  });
+  const provision = await first.worktrees.provision({
+    repoPath: businessRepo,
+    missionId: mission.id,
+    workerRunId: workerRun.id,
+  });
+  first.store.setWorkerRunWorkspace(workerRun.id, {
+    worktreePath: provision.worktreePath,
+    branch: provision.branch,
+  });
+  await first.stop();
+
+  // The killed Daemon left both the checkout and the branch behind.
+  await access(provision.worktreePath);
+  assert.ok(
+    (await runGit(businessRepo, ["branch", "--format=%(refname:short)"]))
+      .split("\n")
+      .includes(provision.branch),
+  );
+
+  const second = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => second.stop());
+
+  assert.deepEqual(second.recovery, {
+    missions: 1,
+    tasks: 1,
+    workerRuns: 1,
+  });
+  const recovered = second.store.getWorkerRun(workerRun.id);
+  assert.equal(recovered?.state, "interrupted");
+  assert.equal(recovered?.worktreePath, provision.worktreePath);
+  assert.equal(
+    await access(provision.worktreePath).then(() => true).catch(() => false),
+    false,
+    "the abandoned checkout must be removed",
+  );
+  assert.equal(
+    (await runGit(businessRepo, ["branch", "--format=%(refname:short)"]))
+      .split("\n")
+      .includes(provision.branch),
+    false,
+    "the abandoned branch must be deleted",
+  );
 });

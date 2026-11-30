@@ -33,7 +33,7 @@ export const agentFrontmatterSchema = z.object({
   harness: harnessIdSchema,
   skills: z.array(z.string().min(1)).default([]),
   /** `workspace-write` Agents run in Daemon-managed worktrees and deliver ChangeSets. */
-  permissionMode: agentPermissionModeSchema.default("workspace-write"),
+  permissionMode: agentPermissionModeSchema.default("read-only"),
   locked: z.boolean().default(false),
 });
 

@@ -5,6 +5,7 @@ import type {
   HarnessRunRequest,
   HarnessStreamEvent,
 } from "@kuro/core";
+import { sanitizeGitEnv } from "../git.ts";
 import { JsonlLineBuffer, parseHarnessLine } from "./events.ts";
 import { cliInvocationFor } from "./specs.ts";
 
@@ -81,10 +82,15 @@ export class CliHarnessAdapter implements HarnessAdapter {
       this.env,
     );
     const executable = this.descriptor.binaryPath ?? this.descriptor.command;
+    // The CLI owns its own process group on POSIX so a tool it spawns cannot
+    // outlive a cancelled Worker Run, and every inherited `GIT_*` locator is
+    // stripped so the child can never resolve Git against an enclosing repo.
+    const detached = process.platform !== "win32";
     const child = this.spawnImpl(executable, invocation.args, {
       cwd: request.projectPath,
-      env: { ...this.env, ...invocation.env },
+      env: sanitizeGitEnv({ ...this.env, ...invocation.env }),
       stdio: ["ignore", "pipe", "pipe"],
+      detached,
     });
 
     let stderr = "";
@@ -173,6 +179,14 @@ export class CliHarnessAdapter implements HarnessAdapter {
     let aborted = false;
     let escalation: NodeJS.Timeout | null = null;
     const kill = (sig: NodeJS.Signals): void => {
+      if (detached && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // The group is already gone; fall back to the direct child.
+        }
+      }
       try {
         child.kill(sig);
       } catch {

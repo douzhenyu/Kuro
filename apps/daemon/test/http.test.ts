@@ -184,7 +184,7 @@ test("the HTTP surface exposes health, Home Repo assets, and discovered Harness 
   }>(`${url}/api/home-repo`);
   assert.equal(snapshot.status, 200);
   assert.equal(snapshot.body.habits.length, 3);
-  assert.equal(snapshot.body.agents.length, 3);
+  assert.equal(snapshot.body.agents.length, 4);
   assert.equal(snapshot.body.squads.length, 1);
   assert.deepEqual(snapshot.body.projects, []);
 

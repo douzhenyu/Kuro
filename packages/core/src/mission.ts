@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { harnessIdSchema } from "./harness.ts";
+import {
+  agentPermissionModeSchema,
+  harnessIdSchema,
+  type AgentPermissionMode,
+} from "./harness.ts";
 
 /**
  * Authoritative control-plane state machine (ADR-0007). The Daemon owns every
@@ -187,6 +191,8 @@ export interface TaskRecord {
   acceptanceCriteria: string[];
   /** Files or directories the Agent is expected to write, for scoping. */
   writeScope: string[];
+  /** Tasks of the same Mission that must complete before this one may run. */
+  dependsOn: string[];
   state: TaskState;
   createdAt: string;
   updatedAt: string;
@@ -198,6 +204,7 @@ export const taskRecordSchema = z.object({
   objective: z.string().min(1),
   acceptanceCriteria: z.array(z.string()).default([]),
   writeScope: z.array(z.string()).default([]),
+  dependsOn: z.array(z.string()).default([]),
   state: taskStateSchema,
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -217,6 +224,10 @@ export interface WorkerRunRecord {
   /** Daemon-managed worktree checkout for writable Runs; `null` otherwise. */
   worktreePath: string | null;
   branch: string | null;
+  /** The Agent's permission boundary captured when the attempt was admitted. */
+  permissionMode: AgentPermissionMode;
+  /** The attempt's own closing summary, persisted so status stays historical. */
+  summary: string | null;
   startedAt: string;
   finishedAt: string | null;
   failureReason: string | null;
@@ -233,6 +244,8 @@ export const workerRunRecordSchema = z.object({
   contextSnapshotId: z.string().min(1).nullable().default(null),
   worktreePath: z.string().min(1).nullable().default(null),
   branch: z.string().min(1).nullable().default(null),
+  permissionMode: agentPermissionModeSchema.default("read-only"),
+  summary: z.string().nullable().default(null),
   startedAt: z.string().min(1),
   finishedAt: z.string().min(1).nullable(),
   failureReason: z.string().min(1).nullable(),
@@ -278,6 +291,7 @@ export const FRICTION_KINDS = [
   "worker_timed_out",
   "worker_interrupted",
   "worktree_setup_failed",
+  "write_scope_violation",
 ] as const;
 
 export type FrictionKind = (typeof FRICTION_KINDS)[number];

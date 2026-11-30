@@ -40,7 +40,10 @@ export function isKuroHomeMarker(content: string): boolean {
   return kuroHomeMarkerSchema.safeParse(parsed).success;
 }
 
+/** The Squad Leader: plans, delegates, and never writes the repository itself. */
 export const DEFAULT_AGENT_ID = "solo-engineer";
+/** The writable subordinate that executes delegated Tasks in a worktree. */
+export const CODER_AGENT_ID = "coder";
 export const REVIEW_AGENT_ID = "code-reviewer";
 export const RESEARCH_AGENT_ID = "researcher";
 
@@ -100,6 +103,18 @@ function chooseHarness(
   return availableHarnesses[0] ?? preferred;
 }
 
+/**
+ * The Squad Leader must be able to host an MCP session, so Claude Code — the
+ * only Harness that can reach the Commander today — is preferred whenever it is
+ * installed. A machine without it keeps a valid Agent document; starting a Squad
+ * Mission then fails honestly instead of silently degrading to a read-only run.
+ */
+function chooseLeaderHarness(
+  availableHarnesses: readonly HarnessId[] | undefined,
+): HarnessId {
+  return chooseHarness("claude", availableHarnesses);
+}
+
 function agentFiles(
   availableHarnesses: readonly HarnessId[] | undefined,
 ): Record<string, string> {
@@ -109,7 +124,9 @@ function agentFiles(
         id: DEFAULT_AGENT_ID,
         name: "Solo Engineer",
         role: "Implements focused changes end-to-end",
-        harness: chooseHarness("claude", availableHarnesses),
+        harness: chooseLeaderHarness(availableHarnesses),
+        // The Leader plans and delegates; it never mutates the repository.
+        permissionMode: "read-only",
         skills: [],
         locked: true,
       },
@@ -119,12 +136,31 @@ function agentFiles(
 - Verify the result with the Project's own checks before declaring completion.
 - Report what changed, what was verified, and any residual risk.`,
     ),
+    [`agents/${CODER_AGENT_ID}.md`]: serializeDocument(
+      {
+        id: CODER_AGENT_ID,
+        name: "Coder",
+        role: "Implements delegated Tasks inside an isolated worktree",
+        harness: chooseHarness("codex", availableHarnesses),
+        // The only starter Agent that writes: the Daemon gives it a disposable
+        // worktree and captures its work as a commit-bounded ChangeSet.
+        permissionMode: "workspace-write",
+        skills: [],
+        locked: false,
+      },
+      `You implement exactly one delegated Task at a time.
+
+- Stay inside the Task's write scope; unrelated edits are rejected.
+- Make the smallest coherent change and verify it with the Project's own checks.
+- Report what changed, what was verified, and any residual risk.`,
+    ),
     [`agents/${REVIEW_AGENT_ID}.md`]: serializeDocument(
       {
         id: REVIEW_AGENT_ID,
         name: "Code Reviewer",
         role: "Reviews diffs for correctness and regressions",
         harness: chooseHarness("codex", availableHarnesses),
+        permissionMode: "read-only",
         skills: [],
         locked: false,
       },
@@ -140,6 +176,7 @@ function agentFiles(
         name: "Researcher",
         role: "Investigates unknowns and reports evidence",
         harness: chooseHarness("opencode", availableHarnesses),
+        permissionMode: "read-only",
         skills: [],
         locked: false,
       },
@@ -158,13 +195,14 @@ const squads = {
       id: "starter-squad",
       name: "Starter Squad",
       leader: DEFAULT_AGENT_ID,
-      members: [REVIEW_AGENT_ID],
+      members: [CODER_AGENT_ID, REVIEW_AGENT_ID, RESEARCH_AGENT_ID],
       description:
-        "A solo engineer that implements, paired with a reviewer for acceptance.",
+        "A Leader that plans and delegates, a coder that writes, and read-only reviewers and researchers.",
     },
     `# Starter Squad
 
-The Leader plans and implements; the reviewer inspects the resulting diff.
+The Leader plans and dispatches; the coder writes inside an isolated worktree
+and the reviewer and researcher inspect the resulting ChangeSet.
 
 To run without delegation overhead, register a Project in Solo mode: Solo is a
 Squad with zero subordinate members (ADR-0006).`,

@@ -7,9 +7,13 @@ import type {
   InterruptedRecoverySummary,
 } from "@kuro/core";
 import { ContinuityRunner } from "./continuityRunner.ts";
+import { CommanderSessionAuth } from "./commander/auth.ts";
 import { CommanderMcpEndpoint } from "./commander/mcp.ts";
 import { WorkerDispatchService } from "./commander/dispatch.ts";
-import { WorktreeManager } from "./commander/worktree.ts";
+import {
+  WorktreeManager,
+  defaultWorktreesRoot,
+} from "./commander/worktree.ts";
 import { MissionEventBus } from "./eventBus.ts";
 import { gitEnclosingRepository } from "./git.ts";
 import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
@@ -53,6 +57,8 @@ export interface CreateDaemonOptions {
   worktreesRoot?: string;
   /** Wall-clock bound for a Worker Run that omits its own `timeoutMs`. */
   defaultWorkerTimeoutMs?: number;
+  /** Wall-clock bound for a Project's worktree setup hook. */
+  worktreeSetupTimeoutMs?: number;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -123,8 +129,6 @@ export class KuroDaemon {
       store: this.store,
       runner: this.runner,
       continuity: this.continuity,
-      dispatch: this.dispatch,
-      worktrees: this.worktrees,
       commander: this.commander,
       descriptors: this.descriptors,
       bus: this.bus,
@@ -325,6 +329,9 @@ export async function createDaemon(
     await homeRepo.init({ availableHarnesses });
     const recovery = store.markInflightAsInterrupted("daemon_restart");
 
+    // `daemon` is assigned before `createDaemon` resolves, so the URL provider is
+    // only read once a Mission can actually start.
+    let daemon: KuroDaemon | null = null;
     const bus = new MissionEventBus();
     const context = new MissionContextService({
       store,
@@ -332,25 +339,45 @@ export async function createDaemon(
       idFactory: options.idFactory,
       capTokens: paths.contextCapTokens,
     });
-    const continuity = new ContinuityRunner({
-      store,
-      homeRepo,
-      adapters,
-      bus,
-      context,
-      idFactory: options.idFactory,
-    });
+    const commanderAuth = new CommanderSessionAuth();
 
+    const projects = await homeRepo.listProjects();
     const worktrees = new WorktreeManager({
-      root:
-        options.worktreesRoot ??
-        path.join(path.dirname(paths.stateDbPath), "worktrees"),
+      root: options.worktreesRoot ?? defaultWorktreesRoot(paths.stateDbPath),
+      ...(options.worktreeSetupTimeoutMs !== undefined
+        ? { setupTimeoutMs: options.worktreeSetupTimeoutMs }
+        : {}),
     });
-    // A previous Daemon killed mid-run leaves Mission worktrees behind; they are
-    // disposable, so the Daemon-owned root is cleared before new work starts.
-    await worktrees.sweep(
-      (await homeRepo.listProjects()).map((project) => project.path),
+    // A misconfigured root could be committed into a Project or swept over one,
+    // so ownership is proven before a single directory is created or removed.
+    worktrees.assertSafeRoot([
+      paths.homeRepoPath,
+      ...projects.map((project) => project.path),
+    ]);
+    await worktrees.ensureManagedRoot();
+    // A previous Daemon killed mid-run leaves Mission worktrees behind. The
+    // authoritative list of attempts to reclaim comes from SQLite (read before
+    // any Git mutation), so recovery never invents or destroys other work.
+    const projectPaths = new Map(
+      projects.map((project) => [project.id, project.path]),
     );
+    const abandoned = [];
+    for (const workerRun of store.listAllWorkerRuns()) {
+      if (workerRun.worktreePath === null || workerRun.branch === null) continue;
+      if (store.getChangeSetByWorkerRun(workerRun.id) !== null) continue;
+      const mission = store.getMission(workerRun.missionId);
+      const repoPath = mission ? projectPaths.get(mission.projectId) : undefined;
+      if (!repoPath) continue;
+      abandoned.push({
+        repoPath,
+        worktreePath: workerRun.worktreePath,
+        branch: workerRun.branch,
+      });
+    }
+    await worktrees.sweep({
+      projectPaths: [...projectPaths.values()],
+      abandoned,
+    });
 
     const dispatch = new WorkerDispatchService({
       store,
@@ -359,15 +386,24 @@ export async function createDaemon(
       bus,
       context,
       worktrees,
+      auth: commanderAuth,
       idFactory: options.idFactory,
-      now: options.now,
       ...(options.defaultWorkerTimeoutMs !== undefined
         ? { defaultTimeoutMs: options.defaultWorkerTimeoutMs }
         : {}),
     });
-    // `daemon` is assigned before `createDaemon` resolves, so the URL provider is
-    // only read once a Mission can actually start.
-    let daemon: KuroDaemon | null = null;
+    const continuity = new ContinuityRunner({
+      store,
+      homeRepo,
+      adapters,
+      bus,
+      context,
+      dispatch,
+      commanderAuth,
+      // Only a listening Daemon exposes the Commander endpoint to a follow-up.
+      commanderBaseUrl: () => daemon?.url() ?? null,
+      idFactory: options.idFactory,
+    });
     const runner = new MissionRunner({
       store,
       homeRepo,
@@ -375,11 +411,16 @@ export async function createDaemon(
       bus,
       context,
       dispatch,
+      commanderAuth,
       commanderBaseUrl: () => daemon?.url() ?? null,
       idFactory: options.idFactory,
       now: options.now,
     });
-    const commander = new CommanderMcpEndpoint({ store, dispatch });
+    const commander = new CommanderMcpEndpoint({
+      store,
+      dispatch,
+      auth: commanderAuth,
+    });
 
     daemon = new KuroDaemon({
       paths,

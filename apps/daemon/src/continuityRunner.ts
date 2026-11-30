@@ -6,6 +6,7 @@ import {
   type HarnessAdapter,
   type HarnessContinuity,
   type HarnessId,
+  type HarnessMcpServer,
   type HarnessRunRequest,
   type MissionFollowUpInput,
   type MissionRecord,
@@ -14,6 +15,12 @@ import {
   type MissionTurnResult,
   type ProjectBinding,
 } from "@kuro/core";
+import type {
+  CommanderSession,
+  CommanderSessionAuth,
+} from "./commander/auth.ts";
+import { commanderMcpUrl } from "./commander/mcp.ts";
+import type { WorkerDispatchService } from "./commander/dispatch.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import {
   EMPTY_HARNESS_OUTPUT,
@@ -64,6 +71,12 @@ export interface ContinuityRunnerOptions {
   adapters: HarnessAdapterRegistry;
   bus: MissionEventBus;
   context: MissionContextService;
+  /** Mints and revokes a Commander token for a Squad follow-up Leader turn. */
+  commanderAuth?: CommanderSessionAuth;
+  /** Base URL of the Commander MCP endpoint, once the Daemon is listening. */
+  commanderBaseUrl?: () => string | null;
+  /** Settles Worker Runs a Squad follow-up turn dispatched. */
+  dispatch?: WorkerDispatchService;
   idFactory?: () => string;
 }
 
@@ -78,6 +91,9 @@ export class ContinuityRunner {
   private readonly adapters: HarnessAdapterRegistry;
   private readonly bus: MissionEventBus;
   private readonly context: MissionContextService;
+  private readonly commanderAuth: CommanderSessionAuth | null;
+  private readonly commanderBaseUrl: () => string | null;
+  private readonly workerDispatch: WorkerDispatchService | null;
   private readonly idFactory: () => string;
   private readonly active = new Set<string>();
 
@@ -87,6 +103,9 @@ export class ContinuityRunner {
     this.adapters = options.adapters;
     this.bus = options.bus;
     this.context = options.context;
+    this.commanderAuth = options.commanderAuth ?? null;
+    this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
+    this.workerDispatch = options.dispatch ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
   }
 
@@ -142,6 +161,66 @@ export class ContinuityRunner {
       targetHarness,
     });
 
+    // A Squad follow-up turn is another Leader Session: it needs its own
+    // authenticated Commander handle, and the Daemon must wait for whatever it
+    // dispatches before the turn is considered complete.
+    const squad =
+      mission.mode === "squad"
+        ? await this.homeRepo.findSquad(mission.squadId)
+        : null;
+    const commander = this.openCommanderSession(mission, squad);
+    try {
+      return await this.runTurn(
+        mission,
+        project,
+        agent,
+        input,
+        targetHarness,
+        adapter,
+        resolved,
+        commander,
+      );
+    } finally {
+      if (commander) this.commanderAuth?.revoke(commander);
+    }
+  }
+
+  /**
+   * Mints the Commander token for a Squad follow-up Leader turn. A Solo Mission
+   * has no Commander surface, so it never gets one.
+   */
+  private openCommanderSession(
+    mission: MissionRecord,
+    squad: { members: readonly string[] } | null,
+  ): CommanderSession | null {
+    if (mission.mode !== "squad" || squad === null) return null;
+    if (!this.commanderAuth) return null;
+    if (!this.commanderBaseUrl()) return null;
+    return this.commanderAuth.mint(mission.id);
+  }
+
+  private async runTurn(
+    mission: MissionRecord,
+    project: ProjectBinding,
+    agent: AgentDefinition,
+    input: MissionFollowUpInput,
+    targetHarness: HarnessRunRequest["harnessId"],
+    adapter: HarnessAdapter,
+    resolved: ReturnType<typeof resolveMode>,
+    commander: CommanderSession | null,
+  ): Promise<MissionTurnResult> {
+    if (commander !== null) this.workerDispatch?.reopenAdmission(mission.id);
+    const baseUrl = this.commanderBaseUrl();
+    const mcpServers =
+      commander !== null && baseUrl !== null
+        ? [
+            {
+              name: "kuro-commander",
+              url: commanderMcpUrl(baseUrl, mission.id),
+              headers: { Authorization: commander.authorization },
+            },
+          ]
+        : undefined;
     this.context.ensureBrief(mission);
     const userTurn = this.store.appendMissionTurn({
       id: this.idFactory(),
@@ -184,6 +263,7 @@ export class ContinuityRunner {
         turnIndex: userTurn.turnIndex,
         reason: resolved.handoff?.reason ?? null,
       },
+      mcpServers,
     );
 
     let attempt = await this.dispatch(adapter, request, userTurn);
@@ -233,6 +313,7 @@ export class ContinuityRunner {
           turnIndex: userTurn.turnIndex,
           reason: handoff.reason,
         },
+        mcpServers,
       );
       attempt = await this.dispatch(adapter, request, userTurn);
     }
@@ -260,6 +341,17 @@ export class ContinuityRunner {
       contextSnapshotId: finalPrepared.snapshot.id,
     });
 
+    if (commander !== null && this.workerDispatch) {
+      // No further dispatch may be admitted for this turn, and every Worker Run
+      // it started must settle before the follow-up turn completes. A failed
+      // Leader turn also signals those Worker Runs instead of leaving them.
+      this.workerDispatch.beginSettling(mission.id);
+      if (attempt.failure !== null) {
+        this.workerDispatch.abortMission(mission.id, attempt.failure);
+      }
+      await this.workerDispatch.settled(mission.id);
+    }
+
     return {
       turn: updatedUserTurn,
       assistantTurn,
@@ -280,6 +372,7 @@ export class ContinuityRunner {
     objective: string,
     contextPrompt: string,
     continuity: HarnessContinuity,
+    mcpServers?: readonly HarnessMcpServer[],
   ): HarnessRunRequest {
     return {
       missionId: mission.id,
@@ -294,7 +387,10 @@ export class ContinuityRunner {
       harnessId,
       objective,
       contextPrompt,
+      // A Leader turn decides and delegates; it never writes the repository.
+      permissionMode: "read-only",
       continuity,
+      ...(mcpServers ? { mcpServers } : {}),
     };
   }
 

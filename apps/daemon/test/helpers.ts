@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -121,17 +122,48 @@ export async function gitCommit(cwd: string, message: string): Promise<void> {
   ]);
 }
 
-/** Repository fingerprint proving Kuro wrote nothing into the target repo. */
-export async function repositoryFingerprint(
-  repo: string,
-): Promise<{ head: string; status: string; files: string[] }> {
+/**
+ * Repository fingerprint proving Kuro wrote nothing into the target repo. It
+ * covers content hashes (not just names) so an ignored file such as `.env` that
+ * was rewritten in place still registers as drift, and so a leaked worktree
+ * cannot hide behind an identical file listing.
+ */
+export async function repositoryFingerprint(repo: string): Promise<{
+  head: string;
+  status: string;
+  files: string[];
+  contentHashes: Record<string, string>;
+  ignoredHashes: Record<string, string>;
+}> {
+  const files = (await readdir(repo, { recursive: true, withFileTypes: true }))
+    .filter((entry) => entry.isFile() && !entry.parentPath.includes(".git"))
+    .map((entry) => path.join(entry.parentPath, entry.name))
+    .sort();
+  const contentHashes: Record<string, string> = {};
+  for (const file of files) {
+    contentHashes[file] = createHash("sha256")
+      .update(await readFile(file))
+      .digest("hex");
+  }
+  const ignored = await runGit(repo, [
+    "status",
+    "--porcelain",
+    "--ignored",
+    "--untracked-files=all",
+  ]);
+  const ignoredHashes: Record<string, string> = {};
+  for (const line of ignored.split("\n")) {
+    if (!line.startsWith("!! ")) continue;
+    const relative = line.slice(3);
+    ignoredHashes[relative] =
+      contentHashes[path.join(repo, relative)] ?? "not-a-regular-file";
+  }
   return {
     head: await runGit(repo, ["rev-parse", "HEAD"]),
     status: await runGit(repo, ["status", "--porcelain"]),
-    files: (await readdir(repo, { recursive: true, withFileTypes: true }))
-      .filter((entry) => entry.isFile() && !entry.parentPath.includes(".git"))
-      .map((entry) => path.join(entry.parentPath, entry.name))
-      .sort(),
+    files,
+    contentHashes,
+    ignoredHashes,
   };
 }
 

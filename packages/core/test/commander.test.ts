@@ -38,6 +38,7 @@ test("worker_dispatch validates a Task objective, criteria, write scope, and opt
   const retry = workerDispatchInputSchema.parse({
     taskId: "task-1",
     objective: "Implement the delegated change",
+    agentId: "coder",
     harnessId: "opencode",
   });
   assert.equal(retry.taskId, "task-1");
@@ -46,17 +47,36 @@ test("worker_dispatch validates a Task objective, criteria, write scope, and opt
   assert.deepEqual(retry.writeScope, []);
 
   assert.equal(workerDispatchInputSchema.safeParse({ objective: "   " }).success, false);
+  // A dispatch must always name the subordinate Agent: the Leader is never a
+  // silent default.
+  assert.equal(
+    workerDispatchInputSchema.safeParse({ objective: "Work" }).success,
+    false,
+  );
   assert.equal(
     workerDispatchInputSchema.safeParse({
       objective: "Work",
+      agentId: "coder",
       harnessId: "aider",
     }).success,
     false,
   );
   assert.equal(
-    workerDispatchInputSchema.safeParse({ objective: "Work", timeoutMs: 0 }).success,
+    workerDispatchInputSchema.safeParse({
+      objective: "Work",
+      agentId: "coder",
+      timeoutMs: 0,
+    }).success,
     false,
   );
+
+  // Dependencies are Task ids of the same Mission.
+  const dependent = workerDispatchInputSchema.parse({
+    objective: "Ship the follow-up",
+    agentId: "coder",
+    dependsOn: ["task-0"],
+  });
+  assert.deepEqual(dependent.dependsOn, ["task-0"]);
 });
 
 test("worker_status, worker_cancel, and artifact_inspect validate Mission-scoped identifiers", () => {
@@ -70,8 +90,12 @@ test("worker_status, worker_cancel, and artifact_inspect validate Mission-scoped
     artifactInspectInputSchema.safeParse({ workerRunId: "run-1" }).success,
     true,
   );
-  // The schema permits an empty object; the tool rejects it with a clear error.
-  assert.equal(artifactInspectInputSchema.safeParse({}).success, true);
+  assert.equal(
+    artifactInspectInputSchema.safeParse({ taskId: "task-1" }).success,
+    true,
+  );
+  // The boundary itself rejects an inspection that names nothing to inspect.
+  assert.equal(artifactInspectInputSchema.safeParse({}).success, false);
 });
 
 test("Commander result contracts accept the persisted Worker Run, ChangeSet, and Friction shapes", () => {

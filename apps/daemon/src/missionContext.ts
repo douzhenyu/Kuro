@@ -50,6 +50,11 @@ export interface PrepareMissionContextInput {
   } | null;
   /** The turn being compiled; it is the request, never recent history. */
   excludeTurnId?: string | null;
+  /**
+   * The workspace this turn actually runs in. A writable Worker Run compiles
+   * against its provisioned worktree, never the Project's own checkout.
+   */
+  workspacePath?: string | null;
 }
 
 export interface PreparedMissionContext {
@@ -137,7 +142,7 @@ export class MissionContextService {
     const [homeCommit, habitDocuments, workspaceState] = await Promise.all([
       this.homeRepo.headCommit(),
       this.homeRepo.listHabits(),
-      gitWorkspaceState(input.project.path),
+      gitWorkspaceState(input.workspacePath ?? input.project.path),
     ]);
     const existingBrief = this.ensureBrief(input.mission);
     const brief = this.store.upsertMissionBrief({

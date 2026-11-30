@@ -48,13 +48,16 @@ touch the directories Kuro was explicitly given. Commits run with
 inside Kuro — `/dev/null` is a character device and can never become a hooks
 directory.
 
-Exactly one Daemon may own a runtime store at a time. Ownership is recorded in a
-`<state.db>.lock` file created exclusively next to the store (ADR-0009): the file
-names the owning PID, so a second Daemon — same process, separate process, or
-symlink alias — fails fast with `DaemonAlreadyRunningError` before in-flight work
-is marked interrupted. A lock whose PID is no longer alive is stale and is
-replaced, so an abruptly killed Daemon is recovered on the next boot without
-manual cleanup.
+Exactly one Daemon may own a runtime store at a time. Ownership is SQLite-native
+and kernel-enforced (ADR-0009): `<state.db>.lock.db` is a tiny second database
+whose only job is to hold one `BEGIN EXCLUSIVE` transaction for the life of the
+Daemon. A second Daemon — same process, separate process, or symlink alias —
+fails fast with `DaemonAlreadyRunningError` before in-flight work is marked
+interrupted, and an abruptly killed Daemon releases the OS lock immediately with
+no PID file to reap and no stale-lock race to lose. `PRAGMA locking_mode =
+EXCLUSIVE` on the state database itself is deliberately not used: WAL mode under
+Node 26 checkpoints an idle connection and drops that cross-process lock while the
+handle is still open.
 
 Harness discovery runs before Home Repo seeding, so the starter Agents bind to a
 locally usable Harness (Solo Engineer prefers `claude`, Code Reviewer prefers
@@ -98,19 +101,30 @@ Worker Run attempts through that endpoint and spends no Tokens re-implementing t
 work itself. Every writable Worker Run executes in a Daemon-managed Git worktree
 (created by `git worktree add` from the Project's current HEAD) prepared by the
 Project's optional `setupHook`, and delivers a commit-bounded ChangeSet on
-`kuro/<missionId>/<agent>-<attempt>`; the Project's own checkout and HEAD are never
-touched. Cancelled, failed, and timed-out attempts release their checkout and branch
-and append a Friction record. Interactive approval gates arrive in a later ticket.
+`kuro/<missionId>/<workerRunId>`; the Project's own checkout and HEAD are never
+touched. Worktrees and branches are keyed by **Worker Run**, so two Tasks
+dispatched to the same Agent can never collide. A setup hook's non-ignored files
+and symlinks are fingerprinted after it runs, so an untouched setup artifact is
+never staged into the Agent's ChangeSet, and a non-empty `writeScope` is enforced
+before anything is persisted. Cancelled, failed, timed-out, and out-of-scope
+attempts release their checkout and branch and append a Friction record.
+Interactive approval gates arrive in a later ticket.
+
+The Commander endpoint (`/mcp/missions/:missionId`) is closed by default: each
+Leader turn mints a cryptographically random bearer token into the Leader's
+generated MCP config and revokes it when that turn ends, requests are matched
+against the token of *their* Mission in constant time, non-loopback `Origin`
+headers are refused, and Solo or settled Missions expose no Commander surface.
 Same-Harness follow-up turns prefer native session resume when the Harness declares
 `sessionResume: true`; switching Harnesses or failing to resume automatically compiles
 and injects a `Handoff Packet` from the Daemon's canonical transcript.
 
 | Harness | Command shape | Read-only boundary |
 | --- | --- | --- |
-| Claude Code | `-p --verbose --output-format stream-json --permission-mode <plan\|acceptEdits> --tools <read-only\|writable> [--safe-mode --disallowedTools mcp__* \| --strict-mcp-config --mcp-config <Commander>] --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Read-only turns keep plan mode plus a read-only tool allowlist (no `Write`, `Edit`, `NotebookEdit`, or `Bash`) and `--safe-mode`; every `mcp__*` tool is additionally denied. A Squad Leader Session instead pins exactly Kuro's Commander with `--strict-mcp-config --mcp-config`; a writable Worker Run runs inside its disposable Daemon worktree with the file/shell tool set. `plansDirectory` is pinned outside any repository and no project slash commands/skills load. Declares `sessionResume: true` and `mcpTools: true`: `--no-session-persistence` is omitted and `--resume <sessionId>` is passed on native-resume follow-up turns |
-| Codex | `exec --sandbox read-only --json <prompt>` | Read-only sandbox |
-| OpenCode | `run --pure --format json --agent plan <prompt>` | `--pure` disables external/project plugins; plan agent plus `OPENCODE_PERMISSION` denies edit, shell, web, task, and external-directory access |
-| Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools read,grep,find,ls --append-system-prompt <instructions> <prompt>` | Read-only tool allowlist, no session files, no MCP/extensions/skills |
+| Claude Code | `-p --verbose --output-format stream-json --permission-mode <plan\|acceptEdits> --tools <Read,Grep,Glob\|Read,Edit,Write,Glob,Grep,Bash> [--safe-mode --disallowedTools mcp__* \| --strict-mcp-config --mcp-config <Commander> --allowedTools <5 mcp__kuro-commander__* tools>] --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Read-only turns use plan mode plus the read-only tool allowlist and `--safe-mode`; every `mcp__*` tool is additionally denied. A Squad Leader Session pins exactly Kuro's Commander with `--strict-mcp-config --mcp-config` (bearer header included) and pre-approves its five tools; a writable Worker Run uses `acceptEdits` and the file/shell tool set inside its disposable worktree. `plansDirectory` is pinned outside any repository and no project slash commands/skills load. Declares `sessionResume: true` and `mcpTools: true` |
+| Codex | `exec --sandbox <read-only\|workspace-write> --json <prompt>` | Read-only sandbox for read-only turns; a writable Worker Run gets Codex's `workspace-write` sandbox inside its disposable worktree |
+| OpenCode | `run --pure --format json --agent <plan\|build> <prompt>` | `--pure` disables external/project plugins; `OPENCODE_PERMISSION` denies every mutating tool for `plan` and allows edit/shell only for `build` (still no web, task, or external-directory access) |
+| Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools <read,grep,find,ls\|read,edit,write,bash,grep,find,ls> --append-system-prompt <instructions> <prompt>` | Read-only tool allowlist for read-only turns; the writable set for a Worker Run. No session files, MCP, extensions, or skills |
 
 No CLI can load project-local executable plugins, hooks, extensions, skills, or
 MCP servers during read-only Solo/follow-up runs: Claude runs with both
@@ -136,7 +150,8 @@ and `pi` declare `sessionResume: false` (falling back to Handoff Packets);
 `liveInterjection` is `false` across all Harnesses and only Claude Code declares
 `mcpTools: true` (the Commander Leader path); `streaming`,
 `gracefulCancel`, `structuredEvents`, `tokenUsage`, and `permissionControl` are
-`true` (fixed read-only enforcement, not interactive approval).
+`true` (each Harness can honor both the read-only and `workspace-write` boundary,
+though interactive approval is still not offered).
 
 ## Storage split
 
@@ -144,10 +159,12 @@ and `pi` declare `sessionResume: false` (falling back to Handoff Packets);
   Skills, and `projects/<id>/project.md` bindings. Committed as clean,
   human-readable commits. Target business repositories are read-only, and
   Context Budget filtering never deletes Habits from the Home Repo.
-- **Daemon worktrees** (`git worktree`, disposable): one Mission-scoped tree per
-  writable Worker Run attempt under `<state dir>/worktrees/<missionId>/<agent>-<attempt>`,
-  prepared by the Project's `setupHook`. The checkout is removed after the attempt
-  (its branch keeps a successful delivery) and the whole root is swept on boot.
+- **Daemon worktrees** (`git worktree`, disposable): one tree per writable Worker
+  Run attempt under `<state dir>/worktrees/<storeName>/<missionId>/<workerRunId>`,
+  prepared by the Project's `setupHook`. A Daemon-owned marker file proves the
+  root is Kuro's before it is swept, only managed subdirectories are removed, and
+  interrupted attempts without a persisted ChangeSet have their checkout and
+  branch reclaimed on boot.
 - **Runtime store** (`node:sqlite`): Missions, Tasks, Worker Runs, ChangeSets,
   Friction evidence, ordered
   execution events, canonical Mission turns, Mission Briefs, Mission Pins,

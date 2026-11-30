@@ -26,14 +26,15 @@ import {
   UnknownSquadError,
   type HomeRepo,
 } from "./homeRepo.ts";
-import type { CommanderMcpEndpoint } from "./commander/mcp.ts";
+import {
+  COMMANDER_MCP_PATH,
+  type CommanderMcpEndpoint,
+} from "./commander/mcp.ts";
 import {
   ChangeSetNotFoundError,
   CommanderScopeError,
   WorkerRunNotFoundError,
-  type WorkerDispatchService,
 } from "./commander/dispatch.ts";
-import type { WorktreeManager } from "./commander/worktree.ts";
 import type { ContinuityRunner } from "./continuityRunner.ts";
 import {
   MissionInFlightError,
@@ -53,8 +54,6 @@ export interface HttpDependencies {
   store: RuntimeStore;
   runner: MissionRunner;
   continuity: ContinuityRunner;
-  dispatch: WorkerDispatchService;
-  worktrees: WorktreeManager;
   commander: CommanderMcpEndpoint;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
@@ -204,7 +203,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
 
   // The Mission-scoped Commander MCP endpoint (ADR-0007). A Leader Session is
   // wired to exactly this path, so every tool call is scoped by the URL.
-  app.all("/mcp/missions/:missionId", async (c) => {
+  app.all(COMMANDER_MCP_PATH, async (c) => {
     return deps.commander.handle(c.req.param("missionId"), c.req.raw);
   });
 

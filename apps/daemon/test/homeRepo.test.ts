@@ -179,19 +179,36 @@ test("starting the Daemon initializes a clean Home Repo with starter Global Habi
   assert.ok(snapshot.habits.every((habit) => habit.scope === "global"));
   assert.ok(snapshot.habits.some((habit) => habit.locked));
 
-  assert.equal(snapshot.agents.length, 3);
+  assert.equal(snapshot.agents.length, 4);
   const soloEngineer = snapshot.agents.find(
     (agent) => agent.id === "solo-engineer",
   );
   assert.ok(soloEngineer, "reusable default Agent definitions must be seeded");
   assert.equal(soloEngineer.harness, "claude");
+  assert.equal(soloEngineer.permissionMode, "read-only");
   assert.ok(soloEngineer.instructions.length > 0);
+
+  // The only writable starter Agent: a Leader may plan and delegate, but never
+  // write the business repository itself.
+  const coder = snapshot.agents.find((agent) => agent.id === "coder");
+  assert.ok(coder, "a writable coder Agent must be seeded");
+  assert.equal(coder.permissionMode, "workspace-write");
+  for (const readOnly of snapshot.agents.filter(
+    (agent) => agent.id !== "coder",
+  )) {
+    assert.equal(
+      readOnly.permissionMode,
+      "read-only",
+      `${readOnly.id} must be read-only by default`,
+    );
+  }
 
   const starterSquad = snapshot.squads.find(
     (squad) => squad.id === "starter-squad",
   );
   assert.ok(starterSquad, "a starter Squad must be seeded");
   assert.equal(starterSquad.leader, "solo-engineer");
+  assert.ok(starterSquad.members.includes("coder"));
   assert.ok(starterSquad.members.includes("code-reviewer"));
 
   // Runtime state is isolated in SQLite, never inside the Home Repo.
@@ -662,7 +679,7 @@ test("starter Agents bind to the only available Harness and a default Solo Proje
   t.after(() => daemon.stop());
 
   const snapshot = await daemon.homeRepo.snapshot();
-  assert.equal(snapshot.agents.length, 3);
+  assert.equal(snapshot.agents.length, 4);
   assert.ok(
     snapshot.agents.every((agent) => agent.harness === "pi"),
     "every starter Agent must bind to the only installed Harness",
@@ -2112,4 +2129,117 @@ test("a repository whose marker carries an unexpected key is refused as foreign"
     businessBefore,
     "a repository with a marker-shaped document must stay untouched",
   );
+});
+
+test("a reusable zero-member Squad is referenced, never regenerated, and survives a rolled-back registration", async (t) => {
+  const root = await makeTempDir("home-reusable-squad");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+  const projectId = "reusable-project";
+
+  const homeRepo = new HomeRepo({
+    path: homeRepoPath,
+    idFactory: () => projectId,
+  });
+  await homeRepo.init();
+
+  // A user-owned reusable Squad with zero members. Registering a Project that
+  // points at it must reference this exact document.
+  const reusableRelativePath = "squads/reusable-zero-squad.md";
+  const reusableContent = `---\nid: reusable-zero-squad\nname: Reusable Zero\ndescription: A shared zero-member Squad\nleader: solo-engineer\nmembers: []\n---\n\nUser-maintained body.\n`;
+  await writeFile(
+    path.join(homeRepoPath, reusableRelativePath),
+    reusableContent,
+    "utf8",
+  );
+  await runGit(homeRepoPath, ["add", "--", reusableRelativePath]);
+  await gitCommit(homeRepoPath, "chore: add a reusable zero-member Squad");
+
+  const registered = await homeRepo.registerProject({
+    name: "Reusable Project",
+    path: businessRepo,
+    squadId: "reusable-zero-squad",
+  });
+  assert.equal(registered.created, true);
+  assert.equal(registered.project.mode, "solo");
+  assert.equal(registered.project.squad, "reusable-zero-squad");
+  assert.equal(
+    await readFile(path.join(homeRepoPath, reusableRelativePath), "utf8"),
+    reusableContent,
+    "a reusable Squad document must never be overwritten",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "registering against a reusable Squad still commits only the binding",
+  );
+
+  // A crash between the binding write and its commit leaves the default
+  // project.md on disk but outside HEAD; a retry commits it and leaves the
+  // reusable Squad untouched.
+  const projectRelativePath = `projects/${projectId}/project.md`;
+  await runGit(homeRepoPath, ["rm", "--cached", "--", projectRelativePath]);
+  await gitCommit(homeRepoPath, "chore: simulate an interrupted registration");
+  const retried = await homeRepo.registerProject({
+    name: "Reusable Project",
+    path: businessRepo,
+    squadId: "reusable-zero-squad",
+  });
+  assert.equal(retried.created, false);
+  assert.equal(
+    await runGit(homeRepoPath, ["ls-files", "--", projectRelativePath]),
+    projectRelativePath,
+    "a retry must commit the uncommitted project.md it found",
+  );
+  assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "");
+  assert.equal(
+    await readFile(path.join(homeRepoPath, reusableRelativePath), "utf8"),
+    reusableContent,
+  );
+});
+
+test("a failed registration bound to a reusable Squad never deletes that Squad", async (t) => {
+  const root = await makeTempDir("home-reusable-rollback");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+  const projectId = "reusable-rollback-project";
+
+  const homeRepo = new HomeRepo({
+    path: homeRepoPath,
+    idFactory: () => projectId,
+  });
+  await homeRepo.init();
+
+  const reusableRelativePath = "squads/reusable-zero-squad.md";
+  const reusableContent = `---\nid: reusable-zero-squad\nname: Reusable Zero\nleader: solo-engineer\nmembers: []\n---\n\nKeep me.\n`;
+  await writeFile(
+    path.join(homeRepoPath, reusableRelativePath),
+    reusableContent,
+    "utf8",
+  );
+  await runGit(homeRepoPath, ["add", "--", reusableRelativePath]);
+  await gitCommit(homeRepoPath, "chore: add a reusable zero-member Squad");
+
+  // A directory squatting on the binding's target path makes the atomic rename
+  // fail after the Home Repo has been touched, forcing a rollback.
+  await mkdir(path.join(homeRepoPath, "projects", projectId, "project.md"), {
+    recursive: true,
+  });
+
+  await assert.rejects(
+    homeRepo.registerProject({
+      name: "Rollback Project",
+      path: businessRepo,
+      squadId: "reusable-zero-squad",
+    }),
+  );
+
+  assert.equal(
+    await readFile(path.join(homeRepoPath, reusableRelativePath), "utf8"),
+    reusableContent,
+    "rollback must never delete or rewrite a reusable Squad",
+  );
+  assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "");
 });

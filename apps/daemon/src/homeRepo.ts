@@ -419,6 +419,17 @@ export class HomeRepo {
       (project) => canonicalPath(project.path) === canonicalPath(repoPath),
     );
     if (existing) {
+      const projectPath = projectDocumentPath(existing.id);
+      // A reusable Squad is a user-owned document. A retried registration must
+      // never regenerate, overwrite, or delete it: it only commits the Project
+      // binding an interrupted attempt may have left behind.
+      if (isReusableSquadBinding(existing)) {
+        await this.commitPendingPaths(
+          [projectPath],
+          `fix: commit the interrupted registration of Project "${existing.name}"`,
+        );
+        return { project: existing, created: false };
+      }
       // A Squad-bound Project already has a user-owned Squad document: there is
       // nothing Kuro could repair without risking an edit of the user's.
       if (existing.mode !== "solo") return { project: existing, created: false };
@@ -427,7 +438,6 @@ export class HomeRepo {
       // and then commits whatever the interrupted run left behind — both
       // documents in ONE commit, so the binding is never half-committed.
       const { squadPath, regenerated } = await this.ensureSoloSquad(existing);
-      const projectPath = projectDocumentPath(existing.id);
       // Both documents already in `HEAD` and untouched means nothing is
       // pending: a `project.md` or `squad-*.md` the user edited by hand is never
       // committed implicitly. A Squad this retry just wrote — or one an
@@ -461,12 +471,16 @@ export class HomeRepo {
         ? `# ${options.name}\n\nBound to Squad \`${binding.squadName}\` led by \`${binding.leaderName}\` (${binding.leaderId}).\nKuro never writes configuration into this repository.`
         : `# ${options.name}\n\nBound to the Solo Agent \`${binding.leaderName}\` (${binding.leaderId}).\nKuro never writes configuration into this repository.`,
     );
+    // A Squad the caller named already exists as a reusable document: it is
+    // referenced, never regenerated as this Project's Solo Squad nor deleted on
+    // rollback.
+    const reusableSquad = options.squadId !== undefined;
     const squadRelativePath =
-      binding.mode === "solo"
+      binding.mode === "solo" && !reusableSquad
         ? squadDocumentPath(binding.squadId)
         : null;
     const squadContent =
-      binding.mode === "solo"
+      binding.mode === "solo" && !reusableSquad
         ? serializeSoloSquadDocument(
             options.name,
             binding.squadId,
@@ -699,7 +713,7 @@ export class HomeRepo {
     if (!agent) throw new UnknownAgentError(agentId);
     return {
       mode: "solo",
-      squadId: `squad-${projectId}`,
+      squadId: generatedSoloSquadId(projectId),
       squadName: `${options.name} Solo`,
       leaderId: agent.id,
       leaderName: agent.name,
@@ -899,6 +913,20 @@ function projectDocumentPath(projectId: string): string {
 /** Committed Squad document for a Squad id. */
 function squadDocumentPath(squadId: string): string {
   return path.posix.join("squads", `${squadId}.md`);
+}
+
+/** The zero-member Squad a Solo Project generates for itself on registration. */
+function generatedSoloSquadId(projectId: string): string {
+  return `squad-${projectId}`;
+}
+
+/**
+ * True when a Project's Squad is a reusable Home Repo document rather than the
+ * zero-member Squad Kuro generates for a Solo binding. Such a Squad belongs to
+ * the user: registration and retry never rewrite or delete it.
+ */
+function isReusableSquadBinding(project: ProjectBinding): boolean {
+  return project.squad !== generatedSoloSquadId(project.id);
 }
 
 /**

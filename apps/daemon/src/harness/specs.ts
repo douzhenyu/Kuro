@@ -1,11 +1,13 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type {
-  AgentPermissionMode,
-  HarnessCapabilities,
-  HarnessDescriptor,
-  HarnessMcpServer,
-  HarnessId,
+import {
+  COMMANDER_MCP_SERVER_NAME,
+  COMMANDER_TOOL_NAMES,
+  type AgentPermissionMode,
+  type HarnessCapabilities,
+  type HarnessDescriptor,
+  type HarnessMcpServer,
+  type HarnessId,
 } from "@kuro/core";
 
 interface HarnessSpec {
@@ -22,8 +24,10 @@ interface HarnessSpec {
  * than failing at call time.
  *
  * Ticket #3 promotes native session resume for Harnesses whose non-interactive
- * CLI exposes it. Live interjection and MCP tools stay `false` until their
- * tickets implement them.
+ * CLI exposes it. Ticket #4 gives every Harness a real `workspace-write`
+ * invocation (its own sandbox/permission/tool configuration) and promotes MCP
+ * tools for the Harness that can host a Squad Leader Session. Live interjection
+ * stays `false` until its ticket implements it.
  */
 const READ_ONLY_CAPABILITIES: HarnessCapabilities = {
   streaming: true,
@@ -103,13 +107,28 @@ export interface CliInvocation {
 }
 
 /**
- * OpenCode permissions are read from `OPENCODE_PERMISSION` as JSON. Deny every
- * mutating tool and all shell execution so a Mission can never touch the target
- * business repository during Ticket #2's read-only tracer bullet.
+ * OpenCode permissions are read from `OPENCODE_PERMISSION` as JSON. A read-only
+ * run denies every mutating tool and all shell execution so a Mission can never
+ * touch the target business repository.
  */
 const OPENCODE_READ_ONLY_PERMISSION = {
   edit: "deny",
   bash: { "*": "deny" },
+  webfetch: "deny",
+  websearch: "deny",
+  task: "deny",
+  todowrite: "deny",
+  external_directory: { "*": "deny" },
+} as const;
+
+/**
+ * A writable Worker Run is already inside a disposable Daemon worktree, so
+ * OpenCode may edit files and run the Project's own checks there. Web access,
+ * sub-agents, and writes outside the worktree stay denied.
+ */
+const OPENCODE_WRITABLE_PERMISSION = {
+  edit: "allow",
+  bash: { "*": "allow" },
   webfetch: "deny",
   websearch: "deny",
   task: "deny",
@@ -128,8 +147,8 @@ export const CLAUDE_PLANS_DIRECTORY = path.join(
 );
 
 /**
- * Read-only tool allowlist for Claude Code: without Write, Edit, NotebookEdit,
- * or Bash nothing a plan-mode turn produces can be written into `projectPath`.
+ * Read-only tool allowlist for Claude Code: without Write, Edit, or Bash nothing
+ * a plan-mode turn produces can be written into `projectPath`.
  */
 export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 
@@ -137,8 +156,16 @@ export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
  * Tools a writable Worker Run may use inside its disposable Daemon worktree:
  * the read set plus file mutation and local shell execution for tests/builds.
  */
-export const CLAUDE_WRITABLE_TOOLS =
-  "Read,Grep,Glob,Edit,Write,NotebookEdit,Bash";
+export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash";
+
+/**
+ * The five Commander tools a Squad Leader Session may call. They are passed as
+ * `--allowedTools` so the Leader can discover and invoke the Commander without
+ * an interactive approval prompt.
+ */
+export const CLAUDE_COMMANDER_TOOLS = COMMANDER_TOOL_NAMES.map(
+  (tool) => `mcp__${COMMANDER_MCP_SERVER_NAME}__${tool}`,
+).join(",");
 
 /**
  * Tools denied on top of the allowlist. MCP servers are a remote execution
@@ -188,6 +215,7 @@ export function promptWithRoleAndInstructions(
 
 export function openCodePermissionEnv(
   env: NodeJS.ProcessEnv = process.env,
+  mode: AgentPermissionMode = "read-only",
 ): string {
   let existing: Record<string, unknown> = {};
   const raw = env.OPENCODE_PERMISSION?.trim();
@@ -198,16 +226,22 @@ export function openCodePermissionEnv(
         existing = parsed as Record<string, unknown>;
       }
     } catch {
-      // Invalid user configuration is replaced by the enforced read-only policy.
+      // Invalid user configuration is replaced by the enforced policy below.
     }
   }
-  return JSON.stringify({ ...existing, ...OPENCODE_READ_ONLY_PERMISSION });
+  return JSON.stringify({
+    ...existing,
+    ...(mode === "workspace-write"
+      ? OPENCODE_WRITABLE_PERMISSION
+      : OPENCODE_READ_ONLY_PERMISSION),
+  });
 }
 
 /**
- * Non-interactive, read-only invocation for one single-turn Worker Run.
- * Every Harness is pinned to a non-mutating mode; isolated worktrees and
- * interactive approvals arrive in later tickets.
+ * Non-interactive invocation for one single-turn Worker Run. Every Harness is
+ * pinned to a mode that matches the requested permission boundary: read-only
+ * runs cannot mutate anything, while `workspace-write` runs may only write
+ * inside the disposable worktree the Daemon provisioned for them.
  */
 export function cliInvocationFor(
   id: HarnessId,
@@ -226,7 +260,7 @@ export function cliInvocationFor(
           "--output-format",
           "stream-json",
           "--permission-mode",
-          commander ? "acceptEdits" : writable ? "acceptEdits" : "plan",
+          writable ? "acceptEdits" : "plan",
           // Plan mode alone still allows file writes, so the tool allowlist is
           // the actual read-only boundary and no plan-file writer may run. A
           // writable Worker Run is already inside a disposable Daemon worktree.
@@ -234,9 +268,16 @@ export function cliInvocationFor(
           writable ? CLAUDE_WRITABLE_TOOLS : CLAUDE_READ_ONLY_TOOLS,
           // `--safe-mode` prevents every MCP server from loading, so a Commander
           // Leader Session instead pins exactly Kuro's server with
-          // `--strict-mcp-config`. Those runs also skip the blanket MCP deny.
+          // `--strict-mcp-config` and pre-approves its five tools. Those runs
+          // also skip the blanket MCP deny, which would otherwise block them.
           ...(commander
-            ? ["--strict-mcp-config", "--mcp-config", commander]
+            ? [
+                "--strict-mcp-config",
+                "--mcp-config",
+                commander,
+                "--allowedTools",
+                CLAUDE_COMMANDER_TOOLS,
+              ]
             : [
                 "--safe-mode",
                 // Belt and braces: deny every MCP tool so a policy-managed
@@ -271,16 +312,36 @@ export function cliInvocationFor(
     }
     case "codex":
       return {
-        args: ["exec", "--sandbox", "read-only", "--json", prompt],
+        args: [
+          "exec",
+          "--sandbox",
+          input.permissionMode === "workspace-write"
+            ? "workspace-write"
+            : "read-only",
+          "--json",
+          prompt,
+        ],
         env: {},
       };
-    case "opencode":
+    case "opencode": {
+      const writable = input.permissionMode === "workspace-write";
       return {
         // `--pure` refuses external/project plugins so a target repository can
-        // never execute code inside the Daemon's read-only Solo run.
-        args: ["run", "--pure", "--format", "json", "--agent", "plan", prompt],
-        env: { OPENCODE_PERMISSION: openCodePermissionEnv(env) },
+        // never execute code inside the Daemon's run.
+        args: [
+          "run",
+          "--pure",
+          "--format",
+          "json",
+          "--agent",
+          writable ? "build" : "plan",
+          prompt,
+        ],
+        env: {
+          OPENCODE_PERMISSION: openCodePermissionEnv(env, input.permissionMode),
+        },
       };
+    }
     case "pi":
       return {
         args: [
@@ -293,7 +354,9 @@ export function cliInvocationFor(
           "--no-extensions",
           "--no-skills",
           "--tools",
-          "read,grep,find,ls",
+          input.permissionMode === "workspace-write"
+            ? "read,edit,write,bash,grep,find,ls"
+            : "read,grep,find,ls",
           "--append-system-prompt",
           input.agentInstructions,
           input.prompt ?? input.objective,

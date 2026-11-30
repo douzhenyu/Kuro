@@ -1,20 +1,69 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
+  COMMANDER_MCP_SERVER_NAME,
+  isTerminalMissionState,
   artifactInspectInputSchema,
   workerCancelInputSchema,
   workerDispatchInputSchema,
   workerStatusInputSchema,
 } from "@kuro/core";
 import type { RuntimeStore } from "../store.ts";
+import type { CommanderSessionAuth } from "./auth.ts";
 import type { WorkerDispatchService } from "./dispatch.ts";
 
-export const COMMANDER_MCP_SERVER_NAME = "kuro-commander";
+/** The Mission-scoped path every Commander tool call is addressed to. */
 export const COMMANDER_MCP_PATH_PREFIX = "/mcp/missions";
+
+/** The route pattern the Daemon mounts the Commander endpoint on. */
+export const COMMANDER_MCP_PATH = `${COMMANDER_MCP_PATH_PREFIX}/:missionId`;
+
+/** The exact path of one Mission's Commander endpoint. */
+export function commanderMcpPath(missionId: string): string {
+  return `${COMMANDER_MCP_PATH_PREFIX}/${missionId}`;
+}
 
 /** The Commander endpoint a Leader Session connects to for one Mission. */
 export function commanderMcpUrl(baseUrl: string, missionId: string): string {
-  return `${baseUrl.replace(/\/$/, "")}${COMMANDER_MCP_PATH_PREFIX}/${missionId}`;
+  return `${baseUrl.replace(/\/$/, "")}${commanderMcpPath(missionId)}`;
+}
+
+/**
+ * MCP Streamable HTTP security guidance: a browser-originated request (one that
+ * carries `Origin`) is only trusted from the local machine. Anything else must
+ * be refused so a hostile web page cannot drive the Commander with the user's
+ * local privileges.
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]"
+  );
+}
+
+interface JsonRpcErrorBody {
+  jsonrpc: "2.0";
+  error: { code: number; message: string };
+  id: null;
+}
+
+function jsonRpcError(status: number, code: number, message: string): Response {
+  const body: JsonRpcErrorBody = {
+    jsonrpc: "2.0",
+    error: { code, message },
+    id: null,
+  };
+  return Response.json(body, { status });
 }
 
 /**
@@ -22,25 +71,69 @@ export function commanderMcpUrl(baseUrl: string, missionId: string): string {
  * `@modelcontextprotocol/sdk` server whose five Zod-validated tools can only
  * ever act on the Mission named in the request path. The transport is stateless,
  * so every request is answered without holding a per-Mission session open.
+ *
+ * Every request must prove it belongs to an active Leader Session of a Squad
+ * Mission: a random per-session bearer token is checked in constant time, only
+ * loopback browser origins are admitted, and Solo or non-active Missions are
+ * refused before any tool runs.
  */
 export class CommanderMcpEndpoint {
   private readonly store: RuntimeStore;
   private readonly dispatch: WorkerDispatchService;
+  private readonly auth: CommanderSessionAuth;
 
-  constructor(deps: { store: RuntimeStore; dispatch: WorkerDispatchService }) {
+  constructor(deps: {
+    store: RuntimeStore;
+    dispatch: WorkerDispatchService;
+    auth: CommanderSessionAuth;
+  }) {
     this.store = deps.store;
     this.dispatch = deps.dispatch;
+    this.auth = deps.auth;
   }
 
   async handle(missionId: string, request: Request): Promise<Response> {
-    if (!this.store.getMission(missionId)) {
-      return Response.json(
-        {
-          jsonrpc: "2.0",
-          error: { code: -32001, message: `Mission not found: ${missionId}` },
-          id: null,
-        },
-        { status: 404 },
+    const mission = this.store.getMission(missionId);
+    if (!mission) {
+      return jsonRpcError(404, -32001, `Mission not found: ${missionId}`);
+    }
+    // A Solo Mission has no Leader Session and therefore no Commander surface.
+    if (mission.mode !== "squad") {
+      return jsonRpcError(
+        403,
+        -32003,
+        `Mission ${missionId} is Solo and has no Commander surface`,
+      );
+    }
+    // A terminal Mission may only be driven by a follow-up Leader Session that
+    // is still active; otherwise the endpoint is closed.
+    if (
+      isTerminalMissionState(mission.state) &&
+      !this.auth.hasActiveSession(missionId)
+    ) {
+      return jsonRpcError(
+        403,
+        -32004,
+        `Mission ${missionId} is ${mission.state} and cannot accept Commander calls`,
+      );
+    }
+    const origin = request.headers.get("origin");
+    if (origin !== null && !isLoopbackOrigin(origin)) {
+      return jsonRpcError(
+        403,
+        -32005,
+        `Commander rejected non-loopback Origin: ${origin}`,
+      );
+    }
+    const authorized = this.auth.authorize(
+      missionId,
+      request.headers.get("authorization"),
+    );
+    if (!authorized.ok) {
+      return jsonRpcError(
+        authorized.status,
+        -32006,
+        authorized.message,
       );
     }
 
@@ -85,7 +178,7 @@ export class CommanderMcpEndpoint {
       {
         title: "Dispatch a Worker Run",
         description:
-          "Starts one Worker Run attempt. Omit taskId to create a Task and its first attempt; pass an existing taskId to retry or reroute the same logical Task to another Agent or Harness. Writable Agents run in an isolated Git worktree and deliver a commit-bounded ChangeSet. Returns immediately; poll worker_status.",
+          "Starts one Worker Run attempt for a subordinate Squad member. Omit taskId to create a Task and its first attempt; pass an existing taskId to retry or reroute the same logical Task to another Agent or Harness. Writable Agents run in an isolated Git worktree and deliver a commit-bounded ChangeSet. Returns immediately; poll worker_status.",
         inputSchema: workerDispatchInputSchema.shape,
       },
       async (args) => {
@@ -134,16 +227,12 @@ export class CommanderMcpEndpoint {
       {
         title: "Inspect a ChangeSet",
         description:
-          "Returns a commit-bounded ChangeSet by id, or the ChangeSet produced by a Worker Run: baseCommit, headCommit, changedFiles, diffStat, and the full patch.",
+          "Returns a commit-bounded ChangeSet by id, or the ChangeSet produced by a Worker Run or Task: baseCommit, headCommit, changedFiles, diffStat, and the full patch.",
         inputSchema: artifactInspectInputSchema.shape,
       },
       async (args) => {
+        // The schema itself requires changeSetId, workerRunId, or taskId.
         const input = artifactInspectInputSchema.parse(args);
-        if (!input.changeSetId && !input.workerRunId) {
-          throw new Error(
-            "artifact_inspect requires a changeSetId or a workerRunId",
-          );
-        }
         const result = this.dispatch.inspect(missionId, input);
         return toolResult(result);
       },

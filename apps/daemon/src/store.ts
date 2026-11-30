@@ -1,12 +1,4 @@
-import { randomUUID } from "node:crypto";
-import {
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -17,6 +9,7 @@ import {
 } from "@kuro/core";
 import { canonicalPath } from "./paths.ts";
 import type {
+  AgentPermissionMode,
   ChangeSetRecord,
   ContextSnapshotRecord,
   ContextSnapshotScope,
@@ -63,6 +56,7 @@ interface TaskRow {
   objective: string;
   acceptance_criteria: string;
   write_scope: string;
+  depends_on: string;
   state: string;
   created_at: string;
   updated_at: string;
@@ -79,6 +73,8 @@ interface WorkerRunRow {
   context_snapshot_id: string | null;
   worktree_path: string | null;
   branch: string | null;
+  permission_mode: string;
+  summary: string | null;
   started_at: string;
   finished_at: string | null;
   failure_reason: string | null;
@@ -223,6 +219,7 @@ export interface CreateTaskInput {
   objective: string;
   acceptanceCriteria?: string[];
   writeScope?: string[];
+  dependsOn?: string[];
 }
 
 export interface CreateWorkerRunInput {
@@ -232,6 +229,7 @@ export interface CreateWorkerRunInput {
   agentId: string;
   harnessId: HarnessId;
   attempt?: number;
+  permissionMode?: AgentPermissionMode;
 }
 
 export interface WorkerRunWorkspaceInput {
@@ -347,6 +345,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   objective TEXT NOT NULL,
   acceptance_criteria TEXT NOT NULL DEFAULT '[]',
   write_scope TEXT NOT NULL DEFAULT '[]',
+  depends_on TEXT NOT NULL DEFAULT '[]',
   state TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -363,6 +362,8 @@ CREATE TABLE IF NOT EXISTS worker_runs (
   context_snapshot_id TEXT,
   worktree_path TEXT,
   branch TEXT,
+  permission_mode TEXT NOT NULL DEFAULT 'read-only',
+  summary TEXT,
   started_at TEXT NOT NULL,
   finished_at TEXT,
   failure_reason TEXT
@@ -490,6 +491,14 @@ BEGIN
   SELECT RAISE(ABORT, 'Context Snapshots are immutable');
 END;
 
+`;
+
+/**
+ * DDL that may only run after `migrateColumns()`: it indexes (or guards) columns
+ * an older runtime store gains during the upgrade, so executing it first would
+ * fail with "no such column" on every pre-existing database.
+ */
+const POST_MIGRATION_SCHEMA = `
 CREATE INDEX IF NOT EXISTS idx_missions_project ON missions(project_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission ON tasks(mission_id);
 CREATE INDEX IF NOT EXISTS idx_worker_runs_mission ON worker_runs(mission_id);
@@ -501,6 +510,39 @@ CREATE INDEX IF NOT EXISTS idx_mission_pins_mission ON mission_pins(mission_id, 
 CREATE INDEX IF NOT EXISTS idx_mission_turns_mission ON mission_turns(mission_id, turn_index);
 CREATE INDEX IF NOT EXISTS idx_handoff_packets_mission ON handoff_packets(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_context_snapshots_mission ON context_snapshots(mission_id, created_at);
+
+-- A Worker Run's Context Snapshot is provenance: it is written once, at
+-- admission, and may never be replaced by a later attempt's compilation.
+CREATE TRIGGER IF NOT EXISTS worker_runs_context_snapshot_write_once
+BEFORE UPDATE OF context_snapshot_id ON worker_runs
+WHEN OLD.context_snapshot_id IS NOT NULL
+ AND NEW.context_snapshot_id IS NOT OLD.context_snapshot_id
+BEGIN
+  SELECT RAISE(ABORT, 'worker_runs.context_snapshot_id is write-once');
+END;
+
+-- A Worker Run may only ever cite a Context Snapshot of its own Mission.
+CREATE TRIGGER IF NOT EXISTS worker_runs_context_snapshot_mission
+BEFORE UPDATE OF context_snapshot_id ON worker_runs
+WHEN NEW.context_snapshot_id IS NOT NULL
+ AND NOT EXISTS (
+   SELECT 1 FROM context_snapshots
+    WHERE id = NEW.context_snapshot_id AND mission_id = NEW.mission_id
+ )
+BEGIN
+  SELECT RAISE(ABORT, 'Context Snapshot does not belong to this Mission');
+END;
+
+CREATE TRIGGER IF NOT EXISTS worker_runs_context_snapshot_mission_insert
+BEFORE INSERT ON worker_runs
+WHEN NEW.context_snapshot_id IS NOT NULL
+ AND NOT EXISTS (
+   SELECT 1 FROM context_snapshots
+    WHERE id = NEW.context_snapshot_id AND mission_id = NEW.mission_id
+ )
+BEGIN
+  SELECT RAISE(ABORT, 'Context Snapshot does not belong to this Mission');
+END;
 `;
 
 const SQLITE_BUSY_ERRCODE = 5;
@@ -518,10 +560,13 @@ const COLUMN_MIGRATIONS: readonly {
 }[] = [
   { table: "tasks", column: "acceptance_criteria", definition: "TEXT NOT NULL DEFAULT '[]'" },
   { table: "tasks", column: "write_scope", definition: "TEXT NOT NULL DEFAULT '[]'" },
+  { table: "tasks", column: "depends_on", definition: "TEXT NOT NULL DEFAULT '[]'" },
   { table: "worker_runs", column: "attempt", definition: "INTEGER NOT NULL DEFAULT 1" },
   { table: "worker_runs", column: "context_snapshot_id", definition: "TEXT" },
   { table: "worker_runs", column: "worktree_path", definition: "TEXT" },
   { table: "worker_runs", column: "branch", definition: "TEXT" },
+  { table: "worker_runs", column: "permission_mode", definition: "TEXT NOT NULL DEFAULT 'read-only'" },
+  { table: "worker_runs", column: "summary", definition: "TEXT" },
 ];
 
 function migrateColumns(db: DatabaseSync): void {
@@ -541,15 +586,6 @@ function placeholders(values: readonly string[]): string {
   return values.map(() => "?").join(", ");
 }
 
-function isErrno(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === code
-  );
-}
-
 function isSqliteBusy(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const { errcode, message } = error as { errcode?: unknown; message?: unknown };
@@ -560,88 +596,75 @@ function isSqliteBusy(error: unknown): boolean {
 }
 
 /**
- * Takes process-level ownership of the runtime store (ADR-0009).
+ * Takes process-level ownership of the runtime store (ADR-0009) with a
+ * kernel-enforced SQLite transaction, not a hand-rolled PID file.
  *
- * A Daemon may only own one runtime store at a time. Ownership is an exclusive
- * lock file created with `wx` next to the database: the file records the owning
- * PID, so an abruptly killed Daemon leaves recoverable evidence instead of a
- * permanently blocked store. A lock whose PID is no longer alive is stale and
- * is replaced; a lock whose PID is alive means another Daemon owns the store —
- * including a second `RuntimeStore` inside this same process.
+ * A PID file has no atomic write-then-claim step: a contender can read it empty
+ * before the owner writes its JSON, and two contenders that both judge it stale
+ * can unlink each other's freshly created lock. Instead, ownership is a second,
+ * tiny SQLite database whose only job is to hold one `BEGIN EXCLUSIVE`
+ * transaction for the whole life of the Daemon. The OS releases that lock when
+ * the process dies, so an abruptly killed Daemon leaves nothing to reap.
+ *
+ * `PRAGMA locking_mode = EXCLUSIVE` on the state database itself is deliberately
+ * not used: under Node 26 + WAL, SQLite checkpoints and deletes the WAL after an
+ * idle transaction, which drops the cross-process lock even though the handle
+ * stays open — the second Daemon then wins and corrupts recovery. An open write
+ * transaction on a dedicated file cannot be released that way.
  */
 class StoreOwnershipLock {
+  private readonly db: DatabaseSync;
   private readonly lockPath: string;
-  private readonly token: string;
 
-  private constructor(lockPath: string, token: string) {
+  private constructor(db: DatabaseSync, lockPath: string) {
+    this.db = db;
     this.lockPath = lockPath;
-    this.token = token;
   }
 
   static acquire(dbPath: string): StoreOwnershipLock {
-    const lockPath = `${dbPath}.lock`;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const token = `${process.pid}:${randomUUID()}`;
-      try {
-        const fd = openSync(lockPath, "wx");
-        try {
-          writeFileSync(fd, JSON.stringify({ pid: process.pid, token }));
-        } finally {
-          closeSync(fd);
-        }
-        return new StoreOwnershipLock(lockPath, token);
-      } catch (error) {
-        if (!isErrno(error, "EEXIST")) throw error;
-        // The holder may have been killed without cleanup. Only a live PID
-        // proves another Daemon is still running.
-        if (isLockHolderAlive(lockPath)) {
-          throw new DaemonAlreadyRunningError(dbPath);
-        }
-        try {
-          rmSync(lockPath, { force: true });
-        } catch {
-          // Another boot reaped it first; the next `wx` attempt decides.
-        }
-      }
+    const lockPath = `${dbPath}.lock.db`;
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(lockPath);
+      // Fail fast instead of waiting for another owner to release the store.
+      db.exec("PRAGMA busy_timeout = 0;");
+      db.exec("PRAGMA locking_mode = EXCLUSIVE;");
+      db.exec("BEGIN EXCLUSIVE;");
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS owner (id INTEGER PRIMARY KEY, pid INTEGER);",
+      );
+      db.prepare("INSERT INTO owner (pid) VALUES (?)").run(process.pid);
+      return new StoreOwnershipLock(db, lockPath);
+    } catch (error) {
+      db?.close();
+      if (isSqliteBusy(error)) throw new DaemonAlreadyRunningError(dbPath);
+      throw error;
     }
-    throw new DaemonAlreadyRunningError(dbPath);
   }
 
+  /** Rolls back (releasing the OS lock) and removes the lock database. */
   release(): void {
     try {
-      const raw = readFileSync(this.lockPath, "utf8");
-      const parsed = JSON.parse(raw) as { token?: unknown };
-      if (parsed.token !== this.token) return;
-      rmSync(this.lockPath, { force: true });
+      this.db.exec("ROLLBACK");
     } catch {
-      // A missing lock file means ownership was already released.
+      // SQLite may already have rolled the transaction back.
     }
+    try {
+      this.db.close();
+    } catch {
+      // Closing an already-closed handle is not an ownership failure.
+    }
+    rmSync(this.lockPath, { force: true });
+    rmSync(`${this.lockPath}-journal`, { force: true });
   }
 }
 
-/** True when the PID recorded in a lock file is still running. */
-function isLockHolderAlive(lockPath: string): boolean {
-  let raw: string;
-  try {
-    raw = readFileSync(lockPath, "utf8");
-  } catch {
-    return false;
-  }
-  try {
-    const parsed = JSON.parse(raw) as { pid?: unknown };
-    if (typeof parsed.pid !== "number") return false;
-    process.kill(parsed.pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Opens the state database itself; ownership is already held by the caller. */
+/** Opens and upgrades the state database itself; ownership is already held. */
 function openRuntimeStore(dbPath: string): DatabaseSync {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath);
+    // Fail fast instead of waiting for another owner to release the store.
     db.exec("PRAGMA busy_timeout = 0;");
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA foreign_keys = ON;");
@@ -649,6 +672,7 @@ function openRuntimeStore(dbPath: string): DatabaseSync {
     try {
       db.exec(SCHEMA);
       migrateColumns(db);
+      db.exec(POST_MIGRATION_SCHEMA);
       db.exec("COMMIT;");
     } catch (error) {
       try {
@@ -661,6 +685,7 @@ function openRuntimeStore(dbPath: string): DatabaseSync {
     return db;
   } catch (error) {
     db?.close();
+    if (isSqliteBusy(error)) throw new DaemonAlreadyRunningError(dbPath);
     throw error;
   }
 }
@@ -672,7 +697,7 @@ function openRuntimeStore(dbPath: string): DatabaseSync {
 export class RuntimeStore {
   readonly path: string;
   private readonly db: DatabaseSync;
-  /** Filesystem ownership proof released when the store closes. */
+  /** Kernel-enforced ownership proof released when the store closes. */
   private readonly ownership: StoreOwnershipLock | null;
   private readonly now: () => Date;
   private transactionDepth = 0;
@@ -685,6 +710,7 @@ export class RuntimeStore {
       this.db.exec("PRAGMA foreign_keys = ON;");
       this.db.exec(SCHEMA);
       migrateColumns(this.db);
+      this.db.exec(POST_MIGRATION_SCHEMA);
       this.ownership = null;
       return;
     }
@@ -798,9 +824,9 @@ export class RuntimeStore {
     this.db
       .prepare(
         `INSERT INTO tasks
-          (id, mission_id, objective, acceptance_criteria, write_scope, state,
-           created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+          (id, mission_id, objective, acceptance_criteria, write_scope,
+           depends_on, state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       )
       .run(
         input.id,
@@ -808,6 +834,7 @@ export class RuntimeStore {
         input.objective,
         JSON.stringify(input.acceptanceCriteria ?? []),
         JSON.stringify(input.writeScope ?? []),
+        JSON.stringify(input.dependsOn ?? []),
         timestamp,
         timestamp,
       );
@@ -843,9 +870,10 @@ export class RuntimeStore {
       .prepare(
         `INSERT INTO worker_runs
           (id, mission_id, task_id, attempt, agent_id, harness_id, state,
-           context_snapshot_id, worktree_path, branch, started_at, finished_at,
-           failure_reason)
-         VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, NULL, NULL, ?, NULL, NULL)`,
+           context_snapshot_id, worktree_path, branch, permission_mode, summary,
+           started_at, finished_at, failure_reason)
+         VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, NULL, NULL, ?, NULL, ?,
+                 NULL, NULL)`,
       )
       .run(
         input.id,
@@ -854,6 +882,7 @@ export class RuntimeStore {
         input.attempt ?? 1,
         input.agentId,
         input.harnessId,
+        input.permissionMode ?? "read-only",
         startedAt,
       );
     return this.getWorkerRun(input.id) as WorkerRunRecord;
@@ -875,6 +904,14 @@ export class RuntimeStore {
     return rows.map(toWorkerRun);
   }
 
+  /** Every Worker Run attempt, oldest first: boot recovery's reclaim list. */
+  listAllWorkerRuns(): WorkerRunRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM worker_runs ORDER BY started_at, rowid")
+      .all() as unknown as WorkerRunRow[];
+    return rows.map(toWorkerRun);
+  }
+
   listWorkerRunsForTask(taskId: string): WorkerRunRecord[] {
     const rows = this.db
       .prepare(
@@ -884,11 +921,35 @@ export class RuntimeStore {
     return rows.map(toWorkerRun);
   }
 
-  /** The immutable Context Snapshot, worktree, and branch a Run executed with. */
+  /**
+   * Records the immutable Context Snapshot, worktree, and branch a Worker Run
+   * executed with. The snapshot link is write-once: replacing it would rewrite
+   * the provenance of work that already happened.
+   */
   setWorkerRunWorkspace(
     workerRunId: string,
     input: WorkerRunWorkspaceInput,
   ): WorkerRunRecord {
+    const current = this.getWorkerRun(workerRunId);
+    if (!current) throw new Error(`Worker Run not found: ${workerRunId}`);
+    if (
+      input.contextSnapshotId !== undefined &&
+      input.contextSnapshotId !== null
+    ) {
+      if (
+        current.contextSnapshotId !== null &&
+        current.contextSnapshotId !== input.contextSnapshotId
+      ) {
+        throw new Error(
+          `Worker Run ${workerRunId} already cites Context Snapshot ${current.contextSnapshotId}`,
+        );
+      }
+      if (!this.getContextSnapshot(current.missionId, input.contextSnapshotId)) {
+        throw new Error(
+          `Context Snapshot ${input.contextSnapshotId} does not belong to Mission ${current.missionId}`,
+        );
+      }
+    }
     this.db
       .prepare(
         `UPDATE worker_runs
@@ -911,18 +972,20 @@ export class RuntimeStore {
   updateWorkerRunState(
     workerRunId: string,
     state: WorkerRunState,
-    options: { failureReason?: string | null } = {},
+    options: { failureReason?: string | null; summary?: string | null } = {},
   ): WorkerRunRecord {
     this.db
       .prepare(
         `UPDATE worker_runs
-            SET state = ?, finished_at = ?, failure_reason = ?
+            SET state = ?, finished_at = ?, failure_reason = ?,
+                summary = COALESCE(?, summary)
           WHERE id = ?`,
       )
       .run(
         state,
         state === "running" || state === "pending" ? null : this.timestamp(),
         options.failureReason ?? null,
+        options.summary ?? null,
         workerRunId,
       );
     const workerRun = this.getWorkerRun(workerRunId);
@@ -1480,6 +1543,7 @@ function toTask(row: TaskRow): TaskRecord {
     objective: row.objective,
     acceptanceCriteria: JSON.parse(row.acceptance_criteria) as string[],
     writeScope: JSON.parse(row.write_scope) as string[],
+    dependsOn: JSON.parse(row.depends_on) as string[],
     state: row.state as TaskState,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -1498,6 +1562,8 @@ function toWorkerRun(row: WorkerRunRow): WorkerRunRecord {
     contextSnapshotId: row.context_snapshot_id,
     worktreePath: row.worktree_path,
     branch: row.branch,
+    permissionMode: row.permission_mode as AgentPermissionMode,
+    summary: row.summary,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
     failureReason: row.failure_reason,

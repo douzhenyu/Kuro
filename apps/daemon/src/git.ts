@@ -31,38 +31,22 @@ export class GitCommandError extends Error {
 }
 
 /**
- * Environment variables that let Git resolve a repository other than `cwd`.
- * A Daemon started from a Git hook or any shell may inherit them, so they are
- * deleted from every Kuro Git call: staging and committing must only ever touch
- * the directory Kuro was explicitly given.
+ * Removes every inherited `GIT_*` variable. A Daemon started from a Git hook
+ * (or any shell) inherits repository locators (`GIT_DIR`, `GIT_WORK_TREE`, …)
+ * and config overrides (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, …); a
+ * Harness child process that kept them could resolve Git against an enclosing
+ * repository instead of the worktree it was given, and an inherited `-c` could
+ * override Kuro's own hermetic settings.
  */
-const GIT_REPOSITORY_LOCATOR_ENV = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_COMMON_DIR",
-  "GIT_NAMESPACE",
-  "GIT_CEILING_DIRECTORIES",
-  "GIT_SUPER_PREFIX",
-] as const;
-
-/**
- * Config-injection variables. `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT` let an
- * inherited environment override any `-c` option, and the global/system files
- * would apply a user's hooks and settings to Kuro's own commits. They are all
- * removed, then user/system config is replaced by the empty device so every
- * Kuro Git call is hermetic.
- */
-const GIT_CONFIG_OVERRIDE_ENV = [
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_COUNT",
-  "GIT_CONFIG_GLOBAL",
-  "GIT_CONFIG_SYSTEM",
-  "GIT_CONFIG_NOSYSTEM",
-] as const;
-const GIT_CONFIG_ENTRY_ENV = /^GIT_CONFIG_(?:KEY|VALUE)_/;
+export function sanitizeGitEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  for (const name of Object.keys(sanitized)) {
+    if (name.startsWith("GIT_")) delete sanitized[name];
+  }
+  return sanitized;
+}
 
 /**
  * Sanitized environment for every Git child process: repository and config
@@ -72,16 +56,7 @@ const GIT_CONFIG_ENTRY_ENV = /^GIT_CONFIG_(?:KEY|VALUE)_/;
 export function gitEnvironment(
   env: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const sanitized: NodeJS.ProcessEnv = { ...env };
-  for (const name of GIT_REPOSITORY_LOCATOR_ENV) delete sanitized[name];
-  for (const name of Object.keys(sanitized)) {
-    if (
-      GIT_CONFIG_ENTRY_ENV.test(name) ||
-      (GIT_CONFIG_OVERRIDE_ENV as readonly string[]).includes(name)
-    ) {
-      delete sanitized[name];
-    }
-  }
+  const sanitized: NodeJS.ProcessEnv = sanitizeGitEnv(env);
   sanitized.GIT_CONFIG_NOSYSTEM = "1";
   sanitized.GIT_CONFIG_GLOBAL = devNull;
   sanitized.GIT_TERMINAL_PROMPT = "0";

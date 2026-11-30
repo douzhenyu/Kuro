@@ -17,6 +17,7 @@ import {
   type TaskState,
   type WorkerRunRecord,
 } from "@kuro/core";
+import type { CommanderSessionAuth } from "./commander/auth.ts";
 import { commanderMcpUrl } from "./commander/mcp.ts";
 import type { WorkerDispatchService } from "./commander/dispatch.ts";
 import type { MissionEventBus } from "./eventBus.ts";
@@ -73,6 +74,8 @@ export interface MissionRunnerOptions {
   dispatch?: WorkerDispatchService;
   /** Base URL of the Daemon's Commander MCP endpoint, once listening. */
   commanderBaseUrl?: () => string | null;
+  /** Mints and revokes the per-Leader-Session Commander bearer token. */
+  commanderAuth?: CommanderSessionAuth;
   idFactory?: () => string;
   now?: () => Date;
 }
@@ -108,6 +111,7 @@ export class MissionRunner {
   private readonly context: MissionContextService;
   private readonly dispatch: WorkerDispatchService | null;
   private readonly commanderBaseUrl: () => string | null;
+  private readonly commanderAuth: CommanderSessionAuth | null;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
   private readonly executions = new Map<string, Promise<void>>();
@@ -122,6 +126,7 @@ export class MissionRunner {
     this.context = options.context;
     this.dispatch = options.dispatch ?? null;
     this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
+    this.commanderAuth = options.commanderAuth ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date());
   }
@@ -333,7 +338,7 @@ export class MissionRunner {
           // The terminal failure below is the authoritative record.
         }
       }
-      this.fail(created.id, error);
+      await this.fail(created.id, error);
     } finally {
       this.controllers.delete(created.id);
     }
@@ -354,6 +359,11 @@ export class MissionRunner {
     if (!this.dispatch) {
       throw new MissionExecutionError(
         "Commander dispatch is not configured for this Daemon",
+      );
+    }
+    if (!this.commanderAuth) {
+      throw new MissionExecutionError(
+        "Commander authentication is not configured for this Daemon",
       );
     }
     const baseUrl = this.commanderBaseUrl();
@@ -402,50 +412,61 @@ export class MissionRunner {
       contextSnapshotId: prepared.snapshot.id,
     });
 
-    const request: HarnessRunRequest = {
-      missionId: mission.id,
-      taskId: null,
-      workerRunId: null,
-      turnId: userTurn.id,
-      projectId: project.id,
-      projectPath: project.path,
-      agentId: leader.id,
-      agentRole: leader.role,
-      agentInstructions: leader.instructions,
-      harnessId: leader.harness,
-      objective: mission.objective,
-      contextPrompt: prepared.compiled.prompt,
-      // The Leader decides and dispatches; it never writes the business
-      // repository directly, so its own session stays read-only.
-      permissionMode: "read-only",
-      mcpServers: [
-        {
-          name: "kuro-commander",
-          url: commanderMcpUrl(baseUrl, mission.id),
-        },
-      ],
-      continuity: {
-        mode: "fresh",
-        nativeSessionId: null,
-        handoffPacketId: null,
-        turnIndex: userTurn.turnIndex,
-        reason: null,
-      },
-    };
-
-    const outcome = await consumeHarnessStream({
-      adapter,
-      request,
-      store: this.store,
-      signal,
-      eventScope: {
-        leaderSession: true,
+    // A fresh Leader Session re-opens the Mission's admission gate.
+    this.dispatch.reopenAdmission(mission.id);
+    // The token exists only for this Leader turn: it is minted immediately
+    // before the Harness starts and revoked as soon as the turn ends or aborts.
+    const session = this.commanderAuth.mint(mission.id);
+    let outcome;
+    try {
+      const request: HarnessRunRequest = {
+        missionId: mission.id,
+        taskId: null,
+        workerRunId: null,
         turnId: userTurn.id,
-        squadId: squad.id,
-      },
-      record: (missionId, type, payload) =>
-        this.record(missionId, type, payload),
-    });
+        projectId: project.id,
+        projectPath: project.path,
+        agentId: leader.id,
+        agentRole: leader.role,
+        agentInstructions: leader.instructions,
+        harnessId: leader.harness,
+        objective: mission.objective,
+        contextPrompt: prepared.compiled.prompt,
+        // The Leader decides and dispatches; it never writes the business
+        // repository directly, so its own session stays read-only.
+        permissionMode: "read-only",
+        mcpServers: [
+          {
+            name: "kuro-commander",
+            url: commanderMcpUrl(baseUrl, mission.id),
+            headers: { Authorization: session.authorization },
+          },
+        ],
+        continuity: {
+          mode: "fresh",
+          nativeSessionId: null,
+          handoffPacketId: null,
+          turnIndex: userTurn.turnIndex,
+          reason: null,
+        },
+      };
+
+      outcome = await consumeHarnessStream({
+        adapter,
+        request,
+        store: this.store,
+        signal,
+        eventScope: {
+          leaderSession: true,
+          turnId: userTurn.id,
+          squadId: squad.id,
+        },
+        record: (missionId, type, payload) =>
+          this.record(missionId, type, payload),
+      });
+    } finally {
+      this.commanderAuth.revoke(session);
+    }
 
     this.store.appendMissionTurn({
       id: this.idFactory(),
@@ -461,7 +482,14 @@ export class MissionRunner {
       contextSnapshotId: prepared.snapshot.id,
     });
 
+    // The Leader turn is over, so no further dispatch may be admitted; a Leader
+    // that reported completion must never leave a still-deciding tool call
+    // starting work under a Mission that is already completing.
+    this.dispatch.beginSettling(mission.id);
+
     if (outcome.failure !== null) {
+      this.dispatch.abortMission(mission.id, outcome.failure);
+      await this.dispatch.settled(mission.id);
       throw new MissionExecutionError(outcome.failure);
     }
 
@@ -525,11 +553,14 @@ export class MissionRunner {
    * completion: the authoritative rows, not stale execution memory, decide what
    * still needs a terminal state.
    */
-  private fail(missionId: string, error: unknown): void {
+  private async fail(missionId: string, error: unknown): Promise<void> {
     const reason = error instanceof Error ? error.message : String(error);
     // A failed Leader Session must never leave a dispatched child process (or its
-    // worktree) running after the Mission is terminal.
+    // worktree) running after the Mission is terminal. The admission gate closes
+    // first, then the children are drained, so recovery never races an active
+    // Worker Run to overwrite the same rows.
     this.dispatch?.abortMission(missionId, reason);
+    await this.dispatch?.settled(missionId);
     try {
       this.settleMission(missionId, { state: "failed", reason });
     } catch {

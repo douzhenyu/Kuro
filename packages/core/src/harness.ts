@@ -25,12 +25,6 @@ export interface HarnessMcpServer {
   headers?: Record<string, string>;
 }
 
-export const harnessMcpServerSchema = z.object({
-  name: z.string().min(1),
-  url: z.string().min(1),
-  headers: z.record(z.string(), z.string()).optional(),
-});
-
 /**
  * Declared runtime capabilities of a Harness adapter. The Daemon degrades
  * unavailable actions instead of assuming uniform ACP support (ADR-0008).

@@ -8,11 +8,11 @@ import {
 import {
   changeSetRecordSchema,
   frictionRecordSchema,
+  missionStateSchema,
   taskStateSchema,
   workerRunStateSchema,
   type ChangeSetRecord,
   type FrictionRecord,
-  type MissionState,
   type TaskState,
   type WorkerRunState,
 } from "./mission.ts";
@@ -22,6 +22,9 @@ import {
  * Session may invoke. Every call is scoped to exactly one Mission by the Daemon,
  * never by a caller-supplied Mission id.
  */
+
+/** The MCP server name a Leader Session sees for the Commander surface. */
+export const COMMANDER_MCP_SERVER_NAME = "kuro-commander";
 
 export const COMMANDER_TOOL_NAMES = [
   "squad_list",
@@ -47,7 +50,7 @@ export type CommanderSquadMember = z.infer<typeof commanderSquadMemberSchema>;
 export const squadListResultSchema = z.object({
   missionId: z.string().min(1),
   missionObjective: z.string(),
-  missionState: z.string().min(1),
+  missionState: missionStateSchema,
   projectId: z.string().min(1),
   squadId: z.string().min(1),
   squadName: z.string().min(1),
@@ -69,8 +72,13 @@ export const workerDispatchInputSchema = z.object({
     .max(20)
     .default([]),
   writeScope: z.array(z.string().trim().min(1).max(500)).max(50).default([]),
-  /** Defaults to the Mission's Leader Agent when omitted. */
-  agentId: z.string().trim().min(1).optional(),
+  /** Tasks of this Mission that must already be `completed`. */
+  dependsOn: z.array(z.string().trim().min(1)).max(50).default([]),
+  /**
+   * The subordinate Squad member that executes the attempt. It is always
+   * explicit: the Commander never defaults a dispatch to the Leader.
+   */
+  agentId: z.string().trim().min(1),
   /** Harness reroute for this attempt; defaults to the Agent's binding. */
   harnessId: harnessIdSchema.optional(),
   /** Bounds the attempt; a timeout is recorded as structured Friction. */
@@ -92,10 +100,22 @@ export const workerCancelInputSchema = z.object({
 
 export type WorkerCancelInput = z.infer<typeof workerCancelInputSchema>;
 
-export const artifactInspectInputSchema = z.object({
-  changeSetId: z.string().trim().min(1).optional(),
-  workerRunId: z.string().trim().min(1).optional(),
-});
+export const artifactInspectInputSchema = z
+  .object({
+    changeSetId: z.string().trim().min(1).optional(),
+    workerRunId: z.string().trim().min(1).optional(),
+    taskId: z.string().trim().min(1).optional(),
+  })
+  .refine(
+    (input) =>
+      input.changeSetId !== undefined ||
+      input.workerRunId !== undefined ||
+      input.taskId !== undefined,
+    {
+      message:
+        "artifact_inspect requires at least one of changeSetId, workerRunId, or taskId",
+    },
+  );
 
 export type ArtifactInspectInput = z.infer<typeof artifactInspectInputSchema>;
 
@@ -152,7 +172,7 @@ export const artifactInspectResultSchema = z.object({
 
 export interface WorkerCancelResult {
   workerRun: WorkerRunView;
-  /** True when the Run was still in flight and this call stopped it. */
+  /** True when the Worker Run was still in flight and this call stopped it. */
   cancelled: boolean;
 }
 
@@ -172,11 +192,3 @@ export const workerStatusResultSchema = z.object({
   changeSet: changeSetRecordSchema.nullable(),
   friction: z.array(frictionRecordSchema),
 });
-
-/** The active Mission as the Commander surface sees it. */
-export interface CommanderMissionScope {
-  missionId: string;
-  objective: string;
-  state: MissionState;
-  projectId: string;
-}

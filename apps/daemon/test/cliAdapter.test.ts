@@ -22,7 +22,11 @@ const PROJECT_PATH = "/tmp/kuro-project";
 interface SpawnCall {
   command: string;
   args: readonly string[];
-  options: { cwd?: string; env?: NodeJS.ProcessEnv };
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    detached?: boolean;
+  };
 }
 
 interface FakeSpawnOptions {
@@ -57,7 +61,11 @@ function fakeSpawn(options: FakeSpawnOptions = {}) {
   const spawnImpl = (
     command: string,
     args: readonly string[],
-    spawnOptions: { cwd?: string; env?: NodeJS.ProcessEnv },
+    spawnOptions: {
+      cwd?: string;
+      env?: NodeJS.ProcessEnv;
+      detached?: boolean;
+    },
   ): ChildProcess => {
     const child = new EventEmitter() as FakeChild;
     child.killedSignals = [];
@@ -814,4 +822,199 @@ test("Pi invocation delivers compiled contextPrompt (including Handoff Packets) 
     handoffPrompt,
     "Pi must receive the compiled contextPrompt rather than only the raw objective",
   );
+});
+
+test("every Harness switches between read-only and workspace-write invocations honestly", async () => {
+  const readOnly = await collect(
+    adapterFor("claude", fakeSpawn({ stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }) }).spawnImpl),
+    { ...requestFor("claude"), permissionMode: "read-only" },
+  );
+  assert.deepEqual(readOnly, [{ type: "completed", summary: "ok" }]);
+
+  const claude = fakeSpawn({
+    stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
+  });
+  await collect(adapterFor("claude", claude.spawnImpl), {
+    ...requestFor("claude"),
+    permissionMode: "workspace-write",
+  });
+  const claudeArgs = claude.calls[0]?.args ?? [];
+  assert.equal(claudeArgs[claudeArgs.indexOf("--permission-mode") + 1], "acceptEdits");
+  assert.equal(claudeArgs[claudeArgs.indexOf("--tools") + 1], "Read,Edit,Write,Glob,Grep,Bash");
+
+  const claudeReadOnly = fakeSpawn({
+    stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
+  });
+  await collect(adapterFor("claude", claudeReadOnly.spawnImpl), {
+    ...requestFor("claude"),
+    permissionMode: "read-only",
+  });
+  const claudeReadOnlyArgs = claudeReadOnly.calls[0]?.args ?? [];
+  assert.equal(
+    claudeReadOnlyArgs[claudeReadOnlyArgs.indexOf("--permission-mode") + 1],
+    "plan",
+  );
+  assert.equal(
+    claudeReadOnlyArgs[claudeReadOnlyArgs.indexOf("--tools") + 1],
+    "Read,Grep,Glob",
+  );
+
+  const codexWritable = fakeSpawn({ stdout: lines({ type: "turn.completed" }) });
+  await collect(adapterFor("codex", codexWritable.spawnImpl), {
+    ...requestFor("codex"),
+    permissionMode: "workspace-write",
+  });
+  assert.deepEqual(codexWritable.calls[0]?.args.slice(0, 4), [
+    "exec",
+    "--sandbox",
+    "workspace-write",
+    "--json",
+  ]);
+
+  const codexReadOnly = fakeSpawn({ stdout: lines({ type: "turn.completed" }) });
+  await collect(adapterFor("codex", codexReadOnly.spawnImpl), {
+    ...requestFor("codex"),
+    permissionMode: "read-only",
+  });
+  assert.equal(codexReadOnly.calls[0]?.args[2], "read-only");
+
+  const opencodeWritable = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
+  await collect(adapterFor("opencode", opencodeWritable.spawnImpl), {
+    ...requestFor("opencode"),
+    permissionMode: "workspace-write",
+  });
+  const opencodeCall = opencodeWritable.calls[0];
+  assert.ok(opencodeCall);
+  assert.equal(opencodeCall.args[opencodeCall.args.indexOf("--agent") + 1], "build");
+  const writablePermission = JSON.parse(
+    opencodeCall.options.env?.OPENCODE_PERMISSION ?? "{}",
+  ) as Record<string, unknown>;
+  assert.equal(writablePermission.edit, "allow");
+  assert.deepEqual(writablePermission.bash, { "*": "allow" });
+
+  const opencodeReadOnly = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
+  await collect(adapterFor("opencode", opencodeReadOnly.spawnImpl), {
+    ...requestFor("opencode"),
+    permissionMode: "read-only",
+  });
+  const opencodeReadOnlyCall = opencodeReadOnly.calls[0];
+  assert.ok(opencodeReadOnlyCall);
+  assert.equal(
+    opencodeReadOnlyCall.args[opencodeReadOnlyCall.args.indexOf("--agent") + 1],
+    "plan",
+  );
+  const readOnlyPermission = JSON.parse(
+    opencodeReadOnlyCall.options.env?.OPENCODE_PERMISSION ?? "{}",
+  ) as Record<string, unknown>;
+  assert.equal(readOnlyPermission.edit, "deny");
+
+  const piWritable = fakeSpawn({ stdout: lines({ type: "message_update" }) });
+  await collect(adapterFor("pi", piWritable.spawnImpl), {
+    ...requestFor("pi"),
+    permissionMode: "workspace-write",
+  });
+  const piCall = piWritable.calls[0];
+  assert.ok(piCall);
+  assert.equal(
+    piCall.args[piCall.args.indexOf("--tools") + 1],
+    "read,edit,write,bash,grep,find,ls",
+  );
+
+  const piReadOnly = fakeSpawn({ stdout: lines({ type: "message_update" }) });
+  await collect(adapterFor("pi", piReadOnly.spawnImpl), {
+    ...requestFor("pi"),
+    permissionMode: "read-only",
+  });
+  const piReadOnlyCall = piReadOnly.calls[0];
+  assert.ok(piReadOnlyCall);
+  assert.equal(
+    piReadOnlyCall.args[piReadOnlyCall.args.indexOf("--tools") + 1],
+    "read,grep,find,ls",
+  );
+});
+
+test("a Claude Leader Session receives an authenticated Commander --mcp-config and pre-approved tools", async () => {
+  const fake = fakeSpawn({
+    stdout: lines({ type: "result", subtype: "success", is_error: false, result: "delegated" }),
+  });
+  const server = {
+    name: "kuro-commander",
+    url: "http://127.0.0.1:4317/mcp/missions/mission-1",
+    headers: { Authorization: "Bearer abc123" },
+  };
+  const events = await collect(adapterFor("claude", fake.spawnImpl), {
+    ...requestFor("claude"),
+    permissionMode: "read-only",
+    mcpServers: [server],
+  });
+  assert.deepEqual(events, [{ type: "completed", summary: "delegated" }]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.args[call.args.indexOf("--permission-mode") + 1], "plan");
+  assert.ok(call.args.includes("--strict-mcp-config"));
+  assert.ok(!call.args.includes("--safe-mode"));
+  assert.ok(
+    !call.args.includes("--disallowedTools"),
+    "the blanket MCP deny would block the Commander itself",
+  );
+  const configIndex = call.args.indexOf("--mcp-config");
+  assert.ok(configIndex > 0);
+  assert.deepEqual(JSON.parse(call.args[configIndex + 1] ?? "{}"), {
+    mcpServers: {
+      "kuro-commander": {
+        type: "http",
+        url: server.url,
+        headers: { Authorization: "Bearer abc123" },
+      },
+    },
+  });
+  const allowedIndex = call.args.indexOf("--allowedTools");
+  assert.ok(allowedIndex > 0);
+  assert.deepEqual(
+    (call.args[allowedIndex + 1] ?? "").split(","),
+    [
+      "mcp__kuro-commander__squad_list",
+      "mcp__kuro-commander__worker_dispatch",
+      "mcp__kuro-commander__worker_status",
+      "mcp__kuro-commander__worker_cancel",
+      "mcp__kuro-commander__artifact_inspect",
+    ],
+  );
+});
+
+test("a Harness child process never inherits Git repository locators and owns its process group", async () => {
+  const fake = fakeSpawn({ stdout: lines({ type: "turn.completed" }) });
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("codex"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: "/fake/codex",
+    }),
+    {
+      spawn: fake.spawnImpl,
+      env: {
+        PATH: "/fake/bin",
+        GIT_DIR: "/somewhere/else/.git",
+        GIT_WORK_TREE: "/somewhere/else",
+        GIT_CONFIG_COUNT: "1",
+        KURO_KEEP_ME: "yes",
+      },
+    },
+  );
+  await collect(adapter, requestFor("codex"));
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.options.env?.GIT_DIR, undefined);
+  assert.equal(call.options.env?.GIT_WORK_TREE, undefined);
+  assert.equal(call.options.env?.GIT_CONFIG_COUNT, undefined);
+  assert.equal(call.options.env?.KURO_KEEP_ME, "yes");
+  if (process.platform !== "win32") {
+    assert.equal(
+      call.options.detached,
+      true,
+      "the CLI must own its process group so cancellation can kill descendants",
+    );
+  }
 });

@@ -48,5 +48,8 @@ writeFileSync(
   "utf8",
 );
 
-// Hold the process (and therefore the SQLite handle) open until SIGKILL.
-setInterval(() => {}, 1_000);
+// Hold the process — and a live reference to the store, so its kernel-level
+// ownership lock cannot be finalized — open until SIGKILL.
+setInterval(() => {
+  store.getMission(mission.id);
+}, 1_000);
