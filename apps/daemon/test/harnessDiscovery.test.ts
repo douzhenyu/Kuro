@@ -42,8 +42,8 @@ function assertDescriptorShape(descriptor: HarnessDescriptor): void {
   );
   assert.equal(
     descriptor.capabilities.mcpTools,
-    false,
-    "Ticket #2 does not expose MCP tools",
+    descriptor.id === "claude",
+    "only a Leader-capable Harness declares MCP tool support",
   );
   assert.equal(descriptor.capabilities.streaming, true);
 

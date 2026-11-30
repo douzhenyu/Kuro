@@ -48,13 +48,13 @@ touch the directories Kuro was explicitly given. Commits run with
 inside Kuro — `/dev/null` is a character device and can never become a hooks
 directory.
 
-Exactly one Daemon may own a runtime store at a time. Ownership is SQLite-native
-(ADR-0009): the store is opened with `PRAGMA locking_mode = EXCLUSIVE` and a
-`BEGIN IMMEDIATE` schema transaction, so the OS-kernel inode lock is held before
-any row is read or written. A second Daemon — same process, separate process, or
+Exactly one Daemon may own a runtime store at a time. Ownership is recorded in a
+`<state.db>.lock` file created exclusively next to the store (ADR-0009): the file
+names the owning PID, so a second Daemon — same process, separate process, or
 symlink alias — fails fast with `DaemonAlreadyRunningError` before in-flight work
-is marked interrupted, and an abruptly killed Daemon releases everything with no
-stale lock file, symlink, or reclaim directory of any kind.
+is marked interrupted. A lock whose PID is no longer alive is stale and is
+replaced, so an abruptly killed Daemon is recovered on the next boot without
+manual cleanup.
 
 Harness discovery runs before Home Repo seeding, so the starter Agents bind to a
 locally usable Harness (Solo Engineer prefers `claude`, Code Reviewer prefers
@@ -68,10 +68,16 @@ fallback). Existing Agent documents are never rewritten.
 | GET | `/health` | Liveness plus Home Repo commit and runtime store paths |
 | GET | `/api/home-repo` | Parsed Habits, Agents, Squads, and Project bindings |
 | GET | `/api/harnesses` | Discovered Harnesses with versions and `HarnessCapabilities` |
-| GET/POST | `/api/projects` | List or register a local Git repository as a Project |
+| GET/POST | `/api/projects` | List or register a local Git repository as a Project (Solo Agent or Squad, optional worktree `setupHook`) |
 | GET | `/api/projects/:id` | Read one Project binding |
-| GET/POST | `/api/missions` | List or start a Solo Mission |
-| GET | `/api/missions/:id` | Persisted Mission, Tasks, Worker Runs, and events |
+| GET/POST | `/api/missions` | List or start a Solo or Squad Mission |
+| GET | `/api/missions/:id` | Persisted Mission, Tasks, Worker Runs, ChangeSets, Friction, and events |
+| ALL | `/mcp/missions/:id` | Mission-scoped Commander MCP endpoint (`squad_list`, `worker_dispatch`, `worker_status`, `worker_cancel`, `artifact_inspect`) |
+| GET | `/api/missions/:id/worker-runs` | Worker Run attempts with their Context Snapshot, worktree, branch, and attempt number |
+| GET | `/api/missions/:id/changesets` | Commit-bounded ChangeSets produced by the Mission |
+| GET | `/api/missions/:id/changesets/:changeSetId` | Inspect one ChangeSet (`baseCommit`, `headCommit`, `changedFiles`, `diffStat`, `patch`) |
+| GET | `/api/missions/:id/worker-runs/:workerRunId/changeset` | The ChangeSet one Worker Run produced |
+| GET | `/api/missions/:id/friction` | Structured Friction evidence recorded for the Mission |
 | GET/POST | `/api/missions/:id/turns` | List canonical turns or run a follow-up Leader turn (native resume or Handoff Packet fallback) |
 | GET | `/api/missions/:id/brief` | Read the Daemon-maintained Mission Brief |
 | GET/POST | `/api/missions/:id/pins` | List or manually add Mission Pins |
@@ -86,15 +92,22 @@ All request bodies are validated with Zod. `404`/`400`/`409` responses use a con
 
 ## Execution boundary
 
-Missions run non-interactive, **read-only** turns per Worker Run or follow-up Leader
-turn. Isolated worktrees and interactive approval gates arrive in later tickets.
+A Solo Mission runs one non-interactive, read-only turn. A Squad Mission runs its
+Leader Session with a Mission-scoped Commander MCP endpoint; the Leader dispatches
+Worker Run attempts through that endpoint and spends no Tokens re-implementing the
+work itself. Every writable Worker Run executes in a Daemon-managed Git worktree
+(created by `git worktree add` from the Project's current HEAD) prepared by the
+Project's optional `setupHook`, and delivers a commit-bounded ChangeSet on
+`kuro/<missionId>/<agent>-<attempt>`; the Project's own checkout and HEAD are never
+touched. Cancelled, failed, and timed-out attempts release their checkout and branch
+and append a Friction record. Interactive approval gates arrive in a later ticket.
 Same-Harness follow-up turns prefer native session resume when the Harness declares
 `sessionResume: true`; switching Harnesses or failing to resume automatically compiles
 and injects a `Handoff Packet` from the Daemon's canonical transcript.
 
 | Harness | Command shape | Read-only boundary |
 | --- | --- | --- |
-| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --safe-mode --disallowedTools mcp__* --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Plan mode plus a read-only tool allowlist (no `Write`, `Edit`, `NotebookEdit`, or `Bash`); `--safe-mode` disables every user/repository customisation (MCP servers, hooks, plugins, skills, custom commands) while keeping auth and built-in tools intact; every `mcp__*` tool is additionally denied with `--disallowedTools`; `plansDirectory` pinned outside any repository; no project slash commands/skills. Declares `sessionResume: true`, so `--no-session-persistence` is omitted and `--resume <sessionId>` is passed on native-resume follow-up turns (Claude's session store lives outside any target repository). `--strict-mcp-config` is deliberately not passed: it makes Claude exit at startup on machines with an enterprise `managed-mcp.json`, which `--safe-mode` handles cleanly instead |
+| Claude Code | `-p --verbose --output-format stream-json --permission-mode <plan\|acceptEdits> --tools <read-only\|writable> [--safe-mode --disallowedTools mcp__* \| --strict-mcp-config --mcp-config <Commander>] --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Read-only turns keep plan mode plus a read-only tool allowlist (no `Write`, `Edit`, `NotebookEdit`, or `Bash`) and `--safe-mode`; every `mcp__*` tool is additionally denied. A Squad Leader Session instead pins exactly Kuro's Commander with `--strict-mcp-config --mcp-config`; a writable Worker Run runs inside its disposable Daemon worktree with the file/shell tool set. `plansDirectory` is pinned outside any repository and no project slash commands/skills load. Declares `sessionResume: true` and `mcpTools: true`: `--no-session-persistence` is omitted and `--resume <sessionId>` is passed on native-resume follow-up turns |
 | Codex | `exec --sandbox read-only --json <prompt>` | Read-only sandbox |
 | OpenCode | `run --pure --format json --agent plan <prompt>` | `--pure` disables external/project plugins; plan agent plus `OPENCODE_PERMISSION` denies edit, shell, web, task, and external-directory access |
 | Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools read,grep,find,ls --append-system-prompt <instructions> <prompt>` | Read-only tool allowlist, no session files, no MCP/extensions/skills |
@@ -120,7 +133,8 @@ with partial lines buffered across stdout chunks and plain text falling back to
 `output`. Declared `HarnessCapabilities` describe only what each adapter really
 does today: Claude Code declares `sessionResume: true` while `codex`, `opencode`,
 and `pi` declare `sessionResume: false` (falling back to Handoff Packets);
-`liveInterjection` and `mcpTools` are `false` across all Harnesses; `streaming`,
+`liveInterjection` is `false` across all Harnesses and only Claude Code declares
+`mcpTools: true` (the Commander Leader path); `streaming`,
 `gracefulCancel`, `structuredEvents`, `tokenUsage`, and `permissionControl` are
 `true` (fixed read-only enforcement, not interactive approval).
 
@@ -130,7 +144,12 @@ and `pi` declare `sessionResume: false` (falling back to Handoff Packets);
   Skills, and `projects/<id>/project.md` bindings. Committed as clean,
   human-readable commits. Target business repositories are read-only, and
   Context Budget filtering never deletes Habits from the Home Repo.
-- **Runtime store** (`node:sqlite`): Missions, Tasks, Worker Runs, ordered
+- **Daemon worktrees** (`git worktree`, disposable): one Mission-scoped tree per
+  writable Worker Run attempt under `<state dir>/worktrees/<missionId>/<agent>-<attempt>`,
+  prepared by the Project's `setupHook`. The checkout is removed after the attempt
+  (its branch keeps a successful delivery) and the whole root is swept on boot.
+- **Runtime store** (`node:sqlite`): Missions, Tasks, Worker Runs, ChangeSets,
+  Friction evidence, ordered
   execution events, canonical Mission turns, Mission Briefs, Mission Pins,
   native Harness session handles, Handoff Packets, and append-only immutable
   Context Snapshots (protected against `UPDATE`/`DELETE` by SQLite triggers).
@@ -152,8 +171,8 @@ pnpm test
 pnpm test:cli   # apps/daemon/test/cli/realCliDiscovery.test.ts
 ```
 
-Integration tests use real temporary Git repositories (business + Home Repo),
-real SQLite, real temporary CLI executables, and a real ephemeral HTTP/SSE
-server. `FakeHarnessAdapter` is the only mocked execution seam; adapter parsing
+Integration tests use real temporary Git repositories (business + Home Repo + Git
+worktrees), real SQLite, a real `@modelcontextprotocol/sdk` MCP server/client
+transport, real temporary CLI executables, and a real ephemeral HTTP/SSE server. `FakeHarnessAdapter` is the only mocked execution seam; adapter parsing
 is exercised with injected spawns and temporary scripts. Only the opt-in
 `test/cli` suite probes the host `PATH` or executes locally installed CLIs.

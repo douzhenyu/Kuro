@@ -8,6 +8,30 @@ export const HARNESS_IDS = ["claude", "codex", "opencode", "pi"] as const;
 export const harnessIdSchema = z.enum(HARNESS_IDS);
 
 /**
+ * An Agent's permission boundary (ADR-0007): a read-only Agent never receives a
+ * writable worktree, while a workspace-write Agent executes inside one and
+ * delivers a commit-bounded ChangeSet.
+ */
+export const AGENT_PERMISSION_MODES = ["read-only", "workspace-write"] as const;
+
+export type AgentPermissionMode = (typeof AGENT_PERMISSION_MODES)[number];
+
+export const agentPermissionModeSchema = z.enum(AGENT_PERMISSION_MODES);
+
+/** A Commander MCP endpoint handed to a Leader Session. */
+export interface HarnessMcpServer {
+  name: string;
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export const harnessMcpServerSchema = z.object({
+  name: z.string().min(1),
+  url: z.string().min(1),
+  headers: z.record(z.string(), z.string()).optional(),
+});
+
+/**
  * Declared runtime capabilities of a Harness adapter. The Daemon degrades
  * unavailable actions instead of assuming uniform ACP support (ADR-0008).
  */
@@ -94,6 +118,10 @@ export interface HarnessRunRequest {
   contextPrompt?: string;
   /** Canonical continuity decision made by the Daemon, never by the Harness. */
   continuity?: HarnessContinuity;
+  /** The Agent's permission boundary for this run. */
+  permissionMode?: AgentPermissionMode;
+  /** Mission-scoped Commander MCP endpoints a Leader Session may call. */
+  mcpServers?: readonly HarnessMcpServer[];
 }
 
 /** Structured stream emitted by a Harness adapter while a Worker Run executes. */

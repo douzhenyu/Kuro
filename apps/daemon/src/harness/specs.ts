@@ -1,8 +1,10 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type {
+  AgentPermissionMode,
   HarnessCapabilities,
   HarnessDescriptor,
+  HarnessMcpServer,
   HarnessId,
 } from "@kuro/core";
 
@@ -42,7 +44,12 @@ export const HARNESS_SPECS: readonly HarnessSpec[] = [
     protocol: "CLI",
     // `claude --resume <sessionId>` keeps one provider session warm across
     // follow-up turns; the Daemon still owns the canonical transcript.
-    capabilities: { ...READ_ONLY_CAPABILITIES, sessionResume: true },
+    // `--mcp-config` lets a Squad Leader Session reach the Daemon's Commander.
+    capabilities: {
+      ...READ_ONLY_CAPABILITIES,
+      sessionResume: true,
+      mcpTools: true,
+    },
   },
   {
     id: "codex",
@@ -83,6 +90,10 @@ export interface CliInvocationInput {
   nativeSessionId?: string | null;
   /** True when the adapter's declared capabilities include `sessionResume`. */
   sessionResume?: boolean;
+  /** The Agent's permission boundary for a writable worktree run. */
+  permissionMode?: AgentPermissionMode;
+  /** Mission-scoped Commander MCP endpoints for a Leader Session. */
+  mcpServers?: readonly HarnessMcpServer[];
 }
 
 export interface CliInvocation {
@@ -123,11 +134,37 @@ export const CLAUDE_PLANS_DIRECTORY = path.join(
 export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 
 /**
+ * Tools a writable Worker Run may use inside its disposable Daemon worktree:
+ * the read set plus file mutation and local shell execution for tests/builds.
+ */
+export const CLAUDE_WRITABLE_TOOLS =
+  "Read,Grep,Glob,Edit,Write,NotebookEdit,Bash";
+
+/**
  * Tools denied on top of the allowlist. MCP servers are a remote execution
  * surface Kuro does not control, so every `mcp__*` tool is refused even when an
  * enterprise policy re-enables a server that `--safe-mode` disabled.
  */
 export const CLAUDE_DISALLOWED_TOOLS = "mcp__*";
+
+/** JSON `--mcp-config` payload exposing exactly the Commander endpoint. */
+export function commanderMcpConfig(
+  servers: readonly HarnessMcpServer[] | undefined,
+): string | null {
+  if (!servers || servers.length === 0) return null;
+  return JSON.stringify({
+    mcpServers: Object.fromEntries(
+      servers.map((server) => [
+        server.name,
+        {
+          type: "http",
+          url: server.url,
+          ...(server.headers ? { headers: server.headers } : {}),
+        },
+      ]),
+    ),
+  });
+}
 
 /** Settings applied on top of user-level settings for a read-only run. */
 export function claudeSettingsJson(
@@ -179,7 +216,9 @@ export function cliInvocationFor(
 ): CliInvocation {
   const prompt = input.prompt ?? promptWithRoleAndInstructions(input);
   switch (id) {
-    case "claude":
+    case "claude": {
+      const commander = commanderMcpConfig(input.mcpServers);
+      const writable = input.permissionMode === "workspace-write";
       return {
         args: [
           "-p",
@@ -187,21 +226,24 @@ export function cliInvocationFor(
           "--output-format",
           "stream-json",
           "--permission-mode",
-          "plan",
+          commander ? "acceptEdits" : writable ? "acceptEdits" : "plan",
           // Plan mode alone still allows file writes, so the tool allowlist is
-          // the actual read-only boundary and no plan-file writer may run.
+          // the actual read-only boundary and no plan-file writer may run. A
+          // writable Worker Run is already inside a disposable Daemon worktree.
           "--tools",
-          CLAUDE_READ_ONLY_TOOLS,
-          // `--safe-mode` disables every customisation a user or repository could
-          // inject — MCP servers, hooks, plugins, skills, and custom commands —
-          // while keeping auth and built-in tools intact. It succeeds on machines
-          // with an enterprise `managed-mcp.json`, which `--strict-mcp-config`
-          // would turn into a startup failure.
-          "--safe-mode",
-          // Belt and braces: deny every MCP tool so a policy-managed server can
-          // never become reachable during a read-only run.
-          "--disallowedTools",
-          CLAUDE_DISALLOWED_TOOLS,
+          writable ? CLAUDE_WRITABLE_TOOLS : CLAUDE_READ_ONLY_TOOLS,
+          // `--safe-mode` prevents every MCP server from loading, so a Commander
+          // Leader Session instead pins exactly Kuro's server with
+          // `--strict-mcp-config`. Those runs also skip the blanket MCP deny.
+          ...(commander
+            ? ["--strict-mcp-config", "--mcp-config", commander]
+            : [
+                "--safe-mode",
+                // Belt and braces: deny every MCP tool so a policy-managed
+                // server can never become reachable during a read-only run.
+                "--disallowedTools",
+                CLAUDE_DISALLOWED_TOOLS,
+              ]),
           // A user-level `plansDirectory` would let plan-mode writes land in the
           // business repository; pin it outside and disable all hooks.
           "--settings",
@@ -226,6 +268,7 @@ export function cliInvocationFor(
         ],
         env: {},
       };
+    }
     case "codex":
       return {
         args: ["exec", "--sandbox", "read-only", "--json", prompt],

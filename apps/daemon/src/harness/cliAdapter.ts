@@ -75,6 +75,8 @@ export class CliHarnessAdapter implements HarnessAdapter {
             ? request.continuity.nativeSessionId
             : null,
         sessionResume: this.descriptor.capabilities.sessionResume,
+        permissionMode: request.permissionMode,
+        mcpServers: request.mcpServers,
       },
       this.env,
     );

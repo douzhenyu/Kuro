@@ -1,4 +1,12 @@
-import { mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -9,8 +17,11 @@ import {
 } from "@kuro/core";
 import { canonicalPath } from "./paths.ts";
 import type {
+  ChangeSetRecord,
   ContextSnapshotRecord,
   ContextSnapshotScope,
+  FrictionKind,
+  FrictionRecord,
   HandoffPacketRecord,
   HandoffReason,
   HarnessId,
@@ -50,6 +61,8 @@ interface TaskRow {
   id: string;
   mission_id: string;
   objective: string;
+  acceptance_criteria: string;
+  write_scope: string;
   state: string;
   created_at: string;
   updated_at: string;
@@ -59,12 +72,39 @@ interface WorkerRunRow {
   id: string;
   mission_id: string;
   task_id: string;
+  attempt: number;
   agent_id: string;
   harness_id: string;
   state: string;
+  context_snapshot_id: string | null;
+  worktree_path: string | null;
+  branch: string | null;
   started_at: string;
   finished_at: string | null;
   failure_reason: string | null;
+}
+
+interface ChangeSetRow {
+  id: string;
+  mission_id: string;
+  task_id: string;
+  worker_run_id: string;
+  base_commit: string;
+  head_commit: string;
+  branch: string;
+  changed_files: string;
+  diff_stat: string;
+  patch: string;
+  created_at: string;
+}
+
+interface FrictionRow {
+  id: string;
+  mission_id: string;
+  worker_run_id: string | null;
+  kind: string;
+  message: string;
+  created_at: string;
 }
 
 interface MissionBriefRow {
@@ -181,6 +221,8 @@ export interface CreateTaskInput {
   id: string;
   missionId: string;
   objective: string;
+  acceptanceCriteria?: string[];
+  writeScope?: string[];
 }
 
 export interface CreateWorkerRunInput {
@@ -189,6 +231,34 @@ export interface CreateWorkerRunInput {
   taskId: string;
   agentId: string;
   harnessId: HarnessId;
+  attempt?: number;
+}
+
+export interface WorkerRunWorkspaceInput {
+  contextSnapshotId?: string | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+}
+
+export interface CreateChangeSetInput {
+  id: string;
+  missionId: string;
+  taskId: string;
+  workerRunId: string;
+  baseCommit: string;
+  headCommit: string;
+  branch: string;
+  changedFiles: string[];
+  diffStat: ChangeSetRecord["diffStat"];
+  patch: string;
+}
+
+export interface AddFrictionInput {
+  id: string;
+  missionId: string;
+  workerRunId: string | null;
+  kind: FrictionKind;
+  message: string;
 }
 
 export interface AppendEventInput {
@@ -275,6 +345,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   mission_id TEXT NOT NULL REFERENCES missions(id),
   objective TEXT NOT NULL,
+  acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+  write_scope TEXT NOT NULL DEFAULT '[]',
   state TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -284,12 +356,40 @@ CREATE TABLE IF NOT EXISTS worker_runs (
   id TEXT PRIMARY KEY,
   mission_id TEXT NOT NULL REFERENCES missions(id),
   task_id TEXT NOT NULL REFERENCES tasks(id),
+  attempt INTEGER NOT NULL DEFAULT 1,
   agent_id TEXT NOT NULL,
   harness_id TEXT NOT NULL,
   state TEXT NOT NULL,
+  context_snapshot_id TEXT,
+  worktree_path TEXT,
+  branch TEXT,
   started_at TEXT NOT NULL,
   finished_at TEXT,
   failure_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS changesets (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  worker_run_id TEXT NOT NULL REFERENCES worker_runs(id),
+  base_commit TEXT NOT NULL,
+  head_commit TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  changed_files TEXT NOT NULL,
+  diff_stat TEXT NOT NULL,
+  patch TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (worker_run_id)
+);
+
+CREATE TABLE IF NOT EXISTS friction_events (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  worker_run_id TEXT REFERENCES worker_runs(id),
+  kind TEXT NOT NULL,
+  message TEXT NOT NULL,
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS mission_events (
@@ -393,6 +493,9 @@ END;
 CREATE INDEX IF NOT EXISTS idx_missions_project ON missions(project_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission ON tasks(mission_id);
 CREATE INDEX IF NOT EXISTS idx_worker_runs_mission ON worker_runs(mission_id);
+CREATE INDEX IF NOT EXISTS idx_worker_runs_task ON worker_runs(task_id, attempt);
+CREATE INDEX IF NOT EXISTS idx_changesets_mission ON changesets(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_friction_mission ON friction_events(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_events_mission ON mission_events(mission_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_mission_pins_mission ON mission_pins(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_turns_mission ON mission_turns(mission_id, turn_index);
@@ -403,9 +506,48 @@ CREATE INDEX IF NOT EXISTS idx_context_snapshots_mission ON context_snapshots(mi
 const SQLITE_BUSY_ERRCODE = 5;
 const SQLITE_LOCKED_ERRCODE = 6;
 
+/**
+ * Columns added after the first schema shipped. `CREATE TABLE IF NOT EXISTS`
+ * never alters an existing table, so a runtime store left behind by an earlier
+ * Daemon is upgraded in place before any row is read or written.
+ */
+const COLUMN_MIGRATIONS: readonly {
+  table: string;
+  column: string;
+  definition: string;
+}[] = [
+  { table: "tasks", column: "acceptance_criteria", definition: "TEXT NOT NULL DEFAULT '[]'" },
+  { table: "tasks", column: "write_scope", definition: "TEXT NOT NULL DEFAULT '[]'" },
+  { table: "worker_runs", column: "attempt", definition: "INTEGER NOT NULL DEFAULT 1" },
+  { table: "worker_runs", column: "context_snapshot_id", definition: "TEXT" },
+  { table: "worker_runs", column: "worktree_path", definition: "TEXT" },
+  { table: "worker_runs", column: "branch", definition: "TEXT" },
+];
+
+function migrateColumns(db: DatabaseSync): void {
+  for (const migration of COLUMN_MIGRATIONS) {
+    const columns = db
+      .prepare(`PRAGMA table_info(${migration.table})`)
+      .all() as unknown as { name: string }[];
+    if (columns.some((column) => column.name === migration.column)) continue;
+    db.exec(
+      `ALTER TABLE ${migration.table} ADD COLUMN ${migration.column} ${migration.definition}`,
+    );
+  }
+}
+
 /** `?, ?, ?` for a bound `IN (...)` list, so state lists are never retyped. */
 function placeholders(values: readonly string[]): string {
   return values.map(() => "?").join(", ");
+}
+
+function isErrno(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
 }
 
 function isSqliteBusy(error: unknown): boolean {
@@ -418,27 +560,95 @@ function isSqliteBusy(error: unknown): boolean {
 }
 
 /**
- * Opens the runtime store and takes exclusive ownership of it (ADR-0009).
+ * Takes process-level ownership of the runtime store (ADR-0009).
  *
- * SQLite holds an OS-kernel `fcntl` inode lock (plus a per-inode lock table for
- * same-process handles) from the first write until the handle is closed. Taking
- * that lock inside one immediate write transaction therefore grants ownership
- * atomically: symlink aliases, concurrent in-process boots, and separate OS
- * processes all observe `SQLITE_BUSY` before they can read or mutate a row, and
- * an abruptly killed Daemon releases the lock with no stale lock files.
+ * A Daemon may only own one runtime store at a time. Ownership is an exclusive
+ * lock file created with `wx` next to the database: the file records the owning
+ * PID, so an abruptly killed Daemon leaves recoverable evidence instead of a
+ * permanently blocked store. A lock whose PID is no longer alive is stale and
+ * is replaced; a lock whose PID is alive means another Daemon owns the store —
+ * including a second `RuntimeStore` inside this same process.
  */
-function openExclusiveRuntimeStore(dbPath: string): DatabaseSync {
+class StoreOwnershipLock {
+  private readonly lockPath: string;
+  private readonly token: string;
+
+  private constructor(lockPath: string, token: string) {
+    this.lockPath = lockPath;
+    this.token = token;
+  }
+
+  static acquire(dbPath: string): StoreOwnershipLock {
+    const lockPath = `${dbPath}.lock`;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const token = `${process.pid}:${randomUUID()}`;
+      try {
+        const fd = openSync(lockPath, "wx");
+        try {
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, token }));
+        } finally {
+          closeSync(fd);
+        }
+        return new StoreOwnershipLock(lockPath, token);
+      } catch (error) {
+        if (!isErrno(error, "EEXIST")) throw error;
+        // The holder may have been killed without cleanup. Only a live PID
+        // proves another Daemon is still running.
+        if (isLockHolderAlive(lockPath)) {
+          throw new DaemonAlreadyRunningError(dbPath);
+        }
+        try {
+          rmSync(lockPath, { force: true });
+        } catch {
+          // Another boot reaped it first; the next `wx` attempt decides.
+        }
+      }
+    }
+    throw new DaemonAlreadyRunningError(dbPath);
+  }
+
+  release(): void {
+    try {
+      const raw = readFileSync(this.lockPath, "utf8");
+      const parsed = JSON.parse(raw) as { token?: unknown };
+      if (parsed.token !== this.token) return;
+      rmSync(this.lockPath, { force: true });
+    } catch {
+      // A missing lock file means ownership was already released.
+    }
+  }
+}
+
+/** True when the PID recorded in a lock file is still running. */
+function isLockHolderAlive(lockPath: string): boolean {
+  let raw: string;
+  try {
+    raw = readFileSync(lockPath, "utf8");
+  } catch {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    if (typeof parsed.pid !== "number") return false;
+    process.kill(parsed.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Opens the state database itself; ownership is already held by the caller. */
+function openRuntimeStore(dbPath: string): DatabaseSync {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath);
-    // Fail fast instead of waiting for another owner to release the store.
     db.exec("PRAGMA busy_timeout = 0;");
-    db.exec("PRAGMA locking_mode = EXCLUSIVE;");
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA foreign_keys = ON;");
     db.exec("BEGIN IMMEDIATE;");
     try {
       db.exec(SCHEMA);
+      migrateColumns(db);
       db.exec("COMMIT;");
     } catch (error) {
       try {
@@ -451,7 +661,6 @@ function openExclusiveRuntimeStore(dbPath: string): DatabaseSync {
     return db;
   } catch (error) {
     db?.close();
-    if (isSqliteBusy(error)) throw new DaemonAlreadyRunningError(dbPath);
     throw error;
   }
 }
@@ -463,6 +672,8 @@ function openExclusiveRuntimeStore(dbPath: string): DatabaseSync {
 export class RuntimeStore {
   readonly path: string;
   private readonly db: DatabaseSync;
+  /** Filesystem ownership proof released when the store closes. */
+  private readonly ownership: StoreOwnershipLock | null;
   private readonly now: () => Date;
   private transactionDepth = 0;
 
@@ -473,6 +684,8 @@ export class RuntimeStore {
       this.db = new DatabaseSync(this.path);
       this.db.exec("PRAGMA foreign_keys = ON;");
       this.db.exec(SCHEMA);
+      migrateColumns(this.db);
+      this.ownership = null;
       return;
     }
 
@@ -481,7 +694,13 @@ export class RuntimeStore {
     // Every alias of the same database must report the same identity.
     const canonicalDbPath = canonicalPath(resolvedPath);
     this.path = canonicalDbPath;
-    this.db = openExclusiveRuntimeStore(canonicalDbPath);
+    this.ownership = StoreOwnershipLock.acquire(canonicalDbPath);
+    try {
+      this.db = openRuntimeStore(canonicalDbPath);
+    } catch (error) {
+      this.ownership.release();
+      throw error;
+    }
   }
 
   /**
@@ -578,10 +797,20 @@ export class RuntimeStore {
     const timestamp = this.timestamp();
     this.db
       .prepare(
-        `INSERT INTO tasks (id, mission_id, objective, state, created_at, updated_at)
-         VALUES (?, ?, ?, 'pending', ?, ?)`,
+        `INSERT INTO tasks
+          (id, mission_id, objective, acceptance_criteria, write_scope, state,
+           created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
       )
-      .run(input.id, input.missionId, input.objective, timestamp, timestamp);
+      .run(
+        input.id,
+        input.missionId,
+        input.objective,
+        JSON.stringify(input.acceptanceCriteria ?? []),
+        JSON.stringify(input.writeScope ?? []),
+        timestamp,
+        timestamp,
+      );
     return this.getTask(input.id) as TaskRecord;
   }
 
@@ -613,14 +842,16 @@ export class RuntimeStore {
     this.db
       .prepare(
         `INSERT INTO worker_runs
-          (id, mission_id, task_id, agent_id, harness_id, state, started_at,
-           finished_at, failure_reason)
-         VALUES (?, ?, ?, ?, ?, 'running', ?, NULL, NULL)`,
+          (id, mission_id, task_id, attempt, agent_id, harness_id, state,
+           context_snapshot_id, worktree_path, branch, started_at, finished_at,
+           failure_reason)
+         VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, NULL, NULL, ?, NULL, NULL)`,
       )
       .run(
         input.id,
         input.missionId,
         input.taskId,
+        input.attempt ?? 1,
         input.agentId,
         input.harnessId,
         startedAt,
@@ -638,10 +869,43 @@ export class RuntimeStore {
   listWorkerRuns(missionId: string): WorkerRunRecord[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM worker_runs WHERE mission_id = ? ORDER BY started_at",
+        "SELECT * FROM worker_runs WHERE mission_id = ? ORDER BY started_at, rowid",
       )
       .all(missionId) as unknown as WorkerRunRow[];
     return rows.map(toWorkerRun);
+  }
+
+  listWorkerRunsForTask(taskId: string): WorkerRunRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM worker_runs WHERE task_id = ? ORDER BY attempt, rowid",
+      )
+      .all(taskId) as unknown as WorkerRunRow[];
+    return rows.map(toWorkerRun);
+  }
+
+  /** The immutable Context Snapshot, worktree, and branch a Run executed with. */
+  setWorkerRunWorkspace(
+    workerRunId: string,
+    input: WorkerRunWorkspaceInput,
+  ): WorkerRunRecord {
+    this.db
+      .prepare(
+        `UPDATE worker_runs
+            SET context_snapshot_id = COALESCE(?, context_snapshot_id),
+                worktree_path = COALESCE(?, worktree_path),
+                branch = COALESCE(?, branch)
+          WHERE id = ?`,
+      )
+      .run(
+        input.contextSnapshotId ?? null,
+        input.worktreePath ?? null,
+        input.branch ?? null,
+        workerRunId,
+      );
+    const workerRun = this.getWorkerRun(workerRunId);
+    if (!workerRun) throw new Error(`Worker Run not found: ${workerRunId}`);
+    return workerRun;
   }
 
   updateWorkerRunState(
@@ -710,8 +974,100 @@ export class RuntimeStore {
       mission,
       tasks: this.listTasks(missionId),
       workerRuns: this.listWorkerRuns(missionId),
+      changeSets: this.listChangeSets(missionId),
+      friction: this.listFriction(missionId),
       events: this.listEvents(missionId),
     };
+  }
+
+  createChangeSet(input: CreateChangeSetInput): ChangeSetRecord {
+    this.db
+      .prepare(
+        `INSERT INTO changesets
+          (id, mission_id, task_id, worker_run_id, base_commit, head_commit,
+           branch, changed_files, diff_stat, patch, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.taskId,
+        input.workerRunId,
+        input.baseCommit,
+        input.headCommit,
+        input.branch,
+        JSON.stringify(input.changedFiles),
+        JSON.stringify(input.diffStat),
+        input.patch,
+        this.timestamp(),
+      );
+    return this.getChangeSet(input.missionId, input.id) as ChangeSetRecord;
+  }
+
+  getChangeSet(missionId: string, changeSetId: string): ChangeSetRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM changesets WHERE mission_id = ? AND id = ?")
+      .get(missionId, changeSetId) as ChangeSetRow | undefined;
+    return row ? toChangeSet(row) : null;
+  }
+
+  getChangeSetByWorkerRun(workerRunId: string): ChangeSetRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM changesets WHERE worker_run_id = ?")
+      .get(workerRunId) as ChangeSetRow | undefined;
+    return row ? toChangeSet(row) : null;
+  }
+
+  listChangeSets(missionId: string): ChangeSetRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM changesets WHERE mission_id = ? ORDER BY created_at, rowid",
+      )
+      .all(missionId) as unknown as ChangeSetRow[];
+    return rows.map(toChangeSet);
+  }
+
+  addFriction(input: AddFrictionInput): FrictionRecord {
+    this.db
+      .prepare(
+        `INSERT INTO friction_events
+          (id, mission_id, worker_run_id, kind, message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.workerRunId,
+        input.kind,
+        input.message,
+        this.timestamp(),
+      );
+    return this.getFriction(input.missionId, input.id) as FrictionRecord;
+  }
+
+  getFriction(missionId: string, frictionId: string): FrictionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM friction_events WHERE mission_id = ? AND id = ?")
+      .get(missionId, frictionId) as FrictionRow | undefined;
+    return row ? toFriction(row) : null;
+  }
+
+  listFriction(missionId: string): FrictionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM friction_events WHERE mission_id = ? ORDER BY created_at, rowid",
+      )
+      .all(missionId) as unknown as FrictionRow[];
+    return rows.map(toFriction);
+  }
+
+  listFrictionForWorkerRun(workerRunId: string): FrictionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM friction_events WHERE worker_run_id = ? ORDER BY created_at, rowid",
+      )
+      .all(workerRunId) as unknown as FrictionRow[];
+    return rows.map(toFriction);
   }
 
   /**
@@ -1084,6 +1440,7 @@ export class RuntimeStore {
 
   close(): void {
     this.db.close();
+    this.ownership?.release();
   }
 
   private nextSequence(missionId: string): number {
@@ -1121,6 +1478,8 @@ function toTask(row: TaskRow): TaskRecord {
     id: row.id,
     missionId: row.mission_id,
     objective: row.objective,
+    acceptanceCriteria: JSON.parse(row.acceptance_criteria) as string[],
+    writeScope: JSON.parse(row.write_scope) as string[],
     state: row.state as TaskState,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -1132,12 +1491,43 @@ function toWorkerRun(row: WorkerRunRow): WorkerRunRecord {
     id: row.id,
     missionId: row.mission_id,
     taskId: row.task_id,
+    attempt: row.attempt,
     agentId: row.agent_id,
     harnessId: row.harness_id as HarnessId,
     state: row.state as WorkerRunState,
+    contextSnapshotId: row.context_snapshot_id,
+    worktreePath: row.worktree_path,
+    branch: row.branch,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
     failureReason: row.failure_reason,
+  };
+}
+
+function toChangeSet(row: ChangeSetRow): ChangeSetRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    taskId: row.task_id,
+    workerRunId: row.worker_run_id,
+    baseCommit: row.base_commit,
+    headCommit: row.head_commit,
+    branch: row.branch,
+    changedFiles: JSON.parse(row.changed_files) as string[],
+    diffStat: JSON.parse(row.diff_stat) as ChangeSetRecord["diffStat"],
+    patch: row.patch,
+    createdAt: row.created_at,
+  };
+}
+
+function toFriction(row: FrictionRow): FrictionRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    workerRunId: row.worker_run_id,
+    kind: row.kind as FrictionKind,
+    message: row.message,
+    createdAt: row.created_at,
   };
 }
 

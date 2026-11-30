@@ -149,6 +149,16 @@ export class UnknownAgentError extends Error {
   }
 }
 
+export class UnknownSquadError extends Error {
+  readonly squadId: string;
+
+  constructor(squadId: string) {
+    super(`Unknown Squad in Home Repo: ${squadId}`);
+    this.name = "UnknownSquadError";
+    this.squadId = squadId;
+  }
+}
+
 export class ProjectNotFoundError extends Error {
   readonly projectId: string;
 
@@ -171,7 +181,7 @@ export class ProjectSquadInvalidError extends Error {
 
   constructor(projectId: string, squadId: string, memberCount: number) {
     super(
-      `Project ${projectId} is bound to Squad ${squadId} with ${memberCount} member(s); Ticket #2 executes zero-member Solo Squads only`,
+      `Project ${projectId} is bound to Squad ${squadId} with ${memberCount} member(s), but a Solo binding requires a zero-member Squad`,
     );
     this.name = "ProjectSquadInvalidError";
     this.projectId = projectId;
@@ -184,6 +194,10 @@ export interface RegisterProjectOptions {
   name: string;
   path: string;
   agentId?: string;
+  /** Bind a reusable Squad; a non-empty Squad runs in Squad mode. */
+  squadId?: string;
+  /** Optional per-Project worktree setup hook persisted in `project.md`. */
+  setupHook?: string;
 }
 
 export interface RegisterProjectResult {
@@ -377,8 +391,9 @@ export class HomeRepo {
   }
 
   /**
-   * Binds a local Git repository to a Solo Agent. Solo is a zero-member Squad
-   * (ADR-0006), so a Squad document is persisted alongside the Project.
+   * Binds a local Git repository to a Squad (or a Solo Agent). Solo is a
+   * zero-member Squad (ADR-0006); a non-empty Squad runs in Squad mode and its
+   * Leader receives the Commander MCP surface.
    */
   async registerProject(
     options: RegisterProjectOptions,
@@ -404,6 +419,9 @@ export class HomeRepo {
       (project) => canonicalPath(project.path) === canonicalPath(repoPath),
     );
     if (existing) {
+      // A Squad-bound Project already has a user-owned Squad document: there is
+      // nothing Kuro could repair without risking an edit of the user's.
+      if (existing.mode !== "solo") return { project: existing, created: false };
       // A crash between the binding writes and their commit leaves the documents
       // on disk but outside Git, so a retried registration repairs the Solo Squad
       // and then commits whatever the interrupted run left behind — both
@@ -424,47 +442,57 @@ export class HomeRepo {
       return { project: existing, created: false };
     }
 
-    const agentId = options.agentId ?? DEFAULT_AGENT_ID;
-    const agent = await this.findAgent(agentId);
-    if (!agent) throw new UnknownAgentError(agentId);
-
     const projectId = this.idFactory();
-    const squadId = `squad-${projectId}`;
+    const binding = await this.resolveProjectBinding(options, projectId);
     const registeredAt = this.now().toISOString();
     const projectRelativePath = projectDocumentPath(projectId);
-    const squadRelativePath = squadDocumentPath(squadId);
     const projectContent = serializeDocument(
       {
         id: projectId,
         name: options.name,
         path: repoPath,
-        squad: squadId,
-        leader: agent.id,
-        mode: "solo",
+        squad: binding.squadId,
+        leader: binding.leaderId,
+        mode: binding.mode,
+        ...(options.setupHook ? { setupHook: options.setupHook } : {}),
         registeredAt,
       },
-      `# ${options.name}\n\nBound to the Solo Agent \`${agent.name}\` (${agent.id}).\nKuro never writes configuration into this repository.`,
+      binding.mode === "squad"
+        ? `# ${options.name}\n\nBound to Squad \`${binding.squadName}\` led by \`${binding.leaderName}\` (${binding.leaderId}).\nKuro never writes configuration into this repository.`
+        : `# ${options.name}\n\nBound to the Solo Agent \`${binding.leaderName}\` (${binding.leaderId}).\nKuro never writes configuration into this repository.`,
     );
-    const squadContent = serializeSoloSquadDocument(
-      options.name,
-      squadId,
-      agent.id,
-    );
+    const squadRelativePath =
+      binding.mode === "solo"
+        ? squadDocumentPath(binding.squadId)
+        : null;
+    const squadContent =
+      binding.mode === "solo"
+        ? serializeSoloSquadDocument(
+            options.name,
+            binding.squadId,
+            binding.leaderId,
+          )
+        : null;
 
-    // Validate both targets before writing either file: a pre-existing symlink
+    // Validate every target before writing either file: a pre-existing symlink
     // inside the Home Repo must never redirect a Project binding outside it.
-    for (const relativePath of [projectRelativePath, squadRelativePath]) {
+    const targets = [projectRelativePath, ...(squadRelativePath ? [squadRelativePath] : [])];
+    for (const relativePath of targets) {
       await this.assertHomeRepoWriteTarget(path.join(this.path, relativePath));
     }
 
     try {
       await this.writeHomeRepoFile(projectRelativePath, projectContent);
-      await this.writeHomeRepoFile(squadRelativePath, squadContent);
-      await gitAdd(this.path, [projectRelativePath, squadRelativePath]);
+      if (squadRelativePath && squadContent) {
+        await this.writeHomeRepoFile(squadRelativePath, squadContent);
+      }
+      await gitAdd(this.path, targets);
       await gitCommit(
         this.path,
-        `feat: register project "${options.name}" with Solo Agent ${agent.id}`,
-        [projectRelativePath, squadRelativePath],
+        binding.mode === "squad"
+          ? `feat: register project "${options.name}" with Squad ${binding.squadId}`
+          : `feat: register project "${options.name}" with Solo Agent ${binding.leaderId}`,
+        targets,
       );
     } catch (error) {
       // A failed second write or Git step must never leave an orphaned binding:
@@ -633,9 +661,54 @@ export class HomeRepo {
    * the Squad document's path — can never mask the write or commit error that
    * caused the rollback.
    */
+  /**
+   * Resolves the Squad (or Solo Agent) a new Project binding points at, and
+   * validates every referenced Agent before a single document is written.
+   * Solo keeps the zero-member Squad shape from ADR-0006.
+   */
+  private async resolveProjectBinding(
+    options: RegisterProjectOptions,
+    projectId: string,
+  ): Promise<{
+    mode: "solo" | "squad";
+    squadId: string;
+    squadName: string;
+    leaderId: string;
+    leaderName: string;
+  }> {
+    if (options.squadId) {
+      const squad = await this.findSquad(options.squadId);
+      if (!squad) throw new UnknownSquadError(options.squadId);
+      const leader = await this.findAgent(squad.leader);
+      if (!leader) throw new UnknownAgentError(squad.leader);
+      for (const memberId of squad.members) {
+        if (!(await this.findAgent(memberId))) {
+          throw new UnknownAgentError(memberId);
+        }
+      }
+      return {
+        mode: squad.members.length > 0 ? "squad" : "solo",
+        squadId: squad.id,
+        squadName: squad.name,
+        leaderId: leader.id,
+        leaderName: leader.name,
+      };
+    }
+    const agentId = options.agentId ?? DEFAULT_AGENT_ID;
+    const agent = await this.findAgent(agentId);
+    if (!agent) throw new UnknownAgentError(agentId);
+    return {
+      mode: "solo",
+      squadId: `squad-${projectId}`,
+      squadName: `${options.name} Solo`,
+      leaderId: agent.id,
+      leaderName: agent.name,
+    };
+  }
+
   private async rollbackProjectWrite(
     projectRelativePath: string,
-    squadRelativePath: string,
+    squadRelativePath: string | null,
   ): Promise<void> {
     await ignoreFailure(() =>
       rm(path.join(this.path, path.dirname(projectRelativePath)), {
@@ -643,10 +716,15 @@ export class HomeRepo {
         force: true,
       }),
     );
-    await ignoreFailure(() =>
-      rm(path.join(this.path, squadRelativePath), { force: true }),
-    );
-    await gitResetPaths(this.path, [projectRelativePath, squadRelativePath]);
+    if (squadRelativePath) {
+      await ignoreFailure(() =>
+        rm(path.join(this.path, squadRelativePath), { force: true }),
+      );
+    }
+    await gitResetPaths(this.path, [
+      projectRelativePath,
+      ...(squadRelativePath ? [squadRelativePath] : []),
+    ]);
   }
 
   /**
