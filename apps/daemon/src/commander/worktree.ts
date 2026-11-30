@@ -20,8 +20,10 @@ import {
   gitHead,
   gitTopLevel,
   parseGitPorcelainZ,
+  type GitOptions,
 } from "../git.ts";
 import { canonicalPath, isPathInside } from "../paths.ts";
+import { createProcessGroupController } from "../processGroup.ts";
 
 /** The Daemon-owned directory tree a worktree checkout may live in. */
 export class WorktreeIsolationError extends Error {
@@ -142,9 +144,6 @@ export interface WorktreeManagerOptions {
 
 const DEFAULT_SETUP_TIMEOUT_MS = 120_000;
 const DEFAULT_SETUP_KILL_ESCALATION_MS = 2_000;
-/** Upper bound for reaping a detached process group after termination. */
-const GROUP_DEATH_TIMEOUT_MS = 5_000;
-const GROUP_DEATH_POLL_MS = 20;
 
 /** Marker proving a directory tree is Daemon-owned and safe to sweep. */
 export const WORKTREES_ROOT_MARKER = ".kuro-worktrees-root";
@@ -177,15 +176,16 @@ const SUPPRESS_REPOSITORY_HOOKS = `core.hooksPath=${devNull}`;
  * `profile`) can never derive the same root and sweep each other's checkouts.
  */
 export function defaultWorktreesRoot(stateDbPath: string): string {
-  const directory = path.dirname(stateDbPath);
+  const canonicalDb = canonicalPath(stateDbPath);
+  const directory = path.dirname(canonicalDb);
   const storeName =
     path
-      .basename(stateDbPath)
+      .basename(canonicalDb)
       .replace(/[^A-Za-z0-9._-]+/g, "-")
       .replace(/^[.-]+|[.-]+$/g, "")
       .slice(0, 60) || "store";
   const digest = createHash("sha256")
-    .update(canonicalPath(stateDbPath))
+    .update(canonicalDb)
     .digest("hex")
     .slice(0, 12);
   return path.join(directory, "worktrees", `worktrees-${storeName}-${digest}`);
@@ -388,7 +388,10 @@ export class WorktreeManager {
   async commit(
     provision: WorktreeProvision,
     message: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<WorktreeCommit | null> {
+    const gitOpts: GitOptions =
+      options.signal !== undefined ? { signal: options.signal } : {};
     const repoRoot = await this.assertRepositoryIdentity(provision.repoPath);
     if (repoRoot !== provision.repoPath) {
       throw new WorkerBranchError(
@@ -397,11 +400,11 @@ export class WorktreeManager {
       );
     }
 
-    const branch = await git(provision.worktreePath, [
-      "symbolic-ref",
-      "--short",
-      "HEAD",
-    ]);
+    const branch = await git(
+      provision.worktreePath,
+      ["symbolic-ref", "--short", "HEAD"],
+      gitOpts,
+    );
     if (branch !== provision.branch) {
       throw new WorkerBranchError(
         provision.worktreePath,
@@ -409,68 +412,88 @@ export class WorktreeManager {
       );
     }
     try {
-      await git(provision.worktreePath, [
-        "merge-base",
-        "--is-ancestor",
-        provision.baseCommit,
-        "HEAD",
-      ]);
-    } catch {
+      await git(
+        provision.worktreePath,
+        ["merge-base", "--is-ancestor", provision.baseCommit, "HEAD"],
+        gitOpts,
+      );
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
       throw new WorkerBranchError(
         provision.worktreePath,
         `base commit ${provision.baseCommit} is no longer an ancestor of HEAD`,
       );
     }
 
-    const workerPaths = await this.workerOwnedPaths(provision);
-    let headCommit = (await gitHead(provision.worktreePath)) ?? provision.baseCommit;
+    const workerPaths = await this.workerOwnedPaths(provision, gitOpts);
+    let headCommit =
+      (await gitHead(provision.worktreePath, gitOpts)) ?? provision.baseCommit;
     if (workerPaths.length > 0) {
       // A fresh checkout starts with an index equal to `baseCommit`, so
       // resetting it only discards the worker's (and setup hook's) staging.
       // Everything the Agent actually owns is then re-staged from the working
       // tree; committing the index (no pathspec) is what lets a rename's
       // deleted source path be part of the delivery.
-      await git(provision.worktreePath, ["reset", "--quiet"]);
-      await git(provision.worktreePath, ["add", "--all", "--", ...workerPaths]);
-      headCommit = await gitCommitStaged(provision.worktreePath, message);
+      await git(provision.worktreePath, ["reset", "--quiet"], gitOpts);
+      await git(
+        provision.worktreePath,
+        ["add", "--all", "--", ...workerPaths],
+        gitOpts,
+      );
+      headCommit = await gitCommitStaged(
+        provision.worktreePath,
+        message,
+        gitOpts,
+      );
     }
 
     // A Worker Run that commits its own work with `git add -A` can sweep the
-    // setup hook's still-untracked output into its commit. Those entries are
-    // not the Agent's work, so they are stripped from the worker branch before
-    // the ChangeSet is computed.
+    // setup hook's untouched output (tracked or untracked) into its commit.
+    // Rebuilding cleanly onto `baseCommit` ensures neither the final diff nor
+    // intermediate commits in the retained worker branch carry setup artifacts.
     if (headCommit !== provision.baseCommit) {
       headCommit = await this.stripUntouchedSetupArtifacts(
         provision,
         headCommit,
         message,
+        gitOpts,
       );
     }
 
     if (headCommit === provision.baseCommit) return null;
 
     const base = provision.baseCommit;
-    // `--no-renames` reports BOTH sides of a committed rename, so a deletion
-    // whose source path is outside the write scope is still checked.
+    // `--no-renames` reports BOTH sides of a committed rename, and
+    // `--ignore-submodules=none` overrides any repo-local `diff.ignoreSubmodules`
+    // so an out-of-scope gitlink change cannot slip past write-scope checks.
     const listed = await git(
       provision.worktreePath,
       [
         "diff",
         "--no-renames",
         "--no-ext-diff",
+        "--ignore-submodules=none",
         "--name-only",
         "-z",
         base,
         headCommit,
       ],
-      { trim: false },
+      { ...gitOpts, trim: false },
     );
     const changedFiles = listed.split("\0").filter((entry) => entry !== "");
 
     const numstat = await git(
       provision.worktreePath,
-      ["diff", "--no-renames", "--no-ext-diff", "--numstat", base, headCommit],
-      { trim: false },
+      [
+        "diff",
+        "--no-renames",
+        "--no-ext-diff",
+        "--ignore-submodules=none",
+        "--numstat",
+        base,
+        headCommit,
+      ],
+      { ...gitOpts, trim: false },
     );
     let insertions = 0;
     let deletions = 0;
@@ -483,12 +506,21 @@ export class WorktreeManager {
 
     // `--no-textconv` refuses a repository-local textconv driver (which would
     // render a binary edit as text), `--no-ext-diff` bypasses configured diff
-    // helpers, and `--binary` keeps a binary edit reproducible instead of
-    // reducing it to "Binary files differ".
+    // helpers, `--ignore-submodules=none` keeps gitlink changes visible, and
+    // `--binary` keeps a binary edit reproducible instead of reducing it to
+    // "Binary files differ".
     const patch = await git(
       provision.worktreePath,
-      ["diff", "--no-textconv", "--no-ext-diff", "--binary", base, headCommit],
-      { trim: false },
+      [
+        "diff",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--ignore-submodules=none",
+        "--binary",
+        base,
+        headCommit,
+      ],
+      { ...gitOpts, trim: false },
     );
 
     return {
@@ -504,19 +536,18 @@ export class WorktreeManager {
   }
 
   /**
-   * Removes setup-hook output that a worker committed untouched, so an
-   * `git add -A && git commit` inside the checkout cannot smuggle the hook's
-   * own files into the Agent's ChangeSet.
+   * Removes setup-hook output (both untracked files and setup-modified tracked
+   * files) that a worker committed untouched, rewriting cleanly onto
+   * `baseCommit` so the retained worker branch history never retains leaked
+   * setup artifacts (such as `.env` files or hook edits).
    */
   private async stripUntouchedSetupArtifacts(
     provision: WorktreeProvision,
     headCommit: string,
     message: string,
+    gitOpts: GitOptions = {},
   ): Promise<string> {
-    const untrackedBaseline = provision.setupArtifacts.filter(
-      (artifact) => !artifact.tracked,
-    );
-    if (untrackedBaseline.length === 0) return headCommit;
+    if (provision.setupArtifacts.length === 0) return headCommit;
 
     const changed = new Set(
       (
@@ -526,20 +557,22 @@ export class WorktreeManager {
             "diff",
             "--no-renames",
             "--no-ext-diff",
+            "--ignore-submodules=none",
             "--name-only",
             "-z",
             provision.baseCommit,
             headCommit,
           ],
-          { trim: false },
+          { ...gitOpts, trim: false },
         )
       )
         .split("\0")
         .filter((entry) => entry !== ""),
     );
 
-    const leaked: string[] = [];
-    for (const artifact of untrackedBaseline) {
+    const leakedUntracked: string[] = [];
+    const leakedTracked: string[] = [];
+    for (const artifact of provision.setupArtifacts) {
       if (!changed.has(artifact.path)) continue;
       const current = await fingerprintPath(
         provision.worktreePath,
@@ -547,36 +580,48 @@ export class WorktreeManager {
       );
       // A setup artifact the Agent actually modified is genuine work.
       if (current !== artifact.fingerprint) continue;
-      leaked.push(artifact.path);
+      if (artifact.tracked) leakedTracked.push(artifact.path);
+      else leakedUntracked.push(artifact.path);
     }
-    if (leaked.length === 0) return headCommit;
+    if (leakedUntracked.length === 0 && leakedTracked.length === 0) {
+      return headCommit;
+    }
 
-    await git(provision.worktreePath, [
-      "rm",
-      "-r",
-      "--force",
-      "--quiet",
-      "--",
-      ...leaked,
-    ]);
-    const stripped = await gitCommitStaged(
+    if (leakedUntracked.length > 0) {
+      await git(
+        provision.worktreePath,
+        ["rm", "-r", "--force", "--quiet", "--", ...leakedUntracked],
+        gitOpts,
+      );
+    }
+    if (leakedTracked.length > 0) {
+      await git(
+        provision.worktreePath,
+        ["checkout", provision.baseCommit, "--", ...leakedTracked],
+        gitOpts,
+      );
+    }
+
+    // Squash onto `baseCommit` so no ancestor commit on the retained worker
+    // branch keeps the leaked setup artifact in Git history.
+    await git(
       provision.worktreePath,
-      `${message} (excluding untouched setup artifacts)`,
+      ["reset", "--soft", provision.baseCommit],
+      gitOpts,
     );
-
     const remaining = (
       await git(
         provision.worktreePath,
         [
           "diff",
+          "--cached",
           "--no-renames",
           "--no-ext-diff",
+          "--ignore-submodules=none",
           "--name-only",
           "-z",
-          provision.baseCommit,
-          stripped,
         ],
-        { trim: false },
+        { ...gitOpts, trim: false },
       )
     )
       .split("\0")
@@ -587,7 +632,7 @@ export class WorktreeManager {
         "its only commit contained untouched setup-hook artifacts",
       );
     }
-    return stripped;
+    return gitCommitStaged(provision.worktreePath, message, gitOpts);
   }
 
   /**
@@ -768,8 +813,9 @@ export class WorktreeManager {
     repoRoot: string,
     worktreePath: string,
   ): Promise<void> {
-    // Never let a stored path (or a symlinked ancestor) redirect a recursive
-    // delete outside the verified root.
+    // Prove the root STILL belongs to this runtime store and the target is
+    // physically inside it before touching Git or deleting files.
+    await this.assertManagedRoot();
     this.assertManagedContainment(worktreePath);
     await git(repoRoot, [
       "worktree",
@@ -799,8 +845,12 @@ export class WorktreeManager {
    */
   private async workerOwnedPaths(
     provision: WorktreeProvision,
+    gitOpts: GitOptions = {},
   ): Promise<string[]> {
-    const current = await this.snapshotWorkingTree(provision.worktreePath);
+    const current = await this.snapshotWorkingTree(
+      provision.worktreePath,
+      gitOpts,
+    );
     const baseline = new Map(
       provision.setupArtifacts.map((artifact) => [
         artifact.path,
@@ -820,11 +870,12 @@ export class WorktreeManager {
    */
   private async snapshotWorkingTree(
     worktreePath: string,
+    gitOpts: GitOptions = {},
   ): Promise<WorktreeArtifact[]> {
     const status = await git(
       worktreePath,
-      ["status", "--porcelain=v1", "-z", "-uall"],
-      { trim: false },
+      ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"],
+      { ...gitOpts, trim: false },
     );
     const artifacts = new Map<string, WorktreeArtifact>();
     for (const entry of parseGitPorcelainZ(status)) {
@@ -882,63 +933,11 @@ export class WorktreeManager {
       child.stderr?.on("data", capture);
 
       let settled = false;
-      let terminated = false;
-      let escalation: NodeJS.Timeout | null = null;
-      const groupAlive = (): boolean => {
-        if (child.pid === undefined) return false;
-        try {
-          process.kill(-child.pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      const killGroup = (sig: NodeJS.Signals): void => {
-        if (child.pid === undefined) return;
-        try {
-          process.kill(-child.pid, sig);
-        } catch {
-          try {
-            child.kill(sig);
-          } catch {
-            // The hook may have exited already.
-          }
-        }
-      };
-      /**
-       * Keeps sending `SIGKILL` to the whole group until it is gone. The direct
-       * hook process exiting is NOT evidence that its descendants are dead: a
-       * child that ignores `SIGTERM` would otherwise survive the hook.
-       */
-      const escalate = (): void => {
-        if (settled) return;
-        killGroup("SIGKILL");
-        if (!groupAlive()) {
-          if (escalation !== null) clearTimeout(escalation);
-          escalation = null;
-          return;
-        }
-        escalation = setTimeout(escalate, this.setupKillEscalationMs);
-        escalation.unref?.();
-      };
-      const kill = (): void => {
-        terminated = true;
-        killGroup("SIGTERM");
-        escalation ??= setTimeout(escalate, this.setupKillEscalationMs);
-        escalation.unref?.();
-      };
-      /** Resolves only once every process in the hook's group is gone. */
-      const waitForGroupDeath = async (): Promise<void> => {
-        if (child.pid === undefined) return;
-        const deadline = Date.now() + GROUP_DEATH_TIMEOUT_MS;
-        while (Date.now() < deadline) {
-          if (!groupAlive()) return;
-          killGroup("SIGKILL");
-          await new Promise<void>((resolveWait) => {
-            setTimeout(resolveWait, GROUP_DEATH_POLL_MS);
-          });
-        }
-      };
+      const group = createProcessGroupController(child, {
+        detached: true,
+        escalationMs: this.setupKillEscalationMs,
+      });
+      const kill = (): void => group.terminate();
       const timer = setTimeout(kill, this.setupTimeoutMs);
       timer.unref?.();
       const onAbort = (): void => kill();
@@ -950,14 +949,19 @@ export class WorktreeManager {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         void (async () => {
-          // A terminated hook must not resolve while a surviving descendant is
-          // still running in the checked-out worktree.
-          if (terminated) await waitForGroupDeath();
-          if (escalation !== null) clearTimeout(escalation);
-          escalation = null;
-          child.stdout?.destroy();
-          child.stderr?.destroy();
+          // Reap every process in the detached group unconditionally — whether
+          // the hook timed out, aborted, or exited leaving descendants alive.
+          let reapError: unknown = null;
+          try {
+            await group.reap();
+          } catch (caught) {
+            reapError = caught;
+          } finally {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          }
           if (error) reject(error);
+          else if (reapError) reject(reapError);
           else resolve();
         })();
       };
@@ -970,10 +974,6 @@ export class WorktreeManager {
       // `exit` decides the outcome: a descendant holding an inherited pipe keeps
       // `close` pending forever, and the hook itself is already done.
       child.once("exit", (code, exitSignal) => {
-        // Reap the whole group so a background child cannot survive the hook.
-        // When the hook was terminated, `finish` keeps escalating until the
-        // group is provably gone instead of trusting this one `SIGKILL`.
-        if (!terminated) killGroup("SIGKILL");
         if (signal?.aborted) {
           finish(new WorktreeSetupError(worktreePath, hook, output));
           return;

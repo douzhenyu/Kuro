@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
@@ -1973,12 +1973,12 @@ test("a worker file inside a setup-created untracked directory never stages its 
   assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
 });
 
-test("a worker that commits everything itself cannot leak untouched setup artifacts into the ChangeSet", async (t) => {
+test("a worker that commits everything itself cannot leak untouched setup artifacts into the ChangeSet or branch history", async (t) => {
   const observed: { artifact?: { changeSet: ChangeSetRecord } } = {};
 
   const { url, project, businessRepo, businessBefore } = await setup(t, {
     setupHook:
-      "mkdir -p generated && printf 'setup artifact\\n' > generated/setup.txt",
+      "mkdir -p generated && printf 'setup artifact\\n' > generated/setup.txt && printf 'setup tracked edit\\n' >> README.md",
     codex: async (request) => {
       await writeFile(
         path.join(request.projectPath, "generated", "worker.txt"),
@@ -2008,10 +2008,22 @@ test("a worker that commits everything itself cannot leak untouched setup artifa
   assert.deepEqual(changeSet.changedFiles, ["generated/worker.txt"]);
   assert.doesNotMatch(
     changeSet.patch,
-    /setup artifact/,
-    "an untouched setup artifact must be stripped from the worker branch",
+    /setup artifact|setup tracked edit/,
+    "neither untracked nor tracked untouched setup edits may appear in the patch",
   );
   assert.match(changeSet.patch, /\+worker delivery/);
+  // Verify the entire retained worker branch commit history is clean too — no
+  // intermediate parent commit may retain the leaked setup artifact.
+  const branchHistory = await runGit(businessRepo, [
+    "log",
+    "-p",
+    `${changeSet.baseCommit}..${changeSet.headCommit}`,
+  ]);
+  assert.doesNotMatch(
+    branchHistory,
+    /setup artifact|setup tracked edit/,
+    "the retained worker branch history must not contain leaked setup artifacts",
+  );
   assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
 });
 
@@ -2059,32 +2071,42 @@ test("a repository-local textconv driver cannot turn a binary edit into a text p
 });
 
 test("a Worker Run that exceeds its deadline during commit/capture settles as timed out", async (t) => {
-  const observed: { status?: WorkerStatusBody } = {};
+  const observed: {
+    status?: WorkerStatusBody;
+    workerReturned: boolean;
+    workerFinishedAt?: number;
+  } = { workerReturned: false };
 
-  const { url, project, daemon } = await setup(t, {
-    codex: writingWorker("slow-commit.txt", "too late\n"),
+  // Write a real incompressible binary payload so Git's `add` + `commit` +
+  // `diff --binary` genuinely takes longer than the remaining deadline without
+  // mocking or monkey-patching WorktreeManager.
+  const { randomBytes } = await import("node:crypto");
+  const payload = randomBytes(16 * 1024 * 1024);
+
+  const { url, project } = await setup(t, {
+    codex: async (request) => {
+      await writeFile(path.join(request.projectPath, "heavy.bin"), payload);
+      observed.workerReturned = true;
+      observed.workerFinishedAt = Date.now();
+    },
     leader: leaderScript(async (tools) => {
       const dispatched = (await tools.call("worker_dispatch", {
-        objective: "Deliver just before the deadline",
+        objective: "Deliver a heavy binary payload right at the deadline",
         agentId: "coder",
-        timeoutMs: 200,
+        timeoutMs: 250,
       })) as { workerRunId: string };
       observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
     }),
   });
 
-  // Git commit/capture is slower than the Worker Run's deadline. The deadline
-  // must stay live through delivery instead of being cleared when the Harness
-  // stream ends.
-  const originalCommit = daemon.worktrees.commit.bind(daemon.worktrees);
-  daemon.worktrees.commit = async (...args) => {
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    return originalCommit(...args);
-  };
-
   const mission = await startMission(url, project.id, "Slow capture");
   const detail = await waitForMission(url, mission.id, "failed");
 
+  assert.equal(
+    observed.workerReturned,
+    true,
+    "the Harness finished and capture genuinely began before timing out",
+  );
   assert.equal(observed.status?.workerRun.state, "timed_out");
   assert.equal(observed.status?.workerRun.changeSetId, null);
   assert.deepEqual(
@@ -2093,16 +2115,20 @@ test("a Worker Run that exceeds its deadline during commit/capture settles as ti
   );
   assert.match(
     observed.status?.friction[0]?.message ?? "",
-    /timed out after 200ms/,
+    /timed out after 250ms/,
   );
   assert.equal(detail.changeSets.length, 0, "a timed-out capture persists no ChangeSet");
 });
 
 test("a failing attempt still commits failed state and Friction when worktree cleanup itself fails", async (t) => {
   const observed: { status?: WorkerStatusBody } = {};
+  let repoToDelete = "";
 
-  const { url, project, daemon } = await setup(t, {
+  const { url, project, businessRepo } = await setup(t, {
     codex: async () => {
+      // Remove the real target repository's `.git` directory mid-run so the
+      // real `WorktreeManager.discard` fails without any stubbing.
+      await rm(path.join(repoToDelete, ".git"), { recursive: true, force: true });
       throw new Error("worker blew up");
     },
     leader: leaderScript(async (tools) => {
@@ -2113,12 +2139,7 @@ test("a failing attempt still commits failed state and Friction when worktree cl
       observed.status = await awaitWorkerTerminal(tools, dispatched.workerRunId);
     }),
   });
-
-  // The Project repository disappears mid-run, so discarding the checkout
-  // throws. The terminal transaction and its Friction record must still land.
-  daemon.worktrees.discard = async () => {
-    throw new Error("simulated repository removal during discard");
-  };
+  repoToDelete = businessRepo;
 
   const mission = await startMission(url, project.id, "Resilient failure settlement");
   const detail = await waitForMission(url, mission.id, "failed");

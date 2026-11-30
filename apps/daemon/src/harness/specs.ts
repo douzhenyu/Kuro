@@ -74,7 +74,11 @@ export const HARNESS_SPECS: readonly HarnessSpec[] = [
     name: "Pi",
     command: "pi",
     protocol: "CLI",
-    capabilities: { ...READ_ONLY_CAPABILITIES },
+    // Pi's built-in `edit`/`write` tools accept arbitrary absolute paths and
+    // follow symlinks with no workspace sandbox (ADR-0007, ADR-0008). Declare
+    // `permissionControl: false` so writable Worker Runs refuse Pi while
+    // read-only Agents continue to run with `--tools read,grep,find,ls`.
+    capabilities: { ...READ_ONLY_CAPABILITIES, permissionControl: false },
   },
 ];
 
@@ -351,6 +355,11 @@ export function cliInvocationFor(
       };
     }
     case "pi":
+      if (input.permissionMode === "workspace-write") {
+        throw new Error(
+          "Pi does not support workspace-write isolation: its built-in file tools have no workspace sandbox",
+        );
+      }
       return {
         args: [
           "-p",
@@ -362,9 +371,7 @@ export function cliInvocationFor(
           "--no-extensions",
           "--no-skills",
           "--tools",
-          input.permissionMode === "workspace-write"
-            ? "read,edit,write,grep,find,ls"
-            : "read,grep,find,ls",
+          "read,grep,find,ls",
           "--append-system-prompt",
           input.agentInstructions,
           input.prompt ?? input.objective,

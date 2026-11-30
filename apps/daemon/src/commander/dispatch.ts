@@ -801,10 +801,12 @@ export class WorkerDispatchService {
         patch: string;
       } | null = null;
       if (provision !== null) {
-        // Cancellation and timeout stay live through commit and capture.
+        // Cancellation and timeout stay live through commit and capture, and
+        // abort any blocked Git subprocess immediately via `signal`.
         const commit = await this.worktrees.commit(
           provision,
           `feat(${agent.id}): ${task.objective.slice(0, 72)}`,
+          { signal: handle.controller.signal },
         );
         const afterCommit = this.terminalFailure(handle, input.timeoutMs);
         if (afterCommit !== null) {

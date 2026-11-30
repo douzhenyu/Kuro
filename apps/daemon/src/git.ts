@@ -75,6 +75,8 @@ export interface GitOptions {
    * against its C-quoted form.
    */
   trim?: boolean;
+  /** Aborts the Git subprocess immediately when the Worker Run cancels or times out. */
+  signal?: AbortSignal;
 }
 
 export async function git(
@@ -87,6 +89,8 @@ export async function git(
       cwd,
       maxBuffer: 10 * 1024 * 1024,
       env: gitEnvironment(),
+      signal: options.signal,
+      killSignal: "SIGKILL",
     });
     return options.trim === false ? stdout : stdout.trim();
   } catch (error) {
@@ -227,10 +231,14 @@ async function directoryExists(target: string): Promise<boolean> {
   }
 }
 
-export async function gitHead(cwd: string): Promise<string | null> {
+export async function gitHead(
+  cwd: string,
+  options: GitOptions = {},
+): Promise<string | null> {
   try {
-    return await git(cwd, ["rev-parse", "--verify", "HEAD"]);
-  } catch {
+    return await git(cwd, ["rev-parse", "--verify", "HEAD"], options);
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
     return null;
   }
 }
@@ -293,17 +301,22 @@ export async function gitCommit(
 export async function gitCommitStaged(
   cwd: string,
   message: string,
+  options: GitOptions = {},
 ): Promise<string> {
-  await git(cwd, [
-    ...COMMIT_IDENTITY,
-    "-c",
-    DISABLED_HOOKS_PATH,
-    "commit",
-    "--no-verify",
-    "-m",
-    message,
-  ]);
-  const head = await gitHead(cwd);
+  await git(
+    cwd,
+    [
+      ...COMMIT_IDENTITY,
+      "-c",
+      DISABLED_HOOKS_PATH,
+      "commit",
+      "--no-verify",
+      "-m",
+      message,
+    ],
+    options,
+  );
+  const head = await gitHead(cwd, options);
   if (!head) throw new Error(`git commit did not produce a HEAD in ${cwd}`);
   return head;
 }

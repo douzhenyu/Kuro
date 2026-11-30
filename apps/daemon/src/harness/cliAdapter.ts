@@ -6,6 +6,7 @@ import type {
   HarnessStreamEvent,
 } from "@kuro/core";
 import { sanitizeGitEnv } from "../git.ts";
+import { createProcessGroupController } from "../processGroup.ts";
 import { JsonlLineBuffer, parseHarnessLine } from "./events.ts";
 import { cliInvocationFor } from "./specs.ts";
 
@@ -17,9 +18,6 @@ export interface CliHarnessAdapterOptions {
 }
 
 const DEFAULT_ABORT_ESCALATION_MS = 3_000;
-/** Upper bound for reaping a detached process group after cancellation. */
-const GROUP_DEATH_TIMEOUT_MS = 5_000;
-const GROUP_DEATH_POLL_MS = 20;
 /** Grace period for a CLI to exit on its own after a terminal JSONL event. */
 const TERMINAL_EXIT_GRACE_MS = 200;
 /**
@@ -185,63 +183,11 @@ export class CliHarnessAdapter implements HarnessAdapter {
     });
 
     let aborted = false;
-    let terminated = false;
-    let escalation: NodeJS.Timeout | null = null;
-    const kill = (sig: NodeJS.Signals): void => {
-      if (detached && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, sig);
-          return;
-        } catch {
-          // The group is already gone; fall back to the direct child.
-        }
-      }
-      try {
-        child.kill(sig);
-      } catch {
-        // The process may already have exited.
-      }
-    };
-    /** Whether any process in the CLI's own group is still alive. */
-    const groupAlive = (): boolean => {
-      if (!detached || child.pid === undefined) return false;
-      try {
-        process.kill(-child.pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    /**
-     * Keeps sending `SIGKILL` to the whole group until it reports `ESRCH`. The
-     * direct child exiting is not evidence that the group is gone: a descendant
-     * that ignores `SIGTERM` must still be killed before cancellation resolves.
-     */
-    const escalate = (): void => {
-      escalation = null;
-      kill("SIGKILL");
-      if (!groupAlive()) return;
-      escalation = setTimeout(escalate, this.abortEscalationMs);
-      escalation.unref?.();
-    };
-    const terminate = (): void => {
-      terminated = true;
-      kill("SIGTERM");
-      escalation ??= setTimeout(escalate, this.abortEscalationMs);
-      escalation.unref?.();
-    };
-    /** Resolves only once every process in the CLI's group is gone. */
-    const waitForGroupDeath = async (): Promise<void> => {
-      if (!detached || child.pid === undefined) return;
-      const deadline = Date.now() + GROUP_DEATH_TIMEOUT_MS;
-      while (Date.now() < deadline) {
-        if (!groupAlive()) return;
-        kill("SIGKILL");
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, GROUP_DEATH_POLL_MS);
-        });
-      }
-    };
+    const group = createProcessGroupController(child, {
+      detached,
+      escalationMs: this.abortEscalationMs,
+    });
+    const terminate = (): void => group.terminate();
 
     const onAbort = (): void => {
       aborted = true;
@@ -440,16 +386,15 @@ export class CliHarnessAdapter implements HarnessAdapter {
         terminate();
         await exited;
       }
-      // Killing the direct child is not enough: keep escalating until the
-      // whole group is gone, so a SIGTERM-ignoring descendant cannot outlive
-      // the cancellation that reported the Worker Run settled.
-      if (terminated) await waitForGroupDeath();
-      releasePipes();
-      if (escalation !== null) {
-        clearTimeout(escalation);
-        escalation = null;
+      // Reap any surviving descendants in the detached group unconditionally —
+      // whether the CLI was aborted or exited on its own with an error while
+      // leaving child processes running.
+      try {
+        await group.reap();
+      } finally {
+        releasePipes();
+        cancelPipeRelease();
       }
-      cancelPipeRelease();
     }
   }
 }

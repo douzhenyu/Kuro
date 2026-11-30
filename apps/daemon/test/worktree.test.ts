@@ -40,8 +40,8 @@ test("the default worktrees root is unique per SQLite runtime store", () => {
   );
   assert.equal(
     path.dirname(first),
-    path.join(stateDirectory, "worktrees"),
-    "the root stays inside the state directory",
+    path.join(canonicalPath(stateDirectory), "worktrees"),
+    "the root stays inside the canonical state directory",
   );
   // The same store always derives the same root.
   assert.equal(
@@ -385,6 +385,27 @@ test("a worktrees root stamped by another runtime store is refused instead of sw
     "first store",
     "a foreign store's checkout must survive an unrelated sweep",
   );
+
+  // `release` and `discard` must also verify the root marker before deleting.
+  const repo = await makeGitRepository(root, "foreign-owner-repo");
+  await assert.rejects(
+    () => second.release({ repoPath: repo, worktreePath: checkout }),
+    WorktreeRootError,
+  );
+  await assert.rejects(
+    () =>
+      second.discard({
+        repoPath: repo,
+        worktreePath: checkout,
+        branch: "kuro/mission-a/worker-run-a",
+      }),
+    WorktreeRootError,
+  );
+  assert.equal(
+    await readFile(path.join(checkout, "delivery.txt"), "utf8"),
+    "first store",
+    "neither release nor discard may delete inside a foreign-owned root",
+  );
 });
 
 test("a symlinked ancestor that escapes the managed root is refused by sweep, release, and discard", async (t) => {
@@ -443,4 +464,115 @@ test("a symlinked ancestor that escapes the managed root is refused by sweep, re
     "must survive",
     "no cleanup path may delete outside the managed root",
   );
+});
+
+test("defaultWorktreesRoot resolves to the same directory when the database is opened via a symlink", async (t) => {
+  const root = await makeTempDir("worktree-symlink-db");
+  t.after(() => removeDir(root));
+  const realDir = path.join(root, "real-state");
+  const aliasDir = path.join(root, "alias-state");
+  await mkdir(realDir, { recursive: true });
+  await mkdir(aliasDir, { recursive: true });
+  const realDb = path.join(realDir, "state.db");
+  await writeFile(realDb, "", "utf8");
+  const aliasDb = path.join(aliasDir, "other-name.db");
+  await symlink(realDb, aliasDb);
+
+  assert.equal(
+    defaultWorktreesRoot(aliasDb),
+    defaultWorktreesRoot(realDb),
+    "opening the same database through a differently named symlink must derive the same worktree root",
+  );
+});
+
+test("commit overrides repository diff.ignoreSubmodules=all so gitlink changes stay visible", async (t) => {
+  const root = await makeTempDir("worktree-submodule-diff");
+  t.after(() => removeDir(root));
+  const subRepo = await makeGitRepository(root, "sub-repo");
+  const repo = await makeGitRepository(root, "parent-repo");
+  await runGit(repo, [
+    "-c",
+    "protocol.file.allow=always",
+    "submodule",
+    "add",
+    subRepo,
+    "vendor/sub",
+  ]);
+  await runGit(repo, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@localhost",
+    "commit",
+    "-m",
+    "add submodule",
+  ]);
+  await runGit(repo, ["config", "diff.ignoreSubmodules", "all"]);
+  await runGit(repo, ["config", "status.ignoreSubmodules", "all"]);
+
+  // Advance the upstream submodule so the worker can move the gitlink pointer.
+  await writeFile(path.join(subRepo, "next.txt"), "v2\n", "utf8");
+  await runGit(subRepo, ["add", "next.txt"]);
+  await runGit(subRepo, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@localhost",
+    "commit",
+    "-m",
+    "advance sub",
+  ]);
+  const newSubHead = await runGit(subRepo, ["rev-parse", "HEAD"]);
+
+  const manager = new WorktreeManager({ root: path.join(root, "worktrees") });
+  const provision = await manager.provision({
+    repoPath: repo,
+    missionId: "mission-sub",
+    workerRunId: "worker-run-sub",
+  });
+
+  // Update the gitlink index entry directly and commit on the worker branch.
+  await runGit(provision.worktreePath, [
+    "update-index",
+    "--cacheinfo",
+    `160000,${newSubHead},vendor/sub`,
+  ]);
+  await runGit(provision.worktreePath, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@localhost",
+    "commit",
+    "-m",
+    "bump submodule pointer",
+  ]);
+
+  const committed = await manager.commit(provision, "deliver submodule change");
+  assert.ok(committed);
+  assert.deepEqual(committed.changedFiles, ["vendor/sub"]);
+  assert.match(committed.patch, /Subproject commit/);
+});
+
+test("commit aborts promptly when its AbortSignal is triggered", async (t) => {
+  const root = await makeTempDir("worktree-commit-abort");
+  t.after(() => removeDir(root));
+  const repo = await makeGitRepository(root, "business-repo");
+  const manager = new WorktreeManager({ root: path.join(root, "worktrees") });
+  const provision = await manager.provision({
+    repoPath: repo,
+    missionId: "mission-abort",
+    workerRunId: "worker-run-abort",
+  });
+  await writeFile(path.join(provision.worktreePath, "file.txt"), "data\n", "utf8");
+
+  const controller = new AbortController();
+  controller.abort("cancelled before capture");
+  await assert.rejects(
+    () => manager.commit(provision, "aborted delivery", { signal: controller.signal }),
+  );
+  await manager.discard({
+    repoPath: repo,
+    worktreePath: provision.worktreePath,
+    branch: provision.branch,
+  });
 });

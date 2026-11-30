@@ -120,14 +120,13 @@ touched. Worktrees and branches are keyed by **Worker Run**, so two Tasks
 dispatched to the same Agent can never collide.
 
 A setup hook's non-ignored files and symlinks are fingerprinted after it runs
-(`git status --porcelain=v1 -z -uall`, so every file of a setup-created untracked
+(`git status --porcelain=v1 -z -uall --ignore-submodules=none`, so every file of a setup-created untracked
 directory is captured individually), and an untouched setup artifact is never
 staged into the Agent's ChangeSet — even when the worker runs
-`git add -A && git commit`, in which case the untouched artifacts are stripped
-from the worker branch before the ChangeSet is computed. `changedFiles` and
-`writeScope` validation use `git diff --no-renames --name-only`, so both the
-deleted source and the added destination of a committed rename are checked, and
-the patch is generated with `git diff --no-textconv --binary` so a repo-local
+`git add -A && git commit`, in which case untouched setup artifacts (both untracked files and setup-modified tracked files) are stripped and the worker branch is rewritten cleanly onto `baseCommit` so they never remain in branch history. `changedFiles` and
+`writeScope` validation use `git diff --no-renames --no-ext-diff --ignore-submodules=none --name-only`, so both the
+deleted source and the added destination of a committed rename as well as submodule gitlink changes are checked, and
+the patch is generated with `git diff --no-textconv --no-ext-diff --ignore-submodules=none --binary` so a repo-local
 textconv driver can never fake a binary edit. A non-empty `writeScope` is
 enforced before anything is persisted. Cancelled, failed, timed-out, and
 out-of-scope attempts release their checkout and branch and append a Friction
@@ -153,7 +152,7 @@ and injects a `Handoff Packet` from the Daemon's canonical transcript.
 | Claude Code | `-p --verbose --output-format stream-json --permission-mode <plan\|acceptEdits> --tools <Read,Grep,Glob\|Read,Edit,Write,Glob,Grep> [--safe-mode --disallowedTools mcp__* \| --strict-mcp-config --mcp-config <Commander> --allowedTools <5 mcp__kuro-commander__* tools>] --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Read-only turns use plan mode plus the read-only tool allowlist and `--safe-mode`; every `mcp__*` tool is additionally denied. A Squad Leader Session pins exactly Kuro's Commander with `--strict-mcp-config --mcp-config` (bearer header included) and pre-approves its five tools; a writable Worker Run uses `acceptEdits` with **workspace file tools only** (no `Bash`) inside its disposable worktree. `plansDirectory` is pinned outside any repository and no project slash commands/skills load. Declares `sessionResume: true` and `mcpTools: true` |
 | Codex | `exec --sandbox <read-only\|workspace-write> --json <prompt>` | Read-only sandbox for read-only turns; a writable Worker Run gets Codex's `workspace-write` sandbox inside its disposable worktree |
 | OpenCode | `run --pure --format json --agent <plan\|build> <prompt>` | `--pure` disables external/project plugins; `OPENCODE_PERMISSION` denies every mutating tool for `plan`, and for `build` allows only workspace file tools (`read`, `glob`, `grep`, `list`, `edit`, `write`) with `bash`, `external_directory`, web, and task access denied |
-| Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools <read,grep,find,ls\|read,edit,write,grep,find,ls> --append-system-prompt <instructions> <prompt>` | Read-only tool allowlist for read-only turns; the writable set adds file edits but **no host `bash`**. No session files, MCP, extensions, or skills |
+| Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools read,grep,find,ls --append-system-prompt <instructions> <prompt>` | Read-only tool allowlist only; Pi's built-in file writer has no workspace sandbox, so `permissionControl` is `false` and writable Worker Runs refuse Pi until sandboxed writes exist. No session files, MCP, extensions, or skills |
 
 No CLI can load project-local executable plugins, hooks, extensions, skills, or
 MCP servers during read-only Solo/follow-up runs: Claude runs with both
@@ -179,9 +178,7 @@ does today: Claude Code declares `sessionResume: true` while `codex`, `opencode`
 and `pi` declare `sessionResume: false` (falling back to Handoff Packets);
 `liveInterjection` is `false` across all Harnesses and only Claude Code declares
 `mcpTools: true` (the Commander Leader path); `streaming`,
-`gracefulCancel`, `structuredEvents`, `tokenUsage`, and `permissionControl` are
-`true` (each Harness can honor both the read-only and `workspace-write` boundary,
-though interactive approval is still not offered).
+`gracefulCancel`, `structuredEvents`, and `tokenUsage` are `true` across all Harnesses, while `permissionControl` is `true` for `claude`, `codex`, and `opencode` and `false` for `pi` (which has no native workspace-write sandbox; interactive approval is still not offered).
 
 ## Storage split
 

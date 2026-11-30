@@ -927,17 +927,16 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.equal(readOnlyPermission.edit, "deny");
 
   const piWritable = fakeSpawn({ stdout: lines({ type: "message_update" }) });
-  await collect(adapterFor("pi", piWritable.spawnImpl), {
-    ...requestFor("pi"),
-    permissionMode: "workspace-write",
-  });
-  const piCall = piWritable.calls[0];
-  assert.ok(piCall);
-  assert.equal(
-    piCall.args[piCall.args.indexOf("--tools") + 1],
-    "read,edit,write,grep,find,ls",
-    "a writable Pi worker gets file tools but no unrestricted host bash",
+  await assert.rejects(
+    () =>
+      collect(adapterFor("pi", piWritable.spawnImpl), {
+        ...requestFor("pi"),
+        permissionMode: "workspace-write",
+      }),
+    /does not support workspace-write/,
+    "Pi lacks a workspace sandbox and must refuse workspace-write runs",
   );
+  assert.equal(piWritable.calls.length, 0);
 
   const piReadOnly = fakeSpawn({ stdout: lines({ type: "message_update" }) });
   await collect(adapterFor("pi", piReadOnly.spawnImpl), {
@@ -1124,4 +1123,67 @@ test("cancelling a CLI kills a descendant that ignores SIGTERM before the run re
   );
   const cliPid = Number.parseInt((await readFile(cliPidFile, "utf8")).trim(), 10);
   assert.equal(await gone(cliPid), true);
+});
+
+test("a CLI that exits with an error still reaps its surviving process-group descendants", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-error-group-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const descendantPidFile = path.join(directory, "descendant.pid");
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `sh -c 'trap "" TERM; echo $$ > ${JSON.stringify(descendantPidFile)}; sleep 300' >/dev/null 2>&1 &`,
+      "while [ ! -s " + JSON.stringify(descendantPidFile) + " ]; do sleep 0.01; done",
+      "echo 'boom' >&2",
+      "exit 1",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    {
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      abortEscalationMs: 80,
+    },
+  );
+
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+  assert.equal(events[0]?.type, "failed");
+
+  const descendantPid = Number.parseInt(
+    (await readFile(descendantPidFile, "utf8")).trim(),
+    10,
+  );
+  assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
+  const deadline = Date.now() + 2_000;
+  let gone = false;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(descendantPid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        gone = true;
+        break;
+      }
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    gone,
+    true,
+    "a descendant spawned by a failing CLI must be reaped before the run finishes",
+  );
 });
