@@ -16,6 +16,17 @@ export interface CliHarnessAdapterOptions {
 const ABORT_ESCALATION_MS = 3_000;
 /** Grace period for a CLI to exit on its own after a terminal JSONL event. */
 const TERMINAL_EXIT_GRACE_MS = 200;
+/**
+ * Window for the child's stdio pipes to drain after it exited. A descendant that
+ * inherits stderr keeps Node's `close` pending, so the pipes are released once
+ * this window expires instead of hanging the Worker Run.
+ */
+const STDIO_DRAIN_MS = 100;
+
+interface ChildOutcome {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
 
 /**
  * Single-turn non-interactive execution for an installed coding CLI.
@@ -73,25 +84,45 @@ export class CliHarnessAdapter implements HarnessAdapter {
     });
 
     let spawnError: Error | null = null;
-    let exitInfo: { code: number | null; signal: string | null } | null = null;
-    const closed = new Promise<{ code: number | null; signal: string | null }>(
-      (resolve) => {
-        const settle = (info: {
-          code: number | null;
-          signal: string | null;
-        }): void => {
-          exitInfo = info;
-          resolve(info);
-        };
-        child.once("error", (error) => {
-          spawnError = error;
-          stderr = `${stderr}${error.message}`.slice(-8000);
-          settle({ code: null, signal: null });
-        });
-        child.once("close", (code, exitSignal) =>
-          settle({ code, signal: exitSignal }),
-        );
-      },
+    // `exit` is the authoritative outcome of the CLI process itself. A descendant
+    // that inherits stderr delays `close` (and the pipe drain) long after the CLI
+    // exited, so `close` alone must never decide a run's outcome.
+    let exitOutcome: ChildOutcome | null = null;
+    let closeOutcome: ChildOutcome | null = null;
+
+    let resolveExit!: (outcome: ChildOutcome) => void;
+    const exited = new Promise<ChildOutcome>((resolve) => {
+      resolveExit = resolve;
+    });
+    let resolveClosed!: (outcome: ChildOutcome) => void;
+    const closed = new Promise<ChildOutcome>((resolve) => {
+      resolveClosed = resolve;
+    });
+
+    const settleExit = (outcome: ChildOutcome): void => {
+      if (exitOutcome !== null) return;
+      exitOutcome = outcome;
+      resolveExit(outcome);
+    };
+    const settleClose = (outcome: ChildOutcome): void => {
+      if (closeOutcome !== null) return;
+      closeOutcome = outcome;
+      resolveClosed(outcome);
+    };
+
+    child.once("error", (error) => {
+      spawnError = error;
+      stderr = `${stderr}${error.message}`.slice(-8000);
+      // A failed spawn has no process, so it is both the exit and the close.
+      const outcome: ChildOutcome = { code: null, signal: null };
+      settleExit(outcome);
+      settleClose(outcome);
+    });
+    child.once("exit", (code, exitSignal) =>
+      settleExit({ code, signal: exitSignal }),
+    );
+    child.once("close", (code, closeSignal) =>
+      settleClose({ code, signal: closeSignal }),
     );
 
     let aborted = false;
@@ -118,17 +149,36 @@ export class CliHarnessAdapter implements HarnessAdapter {
     // registration; `abort` would never fire in that case.
     if (signal?.aborted) onAbort();
 
-    const waitForExit = async (graceMs: number): Promise<boolean> => {
-      if (exitInfo !== null) return true;
+    /** Resolves `promise`, or `null` once `graceMs` elapses. */
+    const withinGrace = async <T>(
+      promise: Promise<T>,
+      graceMs: number,
+    ): Promise<T | null> => {
       let timer: NodeJS.Timeout | null = null;
-      const timedOut = new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), graceMs);
+      const timedOut = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), graceMs);
       });
       try {
-        return await Promise.race([closed.then(() => true as const), timedOut]);
+        return await Promise.race([promise, timedOut]);
       } finally {
         if (timer) clearTimeout(timer);
       }
+    };
+
+    /**
+     * Releases the child's stdout/stderr pipes. A descendant that inherited them
+     * can keep Node's `close` pending indefinitely, so they are dropped once the
+     * drain window expires instead of blocking the Worker Run.
+     */
+    const releasePipes = (): void => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+
+    /** Lets the pipes drain, dropping them if a descendant still holds them. */
+    const drainPipes = async (): Promise<void> => {
+      if (closeOutcome !== null) return;
+      if ((await withinGrace(closed, STDIO_DRAIN_MS)) === null) releasePipes();
     };
 
     const harnessId = this.descriptor.id;
@@ -176,14 +226,19 @@ export class CliHarnessAdapter implements HarnessAdapter {
       }
 
       if (terminal !== null) {
-        // Give the CLI a brief graceful window to exit on its own, then force
-        // termination and wait for a real `close` before yielding the terminal
-        // event. The consumer must never see a finished Mission whose child
-        // process is still alive.
-        if (!(await waitForExit(TERMINAL_EXIT_GRACE_MS))) {
+        // Wait for the CLI process itself to end, never for `close`: a descendant
+        // holding stderr open can delay `close` long after a voluntary exit.
+        const voluntaryExit = await withinGrace(exited, TERMINAL_EXIT_GRACE_MS);
+        if (voluntaryExit === null) {
+          // The CLI is still running after announcing its terminal event, so it
+          // is killed here and its own exit status stops being evidence about the
+          // run's outcome. The consumer must never observe a terminal event whose
+          // child process is still alive.
           terminatedAfterTerminal = true;
           terminate();
-          await closed;
+          await exited;
+        } else {
+          await drainPipes();
         }
 
         const terminalEvent = terminal;
@@ -191,10 +246,8 @@ export class CliHarnessAdapter implements HarnessAdapter {
           // A CLI that announces `completed` and then exits on its own with a
           // failure status is reporting a broken run (e.g. a crash during
           // cleanup), so its voluntary exit status wins over the event.
-          const { code, signal: exitSignal } = exitInfo ?? {
-            code: null,
-            signal: null,
-          };
+          const { code, signal: exitSignal } = voluntaryExit ??
+            exitOutcome ?? { code: null, signal: null };
           if (exitSignal !== null) {
             yield {
               type: "failed",
@@ -216,7 +269,14 @@ export class CliHarnessAdapter implements HarnessAdapter {
         return;
       }
 
-      const { code, signal: exitSignal } = await closed;
+      // No terminal event: `exit` still decides the outcome, so a CLI that
+      // spawned a pipe-holding descendant cannot hang the run either.
+      if (exitOutcome === null) await exited;
+      await drainPipes();
+      const { code, signal: exitSignal } = exitOutcome ?? {
+        code: null,
+        signal: null,
+      };
 
       if (aborted || signal?.aborted) {
         yield {
@@ -258,10 +318,11 @@ export class CliHarnessAdapter implements HarnessAdapter {
       signal?.removeEventListener("abort", onAbort);
       // A consumer that breaks early (or aborts) must never leave an orphan
       // child process behind, so termination is awaited here too.
-      if (exitInfo === null) {
+      if (exitOutcome === null) {
         terminate();
-        await closed;
+        await exited;
       }
+      releasePipes();
       if (escalation) clearTimeout(escalation);
     }
   }

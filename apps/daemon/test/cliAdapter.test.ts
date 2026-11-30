@@ -66,17 +66,28 @@ function fakeSpawn(options: FakeSpawnOptions = {}) {
       ? new PassThrough()
       : Readable.from(toChunks(options.stdout));
     child.stderr = Readable.from(options.stderr ? [options.stderr] : []);
+    // Node emits `exit` as soon as the process ends and `close` once its stdio
+    // pipes are drained, so a faithful fake must emit both, in that order.
+    const finish = (
+      code: number | null,
+      exitSignal: NodeJS.Signals | null,
+    ): void => {
+      if (child.closed) return;
+      child.closed = true;
+      child.emit("exit", code, exitSignal);
+      child.emit("close", code, exitSignal);
+    };
     child.kill = (signal) => {
       const normalized = signal ?? "SIGTERM";
       child.killedSignals.push(normalized);
+      const exitSignal =
+        typeof normalized === "string" ? normalized : "SIGTERM";
       if (!child.closed) {
         child.closed = true;
         child.stdout.destroy();
-        child.emit(
-          "close",
-          null,
-          typeof normalized === "string" ? normalized : "SIGTERM",
-        );
+        child.stderr.destroy();
+        child.emit("exit", null, exitSignal);
+        child.emit("close", null, exitSignal);
       }
       return true;
     };
@@ -92,9 +103,7 @@ function fakeSpawn(options: FakeSpawnOptions = {}) {
     } else if (!options.pendingStdout && (options.closeOnStdoutEnd ?? true)) {
       child.stdout.on("end", () => {
         setImmediate(() => {
-          if (child.closed) return;
-          child.closed = true;
-          child.emit("close", options.code ?? 0, options.exitSignal ?? null);
+          finish(options.code ?? 0, options.exitSignal ?? null);
         });
       });
     }
@@ -225,6 +234,42 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
   const settingSourcesIndex = call.args.indexOf("--setting-sources");
   assert.ok(settingSourcesIndex > 0);
   assert.equal(call.args[settingSourcesIndex + 1], "user");
+  // Plan mode is not enough on its own: restrict Claude to read-only tools so
+  // no Write/Edit/NotebookEdit/Bash (or plan-file writer) can reach the target
+  // business repository.
+  const toolsIndex = call.args.indexOf("--tools");
+  assert.ok(toolsIndex > 0);
+  const tools = (call.args[toolsIndex + 1] ?? "")
+    .split(",")
+    .map((tool) => tool.trim())
+    .filter((tool) => tool.length > 0);
+  assert.deepEqual([...tools].sort(), ["Glob", "Grep", "Read"]);
+  for (const forbidden of ["Write", "Edit", "NotebookEdit", "Bash"]) {
+    assert.ok(
+      !tools.includes(forbidden),
+      `Claude must not be able to run ${forbidden} during a read-only run`,
+    );
+  }
+  // A user-level `plansDirectory` setting can redirect plan-mode file writes
+  // into the target business repository, so the Daemon pins it to its own
+  // directory outside any repository and disables all hooks.
+  const settingsIndex = call.args.indexOf("--settings");
+  assert.ok(settingsIndex > 0);
+  const settings = JSON.parse(call.args[settingsIndex + 1] ?? "{}") as {
+    disableAllHooks?: unknown;
+    plansDirectory?: unknown;
+  };
+  assert.equal(settings.disableAllHooks, true);
+  assert.equal(typeof settings.plansDirectory, "string");
+  const plansDirectory = settings.plansDirectory as string;
+  assert.ok(path.isAbsolute(plansDirectory), "plansDirectory must be absolute");
+  assert.equal(
+    plansDirectory === PROJECT_PATH ||
+      plansDirectory.startsWith(`${PROJECT_PATH}${path.sep}`),
+    false,
+    "plansDirectory must never point inside the target business repository",
+  );
+  assert.match(plansDirectory, /kuro-claude-plans$/);
   const systemPromptIndex = call.args.indexOf("--append-system-prompt");
   assert.ok(systemPromptIndex > 0);
   assert.equal(call.args[systemPromptIndex + 1], INSTRUCTIONS);
@@ -534,6 +579,54 @@ test("a completed event followed by a voluntary non-zero exit fails the run", as
   const event = events[0];
   assert.ok(event?.type === "failed", "a voluntary non-zero exit must win over `completed`");
   assert.match(event.reason, /exited with code 1/);
+});
+
+test("a voluntary non-zero exit is honoured while a descendant keeps stderr open", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-descendant-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'`,
+      "# A descendant inherits stderr, so Node's `close` is delayed long after the",
+      "# CLI itself exited voluntarily with code 1.",
+      "( sleep 2 ) >&2 &",
+      "exit 1",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+
+  const startedAt = Date.now();
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(
+    event?.type === "failed",
+    "a voluntary non-zero exit must win over `completed` even when a descendant holds stderr open",
+  );
+  assert.match(event.reason, /exited with code 1/);
+  assert.ok(
+    elapsedMs < 1500,
+    `the run must not wait for the descendant to release the pipes (took ${elapsedMs}ms)`,
+  );
 });
 
 test("aborting a run terminates the CLI and reports an aborted failure", async () => {

@@ -29,12 +29,19 @@ committed, and registering the Home Repo itself as a Project fails with
 `ProjectPathConflictError` (HTTP 400 `project_path_conflict`). Home Repo writes
 are `lstat`-checked segment by segment, so a pre-existing symlinked subdirectory
 cannot redirect a seed or Project binding into a business repository
-(`HomeRepoSymlinkEscapeError`). Exactly one Daemon may own a runtime store at a
-time: `${canonical(KURO_STATE_DB)}.lock` is published atomically with a complete
-JSON payload via `link(2)`, so no empty-lock window exists, and a live owner
-fails fast with `DaemonAlreadyRunningError` before SQLite is opened or in-flight
-work is marked interrupted. Stale locks from dead processes are reclaimed under
-an atomic mutex directory and only the owning token may release a lock.
+(`HomeRepoSymlinkEscapeError`). Every Git child process runs with a sanitized
+environment: `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, and the other
+repository-locating `GIT_*` variables inherited from a shell or a Git hook are
+deleted, so staging and committing can only ever touch the directories Kuro was
+explicitly given.
+
+Exactly one Daemon may own a runtime store at a time. Ownership is SQLite-native
+(ADR-0009): the store is opened with `PRAGMA locking_mode = EXCLUSIVE` and a
+`BEGIN IMMEDIATE` schema transaction, so the OS-kernel inode lock is held before
+any row is read or written. A second Daemon — same process, separate process, or
+symlink alias — fails fast with `DaemonAlreadyRunningError` before in-flight work
+is marked interrupted, and an abruptly killed Daemon releases everything with no
+stale lock file, symlink, or reclaim directory of any kind.
 
 Harness discovery runs before Home Repo seeding, so the starter Agents bind to a
 locally usable Harness (Solo Engineer prefers `claude`, Code Reviewer prefers
@@ -64,16 +71,22 @@ worktrees and interactive approval gates arrive in later tickets.
 
 | Harness | Command shape | Read-only boundary |
 | --- | --- | --- |
-| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --no-session-persistence --strict-mcp-config --disable-slash-commands --append-system-prompt <instructions> <objective>` | Plan mode; no session writes, no project MCP servers, no project slash commands/skills |
+| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --settings <disableAllHooks + plansDirectory> --no-session-persistence --strict-mcp-config --disable-slash-commands --append-system-prompt <instructions> <objective>` | Plan mode plus a read-only tool allowlist (no `Write`, `Edit`, `NotebookEdit`, or `Bash`); hooks disabled; `plansDirectory` pinned outside any repository; no session writes, no project MCP servers, no project slash commands/skills |
 | Codex | `exec --sandbox read-only --json <prompt with role, instructions, objective>` | Read-only sandbox |
 | OpenCode | `run --pure --format json --agent plan <prompt>` | `--pure` disables external/project plugins; plan agent plus `OPENCODE_PERMISSION` denies edit, shell, web, task, and external-directory access |
 | Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools read,grep,find,ls --append-system-prompt <instructions> <objective>` | Read-only tool allowlist, no session files, no MCP/extensions/skills |
 
 No CLI can load project-local executable plugins, hooks, extensions, or skills
-during Ticket #2's read-only Solo run. A terminal `completed`/`failed` event is
-yielded only after the child process has actually exited; aborting or breaking
-out of `run()` sends `SIGTERM` (escalating to `SIGKILL`) and awaits `close`, so
-no orphan CLI process outlives a Mission.
+during Ticket #2's read-only Solo run. Plan mode alone is not the boundary: a
+user-level Claude `plansDirectory` could redirect plan-file writes into the
+target business repository, so `--settings` disables all hooks and pins the plans
+directory under the OS temp directory (`kuro-claude-plans`) while `--tools`
+removes every tool that can write. A terminal `completed`/`failed` event is
+yielded only after the child process has actually exited: the adapter tracks
+`exit` separately from `close`, so a descendant process that inherits stderr can
+neither mask a voluntary non-zero exit nor hang the Worker Run. Aborting or
+breaking out of `run()` sends `SIGTERM` (escalating to `SIGKILL`) and awaits the
+exit, so no orphan CLI process outlives a Mission.
 
 Each CLI's line-delimited JSON is parsed into structured `HarnessStreamEvent`
 items (`output`, `tool`, `token_usage`, terminal `completed`/`failed`), with
@@ -90,8 +103,12 @@ approval).
   `projects/<id>/project.md` bindings. Committed as clean, human-readable
   commits. Target business repositories are read-only.
 - **Runtime store** (`node:sqlite`): Missions, Tasks, Worker Runs, and ordered
-  execution events. On startup any in-flight row is marked `interrupted` with a
-  recovery event (ADR-0009), after exclusive lock ownership is established.
+  execution events. A terminal Mission/Task/Worker Run transition and every event
+  describing it commit in one `BEGIN IMMEDIATE` transaction, and the events are
+  published to SSE only after that commit, so a crash can never leave a terminal
+  Mission without its terminal event. On startup any in-flight row is marked
+  `interrupted` with a recovery event (ADR-0009), inside the same kind of
+  transaction and only after exclusive ownership is established.
 
 ## Tests
 

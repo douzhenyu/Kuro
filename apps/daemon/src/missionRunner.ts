@@ -4,11 +4,12 @@ import {
   type AgentDefinition,
   type HarnessAdapter,
   type HarnessRunRequest,
+  type MissionEvent,
+  type MissionEventType,
   type MissionRecord,
   type ProjectBinding,
   type StartMissionInput,
   type TaskRecord,
-  type TaskState,
   type WorkerRunRecord,
 } from "@kuro/core";
 import type { MissionEventBus } from "./eventBus.ts";
@@ -244,21 +245,37 @@ export class MissionRunner {
     summary: string | undefined,
   ): void {
     const { task, workerRun } = state;
-    if (workerRun) {
-      state.workerRun = this.store.updateWorkerRunState(
-        workerRun.id,
-        "completed",
-      );
-      this.record(missionId, "worker_run.completed", {
-        workerRunId: workerRun.id,
-        summary: summary ?? null,
+    this.commitTerminal(missionId, (append) => {
+      if (workerRun) {
+        state.workerRun = this.store.updateWorkerRunState(
+          workerRun.id,
+          "completed",
+        );
+        append("worker_run.completed", {
+          workerRunId: workerRun.id,
+          summary: summary ?? null,
+        });
+      }
+      if (task) {
+        const updated = this.store.updateTaskState(task.id, "completed");
+        append("task.state_changed", {
+          taskId: task.id,
+          from: task.state,
+          to: updated.state,
+        });
+        state.task = updated;
+      }
+      const before = this.store.getMission(missionId);
+      if (!before) throw new Error(`Mission not found: ${missionId}`);
+      const after = this.store.updateMissionState(missionId, "completed", {
+        completedAt: this.now().toISOString(),
       });
-    }
-    this.transitionTask(missionId, state, "completed");
-    this.transition(missionId, "completed", {
-      completedAt: this.now().toISOString(),
+      append("mission.state_changed", {
+        from: before.state,
+        to: after.state,
+      });
+      append("mission.completed", { summary: summary ?? null });
     });
-    this.record(missionId, "mission.completed", { summary: summary ?? null });
   }
 
   private fail(
@@ -271,47 +288,67 @@ export class MissionRunner {
       const mission = this.store.getMission(missionId);
       if (!mission) return;
 
-      const { workerRun } = state;
-      if (workerRun && workerRun.state === "running") {
-        state.workerRun = this.store.updateWorkerRunState(
-          workerRun.id,
-          "failed",
-          { failureReason: reason },
-        );
-        this.record(missionId, "worker_run.failed", {
-          workerRunId: workerRun.id,
-          reason,
-        });
-      }
-      this.transitionTask(missionId, state, "failed", ["pending", "running"]);
-      if (isInflightMissionState(mission.state)) {
+      this.commitTerminal(missionId, (append) => {
+        const { workerRun } = state;
+        if (workerRun && workerRun.state === "running") {
+          state.workerRun = this.store.updateWorkerRunState(
+            workerRun.id,
+            "failed",
+            { failureReason: reason },
+          );
+          append("worker_run.failed", {
+            workerRunId: workerRun.id,
+            reason,
+          });
+        }
+        const task = state.task;
+        if (task && (task.state === "pending" || task.state === "running")) {
+          const updated = this.store.updateTaskState(task.id, "failed");
+          append("task.state_changed", {
+            taskId: task.id,
+            from: task.state,
+            to: updated.state,
+          });
+          state.task = updated;
+        }
+        // Re-read inside the transaction: the Mission may have become terminal
+        // while the Worker Run was being recorded.
+        const latest = this.store.getMission(missionId);
+        if (!latest || !isInflightMissionState(latest.state)) return;
         this.store.updateMissionState(missionId, "failed", {
           failureReason: reason,
         });
-        this.record(missionId, "mission.failed", { reason });
-      }
+        append("mission.failed", { reason });
+      });
     } catch {
       // Failure reporting is best-effort; the original error is already lost
       // only if the store itself is gone (simulated crash/corruption).
     }
   }
 
-  private transitionTask(
+  /**
+   * Applies a terminal Mission/Task/Worker Run transition and every event that
+   * describes it inside one SQLite transaction (ADR-0009), then publishes the
+   * committed events. A crash therefore cannot leave a terminal Mission without
+   * its terminal event, and the bus never fans out an uncommitted event.
+   */
+  private commitTerminal(
     missionId: string,
-    state: ExecutionState,
-    to: TaskState,
-    onlyFrom?: readonly TaskState[],
+    apply: (
+      append: (
+        type: MissionEventType,
+        payload: Record<string, unknown>,
+      ) => void,
+    ) => void,
   ): void {
-    const task = state.task;
-    if (!task) return;
-    if (onlyFrom && !onlyFrom.includes(task.state)) return;
-    const updated = this.store.updateTaskState(task.id, to);
-    this.record(missionId, "task.state_changed", {
-      taskId: task.id,
-      from: task.state,
-      to: updated.state,
+    const committed = this.store.withTransaction(() => {
+      const appended: MissionEvent[] = [];
+      apply((type, payload) => {
+        appended.push(this.store.appendEvent({ missionId, type, payload }));
+      });
+      return appended;
     });
-    state.task = updated;
+    for (const event of committed) this.bus.publish(event);
   }
 
   private transition(

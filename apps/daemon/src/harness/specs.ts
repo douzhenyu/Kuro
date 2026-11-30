@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type {
   HarnessCapabilities,
   HarnessDescriptor,
@@ -95,6 +97,29 @@ const OPENCODE_READ_ONLY_PERMISSION = {
   external_directory: { "*": "deny" },
 } as const;
 
+/**
+ * Claude Code plan mode writes plans to `plansDirectory`, which a user-level
+ * setting can point into the target business repository. Every Kuro run pins it
+ * to a Daemon-owned directory outside any repository.
+ */
+export const CLAUDE_PLANS_DIRECTORY = path.join(
+  tmpdir(),
+  "kuro-claude-plans",
+);
+
+/**
+ * Read-only tool allowlist for Claude Code: without Write, Edit, NotebookEdit,
+ * or Bash nothing a plan-mode turn produces can be written into `projectPath`.
+ */
+export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
+
+/** Settings applied on top of user-level settings for a read-only run. */
+export function claudeSettingsJson(
+  plansDirectory: string = CLAUDE_PLANS_DIRECTORY,
+): string {
+  return JSON.stringify({ disableAllHooks: true, plansDirectory });
+}
+
 /** Prompt for CLIs that have no separate system-prompt flag. */
 export function promptWithRoleAndInstructions(
   input: CliInvocationInput,
@@ -147,6 +172,14 @@ export function cliInvocationFor(
           "stream-json",
           "--permission-mode",
           "plan",
+          // Plan mode alone still allows file writes, so the tool allowlist is
+          // the actual read-only boundary and no plan-file writer may run.
+          "--tools",
+          CLAUDE_READ_ONLY_TOOLS,
+          // A user-level `plansDirectory` would let plan-mode writes land in the
+          // business repository; pin it outside and disable all hooks.
+          "--settings",
+          claudeSettingsJson(),
           // Keep the run read-only beyond the plan permission mode: no session
           // files, no project MCP servers, and no project slash commands/skills.
           "--no-session-persistence",

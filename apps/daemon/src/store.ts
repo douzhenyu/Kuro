@@ -223,6 +223,7 @@ export class RuntimeStore {
   readonly path: string;
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
+  private transactionDepth = 0;
 
   constructor(options: RuntimeStoreOptions) {
     this.now = options.now ?? (() => new Date());
@@ -240,6 +241,32 @@ export class RuntimeStore {
     const canonicalDbPath = canonicalPath(resolvedPath);
     this.path = canonicalDbPath;
     this.db = openExclusiveRuntimeStore(canonicalDbPath);
+  }
+
+  /**
+   * Runs the synchronous `fn` inside one immediate SQLite transaction (ADR-0009).
+   * Multi-row transitions and the events describing them must commit or roll
+   * back together, so a crash can never persist one without the other. Nested
+   * calls join the enclosing transaction instead of failing.
+   */
+  withTransaction<T>(fn: () => T): T {
+    if (this.transactionDepth > 0) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth += 1;
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite may have rolled the transaction back on its own.
+      }
+      throw error;
+    } finally {
+      this.transactionDepth -= 1;
+    }
   }
 
   createMission(input: CreateMissionInput): MissionRecord {
@@ -457,8 +484,7 @@ export class RuntimeStore {
     let tasks = 0;
     let workerRuns = 0;
 
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.withTransaction(() => {
       const missionRows = this.db
         .prepare("SELECT * FROM missions")
         .all() as unknown as MissionRow[];
@@ -510,11 +536,7 @@ export class RuntimeStore {
           payload: { reason, recovery: true },
         });
       }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
 
     return { missions, tasks, workerRuns };
   }

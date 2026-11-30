@@ -26,6 +26,38 @@ export class GitCommandError extends Error {
   }
 }
 
+/**
+ * Environment variables that let Git resolve a repository other than `cwd`.
+ * A Daemon started from a Git hook or any shell may inherit them, so they are
+ * deleted from every Kuro Git call: staging and committing must only ever touch
+ * the directory Kuro was explicitly given.
+ */
+const GIT_REPOSITORY_LOCATOR_ENV = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_NAMESPACE",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_SUPER_PREFIX",
+] as const;
+
+/**
+ * Sanitized environment for every Git child process: repository overrides are
+ * removed before the non-interactive, lock-free settings are applied.
+ */
+export function gitEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  for (const name of GIT_REPOSITORY_LOCATOR_ENV) delete sanitized[name];
+  sanitized.GIT_TERMINAL_PROMPT = "0";
+  sanitized.GIT_OPTIONAL_LOCKS = "0";
+  return sanitized;
+}
+
 export async function git(
   cwd: string,
   args: readonly string[],
@@ -34,11 +66,7 @@ export async function git(
     const { stdout } = await execFileAsync("git", [...args], {
       cwd,
       maxBuffer: 10 * 1024 * 1024,
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_OPTIONAL_LOCKS: "0",
-      },
+      env: gitEnvironment(),
     });
     return stdout.trim();
   } catch (error) {

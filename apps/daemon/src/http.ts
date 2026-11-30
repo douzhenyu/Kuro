@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
 import {
+  isTerminalMissionEventType,
   isTerminalMissionState,
   registerProjectInputSchema,
   startMissionInputSchema,
@@ -149,11 +150,6 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         finish = resolve;
       });
 
-      const isTerminalEvent = (event: MissionEvent): boolean =>
-        event.type === "mission.completed" ||
-        event.type === "mission.failed" ||
-        event.type === "mission.interrupted";
-
       const write = async (event: MissionEvent): Promise<void> => {
         if (seen.has(event.sequence)) return;
         seen.add(event.sequence);
@@ -162,7 +158,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
           event: "mission-event",
           data: JSON.stringify(event),
         });
-        if (isTerminalEvent(event)) finish();
+        if (isTerminalMissionEventType(event.type)) finish();
       };
 
       let liveChain: Promise<void> = Promise.resolve();

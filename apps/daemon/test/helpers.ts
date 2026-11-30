@@ -35,18 +35,31 @@ export async function makeGitRepository(
   return repo;
 }
 
+/**
+ * Repository-locating Git variables are stripped so tests observe the Git
+ * directory they name, never one inherited from the developer's shell.
+ */
+const GIT_REPOSITORY_LOCATOR_ENV = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_NAMESPACE",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_SUPER_PREFIX",
+] as const;
+
 export async function runGit(
   cwd: string,
   args: readonly string[],
 ): Promise<string> {
-  const { stdout } = await execFileAsync("git", [...args], {
-    cwd,
-    env: {
-      ...process.env,
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_OPTIONAL_LOCKS: "0",
-    },
-  });
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of GIT_REPOSITORY_LOCATOR_ENV) delete env[name];
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  const { stdout } = await execFileAsync("git", [...args], { cwd, env });
   return stdout.trim();
 }
 

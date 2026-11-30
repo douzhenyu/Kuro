@@ -548,3 +548,78 @@ test("a Daemon whose runtime store lives inside an already registered Project re
     "the registered business repository must be byte-for-byte untouched",
   );
 });
+
+test("Git repository-override environment variables cannot redirect Home Repo writes", async (t) => {
+  const root = await makeTempDir("home-git-env");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const businessRepo = await makeGitRepository(root);
+  // A second repository that the inherited Git environment points at.
+  const decoyRepo = await makeGitRepository(root, "decoy-repo");
+  const decoyBefore = await repositoryFingerprint(decoyRepo);
+
+  const savedEnv = {
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+    GIT_INDEX_FILE: process.env.GIT_INDEX_FILE,
+    GIT_OBJECT_DIRECTORY: process.env.GIT_OBJECT_DIRECTORY,
+    GIT_COMMON_DIR: process.env.GIT_COMMON_DIR,
+  };
+  t.after(() => {
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  // A Daemon started from a Git hook (or any shell) may inherit these; they
+  // must never move Kuro's Git writes out of the configured Home Repo.
+  process.env.GIT_DIR = path.join(decoyRepo, ".git");
+  process.env.GIT_WORK_TREE = decoyRepo;
+  delete process.env.GIT_INDEX_FILE;
+  delete process.env.GIT_OBJECT_DIRECTORY;
+  delete process.env.GIT_COMMON_DIR;
+
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => daemon.stop());
+
+  assert.match(
+    (await daemon.homeRepo.headCommit()) ?? "",
+    /^[0-9a-f]{40}$/,
+    "Home Repo initialization must commit in the configured directory",
+  );
+  assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "");
+  const tracked = (await runGit(homeRepoPath, ["ls-files"])).split("\n");
+  assert.ok(
+    tracked.some((file) => file.startsWith("habits/global/")),
+    "starter Habits must be committed to the configured Home Repo",
+  );
+
+  const { project } = await daemon.homeRepo.registerProject({
+    name: "Env Project",
+    path: businessRepo,
+  });
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "Project registration must commit to the configured Home Repo",
+  );
+  assert.ok(
+    (await runGit(homeRepoPath, ["ls-files"])).split("\n").includes(
+      `projects/${project.id}/project.md`,
+    ),
+    "the Project binding must be committed to the configured Home Repo",
+  );
+
+  assert.deepEqual(
+    await repositoryFingerprint(decoyRepo),
+    decoyBefore,
+    "the repository named by GIT_DIR/GIT_WORK_TREE must stay untouched",
+  );
+});

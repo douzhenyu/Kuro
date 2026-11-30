@@ -5,6 +5,7 @@ import {
   assertMissionTransition,
   canTransitionMission,
   isSoloSquad,
+  isTerminalMissionEventType,
   missionDetailSchema,
   projectFrontmatterSchema,
   registerProjectInputSchema,
@@ -171,4 +172,33 @@ test("Mission detail schemas accept the persisted record shape", () => {
   });
   assert.equal(parsed.mission.state, "completed");
   assert.equal(parsed.events[0]?.sequence, 1);
+});
+
+test("terminal Mission events mirror the terminal Mission states", () => {
+  for (const type of [
+    "mission.completed",
+    "mission.failed",
+    "mission.interrupted",
+  ] as const) {
+    assert.equal(isTerminalMissionEventType(type), true, `${type} is terminal`);
+  }
+
+  for (const type of [
+    "mission.created",
+    "mission.state_changed",
+    "task.created",
+    "task.state_changed",
+    "worker_run.started",
+    "worker_run.completed",
+    "worker_run.failed",
+    "harness.output",
+    "harness.tool",
+    "harness.token_usage",
+  ] as const) {
+    assert.equal(
+      isTerminalMissionEventType(type),
+      false,
+      `${type} must not close an SSE stream`,
+    );
+  }
 });

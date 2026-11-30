@@ -90,6 +90,33 @@ export function isTerminalMissionState(state: MissionState): boolean {
   return TERMINAL_MISSION_STATES.includes(state);
 }
 
+/**
+ * Terminal Mission events, derived from the terminal Mission states (ADR-0007):
+ * the exhaustive `Record` keeps both lists in lockstep, so a new terminal state
+ * cannot ship without its terminal event (and vice versa).
+ */
+const MISSION_EVENT_FOR_TERMINAL_STATE: Record<
+  MissionState,
+  MissionEventType | null
+> = {
+  created: null,
+  planning: null,
+  executing: null,
+  completed: "mission.completed",
+  failed: "mission.failed",
+  interrupted: "mission.interrupted",
+};
+
+export const TERMINAL_MISSION_EVENT_TYPES: readonly MissionEventType[] =
+  Object.values(MISSION_EVENT_FOR_TERMINAL_STATE).filter(
+    (type): type is MissionEventType => type !== null,
+  );
+
+/** True for the events that close a Mission's SSE stream. */
+export function isTerminalMissionEventType(type: MissionEventType): boolean {
+  return TERMINAL_MISSION_EVENT_TYPES.includes(type);
+}
+
 export const INFLIGHT_MISSION_STATES: readonly MissionState[] = [
   "created",
   "planning",
