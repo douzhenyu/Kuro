@@ -10,23 +10,39 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { isPathInside, RuntimeStoreIsolationError } from "./paths.ts";
+import {
+  canonicalPath,
+  defaultExternalSkillsDirs,
+  isPathInside,
+  RuntimeStoreIsolationError,
+} from "./paths.ts";
 import type { z } from "zod";
 import {
   agentFrontmatterSchema,
   habitFrontmatterSchema,
   projectFrontmatterSchema,
+  slugifyDocumentId,
   squadFrontmatterSchema,
 } from "@kuro/core";
 import type {
   AgentDefinition,
+  AgentFrontmatter,
+  AgentInput,
+  DuplicateAgentInput,
   HabitDocument,
   HarnessId,
   HomeReposSnapshot,
   ProjectBinding,
+  ProjectNoteDocument,
+  ProjectSnapshot,
+  SkillDocument,
   SquadDefinition,
+  SquadFrontmatter,
+  SquadInput,
+  UpdateAgentInput,
+  UpdateSquadInput,
 } from "@kuro/core";
-import { parseDocument, serializeDocument } from "./documents.ts";
+import { parseDocument, parseMarkdownFrontmatter, serializeDocument } from "./documents.ts";
 import {
   gitAdd,
   gitCommit,
@@ -36,11 +52,11 @@ import {
   gitPathsChanged,
   gitPathsNotInHead,
   gitResetPaths,
+  gitRm,
   gitShowFile,
   gitTopLevel,
   gitTrackedPaths,
 } from "./git.ts";
-import { canonicalPath } from "./paths.ts";
 import {
   DEFAULT_AGENT_ID,
   KURO_HOME_MARKER_PATH,
@@ -159,6 +175,86 @@ export class UnknownSquadError extends Error {
   }
 }
 
+/** A document addressed by an HTTP path does not exist. */
+export class AgentNotFoundError extends Error {
+  readonly agentId: string;
+
+  constructor(agentId: string) {
+    super(`Agent not found in Home Repo: ${agentId}`);
+    this.name = "AgentNotFoundError";
+    this.agentId = agentId;
+  }
+}
+
+export class SquadNotFoundError extends Error {
+  readonly squadId: string;
+
+  constructor(squadId: string) {
+    super(`Squad not found in Home Repo: ${squadId}`);
+    this.name = "SquadNotFoundError";
+    this.squadId = squadId;
+  }
+}
+
+export class HabitNotFoundError extends Error {
+  readonly habitId: string;
+
+  constructor(habitId: string) {
+    super(`Habit not found in Home Repo: ${habitId}`);
+    this.name = "HabitNotFoundError";
+    this.habitId = habitId;
+  }
+}
+
+/** A create request would overwrite an existing document. */
+export class AgentExistsError extends Error {
+  readonly agentId: string;
+
+  constructor(agentId: string) {
+    super(`Agent already exists in Home Repo: ${agentId}`);
+    this.name = "AgentExistsError";
+    this.agentId = agentId;
+  }
+}
+
+export class SquadExistsError extends Error {
+  readonly squadId: string;
+
+  constructor(squadId: string) {
+    super(`Squad already exists in Home Repo: ${squadId}`);
+    this.name = "SquadExistsError";
+    this.squadId = squadId;
+  }
+}
+
+/** Deleting an Agent would leave a Squad or Project binding dangling. */
+export class AgentInUseError extends Error {
+  readonly agentId: string;
+  readonly referencedBy: string;
+
+  constructor(agentId: string, referencedBy: string) {
+    super(
+      `Agent ${agentId} is referenced by ${referencedBy}; remove that reference before deleting it`,
+    );
+    this.name = "AgentInUseError";
+    this.agentId = agentId;
+    this.referencedBy = referencedBy;
+  }
+}
+
+/** Deleting or reshaping a Squad would break a Project binding. */
+export class SquadInUseError extends Error {
+  readonly squadId: string;
+  readonly reason: string;
+
+  constructor(squadId: string, reason: string) {
+    super(`Squad ${squadId} ${reason}`);
+    this.name = "SquadInUseError";
+    this.squadId = squadId;
+    this.reason = reason;
+  }
+}
+
 export class ProjectNotFoundError extends Error {
   readonly projectId: string;
 
@@ -209,6 +305,11 @@ export interface HomeRepoOptions {
   path: string;
   /** Runtime store path checked when registering a Project (ADR-0009). */
   stateDbPath?: string;
+  /**
+   * Read-only roots discovered as external Skills (default `~/.agents/skills`).
+   * Kuro never writes inside them (ADR-0003).
+   */
+  externalSkillsDirs?: readonly string[];
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -224,17 +325,37 @@ export interface HomeRepoInitOptions {
  */
 export class HomeRepo {
   readonly path: string;
+  readonly externalSkillsDirs: string[];
   private readonly stateDbPath: string | null;
   private readonly now: () => Date;
   private readonly idFactory: () => string;
+  /**
+   * Serializes every Home Repo mutation. Writes, `git add`, and `git commit`
+   * are one critical section, so concurrent HTTP mutations can never interleave
+   * a document write with another request's commit.
+   */
+  private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: HomeRepoOptions) {
     this.path = path.resolve(options.path);
+    this.externalSkillsDirs = [
+      ...(options.externalSkillsDirs ?? defaultExternalSkillsDirs()),
+    ].map((directory) => path.resolve(directory));
     this.stateDbPath = options.stateDbPath
       ? path.resolve(options.stateDbPath)
       : null;
     this.now = options.now ?? (() => new Date());
     this.idFactory = options.idFactory ?? (() => randomUUID());
+  }
+
+  private enqueueWrite<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.writeQueue.then(operation, operation);
+    // Failures are the caller's business; the queue must keep accepting work.
+    this.writeQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 
   async init(options: HomeRepoInitOptions = {}): Promise<void> {
@@ -341,32 +462,148 @@ export class HomeRepo {
   }
 
   async listHabits(): Promise<HabitDocument[]> {
-    return this.readDocuments("habits", habitFrontmatterSchema, (data, body) => ({
+    const documents = await this.readDocumentFiles(
+      "habits",
+      habitFrontmatterSchema,
+    );
+    return documents.map(({ data, body, raw }) => ({
       ...data,
       body,
+      rawMarkdown: raw,
     }));
   }
 
   async listAgents(): Promise<AgentDefinition[]> {
-    return this.readDocuments("agents", agentFrontmatterSchema, (data, body) => ({
+    const documents = await this.readDocumentFiles(
+      "agents",
+      agentFrontmatterSchema,
+    );
+    return documents.map(({ data, body, raw }) => ({
       ...data,
       instructions: body,
+      rawMarkdown: raw,
     }));
   }
 
   async listSquads(): Promise<SquadDefinition[]> {
-    return this.readDocuments("squads", squadFrontmatterSchema, (data, body) => ({
+    const documents = await this.readDocumentFiles(
+      "squads",
+      squadFrontmatterSchema,
+    );
+    return documents.map(({ data, body, raw }) => ({
       ...data,
       body,
+      rawMarkdown: raw,
     }));
   }
 
   async listProjects(): Promise<ProjectBinding[]> {
-    return this.readDocuments(
+    const documents = await this.readDocumentFiles(
       "projects",
       projectFrontmatterSchema,
-      (data, body) => ({ ...data, body }),
+      // A Project folder also holds human notes. Only the binding document is
+      // a Project; parsing notes as bindings would reject every Project that
+      // keeps notes beside it.
+      (file) => path.basename(file) === "project.md",
     );
+    return documents.map(({ data, body, raw }) => ({
+      ...data,
+      body,
+      rawMarkdown: raw,
+    }));
+  }
+
+  /**
+   * Discovers Skills from the Home Repo and every configured external root
+   * (ADR-0003). Home Repo Skills win a name collision and record exactly which
+   * external files they shadow; no external file is ever written.
+   */
+  async discoverSkills(): Promise<{
+    skills: SkillDocument[];
+    externalSkillCount: number;
+  }> {
+    const external: SkillDocument[] = [];
+    for (const directory of this.externalSkillsDirs) {
+      external.push(...(await discoverSkillsInRoot(directory, "external-readonly")));
+    }
+    const home = await discoverSkillsInRoot(
+      path.join(this.path, "skills"),
+      "home-repo",
+    );
+
+    const externalByName = new Map<string, SkillDocument[]>();
+    for (const skill of external) {
+      const group = externalByName.get(skill.name);
+      if (group) group.push(skill);
+      else externalByName.set(skill.name, [skill]);
+    }
+    const homeNames = new Set(home.map((skill) => skill.name));
+
+    const merged: SkillDocument[] = [];
+    for (const skill of home) {
+      const shadowed = externalByName.get(skill.name) ?? [];
+      merged.push({
+        ...skill,
+        overridesExternal: shadowed.length > 0,
+        overriddenExternalPaths: shadowed.map((entry) => entry.filePath),
+      });
+    }
+    for (const skill of external) {
+      if (homeNames.has(skill.name)) continue;
+      merged.push(skill);
+    }
+
+    // Distinct names can still slug to the same id (for example `a b` and
+    // `a-b`), so ids are made unique after the merge rather than per root.
+    const usedIds = new Set<string>();
+    for (const skill of merged) {
+      skill.id = uniqueId(skill.id, usedIds);
+    }
+    merged.sort((a, b) => a.name.localeCompare(b.name));
+    return { skills: merged, externalSkillCount: external.length };
+  }
+
+  async listSkills(): Promise<SkillDocument[]> {
+    return (await this.discoverSkills()).skills;
+  }
+
+  /** Markdown notes kept beside a Project binding, never in the business repo. */
+  async listProjectNotes(
+    project: Pick<ProjectBinding, "id">,
+  ): Promise<ProjectNoteDocument[]> {
+    const root = path.join(this.path, "projects", project.id);
+    const files = await listMarkdownFiles(root);
+    const notes: ProjectNoteDocument[] = [];
+    for (const file of files) {
+      if (path.relative(root, file) === "project.md") continue;
+      const raw = await readFile(file, "utf8");
+      let parsed: { data: Record<string, unknown>; body: string };
+      try {
+        parsed = parseMarkdownFrontmatter(file, raw);
+      } catch {
+        // A note with executable or malformed frontmatter is not knowledge
+        // Kuro can render; it is skipped instead of poisoning the snapshot.
+        continue;
+      }
+      const relativePath = path.relative(root, file);
+      const fallbackTitle = path.basename(file, ".md");
+      const title =
+        nonEmptyString(parsed.data.title) ??
+        firstHeading(parsed.body) ??
+        fallbackTitle;
+      const updatedAt = await fileModifiedAt(file);
+      notes.push({
+        id: relativePath.replace(/\.md$/, ""),
+        projectId: project.id,
+        title,
+        filePath: file,
+        relativePath,
+        body: parsed.body,
+        rawMarkdown: raw,
+        updatedAt,
+      });
+    }
+    return notes.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
   }
 
   async findAgent(agentId: string): Promise<AgentDefinition | null> {
@@ -391,11 +628,359 @@ export class HomeRepo {
   }
 
   /**
+   * Reusable Agent CRUD (ADR-0006). Each mutation writes one document and
+   * commits only that path, so unrelated user edits in the Home Repo stay
+   * uncommitted and untouched.
+   */
+  async createAgent(input: AgentInput): Promise<AgentDefinition> {
+    return this.enqueueWrite(() => this.createAgentUnlocked(input));
+  }
+
+  async updateAgent(
+    agentId: string,
+    input: UpdateAgentInput,
+  ): Promise<AgentDefinition> {
+    return this.enqueueWrite(() => this.updateAgentUnlocked(agentId, input));
+  }
+
+  async duplicateAgent(
+    agentId: string,
+    input: DuplicateAgentInput = {},
+  ): Promise<AgentDefinition> {
+    return this.enqueueWrite(() => this.duplicateAgentUnlocked(agentId, input));
+  }
+
+  async deleteAgent(agentId: string): Promise<void> {
+    return this.enqueueWrite(() => this.deleteAgentUnlocked(agentId));
+  }
+
+  async createSquad(input: SquadInput): Promise<SquadDefinition> {
+    return this.enqueueWrite(() => this.createSquadUnlocked(input));
+  }
+
+  async updateSquad(
+    squadId: string,
+    input: UpdateSquadInput,
+  ): Promise<SquadDefinition> {
+    return this.enqueueWrite(() => this.updateSquadUnlocked(squadId, input));
+  }
+
+  async deleteSquad(squadId: string): Promise<void> {
+    return this.enqueueWrite(() => this.deleteSquadUnlocked(squadId));
+  }
+
+  /** Locking a Habit is a user action; autonomous RSI never edits locked rules. */
+  async setHabitLocked(
+    habitId: string,
+    locked: boolean,
+  ): Promise<HabitDocument> {
+    return this.enqueueWrite(() => this.setHabitLockedUnlocked(habitId, locked));
+  }
+
+  private async createAgentUnlocked(input: AgentInput): Promise<AgentDefinition> {
+    const agentId = input.id ?? slugifyDocumentId(input.name);
+    await this.assertAgentIdAvailable(agentId);
+    const instructions = input.instructions.trim();
+    const content = serializeAgentDocument({ ...input, id: agentId });
+    const relativePath = agentDocumentPath(agentId);
+    await this.writeHomeRepoFile(relativePath, content);
+    await this.commitDocument(
+      relativePath,
+      `feat: add Agent "${input.name}" to Home Repo`,
+    );
+    return toAgentDefinition({ ...input, id: agentId }, instructions, content);
+  }
+
+  private async updateAgentUnlocked(
+    agentId: string,
+    input: UpdateAgentInput,
+  ): Promise<AgentDefinition> {
+    const document = await this.findAgentDocument(agentId);
+    if (!document) throw new AgentNotFoundError(agentId);
+    const instructions = input.instructions.trim();
+    const content = serializeAgentDocument({ ...input, id: agentId });
+    if (content !== document.raw) {
+      await this.writeHomeRepoFile(document.relativePath, content);
+      await this.commitDocument(
+        document.relativePath,
+        `feat: update Agent "${input.name}" in Home Repo`,
+      );
+    }
+    return toAgentDefinition({ ...input, id: agentId }, instructions, content);
+  }
+
+  private async duplicateAgentUnlocked(
+    sourceId: string,
+    input: DuplicateAgentInput,
+  ): Promise<AgentDefinition> {
+    const source = await this.findAgentDocument(sourceId);
+    if (!source) throw new AgentNotFoundError(sourceId);
+    const agentId = input.id ?? (await this.nextCopyId(sourceId, "agent"));
+    await this.assertAgentIdAvailable(agentId);
+    const name = input.name ?? `${source.data.name} Copy`;
+    const content = serializeAgentDocument({
+      ...source.data,
+      id: agentId,
+      name,
+      instructions: source.body,
+    });
+    const relativePath = agentDocumentPath(agentId);
+    await this.writeHomeRepoFile(relativePath, content);
+    await this.commitDocument(
+      relativePath,
+      `feat: duplicate Agent "${source.data.name}" as "${name}" in Home Repo`,
+    );
+    return toAgentDefinition(
+      { ...source.data, id: agentId, name },
+      source.body,
+      content,
+    );
+  }
+
+  private async deleteAgentUnlocked(agentId: string): Promise<void> {
+    const document = await this.findAgentDocument(agentId);
+    if (!document) throw new AgentNotFoundError(agentId);
+
+    // `locked` protects a document from autonomous RSI, never from an explicit
+    // user action. The only blocker here is a dangling Squad or Project binding.
+    const [squads, projects] = await Promise.all([
+      this.listSquads(),
+      this.listProjects(),
+    ]);
+    const squad = squads.find(
+      (candidate) =>
+        candidate.leader === agentId || candidate.members.includes(agentId),
+    );
+    if (squad) throw new AgentInUseError(agentId, `Squad ${squad.id}`);
+    const project = projects.find((candidate) => candidate.leader === agentId);
+    if (project) throw new AgentInUseError(agentId, `Project ${project.id}`);
+
+    await this.deleteDocument(
+      document.relativePath,
+      `feat: remove Agent "${document.data.name}" from Home Repo`,
+    );
+  }
+
+  private async createSquadUnlocked(input: SquadInput): Promise<SquadDefinition> {
+    const squadId = input.id ?? slugifyDocumentId(input.name);
+    await this.assertSquadIdAvailable(squadId);
+    await this.validateSquadAgents(input.leader, input.members);
+    const body = squadBody(input);
+    const content = serializeSquadDocument({ ...input, id: squadId, body });
+    const relativePath = squadDocumentPath(squadId);
+    await this.writeHomeRepoFile(relativePath, content);
+    await this.commitDocument(
+      relativePath,
+      `feat: add Squad "${input.name}" to Home Repo`,
+    );
+    return toSquadDefinition({ ...input, id: squadId, body }, content);
+  }
+
+  private async updateSquadUnlocked(
+    squadId: string,
+    input: UpdateSquadInput,
+  ): Promise<SquadDefinition> {
+    const document = await this.findSquadDocument(squadId);
+    if (!document) throw new SquadNotFoundError(squadId);
+    await this.validateSquadAgents(input.leader, input.members);
+
+    const projects = (await this.listProjects()).filter(
+      (project) => project.squad === squadId,
+    );
+    for (const project of projects) {
+      if (project.leader !== input.leader) {
+        throw new SquadInUseError(
+          squadId,
+          `is bound to Project ${project.id}, whose Leader must remain ${project.leader}`,
+        );
+      }
+      if (project.mode === "solo" && input.members.length > 0) {
+        throw new SquadInUseError(
+          squadId,
+          `is bound to Solo Project ${project.id}, so it must keep zero subordinate members`,
+        );
+      }
+      if (project.mode === "squad" && input.members.length === 0) {
+        throw new SquadInUseError(
+          squadId,
+          `is bound to Squad Project ${project.id}, so it must keep at least one subordinate member`,
+        );
+      }
+    }
+
+    // A body the caller did not supply is the existing Markdown, never a
+    // regenerated description: editing metadata must not discard prose.
+    const body = input.body?.trim() || document.body.trim() || squadBody(input);
+    const content = serializeSquadDocument({ ...input, id: squadId, body });
+    if (content !== document.raw) {
+      await this.writeHomeRepoFile(document.relativePath, content);
+      await this.commitDocument(
+        document.relativePath,
+        `feat: update Squad "${input.name}" in Home Repo`,
+      );
+    }
+    return toSquadDefinition({ ...input, id: squadId, body }, content);
+  }
+
+  private async deleteSquadUnlocked(squadId: string): Promise<void> {
+    const document = await this.findSquadDocument(squadId);
+    if (!document) throw new SquadNotFoundError(squadId);
+    const project = (await this.listProjects()).find(
+      (candidate) => candidate.squad === squadId,
+    );
+    if (project) {
+      throw new SquadInUseError(
+        squadId,
+        `is referenced by Project ${project.id}; re-register that Project before deleting it`,
+      );
+    }
+    await this.deleteDocument(
+      document.relativePath,
+      `feat: remove Squad "${document.data.name}" from Home Repo`,
+    );
+  }
+
+  private async setHabitLockedUnlocked(
+    habitId: string,
+    locked: boolean,
+  ): Promise<HabitDocument> {
+    const documents = await this.readDocumentFiles(
+      "habits",
+      habitFrontmatterSchema,
+    );
+    const document = documents.find((entry) => entry.data.id === habitId);
+    if (!document) throw new HabitNotFoundError(habitId);
+    if (document.data.locked === locked) {
+      return {
+        ...document.data,
+        body: document.body,
+        rawMarkdown: document.raw,
+      };
+    }
+    // Only the lock flag changes, so the user's own extra frontmatter keys and
+    // body text are preserved verbatim instead of being normalized away.
+    const parsed = parseMarkdownFrontmatter(document.filePath, document.raw);
+    const content = serializeDocument(
+      { ...parsed.data, locked },
+      parsed.body,
+    );
+    await this.writeHomeRepoFile(document.relativePath, content);
+    await this.commitDocument(
+      document.relativePath,
+      locked
+        ? `chore: lock Habit "${document.data.title}" in Home Repo`
+        : `chore: unlock Habit "${document.data.title}" in Home Repo`,
+    );
+    return {
+      ...document.data,
+      locked,
+      body: parsed.body,
+      rawMarkdown: content,
+    };
+  }
+
+  private async findAgentDocument(
+    agentId: string,
+  ): Promise<HomeRepoDocumentFile<AgentFrontmatter> | null> {
+    const documents = await this.readDocumentFiles(
+      "agents",
+      agentFrontmatterSchema,
+    );
+    return documents.find((document) => document.data.id === agentId) ?? null;
+  }
+
+  private async findSquadDocument(
+    squadId: string,
+  ): Promise<HomeRepoDocumentFile<SquadFrontmatter> | null> {
+    const documents = await this.readDocumentFiles(
+      "squads",
+      squadFrontmatterSchema,
+    );
+    return documents.find((document) => document.data.id === squadId) ?? null;
+  }
+
+  private async assertAgentIdAvailable(agentId: string): Promise<void> {
+    const existing = await this.findAgentDocument(agentId);
+    if (
+      existing ||
+      (await pathEntryExists(path.join(this.path, agentDocumentPath(agentId))))
+    ) {
+      throw new AgentExistsError(agentId);
+    }
+  }
+
+  private async assertSquadIdAvailable(squadId: string): Promise<void> {
+    const existing = await this.findSquadDocument(squadId);
+    if (
+      existing ||
+      (await pathEntryExists(path.join(this.path, squadDocumentPath(squadId))))
+    ) {
+      throw new SquadExistsError(squadId);
+    }
+  }
+
+  /** A Squad may only reference Agents that exist; the Leader is an Agent too. */
+  private async validateSquadAgents(
+    leaderId: string,
+    memberIds: readonly string[],
+  ): Promise<void> {
+    if (!(await this.findAgent(leaderId))) {
+      throw new UnknownAgentError(leaderId);
+    }
+    for (const memberId of memberIds) {
+      if (!(await this.findAgent(memberId))) {
+        throw new UnknownAgentError(memberId);
+      }
+    }
+  }
+
+  private async nextCopyId(sourceId: string, kind: "agent" | "squad"): Promise<string> {
+    for (let index = 1; ; index += 1) {
+      const candidate = `${sourceId}-copy${index === 1 ? "" : `-${index}`}`;
+      const taken =
+        kind === "agent"
+          ? await this.findAgentDocument(candidate)
+          : await this.findSquadDocument(candidate);
+      if (!taken) return candidate;
+    }
+  }
+
+  /** Writes one path and commits only that path. */
+  private async commitDocument(relativePath: string, message: string): Promise<void> {
+    await gitAdd(this.path, [relativePath]);
+    await gitCommit(this.path, message, [relativePath]);
+  }
+
+  /**
+   * Deletes one tracked document and commits only that path. A document the
+   * user never committed is removed without inventing an empty commit.
+   */
+  private async deleteDocument(
+    relativePath: string,
+    message: string,
+  ): Promise<void> {
+    await this.assertHomeRepoWriteTarget(path.join(this.path, relativePath));
+    const tracked = await gitTrackedPaths(this.path, [relativePath]);
+    if (tracked.length === 0) {
+      await rm(path.join(this.path, relativePath), { force: true });
+      return;
+    }
+    await gitRm(this.path, [relativePath]);
+    await gitCommit(this.path, message, [relativePath]);
+  }
+
+  /**
    * Binds a local Git repository to a Squad (or a Solo Agent). Solo is a
    * zero-member Squad (ADR-0006); a non-empty Squad runs in Squad mode and its
    * Leader receives the Commander MCP surface.
    */
   async registerProject(
+    options: RegisterProjectOptions,
+  ): Promise<RegisterProjectResult> {
+    return this.enqueueWrite(() => this.registerProjectUnlocked(options));
+  }
+
+  private async registerProjectUnlocked(
     options: RegisterProjectOptions,
   ): Promise<RegisterProjectResult> {
     const repoPath = await resolveRepositoryPath(options.path);
@@ -523,17 +1108,28 @@ export class HomeRepo {
   }
 
   async snapshot(): Promise<HomeReposSnapshot> {
-    const [headCommit, habits, agents, squads, projects] = await Promise.all([
-      this.headCommit(),
-      this.listHabits(),
-      this.listAgents(),
-      this.listSquads(),
-      this.listProjects(),
-    ]);
+    const [headCommit, habits, agents, squads, projectBindings, discovery] =
+      await Promise.all([
+        this.headCommit(),
+        this.listHabits(),
+        this.listAgents(),
+        this.listSquads(),
+        this.listProjects(),
+        this.discoverSkills(),
+      ]);
+    const projects: ProjectSnapshot[] = await Promise.all(
+      projectBindings.map(async (project) => ({
+        ...project,
+        notes: await this.listProjectNotes(project),
+      })),
+    );
     return {
       homeRepoPath: this.path,
       headCommit,
+      externalSkillsDirs: [...this.externalSkillsDirs],
+      externalSkillCount: discovery.externalSkillCount,
       habits,
+      skills: discovery.skills,
       agents,
       squads,
       projects,
@@ -888,21 +1484,35 @@ export class HomeRepo {
     }
   }
 
-  private async readDocuments<TFrontmatter, TDocument>(
+  private async readDocumentFiles<TFrontmatter>(
     directory: string,
     schema: z.ZodType<TFrontmatter>,
-    assemble: (data: TFrontmatter, body: string) => TDocument,
-  ): Promise<TDocument[]> {
+    include: (file: string) => boolean = () => true,
+  ): Promise<HomeRepoDocumentFile<TFrontmatter>[]> {
     const root = path.join(this.path, directory);
-    const files = await listMarkdownFiles(root);
-    const documents: TDocument[] = [];
+    const files = (await listMarkdownFiles(root)).filter(include);
+    const documents: HomeRepoDocumentFile<TFrontmatter>[] = [];
     for (const file of files) {
       const raw = await readFile(file, "utf8");
       const { data, body } = parseDocument(file, raw, schema);
-      documents.push(assemble(data, body));
+      documents.push({
+        filePath: file,
+        relativePath: path.relative(this.path, file).split(path.sep).join("/"),
+        raw,
+        data,
+        body,
+      });
     }
     return documents;
   }
+}
+
+interface HomeRepoDocumentFile<TFrontmatter> {
+  filePath: string;
+  relativePath: string;
+  raw: string;
+  data: TFrontmatter;
+  body: string;
 }
 
 /** Committed Project binding document for a Project id. */
@@ -910,9 +1520,94 @@ function projectDocumentPath(projectId: string): string {
   return path.posix.join("projects", projectId, "project.md");
 }
 
+/** Committed Agent document for an Agent id. */
+function agentDocumentPath(agentId: string): string {
+  return path.posix.join("agents", `${agentId}.md`);
+}
+
 /** Committed Squad document for a Squad id. */
 function squadDocumentPath(squadId: string): string {
   return path.posix.join("squads", `${squadId}.md`);
+}
+
+/** One canonical serialization for a reusable Agent document. */
+function serializeAgentDocument(input: AgentInput & { id: string }): string {
+  const frontmatter: Record<string, unknown> = {
+    id: input.id,
+    name: input.name,
+    role: input.role,
+    harness: input.harness,
+    skills: [...input.skills],
+    permissionMode: input.permissionMode,
+    locked: input.locked,
+  };
+  if (input.model) frontmatter.model = input.model;
+  if (input.args.length > 0) frontmatter.args = [...input.args];
+  // `auto` is the default, so omitting it keeps the document minimal while a
+  // re-read still reports `auto`.
+  if (input.worktreePreference !== "auto") {
+    frontmatter.worktreePreference = input.worktreePreference;
+  }
+  return serializeDocument(frontmatter, input.instructions);
+}
+
+function toAgentDefinition(
+  input: Omit<AgentInput, "instructions"> & { id: string },
+  instructions: string,
+  rawMarkdown: string,
+): AgentDefinition {
+  return {
+    id: input.id,
+    name: input.name,
+    role: input.role,
+    harness: input.harness,
+    skills: [...input.skills],
+    permissionMode: input.permissionMode,
+    locked: input.locked,
+    ...(input.model ? { model: input.model } : {}),
+    args: [...input.args],
+    worktreePreference: input.worktreePreference,
+    instructions,
+    rawMarkdown,
+  };
+}
+
+/** A Squad body is the user's Markdown, or a readable default from metadata. */
+function squadBody(input: SquadInput | UpdateSquadInput): string {
+  const explicit = input.body?.trim();
+  if (explicit) return explicit;
+  const description = input.description.trim();
+  return `# ${input.name}\n\n${description || "A reusable Squad in the Home Repo."}`;
+}
+
+function serializeSquadDocument(
+  input: SquadInput & { id: string; body: string },
+): string {
+  return serializeDocument(
+    {
+      id: input.id,
+      name: input.name,
+      leader: input.leader,
+      members: [...input.members],
+      description: input.description,
+    },
+    input.body,
+  );
+}
+
+function toSquadDefinition(
+  input: SquadInput & { id: string; body: string },
+  rawMarkdown: string,
+): SquadDefinition {
+  return {
+    id: input.id,
+    name: input.name,
+    leader: input.leader,
+    members: [...input.members],
+    description: input.description,
+    body: input.body,
+    rawMarkdown,
+  };
 }
 
 /** The zero-member Squad a Solo Project generates for itself on registration. */
@@ -950,6 +1645,131 @@ function serializeSoloSquadDocument(
     },
     `# ${projectName} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
   );
+}
+
+/** A single skill body is bounded so a huge external file cannot exhaust memory. */
+const MAX_SKILL_FILE_BYTES = 1024 * 1024;
+
+/**
+ * Discovers Skills in one root: `<root>/<skill>/SKILL.md` (the standard skill
+ * layout) and `<root>/<skill>.md`. Directory entries are followed through a
+ * symlink when one is present, but nothing is ever written and the walk never
+ * recurses beyond one level.
+ */
+async function discoverSkillsInRoot(
+  root: string,
+  origin: SkillDocument["origin"],
+): Promise<SkillDocument[]> {
+  let entries;
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch (error) {
+    if (isErrno(error, "ENOENT") || isErrno(error, "ENOTDIR")) return [];
+    throw error;
+  }
+
+  const skills: SkillDocument[] = [];
+  for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+    const candidate = path.join(root, entry.name);
+    let info;
+    try {
+      // `stat` follows symlinks, so a linked external skill directory is read
+      // like any other while the external tree itself stays untouched.
+      info = await stat(candidate);
+    } catch {
+      // A dangling symlink or a vanished entry is simply not a Skill.
+      continue;
+    }
+
+    let filePath: string | null = null;
+    let fallbackName = entry.name;
+    if (info.isDirectory()) {
+      filePath = path.join(candidate, "SKILL.md");
+      if (!(await fileExists(filePath))) continue;
+    } else if (info.isFile() && entry.name.endsWith(".md")) {
+      filePath = candidate;
+      fallbackName = entry.name.slice(0, -3);
+    } else {
+      continue;
+    }
+
+    let fileInfo;
+    try {
+      fileInfo = await stat(filePath);
+    } catch {
+      continue;
+    }
+    if (!fileInfo.isFile() || fileInfo.size > MAX_SKILL_FILE_BYTES) continue;
+
+    const raw = await readFile(filePath, "utf8");
+    let parsed: { data: Record<string, unknown>; body: string };
+    try {
+      parsed = parseMarkdownFrontmatter(filePath, raw);
+    } catch {
+      // An external file with executable or malformed frontmatter is never
+      // rendered by Kuro; it is skipped rather than failing discovery.
+      continue;
+    }
+    const name = nonEmptyString(parsed.data.name) ?? fallbackName;
+    const description =
+      nonEmptyString(parsed.data.description) ?? firstParagraph(parsed.body);
+    skills.push({
+      id: slugifyDocumentId(name),
+      name,
+      description,
+      origin,
+      filePath,
+      relativePath: path.relative(root, filePath).split(path.sep).join("/"),
+      sourceRoot: root,
+      body: parsed.body,
+      rawMarkdown: raw,
+      overridesExternal: false,
+      overriddenExternalPaths: [],
+    });
+  }
+  return skills;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : null;
+}
+
+function firstHeading(body: string): string | null {
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("# ")) return trimmed.slice(2).trim() || null;
+  }
+  return null;
+}
+
+function firstParagraph(body: string): string {
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed === "---") continue;
+    return trimmed.length > 300 ? `${trimmed.slice(0, 297)}...` : trimmed;
+  }
+  return "";
+}
+
+function uniqueId(base: string, used: Set<string>): string {
+  let candidate = base;
+  let index = 2;
+  while (used.has(candidate)) {
+    candidate = `${base}-${index}`;
+    index += 1;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
+async function fileModifiedAt(filePath: string): Promise<string | null> {
+  try {
+    return (await stat(filePath)).mtime.toISOString();
+  } catch {
+    return null;
+  }
 }
 
 async function resolveRepositoryPath(projectPath: string): Promise<string> {

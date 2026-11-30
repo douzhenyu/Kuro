@@ -7,6 +7,35 @@ import { agentPermissionModeSchema, harnessIdSchema } from "./harness.ts";
  * Daemon owns filesystem access and the desktop app can reuse the types.
  */
 
+/**
+ * A Home Repo document id. It becomes a file name, so path separators, dots,
+ * and whitespace are rejected outright; Unicode letters keep human names usable.
+ */
+export const documentIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .regex(
+    /^[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?$/u,
+    "Ids may contain letters, numbers, and internal hyphens only",
+  );
+
+/**
+ * Derives a stable document id from a human name: `Review Agent` becomes
+ * `review-agent`. The caller still checks uniqueness against the Home Repo.
+ */
+export function slugifyDocumentId(value: string): string {
+  const slug = value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80)
+    .replace(/-+$/g, "");
+  return slug.length > 0 ? slug : "item";
+}
+
 export const habitScopeSchema = z.enum(["global", "project"]);
 export const habitPrioritySchema = z.enum(["high", "normal"]);
 
@@ -24,7 +53,23 @@ export type HabitFrontmatter = z.infer<typeof habitFrontmatterSchema>;
 export interface HabitDocument extends HabitFrontmatter {
   /** Markdown body: the guardrail text compiled into context by scope. */
   body: string;
+  /** Exact on-disk Markdown, for source previews in the UI. */
+  rawMarkdown?: string;
 }
+
+/**
+ * Whether a writable Agent always, never, or automatically (only when the Task
+ * needs it) runs inside a Daemon-managed worktree.
+ */
+export const agentWorktreePreferenceSchema = z.enum([
+  "auto",
+  "always",
+  "never",
+]);
+
+export type AgentWorktreePreference = z.infer<
+  typeof agentWorktreePreferenceSchema
+>;
 
 export const agentFrontmatterSchema = z.object({
   id: z.string().min(1),
@@ -35,6 +80,11 @@ export const agentFrontmatterSchema = z.object({
   /** `workspace-write` Agents run in Daemon-managed worktrees and deliver ChangeSets. */
   permissionMode: agentPermissionModeSchema.default("read-only"),
   locked: z.boolean().default(false),
+  /** Optional model override passed to the Harness CLI. */
+  model: z.string().trim().min(1).optional(),
+  /** Optional extra Harness CLI arguments. */
+  args: z.array(z.string()).default([]),
+  worktreePreference: agentWorktreePreferenceSchema.default("auto"),
 });
 
 export type AgentFrontmatter = z.infer<typeof agentFrontmatterSchema>;
@@ -43,6 +93,8 @@ export type AgentFrontmatter = z.infer<typeof agentFrontmatterSchema>;
 export interface AgentDefinition extends AgentFrontmatter {
   /** Markdown body: the Agent's role instructions. */
   instructions: string;
+  /** Exact on-disk Markdown, for source previews in the UI. */
+  rawMarkdown?: string;
 }
 
 export const squadFrontmatterSchema = z
@@ -63,6 +115,8 @@ export type SquadFrontmatter = z.infer<typeof squadFrontmatterSchema>;
 /** A reusable Squad composition stored under `squads/`. */
 export interface SquadDefinition extends SquadFrontmatter {
   body: string;
+  /** Exact on-disk Markdown, for source previews in the UI. */
+  rawMarkdown?: string;
 }
 
 export const projectModeSchema = z.enum(["solo", "squad"]);
@@ -97,6 +151,8 @@ export type ProjectFrontmatter = z.infer<typeof projectFrontmatterSchema>;
 
 export interface ProjectBinding extends ProjectFrontmatter {
   body: string;
+  /** Exact on-disk Markdown, for source previews in the UI. */
+  rawMarkdown?: string;
 }
 
 /** Solo is not a code path: it is a Squad with zero subordinate members. */
@@ -104,11 +160,65 @@ export function isSoloSquad(squad: Pick<SquadDefinition, "members">): boolean {
   return squad.members.length === 0;
 }
 
+/**
+ * A discovered Skill. Home Repo Skills shadow an external Skill with the same
+ * name; `overriddenExternalPaths` records exactly which read-only files were
+ * shadowed so precedence is auditable (ADR-0003).
+ */
+export const skillOriginSchema = z.enum(["home-repo", "external-readonly"]);
+
+export type SkillOrigin = z.infer<typeof skillOriginSchema>;
+
+export const skillDocumentSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().default(""),
+  origin: skillOriginSchema,
+  /** Absolute path of the discovered `SKILL.md` or `<name>.md` file. */
+  filePath: z.string().min(1),
+  /** Path relative to the skills root it was discovered in. */
+  relativePath: z.string().min(1),
+  /** The skills root directory (`<Home Repo>/skills` or an external dir). */
+  sourceRoot: z.string().min(1),
+  body: z.string(),
+  rawMarkdown: z.string(),
+  /** True when this Home Repo Skill shadows an external Skill of the same name. */
+  overridesExternal: z.boolean().default(false),
+  /** External files shadowed by this Home Repo Skill. */
+  overriddenExternalPaths: z.array(z.string()).default([]),
+});
+
+export type SkillDocument = z.infer<typeof skillDocumentSchema>;
+
+/** A Markdown note stored beside a Project binding (`projects/<id>/...md`). */
+export const projectNoteDocumentSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  title: z.string().min(1),
+  filePath: z.string().min(1),
+  relativePath: z.string().min(1),
+  body: z.string(),
+  rawMarkdown: z.string(),
+  updatedAt: z.string().nullable().default(null),
+});
+
+export type ProjectNoteDocument = z.infer<typeof projectNoteDocumentSchema>;
+
+/** A Project binding together with the notes kept inside its Home Repo folder. */
+export interface ProjectSnapshot extends ProjectBinding {
+  notes: ProjectNoteDocument[];
+}
+
 export interface HomeReposSnapshot {
   homeRepoPath: string;
   headCommit: string | null;
+  /** Configured read-only Skill roots, in precedence order after the Home Repo. */
+  externalSkillsDirs: string[];
+  /** External Skills discovered before Home Repo overrides are applied. */
+  externalSkillCount: number;
   habits: HabitDocument[];
+  skills: SkillDocument[];
   agents: AgentDefinition[];
   squads: SquadDefinition[];
-  projects: ProjectBinding[];
+  projects: ProjectSnapshot[];
 }

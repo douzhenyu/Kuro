@@ -10,6 +10,8 @@ export interface DaemonPaths {
   port: number;
   /** Optional runtime Context Budget cap in tokens (defaults to compiler cap). */
   contextCapTokens?: number;
+  /** Read-only external Skill roots discovered after the Home Repo (ADR-0003). */
+  externalSkillsDirs: string[];
 }
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
@@ -62,8 +64,43 @@ export function resolveDaemonPaths(
     stateDbPath,
     host: env.KURO_HOST?.trim() || DEFAULT_DAEMON_HOST,
     port,
+    externalSkillsDirs: parseExternalSkillsDirs(env.KURO_EXTERNAL_SKILLS_DIRS),
     ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
   };
+}
+
+/** The default read-only Skill root, matching ADR-0003. */
+export function defaultExternalSkillsDirs(): string[] {
+  return [path.join(homedir(), ".agents", "skills")];
+}
+
+/**
+ * Parses `KURO_EXTERNAL_SKILLS_DIRS` (or any explicit list) into absolute,
+ * deduplicated directories. Entries are separated by the platform path
+ * delimiter; `~` is expanded because the variable is user-facing.
+ */
+export function parseExternalSkillsDirs(
+  value: string | undefined,
+): string[] {
+  const raw = value?.trim();
+  const entries = raw
+    ? raw
+        .split(path.delimiter)
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0)
+    : defaultExternalSkillsDirs();
+  const resolved: string[] = [];
+  for (const entry of entries) {
+    const expanded =
+      entry === "~"
+        ? homedir()
+        : entry.startsWith(`~${path.sep}`)
+          ? path.join(homedir(), entry.slice(2))
+          : entry;
+    const absolute = path.resolve(expanded);
+    if (!resolved.includes(absolute)) resolved.push(absolute);
+  }
+  return resolved;
 }
 
 export function isPathInside(candidate: string, parent: string): boolean {

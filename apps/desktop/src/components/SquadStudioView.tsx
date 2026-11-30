@@ -1,0 +1,855 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Copy,
+  Lock,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+  UserRound,
+  Users,
+} from "lucide-react";
+import type {
+  AgentDefinition,
+  AgentPermissionMode,
+  AgentWorktreePreference,
+  HarnessDescriptor,
+  HarnessId,
+  SkillDocument,
+  SquadDefinition,
+} from "@kuro/core";
+import { KuroApiError, type KuroApiClient } from "../lib/api";
+import { cn } from "../lib/cn";
+
+interface SquadStudioViewProps {
+  api: KuroApiClient;
+}
+
+interface AgentFormState {
+  editingId: string | null;
+  name: string;
+  role: string;
+  harness: HarnessId;
+  model: string;
+  argsText: string;
+  skills: string[];
+  permissionMode: AgentPermissionMode;
+  worktreePreference: AgentWorktreePreference;
+  locked: boolean;
+  instructions: string;
+}
+
+interface SquadFormState {
+  editingId: string | null;
+  name: string;
+  leader: string;
+  members: string[];
+  description: string;
+}
+
+const EMPTY_AGENT_FORM: AgentFormState = {
+  editingId: null,
+  name: "",
+  role: "",
+  harness: "claude",
+  model: "",
+  argsText: "",
+  skills: [],
+  permissionMode: "read-only",
+  worktreePreference: "auto",
+  locked: false,
+  instructions: "",
+};
+
+const EMPTY_SQUAD_FORM: SquadFormState = {
+  editingId: null,
+  name: "",
+  leader: "",
+  members: [],
+  description: "",
+};
+
+export function SquadStudioView({ api }: SquadStudioViewProps) {
+  const [agents, setAgents] = useState<AgentDefinition[]>([]);
+  const [squads, setSquads] = useState<SquadDefinition[]>([]);
+  const [skills, setSkills] = useState<SkillDocument[]>([]);
+  const [harnesses, setHarnesses] = useState<HarnessDescriptor[]>([]);
+  const [agentForm, setAgentForm] = useState<AgentFormState>(EMPTY_AGENT_FORM);
+  const [squadForm, setSquadForm] = useState<SquadFormState>(EMPTY_SQUAD_FORM);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setError(null);
+      const [snapshot, harnessList, skillList] = await Promise.all([
+        api.getHomeRepo(),
+        api.listHarnesses(),
+        api.listSkills(),
+      ]);
+      setAgents(snapshot.agents);
+      setSquads(snapshot.squads);
+      setHarnesses(harnessList);
+      setSkills(skillList.skills);
+      setSquadForm((current) => {
+        if (current.leader || snapshot.agents.length === 0) return current;
+        return { ...current, leader: snapshot.agents[0]!.id };
+      });
+    } catch (cause) {
+      setError(describeError(cause));
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const installedHarnesses = useMemo(
+    () => harnesses.filter((harness) => harness.installed),
+    [harnesses],
+  );
+
+  const showNotice = (text: string) => {
+    setNotice(text);
+    window.setTimeout(() => setNotice((current) => (current === text ? null : current)), 3200);
+  };
+
+  const saveAgent = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    const input = {
+      name: agentForm.name.trim(),
+      role: agentForm.role.trim(),
+      harness: agentForm.harness,
+      skills: agentForm.skills,
+      permissionMode: agentForm.permissionMode,
+      locked: agentForm.locked,
+      ...(agentForm.model.trim() ? { model: agentForm.model.trim() } : {}),
+      args: agentForm.argsText.split(/\s+/).filter(Boolean),
+      worktreePreference: agentForm.worktreePreference,
+      instructions: agentForm.instructions.trim(),
+    };
+    try {
+      if (agentForm.editingId) {
+        await api.updateAgent(agentForm.editingId, input);
+        showNotice(`已更新 Agent「${input.name}」并提交 Home Repo`);
+      } else {
+        const agent = await api.createAgent(input);
+        showNotice(`已创建 Agent「${agent.name}」并提交 Home Repo`);
+      }
+      setAgentForm(EMPTY_AGENT_FORM);
+      await load();
+    } catch (cause) {
+      setError(describeError(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const editAgent = (agent: AgentDefinition) => {
+    setAgentForm({
+      editingId: agent.id,
+      name: agent.name,
+      role: agent.role,
+      harness: agent.harness,
+      model: agent.model ?? "",
+      argsText: agent.args.join(" "),
+      skills: [...agent.skills],
+      permissionMode: agent.permissionMode,
+      worktreePreference: agent.worktreePreference,
+      locked: agent.locked,
+      instructions: agent.instructions,
+    });
+  };
+
+  const duplicateAgent = async (agent: AgentDefinition) => {
+    setError(null);
+    try {
+      const copy = await api.duplicateAgent(agent.id);
+      showNotice(`已复制为「${copy.name}」`);
+      await load();
+    } catch (cause) {
+      setError(describeError(cause));
+    }
+  };
+
+  const deleteAgent = async (agent: AgentDefinition) => {
+    setError(null);
+    try {
+      await api.deleteAgent(agent.id);
+      if (agentForm.editingId === agent.id) setAgentForm(EMPTY_AGENT_FORM);
+      showNotice(`已删除 Agent「${agent.name}」`);
+      await load();
+    } catch (cause) {
+      setError(describeError(cause));
+    }
+  };
+
+  const saveSquad = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    const input = {
+      name: squadForm.name.trim(),
+      leader: squadForm.leader,
+      members: squadForm.members,
+      description: squadForm.description.trim(),
+    };
+    try {
+      if (squadForm.editingId) {
+        await api.updateSquad(squadForm.editingId, input);
+        showNotice(`已更新 Squad「${input.name}」并提交 Home Repo`);
+      } else {
+        const squad = await api.createSquad(input);
+        showNotice(`已创建 Squad「${squad.name}」并提交 Home Repo`);
+      }
+      setSquadForm({
+        ...EMPTY_SQUAD_FORM,
+        leader: agents[0]?.id ?? "",
+      });
+      await load();
+    } catch (cause) {
+      setError(describeError(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const editSquad = (squad: SquadDefinition) => {
+    setSquadForm({
+      editingId: squad.id,
+      name: squad.name,
+      leader: squad.leader,
+      members: [...squad.members],
+      description: squad.description,
+    });
+  };
+
+  const deleteSquad = async (squad: SquadDefinition) => {
+    setError(null);
+    try {
+      await api.deleteSquad(squad.id);
+      if (squadForm.editingId === squad.id) {
+        setSquadForm({ ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" });
+      }
+      showNotice(`已删除 Squad「${squad.name}」`);
+      await load();
+    } catch (cause) {
+      setError(describeError(cause));
+    }
+  };
+
+  const toggleAgentSkill = (skillId: string) => {
+    setAgentForm((current) => ({
+      ...current,
+      skills: current.skills.includes(skillId)
+        ? current.skills.filter((id) => id !== skillId)
+        : [...current.skills, skillId],
+    }));
+  };
+
+  const toggleSquadMember = (agentId: string) => {
+    setSquadForm((current) => ({
+      ...current,
+      members: current.members.includes(agentId)
+        ? current.members.filter((id) => id !== agentId)
+        : [...current.members, agentId],
+    }));
+  };
+
+  return (
+    <main className="flex h-full min-w-0 flex-1 flex-col bg-white">
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-[#ECECE9] px-6">
+        <div className="flex items-center gap-2.5">
+          <Users className="h-4 w-4 text-[#1D1D1F]" />
+          <h1 className="text-[14px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+            Squad Studio
+          </h1>
+          <span className="rounded-md bg-[#F4F4F2] px-2 py-0.5 text-[11px] text-[#515155]">
+            {agents.length} Agents · {squads.length} Squads
+          </span>
+          <span className="rounded-md bg-[#F4F4F2] px-2 py-0.5 text-[11px] text-[#6E6E73]">
+            {installedHarnesses.length} Harnesses 已安装
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          {notice && (
+            <span className="rounded-full bg-[#ECFDF5] px-2.5 py-1 text-[11px] text-[#059669]">
+              {notice}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1 rounded-lg border border-[#E4E4E0] bg-white px-2.5 py-1 text-[11px] font-medium text-[#515155] transition-colors hover:text-[#1D1D1F]"
+          >
+            <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
+            刷新
+          </button>
+        </div>
+      </header>
+
+      {error && (
+        <div className="border-b border-[#F5D4D4] bg-[#FEF4F4] px-6 py-2 text-[12px] text-[#B3261E]">
+          {error}
+        </div>
+      )}
+
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-6 overflow-y-auto bg-[#FAFAFA] p-6 lg:grid-cols-12">
+        <div className="space-y-6 lg:col-span-7">
+          <section className="rounded-2xl border border-[#E8E8E5] bg-white p-5 shadow-2xs">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-[13.5px] font-semibold text-[#1D1D1F]">
+                  Reusable Agents
+                </h2>
+                <p className="text-[11.5px] text-[#86868B]">
+                  Leader 与成员都是可复用 Agent；每次保存写入 agents/&lt;id&gt;.md
+                  并生成一次原子提交
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAgentForm(EMPTY_AGENT_FORM)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#1D1D1F] bg-[#1D1D1F] px-2.5 py-1 text-[11px] font-medium text-white"
+              >
+                <Plus className="h-3 w-3" />
+                新建 Agent
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {agents.map((agent) => (
+                <div
+                  key={agent.id}
+                  className={cn(
+                    "flex flex-col rounded-xl border p-3 transition-all",
+                    agentForm.editingId === agent.id
+                      ? "border-[#1D1D1F] bg-[#FBFBFB]"
+                      : "border-[#ECECE9] bg-[#FCFCFB]",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[12.5px] font-semibold text-[#1D1D1F]">
+                      {agent.name}
+                    </span>
+                    <span className="shrink-0 rounded bg-[#F2F2F0] px-1.5 py-0.5 font-mono text-[10px] text-[#515155]">
+                      {agent.harness}
+                    </span>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-[11.5px] leading-snug text-[#6E6E73]">
+                    {agent.role}
+                  </p>
+                  <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-[#86868B]">
+                    <span>{agent.permissionMode}</span>
+                    <span>·</span>
+                    <span>{agent.worktreePreference}</span>
+                    {agent.model && (
+                      <>
+                        <span>·</span>
+                        <span className="font-mono">{agent.model}</span>
+                      </>
+                    )}
+                    {agent.locked && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-[#F2F2F0] px-1 text-[#515155]">
+                        <Lock className="h-2.5 w-2.5" />
+                        locked
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 text-[10px] text-[#9A9AA0]">
+                    {agent.skills.length} Skills · {agent.id}
+                  </div>
+                  <div className="mt-2 flex items-center gap-1">
+                    <CardButton onClick={() => editAgent(agent)} icon={<Pencil className="h-3 w-3" />}>
+                      编辑
+                    </CardButton>
+                    <CardButton
+                      onClick={() => void duplicateAgent(agent)}
+                      icon={<Copy className="h-3 w-3" />}
+                    >
+                      复制
+                    </CardButton>
+                    <CardButton
+                      onClick={() => void deleteAgent(agent)}
+                      icon={<Trash2 className="h-3 w-3" />}
+                      danger
+                    >
+                      删除
+                    </CardButton>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <AgentForm
+              form={agentForm}
+              setForm={setAgentForm}
+              skills={skills}
+              harnesses={harnesses}
+              saving={saving}
+              onSubmit={saveAgent}
+              onToggleSkill={toggleAgentSkill}
+            />
+          </section>
+        </div>
+
+        <div className="space-y-6 lg:col-span-5">
+          <section className="rounded-2xl border border-[#E8E8E5] bg-white p-5 shadow-2xs">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-[13.5px] font-semibold text-[#1D1D1F]">
+                  Reusable Squads
+                </h2>
+                <p className="text-[11.5px] text-[#86868B]">
+                  1 个 Leader + 0..N 成员；零成员即 Solo Squad
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setSquadForm({ ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" })
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-[#1D1D1F] bg-[#1D1D1F] px-2.5 py-1 text-[11px] font-medium text-white"
+              >
+                <Plus className="h-3 w-3" />
+                新建 Squad
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {squads.map((squad) => (
+                <div
+                  key={squad.id}
+                  className={cn(
+                    "rounded-xl border p-3 transition-all",
+                    squadForm.editingId === squad.id
+                      ? "border-[#1D1D1F] bg-[#FBFBFB]"
+                      : "border-[#ECECE9] bg-[#FCFCFB]",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[12.5px] font-semibold text-[#1D1D1F]">
+                      {squad.name}
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded bg-[#F2F2F0] px-1.5 py-0.5 text-[10px] text-[#515155]">
+                      <Users className="h-2.5 w-2.5" />
+                      {squad.members.length}
+                    </span>
+                  </div>
+                  <div className="mt-1 truncate text-[11px] text-[#6E6E73]">
+                    Leader {agentName(agents, squad.leader)}
+                    {squad.members.length > 0
+                      ? ` · ${squad.members.map((id) => agentName(agents, id)).join(", ")}`
+                      : " · Solo"}
+                  </div>
+                  <div className="mt-2 flex items-center gap-1">
+                    <CardButton onClick={() => editSquad(squad)} icon={<Pencil className="h-3 w-3" />}>
+                      编辑
+                    </CardButton>
+                    <CardButton
+                      onClick={() => void deleteSquad(squad)}
+                      icon={<Trash2 className="h-3 w-3" />}
+                      danger
+                    >
+                      删除
+                    </CardButton>
+                  </div>
+                </div>
+              ))}
+              {squads.length === 0 && (
+                <p className="rounded-xl border border-dashed border-[#E4E4E0] p-3 text-[11.5px] text-[#86868B]">
+                  还没有 Squad。
+                </p>
+              )}
+            </div>
+
+            <SquadForm
+              form={squadForm}
+              setForm={setSquadForm}
+              agents={agents}
+              saving={saving}
+              onSubmit={saveSquad}
+              onToggleMember={toggleSquadMember}
+            />
+          </section>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function AgentForm({
+  form,
+  setForm,
+  skills,
+  harnesses,
+  saving,
+  onSubmit,
+  onToggleSkill,
+}: {
+  form: AgentFormState;
+  setForm: (updater: (current: AgentFormState) => AgentFormState) => void;
+  skills: SkillDocument[];
+  harnesses: HarnessDescriptor[];
+  saving: boolean;
+  onSubmit: (event: React.FormEvent) => void;
+  onToggleSkill: (skillId: string) => void;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="mt-4 space-y-3 border-t border-[#ECECE9] pt-4">
+      <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
+        <UserRound className="h-3.5 w-3.5" />
+        {form.editingId ? `编辑 Agent · ${form.editingId}` : "创建 Agent"}
+      </div>
+
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <Field label="Name">
+          <input
+            required
+            value={form.name}
+            onChange={(event) =>
+              setForm((current) => ({ ...current, name: event.target.value }))
+            }
+            className={inputClass}
+            placeholder="Review Agent"
+          />
+        </Field>
+        <Field label="Role">
+          <input
+            required
+            value={form.role}
+            onChange={(event) =>
+              setForm((current) => ({ ...current, role: event.target.value }))
+            }
+            className={inputClass}
+            placeholder="Reviews diffs for correctness"
+          />
+        </Field>
+        <Field label="Harness">
+          <select
+            value={form.harness}
+            onChange={(event) =>
+              setForm((current) => ({
+                ...current,
+                harness: event.target.value as HarnessId,
+              }))
+            }
+            className={inputClass}
+          >
+            {harnesses.map((harness) => (
+              <option key={harness.id} value={harness.id}>
+                {harness.name}
+                {harness.installed ? "" : " (未安装)"}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Model（可选）">
+          <input
+            value={form.model}
+            onChange={(event) =>
+              setForm((current) => ({ ...current, model: event.target.value }))
+            }
+            className={inputClass}
+            placeholder="claude-sonnet"
+          />
+        </Field>
+        <Field label="Args（空格分隔）">
+          <input
+            value={form.argsText}
+            onChange={(event) =>
+              setForm((current) => ({ ...current, argsText: event.target.value }))
+            }
+            className={inputClass}
+            placeholder="--fast --no-color"
+          />
+        </Field>
+        <Field label="Permission Mode">
+          <select
+            value={form.permissionMode}
+            onChange={(event) =>
+              setForm((current) => ({
+                ...current,
+                permissionMode: event.target.value as AgentPermissionMode,
+              }))
+            }
+            className={inputClass}
+          >
+            <option value="read-only">read-only</option>
+            <option value="workspace-write">workspace-write</option>
+          </select>
+        </Field>
+        <Field label="Worktree Preference">
+          <select
+            value={form.worktreePreference}
+            onChange={(event) =>
+              setForm((current) => ({
+                ...current,
+                worktreePreference: event.target.value as AgentWorktreePreference,
+              }))
+            }
+            className={inputClass}
+          >
+            <option value="auto">auto</option>
+            <option value="always">always</option>
+            <option value="never">never</option>
+          </select>
+        </Field>
+        <Field label="Locked">
+          <label className="flex h-8 items-center gap-2 text-[12px] text-[#515155]">
+            <input
+              type="checkbox"
+              checked={form.locked}
+              onChange={(event) =>
+                setForm((current) => ({ ...current, locked: event.target.checked }))
+              }
+            />
+            锁为铁律（自主 RSI 不修改）
+          </label>
+        </Field>
+      </div>
+
+      <Field label="Attached Skills">
+        <div className="flex flex-wrap gap-1.5">
+          {skills.map((skill) => {
+            const selected = form.skills.includes(skill.name);
+            return (
+              <button
+                key={skill.id}
+                type="button"
+                onClick={() => onToggleSkill(skill.name)}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] transition-colors",
+                  selected
+                    ? "border-[#1D1D1F] bg-[#1D1D1F] text-white"
+                    : "border-[#E4E4E0] bg-white text-[#515155] hover:text-[#1D1D1F]",
+                )}
+              >
+                <span className="font-mono">/{skill.name}</span>
+                {skill.origin === "external-readonly" && (
+                  <Lock className="h-2.5 w-2.5 opacity-70" />
+                )}
+              </button>
+            );
+          })}
+          {skills.length === 0 && (
+            <span className="text-[11px] text-[#9A9AA0]">尚未发现 Skills</span>
+          )}
+        </div>
+      </Field>
+
+      <Field label="Instructions（Markdown）">
+        <textarea
+          required
+          rows={5}
+          value={form.instructions}
+          onChange={(event) =>
+            setForm((current) => ({ ...current, instructions: event.target.value }))
+          }
+          className={cn(inputClass, "h-auto resize-y font-mono text-[11.5px]")}
+          placeholder="You review code against the objective…"
+        />
+      </Field>
+
+      <div className="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => setForm(() => EMPTY_AGENT_FORM)}
+          className="rounded-lg border border-[#E4E4E0] bg-white px-3 py-1 text-[11.5px] font-medium text-[#515155]"
+        >
+          重置
+        </button>
+        <button
+          type="submit"
+          disabled={saving}
+          className="rounded-lg border border-[#1D1D1F] bg-[#1D1D1F] px-3 py-1 text-[11.5px] font-medium text-white disabled:opacity-50"
+        >
+          {saving ? "保存中…" : form.editingId ? "保存修改" : "创建 Agent"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function SquadForm({
+  form,
+  setForm,
+  agents,
+  saving,
+  onSubmit,
+  onToggleMember,
+}: {
+  form: SquadFormState;
+  setForm: (updater: (current: SquadFormState) => SquadFormState) => void;
+  agents: AgentDefinition[];
+  saving: boolean;
+  onSubmit: (event: React.FormEvent) => void;
+  onToggleMember: (agentId: string) => void;
+}) {
+  const memberCandidates = agents.filter((agent) => agent.id !== form.leader);
+  return (
+    <form onSubmit={onSubmit} className="mt-4 space-y-3 border-t border-[#ECECE9] pt-4">
+      <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
+        <Users className="h-3.5 w-3.5" />
+        {form.editingId ? `编辑 Squad · ${form.editingId}` : "创建 Squad"}
+      </div>
+
+      <Field label="Name">
+        <input
+          required
+          value={form.name}
+          onChange={(event) =>
+            setForm((current) => ({ ...current, name: event.target.value }))
+          }
+          className={inputClass}
+          placeholder="Review Squad"
+        />
+      </Field>
+
+      <Field label="Leader">
+        <select
+          required
+          value={form.leader}
+          onChange={(event) =>
+            setForm((current) => ({
+              ...current,
+              leader: event.target.value,
+              members: current.members.filter((id) => id !== event.target.value),
+            }))
+          }
+          className={inputClass}
+        >
+          <option value="" disabled>
+            选择 Leader
+          </option>
+          {agents.map((agent) => (
+            <option key={agent.id} value={agent.id}>
+              {agent.name} ({agent.id})
+            </option>
+          ))}
+        </select>
+      </Field>
+
+      <Field label="Subordinate Members（0..N）">
+        <div className="flex flex-wrap gap-1.5">
+          {memberCandidates.map((agent) => {
+            const selected = form.members.includes(agent.id);
+            return (
+              <button
+                key={agent.id}
+                type="button"
+                onClick={() => onToggleMember(agent.id)}
+                className={cn(
+                  "rounded-full border px-2 py-0.5 text-[10.5px] transition-colors",
+                  selected
+                    ? "border-[#1D1D1F] bg-[#1D1D1F] text-white"
+                    : "border-[#E4E4E0] bg-white text-[#515155] hover:text-[#1D1D1F]",
+                )}
+              >
+                {agent.name}
+              </button>
+            );
+          })}
+          {memberCandidates.length === 0 && (
+            <span className="text-[11px] text-[#9A9AA0]">
+              没有可选成员：零成员即为 Solo Squad
+            </span>
+          )}
+        </div>
+      </Field>
+
+      <Field label="Description">
+        <textarea
+          rows={3}
+          value={form.description}
+          onChange={(event) =>
+            setForm((current) => ({ ...current, description: event.target.value }))
+          }
+          className={cn(inputClass, "h-auto resize-y")}
+          placeholder="A review-focused Squad."
+        />
+      </Field>
+
+      <div className="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() =>
+            setForm(() => ({ ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" }))
+          }
+          className="rounded-lg border border-[#E4E4E0] bg-white px-3 py-1 text-[11.5px] font-medium text-[#515155]"
+        >
+          重置
+        </button>
+        <button
+          type="submit"
+          disabled={saving}
+          className="rounded-lg border border-[#1D1D1F] bg-[#1D1D1F] px-3 py-1 text-[11.5px] font-medium text-white disabled:opacity-50"
+        >
+          {saving ? "保存中…" : form.editingId ? "保存修改" : "创建 Squad"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+const inputClass =
+  "h-8 w-full rounded-lg border border-[#E4E4E0] bg-white px-2.5 text-[12px] text-[#1D1D1F] outline-none focus:border-[#1D1D1F]";
+
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className="block space-y-1">
+      <span className="text-[10.5px] font-medium tracking-wide text-[#86868B] uppercase">
+        {label}
+      </span>
+      {children}
+    </label>
+  );
+}
+
+function CardButton({
+  onClick,
+  icon,
+  children,
+  danger,
+}: {
+  onClick: () => void;
+  icon: React.ReactNode;
+  children: React.ReactNode;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors",
+        danger
+          ? "border-[#F5D4D4] bg-white text-[#B3261E] hover:bg-[#FEF4F4]"
+          : "border-[#E4E4E0] bg-white text-[#515155] hover:text-[#1D1D1F]",
+      )}
+    >
+      {icon}
+      {children}
+    </button>
+  );
+}
+
+function agentName(agents: AgentDefinition[], agentId: string): string {
+  return agents.find((agent) => agent.id === agentId)?.name ?? agentId;
+}
+
+function describeError(cause: unknown): string {
+  if (cause instanceof KuroApiError) {
+    const issues = cause.issues
+      .map((issue) => `${issue.path}: ${issue.message}`)
+      .join("; ");
+    return `${cause.code} (${cause.status}): ${cause.message}${issues ? ` — ${issues}` : ""}`;
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+}

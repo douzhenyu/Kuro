@@ -53,6 +53,8 @@ export interface CreateDaemonOptions {
   discovery?: HarnessDiscovery;
   /** Runtime Context Budget cap in tokens passed to the Context Compiler. */
   contextCapTokens?: number;
+  /** Read-only external Skill roots (default `KURO_EXTERNAL_SKILLS_DIRS`). */
+  externalSkillsDirs?: readonly string[];
   /** Daemon-owned root for writable Worker Run worktrees. */
   worktreesRoot?: string;
   /** Wall-clock bound for a Worker Run that omits its own `timeoutMs`. */
@@ -276,6 +278,10 @@ export async function createDaemon(
     stateDbPath: path.resolve(options.stateDbPath ?? envPaths.stateDbPath),
     host: options.host ?? envPaths.host,
     port: options.port ?? envPaths.port,
+    externalSkillsDirs:
+      options.externalSkillsDirs !== undefined
+        ? options.externalSkillsDirs.map((directory) => path.resolve(directory))
+        : envPaths.externalSkillsDirs,
     ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
   };
 
@@ -315,6 +321,7 @@ export async function createDaemon(
   const homeRepo = new HomeRepo({
     path: paths.homeRepoPath,
     stateDbPath: paths.stateDbPath,
+    externalSkillsDirs: paths.externalSkillsDirs,
     now: options.now,
     idFactory: options.idFactory,
   });

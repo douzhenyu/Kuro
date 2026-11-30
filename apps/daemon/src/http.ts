@@ -5,27 +5,41 @@ import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
 import {
   addMissionPinInputSchema,
+  agentInputSchema,
+  duplicateAgentInputSchema,
   isTerminalMissionEventType,
   isTerminalMissionState,
   missionFollowUpInputSchema,
   registerProjectInputSchema,
+  setHabitLockedInputSchema,
+  squadInputSchema,
   startMissionInputSchema,
+  updateAgentInputSchema,
   updateMissionPinInputSchema,
+  updateSquadInputSchema,
   type ApiErrorBody,
   type HarnessDescriptor,
   type MissionEvent,
 } from "@kuro/core";
 import type { MissionEventBus } from "./eventBus.ts";
 import {
+  AgentExistsError,
+  AgentInUseError,
+  AgentNotFoundError,
+  HabitNotFoundError,
   HomeRepoSymlinkEscapeError,
   ProjectNotFoundError,
   ProjectPathConflictError,
   ProjectPathNotRepositoryError,
   ProjectSquadInvalidError,
+  SquadExistsError,
+  SquadInUseError,
+  SquadNotFoundError,
   UnknownAgentError,
   UnknownSquadError,
   type HomeRepo,
 } from "./homeRepo.ts";
+import { InvalidDocumentError } from "./documents.ts";
 import {
   COMMANDER_MCP_PATH,
   isLoopbackOrigin,
@@ -72,12 +86,12 @@ export function createHttpApp(deps: HttpDependencies): Hono {
   // hostile page on a non-loopback origin could otherwise POST a `setupHook`
   // (which runs with local developer privileges) or mutate Mission state on
   // `127.0.0.1`. Requests without an `Origin` header (CLI, desktop app, tests)
-  // are unaffected.
-  const mutatingMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+  // are unaffected. The Vite dev server is a legitimate loopback caller, so its
+  // preflight is answered and exactly that origin is echoed back.
   app.use("/api/*", async (c, next) => {
-    if (!mutatingMethods.has(c.req.method.toUpperCase())) return next();
     const origin = c.req.header("origin");
-    if (origin !== undefined && !isLoopbackOrigin(origin)) {
+    const isLoopback = origin !== undefined && isLoopbackOrigin(origin);
+    if (origin !== undefined && !isLoopback) {
       return jsonError(
         c,
         403,
@@ -85,12 +99,53 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         `Requests from non-loopback Origin ${origin} are rejected`,
       );
     }
+    if (isLoopback) {
+      c.header("Access-Control-Allow-Origin", origin);
+      c.header("Vary", "Origin");
+      c.header(
+        "Access-Control-Allow-Methods",
+        "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+      );
+      c.header(
+        "Access-Control-Allow-Headers",
+        c.req.header("access-control-request-headers") ??
+          "content-type, authorization",
+      );
+      c.header("Access-Control-Max-Age", "600");
+    }
+    if (c.req.method.toUpperCase() === "OPTIONS") {
+      return c.body(null, 204);
+    }
     return next();
   });
 
   app.onError((error, c) => {
     if (error instanceof ProjectNotFoundError) {
       return jsonError(c, 404, "project_not_found", error.message);
+    }
+    if (error instanceof AgentNotFoundError) {
+      return jsonError(c, 404, "agent_not_found", error.message);
+    }
+    if (error instanceof SquadNotFoundError) {
+      return jsonError(c, 404, "squad_not_found", error.message);
+    }
+    if (error instanceof HabitNotFoundError) {
+      return jsonError(c, 404, "habit_not_found", error.message);
+    }
+    if (error instanceof AgentExistsError) {
+      return jsonError(c, 409, "agent_exists", error.message);
+    }
+    if (error instanceof SquadExistsError) {
+      return jsonError(c, 409, "squad_exists", error.message);
+    }
+    if (error instanceof AgentInUseError) {
+      return jsonError(c, 409, "agent_in_use", error.message);
+    }
+    if (error instanceof SquadInUseError) {
+      return jsonError(c, 409, "squad_in_use", error.message);
+    }
+    if (error instanceof InvalidDocumentError) {
+      return jsonError(c, 400, "invalid_document", error.message);
     }
     if (error instanceof ProjectPathNotRepositoryError) {
       return jsonError(c, 400, "project_not_repository", error.message);
@@ -156,6 +211,128 @@ export function createHttpApp(deps: HttpDependencies): Hono {
 
   app.get("/api/home-repo", async (c) => {
     return c.json(await deps.homeRepo.snapshot());
+  });
+
+  app.get("/api/habits", async (c) => {
+    return c.json({ habits: await deps.homeRepo.listHabits() });
+  });
+
+  app.patch("/api/habits/:habitId", async (c) => {
+    const parsed = await readJson(c, setHabitLockedInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const habit = await deps.homeRepo.setHabitLocked(
+      c.req.param("habitId"),
+      parsed.data.locked,
+    );
+    return c.json({ habit });
+  });
+
+  app.get("/api/agents", async (c) => {
+    return c.json({ agents: await deps.homeRepo.listAgents() });
+  });
+
+  app.post("/api/agents", async (c) => {
+    const parsed = await readJson(c, agentInputSchema);
+    if (!parsed.ok) return parsed.response;
+    return c.json({ agent: await deps.homeRepo.createAgent(parsed.data) }, 201);
+  });
+
+  app.get("/api/agents/:agentId", async (c) => {
+    const agent = await deps.homeRepo.findAgent(c.req.param("agentId"));
+    if (!agent) {
+      return jsonError(
+        c,
+        404,
+        "agent_not_found",
+        `Agent not found in Home Repo: ${c.req.param("agentId")}`,
+      );
+    }
+    return c.json({ agent });
+  });
+
+  app.put("/api/agents/:agentId", async (c) => {
+    const parsed = await readJson(c, updateAgentInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const agent = await deps.homeRepo.updateAgent(
+      c.req.param("agentId"),
+      parsed.data,
+    );
+    return c.json({ agent });
+  });
+
+  app.delete("/api/agents/:agentId", async (c) => {
+    await deps.homeRepo.deleteAgent(c.req.param("agentId"));
+    return c.json({ removed: true as const });
+  });
+
+  app.post("/api/agents/:agentId/duplicate", async (c) => {
+    const parsed = await readJsonOrDefault(c, duplicateAgentInputSchema, {});
+    if (!parsed.ok) return parsed.response;
+    const agent = await deps.homeRepo.duplicateAgent(
+      c.req.param("agentId"),
+      parsed.data,
+    );
+    return c.json({ agent }, 201);
+  });
+
+  app.get("/api/squads", async (c) => {
+    return c.json({ squads: await deps.homeRepo.listSquads() });
+  });
+
+  app.post("/api/squads", async (c) => {
+    const parsed = await readJson(c, squadInputSchema);
+    if (!parsed.ok) return parsed.response;
+    return c.json({ squad: await deps.homeRepo.createSquad(parsed.data) }, 201);
+  });
+
+  app.get("/api/squads/:squadId", async (c) => {
+    const squad = await deps.homeRepo.findSquad(c.req.param("squadId"));
+    if (!squad) {
+      return jsonError(
+        c,
+        404,
+        "squad_not_found",
+        `Squad not found in Home Repo: ${c.req.param("squadId")}`,
+      );
+    }
+    return c.json({ squad });
+  });
+
+  app.put("/api/squads/:squadId", async (c) => {
+    const parsed = await readJson(c, updateSquadInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const squad = await deps.homeRepo.updateSquad(
+      c.req.param("squadId"),
+      parsed.data,
+    );
+    return c.json({ squad });
+  });
+
+  app.delete("/api/squads/:squadId", async (c) => {
+    await deps.homeRepo.deleteSquad(c.req.param("squadId"));
+    return c.json({ removed: true as const });
+  });
+
+  app.get("/api/skills", async (c) => {
+    const discovery = await deps.homeRepo.discoverSkills();
+    return c.json({
+      skills: discovery.skills,
+      externalSkillsDirs: [...deps.homeRepo.externalSkillsDirs],
+      externalSkillCount: discovery.externalSkillCount,
+    });
+  });
+
+  app.get("/api/projects/:projectId/notes", async (c) => {
+    const project = await deps.homeRepo.findProject(c.req.param("projectId"));
+    if (!project) {
+      return jsonError(
+        c,
+        404,
+        "project_not_found",
+        `Project not found: ${c.req.param("projectId")}`,
+      );
+    }
+    return c.json({ notes: await deps.homeRepo.listProjectNotes(project) });
   });
 
   app.get("/api/harnesses", (c) => {
@@ -482,6 +659,44 @@ async function readJson<T>(
       response: jsonError(c, 400, "invalid_json", "Request body must be valid JSON"),
     };
   }
+  return parseBody(c, schema, body);
+}
+
+/** A create-style POST may omit its body entirely and fall back to defaults. */
+async function readJsonOrDefault<T>(
+  c: Context,
+  schema: z.ZodType<T>,
+  fallback: unknown,
+): Promise<
+  | { ok: true; data: T }
+  | { ok: false; response: Response }
+> {
+  let text: string;
+  try {
+    text = await c.req.text();
+  } catch {
+    text = "";
+  }
+  if (text.trim() === "") return parseBody(c, schema, fallback);
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return {
+      ok: false,
+      response: jsonError(c, 400, "invalid_json", "Request body must be valid JSON"),
+    };
+  }
+  return parseBody(c, schema, body);
+}
+
+function parseBody<T>(
+  c: Context,
+  schema: z.ZodType<T>,
+  body: unknown,
+):
+  | { ok: true; data: T }
+  | { ok: false; response: Response } {
   const result = schema.safeParse(body);
   if (!result.success) {
     const issues = result.error.issues.map((issue) => ({

@@ -17,6 +17,9 @@ test("default Daemon paths separate the Home Repo from the local runtime store",
   assert.equal(paths.stateDbPath, path.join(homedir(), ".kuro", "state.db"));
   assert.equal(paths.host, DEFAULT_DAEMON_HOST);
   assert.equal(paths.port, DEFAULT_DAEMON_PORT);
+  assert.deepEqual(paths.externalSkillsDirs, [
+    path.join(homedir(), ".agents", "skills"),
+  ]);
   assert.equal(isPathInside(paths.stateDbPath, paths.homeRepoPath), false);
 });
 
@@ -26,11 +29,16 @@ test("Daemon paths honor environment overrides", () => {
     KURO_STATE_DB: "/tmp/custom-state/state.db",
     KURO_HOST: "127.0.0.2",
     KURO_PORT: "0",
+    KURO_EXTERNAL_SKILLS_DIRS: "/tmp/one-skills:/tmp/two-skills",
   });
   assert.equal(paths.homeRepoPath, "/tmp/custom-home");
   assert.equal(paths.stateDbPath, "/tmp/custom-state/state.db");
   assert.equal(paths.host, "127.0.0.2");
   assert.equal(paths.port, 0);
+  assert.deepEqual(paths.externalSkillsDirs, [
+    "/tmp/one-skills",
+    "/tmp/two-skills",
+  ]);
 });
 
 test("an invalid port fails fast instead of silently binding elsewhere", () => {

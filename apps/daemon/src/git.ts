@@ -274,6 +274,19 @@ export async function gitAdd(
 }
 
 /**
+ * Removes exactly the given paths from the index and the working tree. Used by
+ * Home Repo document deletion so the following pathspec commit contains only
+ * the document the user asked to delete.
+ */
+export async function gitRm(
+  cwd: string,
+  paths: readonly string[],
+): Promise<void> {
+  if (paths.length === 0) return;
+  await git(cwd, ["rm", "--", ...paths]);
+}
+
+/**
  * Commits only the given paths (when supplied) so user-staged changes in a
  * pre-existing Home Repo are never swept into a Kuro commit.
  */

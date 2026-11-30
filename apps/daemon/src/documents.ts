@@ -62,8 +62,7 @@ export function parseDocument<T>(
   raw: string,
   schema: z.ZodType<T>,
 ): ParsedDocument<T> {
-  assertSafeFrontmatterFence(filePath, raw);
-  const parsed = matter(raw, YAML_ONLY_MATTER_OPTIONS);
+  const parsed = parseMarkdownFrontmatter(filePath, raw);
   const result = schema.safeParse(parsed.data);
   if (!result.success) {
     throw new InvalidDocumentError(
@@ -73,7 +72,24 @@ export function parseDocument<T>(
       ),
     );
   }
-  return { data: result.data, body: parsed.content.trim() };
+  return { data: result.data, body: parsed.body };
+}
+
+/**
+ * Tolerant frontmatter parse for files Kuro only ever reads (discovered Skills
+ * and Project notes). The same fence safety applies: no executable engines.
+ */
+export function parseMarkdownFrontmatter(
+  filePath: string,
+  raw: string,
+): { data: Record<string, unknown>; body: string } {
+  assertSafeFrontmatterFence(filePath, raw);
+  const parsed = matter(raw, YAML_ONLY_MATTER_OPTIONS);
+  const data =
+    parsed.data && typeof parsed.data === "object"
+      ? (parsed.data as Record<string, unknown>)
+      : {};
+  return { data, body: parsed.content.trim() };
 }
 
 export function serializeDocument(
