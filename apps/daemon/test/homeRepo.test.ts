@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   access,
   chmod,
+  lstat,
   mkdir,
   readFile,
   readdir,
@@ -17,6 +18,7 @@ import { gitEnvironment } from "../src/git.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
 import {
   HomeRepo,
+  HomeRepoForeignRepositoryError,
   HomeRepoNestedInRepositoryError,
   HomeRepoSymlinkEscapeError,
   ProjectPathConflictError,
@@ -385,6 +387,74 @@ test("a Home Repo nested inside an enclosing business repository is rejected bef
     adapters: [new FakeHarnessAdapter()],
   });
   await recovered.stop();
+});
+
+test("pointing the Home Repo at an existing business repository root is rejected before any write", async (t) => {
+  const root = await makeTempDir("home-foreign-root");
+  t.after(() => removeDir(root));
+  const businessRepo = await makeGitRepository(root);
+  const businessBefore = await repositoryFingerprint(businessRepo);
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath: businessRepo,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    (error: unknown) =>
+      error instanceof HomeRepoForeignRepositoryError &&
+      canonicalPath(error.homeRepoPath) === canonicalPath(businessRepo),
+  );
+
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "an existing business repository must stay byte-for-byte untouched",
+  );
+});
+
+test("a corrupt .git/config is reported instead of being mistaken for a non-repository location", async (t) => {
+  const root = await makeTempDir("home-corrupt-git-config");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+  const entriesBefore = (
+    await readdir(businessRepo, { recursive: true })
+  ).sort();
+  const nestDirectory = path.join(businessRepo, ".kuro");
+  const stateDbPath = path.join(nestDirectory, "state.db");
+
+  // A repository Git itself cannot read must fail loudly: treating it as "not a
+  // repository" would let SQLite write its store into Git-tracked data.
+  await writeFile(
+    path.join(businessRepo, ".git", "config"),
+    "[broken\n",
+    "utf8",
+  );
+
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    (error: unknown) =>
+      error instanceof Error && /bad config/i.test(error.message),
+  );
+
+  await assert.rejects(
+    access(nestDirectory),
+    /ENOENT/,
+    "no runtime store directory may be created beside a broken repository",
+  );
+  assert.deepEqual(
+    (await readdir(businessRepo, { recursive: true })).sort(),
+    entriesBefore,
+    "the broken repository must not gain any Kuro file",
+  );
 });
 
 test("a runtime store symlinked into the Home Repo is rejected", async (t) => {
@@ -936,6 +1006,114 @@ test("re-registering a committed Project never commits the user's manual edits",
   );
   assert.equal(await readFile(projectPath, "utf8"), projectEdit);
   assert.equal(await readFile(squadPath, "utf8"), squadEdit);
+});
+
+test("a re-registration never commits a manual edit to a Project with a non-ASCII id", async (t) => {
+  const root = await makeTempDir("home-non-ascii-project");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+
+  const homeRepo = new HomeRepo({
+    path: homeRepoPath,
+    idFactory: () => "项目-中文",
+  });
+  await homeRepo.init();
+  const { project } = await homeRepo.registerProject({
+    name: "中文项目",
+    path: businessRepo,
+  });
+  assert.equal(project.id, "项目-中文");
+
+  const projectRelativePath = `projects/${project.id}/project.md`;
+  const projectPath = path.join(homeRepoPath, projectRelativePath);
+  const headBefore = await homeRepo.headCommit();
+
+  // The user hand-edits the committed binding document.
+  const projectEdit = `${await readFile(projectPath, "utf8")}\n用户手写备注。\n`;
+  await writeFile(projectPath, projectEdit, "utf8");
+
+  const again = await homeRepo.registerProject({
+    name: "中文项目",
+    path: businessRepo,
+  });
+
+  assert.equal(again.created, false);
+  assert.equal(
+    await homeRepo.headCommit(),
+    headBefore,
+    "a re-registration must not commit a manual edit to a non-ASCII binding",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["diff", "--cached", "--name-only"]),
+    "",
+    "a re-registration must not stage the user's edit",
+  );
+  assert.equal(
+    // `runGit` trims stdout, so the porcelain status column arrives without its
+    // leading space: the first character is the index status.
+    await runGit(homeRepoPath, [
+      "-c",
+      "core.quotePath=false",
+      "status",
+      "--porcelain",
+    ]),
+    `M ${projectRelativePath}`,
+    "the manual edit must stay uncommitted so the user can review it",
+  );
+  assert.equal(await readFile(projectPath, "utf8"), projectEdit);
+});
+
+test("init() removes atomic-write temp files left behind by a crashed rename", async (t) => {
+  const root = await makeTempDir("home-stale-temp-file");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  const leftoverPath = path.join(
+    homeRepoPath,
+    "agents",
+    "solo-engineer.md.999.abcd.kuro-tmp",
+  );
+  await writeFile(leftoverPath, "# truncated write", "utf8");
+  assert.notEqual(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "the leftover temp file must start out untracked",
+  );
+
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  await assert.rejects(
+    access(leftoverPath),
+    /ENOENT/,
+    "a temp file orphaned by a crashed rename must be removed",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "a recovered Home Repo must be clean",
+  );
+
+  // A symlink is never followed: its target outside the Home Repo must survive
+  // even though its name looks like a temp file.
+  const outsidePath = path.join(root, "outside-content.txt");
+  await writeFile(outsidePath, "user content", "utf8");
+  const strayLink = path.join(homeRepoPath, "agents", "stray.kuro-tmp");
+  await symlink(outsidePath, strayLink, "file");
+
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  assert.equal(
+    await readFile(outsidePath, "utf8"),
+    "user content",
+    "cleanup must never follow a symlink out of the Home Repo",
+  );
+  assert.equal(
+    (await lstat(strayLink)).isSymbolicLink(),
+    true,
+    "a symlink that merely looks like a temp file is left for its owner",
+  );
 });
 
 test("a retried registration repairs a Project binding whose Solo Squad file never landed", async (t) => {

@@ -89,9 +89,19 @@ export function gitEnvironment(
   return sanitized;
 }
 
+export interface GitOptions {
+  /**
+   * `false` keeps stdout exactly as Git wrote it. NUL-separated output (`-z`)
+   * must never be trimmed or line-split, or a non-ASCII path would be compared
+   * against its C-quoted form.
+   */
+  trim?: boolean;
+}
+
 export async function git(
   cwd: string,
   args: readonly string[],
+  options: GitOptions = {},
 ): Promise<string> {
   try {
     const { stdout } = await execFileAsync("git", [...args], {
@@ -99,7 +109,7 @@ export async function git(
       maxBuffer: 10 * 1024 * 1024,
       env: gitEnvironment(),
     });
-    return stdout.trim();
+    return options.trim === false ? stdout : stdout.trim();
   } catch (error) {
     const stderr = readStderr(error);
     throw new GitCommandError(args, cwd, stderr, error);
@@ -150,9 +160,20 @@ export interface EnclosingRepository {
 }
 
 /**
+ * Git states these two failures when the directory simply is not versioned.
+ * Every other failure (a corrupt `.git/config`, a permission error, a broken
+ * object store) is a real error and must be reported instead of being answered
+ * with "no repository here" — otherwise SQLite state could be written into a
+ * Git-tracked tree Kuro could not even read.
+ */
+const NOT_A_REPOSITORY_ERROR = /not a git repository/i;
+const NOT_A_WORK_TREE_ERROR = /must be run in a work tree/i;
+
+/**
  * Nearest Git repository containing `target`, walking up past path segments
- * that do not exist yet. Returns `null` when no ancestor is a repository, and
- * the `kind` tells a work tree apart from Git's own metadata directory.
+ * that do not exist yet. Returns `null` only when Git says the directory is not
+ * versioned; any other Git failure is rethrown, and the `kind` tells a work tree
+ * apart from Git's own metadata directory.
  *
  * `--show-toplevel` only answers inside a work tree, so a `.git` metadata
  * directory or a bare repository is resolved through `--absolute-git-dir`
@@ -165,17 +186,30 @@ export async function gitEnclosingRepository(
   const cwd = await nearestExistingDirectory(target);
   try {
     return { root: canonicalPath(await gitTopLevel(cwd)), kind: "worktree" };
-  } catch {
-    // Not a work tree: fall through to the Git directory itself.
+  } catch (error) {
+    // Not a work tree: `.git` and bare repositories land here, and so does a
+    // directory outside any repository. Both fall through to the Git directory
+    // probe, which makes the final not-a-repository decision.
+    if (
+      !stderrMatches(error, NOT_A_WORK_TREE_ERROR) &&
+      !stderrMatches(error, NOT_A_REPOSITORY_ERROR)
+    ) {
+      throw error;
+    }
   }
   try {
     return {
       root: canonicalPath(await gitAbsoluteGitDir(cwd)),
       kind: "git-dir",
     };
-  } catch {
-    return null;
+  } catch (error) {
+    if (stderrMatches(error, NOT_A_REPOSITORY_ERROR)) return null;
+    throw error;
   }
+}
+
+function stderrMatches(error: unknown, pattern: RegExp): boolean {
+  return error instanceof GitCommandError && pattern.test(error.stderr);
 }
 
 /**
@@ -250,13 +284,44 @@ export async function gitPathsChanged(
 }
 
 /**
+ * The entries `HEAD` commits as a directory among `names`. The `ls-tree` type
+ * column is what identifies a tree, so a plain file that happens to share a
+ * canonical name is not mistaken for one. `-z` keeps names verbatim.
+ */
+export async function gitHeadDirectories(
+  cwd: string,
+  names: readonly string[],
+): Promise<string[]> {
+  if (names.length === 0) return [];
+  const listed = await git(cwd, ["ls-tree", "-z", "HEAD", "--", ...names], {
+    trim: false,
+  });
+  const directories: string[] = [];
+  for (const record of splitNulSeparated(listed)) {
+    const separator = record.indexOf("\t");
+    if (separator < 0) continue;
+    const type = record.slice(0, separator).split(" ")[1];
+    const name = record.slice(separator + 1);
+    if (type === "tree" && name !== "") directories.push(name);
+  }
+  return directories;
+}
+
+/** Splits `-z` output, which separates entries with — and ends on — a NUL. */
+function splitNulSeparated(output: string): string[] {
+  return output.split("\0").filter((entry) => entry !== "");
+}
+
+/**
  * The subset of `paths` that no commit in `HEAD` mentions yet — whether the file
  * is untracked (`?? `) or was staged (`A `) before an interrupted commit. A
  * file already committed in `HEAD` is never returned, so a user's manual edit to
  * a tracked document can never be swept into a Kuro repair commit.
  *
  * Callers always pass concrete file paths, so `ls-tree` answers with those paths
- * rather than collapsing a wholly untracked directory into `dir/`.
+ * rather than collapsing a wholly untracked directory into `dir/`. `-z` keeps
+ * non-ASCII names byte-identical to the paths the caller asked about, which a
+ * quoted listing would never match.
  */
 export async function gitPathsNotInHead(
   cwd: string,
@@ -265,17 +330,12 @@ export async function gitPathsNotInHead(
   if (paths.length === 0) return [];
   const inHead = new Set<string>();
   if ((await gitHead(cwd)) !== null) {
-    const listed = await git(cwd, [
-      "ls-tree",
-      "--name-only",
-      "HEAD",
-      "--",
-      ...paths,
-    ]);
-    for (const line of listed.split("\n")) {
-      const entry = line.trim();
-      if (entry !== "") inHead.add(entry);
-    }
+    const listed = await git(
+      cwd,
+      ["ls-tree", "-z", "--name-only", "HEAD", "--", ...paths],
+      { trim: false },
+    );
+    for (const entry of splitNulSeparated(listed)) inHead.add(entry);
   }
   return paths.filter((candidate) => !inHead.has(candidate));
 }

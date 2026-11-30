@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import path from "node:path";
+import { createServer } from "node:net";
 import test, { type TestContext } from "node:test";
 import { createDaemon } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
+import { DaemonShuttingDownError } from "../src/missionRunner.ts";
 import {
   assertMissionSequence,
+  freePort,
   getJson,
   makeGitRepository,
   makeTempDir,
@@ -13,6 +16,7 @@ import {
   removeDir,
   repositoryFingerprint,
   runGit,
+  settleWithin,
 } from "./helpers.ts";
 
 async function setup(t: TestContext) {
@@ -239,4 +243,69 @@ test("SSE replay and live events are delivered in strictly monotonic sequence or
       `live event ${sequence} must not be skipped`,
     );
   }
+});
+
+test("stopping the Daemon while start() is still binding never leaks a listener", async (t) => {
+  const root = await makeTempDir("http-start-stop-race");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const port = await freePort();
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port,
+    adapters: [new FakeHarnessAdapter()],
+  });
+
+  const starting = daemon.start();
+  const outcome = settleWithin(starting, "a start() raced by stop()");
+  await daemon.stop();
+  const settled = await outcome;
+
+  if ("error" in settled) {
+    assert.ok(
+      settled.error instanceof DaemonShuttingDownError,
+      `a raced start() must report shutdown, got ${String(settled.error)}`,
+    );
+  } else {
+    await assert.rejects(
+      fetch(settled.value.url),
+      "a start() that resolved before stop() returned must be closed by it",
+    );
+  }
+
+  // A leaked HTTP server would keep the port bound after stop() resolved.
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once("error", reject);
+    probe.listen(port, "127.0.0.1", resolve);
+  });
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+  // A stopped Daemon never serves again, even though its port is free now.
+  await assert.rejects(daemon.start(), DaemonShuttingDownError);
+});
+
+test("concurrent start() calls share one bound listener", async (t) => {
+  const root = await makeTempDir("http-concurrent-start");
+  t.after(() => removeDir(root));
+  const daemon = await createDaemon({
+    homeRepoPath: path.join(root, "kuro-home"),
+    stateDbPath: path.join(root, ".kuro", "state.db"),
+    port: await freePort(),
+    adapters: [new FakeHarnessAdapter()],
+  });
+
+  // A second bind on the same port would fail with EADDRINUSE, so equal
+  // addresses prove the two calls share one listener.
+  const [first, second] = await Promise.all([daemon.start(), daemon.start()]);
+  assert.deepEqual(second, first);
+
+  const health = await getJson<{ status: string }>(`${first.url}/health`);
+  assert.equal(health.status, 200);
+  assert.equal(health.body.status, "ok");
+
+  await daemon.stop();
+  await assert.rejects(fetch(`${first.url}/health`));
 });

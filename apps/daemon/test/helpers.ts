@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -15,6 +16,48 @@ export async function makeTempDir(prefix: string): Promise<string> {
 
 export async function removeDir(target: string): Promise<void> {
   await rm(target, { recursive: true, force: true });
+}
+
+/**
+ * A loopback port that is free right now, so a test can prove a Daemon released
+ * it instead of leaking a listener.
+ */
+export async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (address === null || typeof address === "string") {
+    throw new Error("failed to reserve a loopback port");
+  }
+  return address.port;
+}
+
+/** Fails a test instead of hanging when a Daemon lifecycle promise never settles. */
+export async function settleWithin<T>(
+  promise: Promise<T>,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<{ value: T } | { error: unknown }> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`)),
+      timeoutMs,
+    );
+  });
+  const settled = promise.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  );
+  try {
+    return await Promise.race([settled, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Real Git repository with one initial commit, as a user's business repo. */

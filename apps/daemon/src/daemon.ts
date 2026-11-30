@@ -14,7 +14,7 @@ import { HarnessAdapterRegistry } from "./harness/registry.ts";
 import { HARNESS_SPECS, descriptorFor } from "./harness/specs.ts";
 import { HomeRepo } from "./homeRepo.ts";
 import { createHttpApp } from "./http.ts";
-import { MissionRunner } from "./missionRunner.ts";
+import { DaemonShuttingDownError, MissionRunner } from "./missionRunner.ts";
 import {
   canonicalPath,
   isPathInside,
@@ -68,6 +68,8 @@ export class KuroDaemon {
 
   private server: ServerType | null = null;
   private address: DaemonAddress | null = null;
+  private starting: Promise<DaemonAddress> | null = null;
+  private stopping: Promise<void> | null = null;
   private stopped = false;
 
   constructor(params: {
@@ -98,62 +100,103 @@ export class KuroDaemon {
     });
   }
 
+  /**
+   * Binds the HTTP server once. Concurrent calls share one bind, and ownership of
+   * the listener is published before the bind completes so `stop()` can always
+   * close it — a live server must never outlive the runtime store it serves.
+   */
   async start(): Promise<DaemonAddress> {
-    if (this.server) return this.address as DaemonAddress;
+    if (this.stopped) throw new DaemonShuttingDownError();
+    if (this.starting) return this.starting;
+    if (this.address) return this.address;
+    const starting = this.bind();
+    this.starting = starting;
+    try {
+      return await starting;
+    } finally {
+      if (this.starting === starting) this.starting = null;
+    }
+  }
+
+  /**
+   * Boots the HTTP listener and hands back its address. A `stop()` that runs
+   * while the bind is still in flight closes the server out from under it, so the
+   * wait also settles on `'close'` and reports shutdown instead of resolving a
+   * URL that was already decommissioned.
+   */
+  private async bind(): Promise<DaemonAddress> {
     const server = serve({
       fetch: this.app.fetch,
       hostname: this.paths.host,
       port: this.paths.port,
     });
+    // Published before `'listening'`: a concurrent `stop()` owns a handle it can
+    // close even while the OS bind is still pending.
+    this.server = server;
     try {
       await new Promise<void>((resolve, reject) => {
-        const onListening = (): void => {
+        const cleanup = (): void => {
+          server.off("listening", onListening);
           server.off("error", onError);
+          server.off("close", onClose);
+        };
+        const onListening = (): void => {
+          cleanup();
           resolve();
         };
         const onError = (error: Error): void => {
-          server.off("listening", onListening);
+          cleanup();
           reject(error);
+        };
+        const onClose = (): void => {
+          cleanup();
+          reject(new DaemonShuttingDownError());
         };
         server.once("listening", onListening);
         server.once("error", onError);
+        server.once("close", onClose);
       });
-      const address = server.address();
-      if (!address || typeof address === "string") {
+      // `stop()` may have raced the bind: the listener and its store are gone, so
+      // the caller must never receive a usable-looking address.
+      if (this.stopped) throw new DaemonShuttingDownError();
+      const bound = server.address();
+      if (!bound || typeof bound === "string") {
         throw new Error("Daemon HTTP server did not expose a TCP address");
       }
-      this.server = server;
       this.address = {
         host: this.paths.host,
-        port: address.port,
-        url: `http://${this.paths.host}:${address.port}`,
+        port: bound.port,
+        url: `http://${this.paths.host}:${bound.port}`,
       };
       return this.address;
     } catch (error) {
       // A bind failure after ownership acquisition must release the runtime
-      // store so the next Daemon boot can recover the interrupted state.
-      await this.stop();
+      // store so the next Daemon boot can recover the interrupted state. A
+      // teardown failure must never mask the error that caused it.
+      await this.stop().catch(() => {
+        // Best effort: the bind error is the one worth reporting.
+      });
       throw error;
     }
   }
 
   async stop(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopping) return this.stopping;
     this.stopped = true;
+    this.stopping = this.teardown();
+    return this.stopping;
+  }
+
+  private async teardown(): Promise<void> {
     // Admission closes before draining: every Mission that starts from here on
     // is rejected, so draining can never race a newly registered Worker Run.
     this.runner.beginShutdown();
 
+    // A server still binding is closed too: `close()` releases the pending bind
+    // and settles the `start()` that was waiting on it.
     const server = this.server;
     this.server = null;
-    if (server) {
-      const closed = new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-      });
-      (server as unknown as { closeAllConnections?: () => void })
-        .closeAllConnections?.();
-      await closed;
-    }
+    if (server) await closeServer(server);
 
     this.runner.abortAll();
     await this.runner.settledAll();
@@ -294,6 +337,20 @@ function assertRuntimeStoreOutside(
       containerDescription,
     );
   }
+}
+
+/**
+ * Closes a bound — or still-binding — HTTP server and waits for the socket to be
+ * released. A server closed before its bind completed reports
+ * `ERR_SERVER_NOT_RUNNING`, which is not a teardown failure: nothing listens.
+ */
+async function closeServer(server: ServerType): Promise<void> {
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    (
+      server as unknown as { closeAllConnections?: () => void }
+    ).closeAllConnections?.();
+  });
 }
 
 /**
