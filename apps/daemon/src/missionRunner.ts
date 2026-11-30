@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   isInflightMissionState,
+  isInflightTaskState,
+  isInflightWorkerRunState,
   type AgentDefinition,
   type HarnessAdapter,
   type HarnessRunRequest,
@@ -48,6 +50,14 @@ export class UnsupportedSquadError extends Error {
   }
 }
 
+/** The Daemon is draining, so no new Mission may be admitted. */
+export class DaemonShuttingDownError extends Error {
+  constructor() {
+    super("Daemon is shutting down and no longer accepts Missions");
+    this.name = "DaemonShuttingDownError";
+  }
+}
+
 export interface MissionRunnerOptions {
   store: RuntimeStore;
   homeRepo: HomeRepo;
@@ -61,16 +71,14 @@ export interface MissionRunnerOptions {
 function inFlightWorkerRuns(
   detail: MissionDetail,
 ): WorkerRunRecord[] {
-  return detail.workerRuns.filter(
-    (workerRun) => workerRun.state === "pending" || workerRun.state === "running",
+  return detail.workerRuns.filter((workerRun) =>
+    isInflightWorkerRunState(workerRun.state),
   );
 }
 
 /** Tasks that a terminated Mission must still settle. */
 function inFlightTasks(detail: MissionDetail): TaskRecord[] {
-  return detail.tasks.filter(
-    (task) => task.state === "pending" || task.state === "running",
-  );
+  return detail.tasks.filter((task) => isInflightTaskState(task.state));
 }
 
 /** The terminal state a Mission is being settled into, with its reason. */
@@ -91,6 +99,7 @@ export class MissionRunner {
   private readonly now: () => Date;
   private readonly executions = new Map<string, Promise<void>>();
   private readonly controllers = new Map<string, AbortController>();
+  private shuttingDown = false;
 
   constructor(options: MissionRunnerOptions) {
     this.store = options.store;
@@ -101,10 +110,22 @@ export class MissionRunner {
     this.now = options.now ?? (() => new Date());
   }
 
+  /**
+   * Closes admission for good. Called before the drain so no `start()` that is
+   * still awaiting the Home Repo can register a Worker Run after shutdown began.
+   */
+  beginShutdown(): void {
+    this.shuttingDown = true;
+  }
+
   async start(input: StartMissionInput): Promise<MissionRecord> {
+    this.assertAdmitting();
     const project = await this.homeRepo.requireProject(input.projectId);
     const agent = await this.homeRepo.findAgent(project.leader);
     if (!agent) throw new UnknownAgentError(project.leader);
+    // Re-checked after the awaits above: shutdown may have begun while the Home
+    // Repo was being read, and a late admission would outlive the drain.
+    this.assertAdmitting();
 
     const mission = this.store.createMission({
       id: this.idFactory(),
@@ -137,6 +158,10 @@ export class MissionRunner {
     for (const controller of this.controllers.values()) {
       controller.abort(reason);
     }
+  }
+
+  private assertAdmitting(): void {
+    if (this.shuttingDown) throw new DaemonShuttingDownError();
   }
 
   private async execute(

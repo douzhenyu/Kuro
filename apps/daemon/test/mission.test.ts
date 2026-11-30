@@ -9,6 +9,7 @@ import type {
 } from "@kuro/core";
 import { createDaemon } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
+import { DaemonShuttingDownError } from "../src/missionRunner.ts";
 import { RuntimeStore } from "../src/store.ts";
 import {
   assertMissionSequence,
@@ -324,4 +325,32 @@ test("Mission requests are Zod-validated and unknown Projects are rejected", asy
   );
   assert.equal(missions.status, 200);
   assert.deepEqual(missions.body.missions, []);
+});
+
+test("Mission admission closes before the Daemon drains in-flight work", async (t) => {
+  const { daemon, url, projectId } = await setup(t);
+
+  // Shutdown begins by closing admission: no new Mission may register a Worker
+  // Run while the Daemon is draining the ones it already owns.
+  daemon.runner.beginShutdown();
+
+  await assert.rejects(
+    daemon.runner.start({ projectId, objective: "Too late" }),
+    DaemonShuttingDownError,
+  );
+
+  const rejected = await postJson<{ error: { code: string } }>(
+    `${url}/api/missions`,
+    { projectId, objective: "Too late" },
+  );
+  assert.equal(rejected.status, 503);
+  assert.equal(rejected.body.error.code, "daemon_shutting_down");
+
+  // The drain keeps the same answer: admission never reopens, not even after
+  // `stop()` has finished closing the runtime store.
+  await daemon.stop();
+  await assert.rejects(
+    daemon.runner.start({ projectId, objective: "After stop" }),
+    DaemonShuttingDownError,
+  );
 });

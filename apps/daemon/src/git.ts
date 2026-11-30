@@ -138,8 +138,21 @@ async function gitAbsoluteGitDir(cwd: string): Promise<string> {
 }
 
 /**
+ * How `target` belongs to a repository. A `worktree` is a checkout whose files
+ * are versioned; a `git-dir` is Git's own metadata directory (`<repo>/.git`) or
+ * a bare repository — neither may ever receive Kuro's documentation files.
+ */
+export type EnclosingRepositoryKind = "worktree" | "git-dir";
+
+export interface EnclosingRepository {
+  root: string;
+  kind: EnclosingRepositoryKind;
+}
+
+/**
  * Nearest Git repository containing `target`, walking up past path segments
- * that do not exist yet. Returns `null` when no ancestor is a repository.
+ * that do not exist yet. Returns `null` when no ancestor is a repository, and
+ * the `kind` tells a work tree apart from Git's own metadata directory.
  *
  * `--show-toplevel` only answers inside a work tree, so a `.git` metadata
  * directory or a bare repository is resolved through `--absolute-git-dir`
@@ -148,15 +161,18 @@ async function gitAbsoluteGitDir(cwd: string): Promise<string> {
  */
 export async function gitEnclosingRepository(
   target: string,
-): Promise<string | null> {
+): Promise<EnclosingRepository | null> {
   const cwd = await nearestExistingDirectory(target);
   try {
-    return canonicalPath(await gitTopLevel(cwd));
+    return { root: canonicalPath(await gitTopLevel(cwd)), kind: "worktree" };
   } catch {
     // Not a work tree: fall through to the Git directory itself.
   }
   try {
-    return canonicalPath(await gitAbsoluteGitDir(cwd));
+    return {
+      root: canonicalPath(await gitAbsoluteGitDir(cwd)),
+      kind: "git-dir",
+    };
   } catch {
     return null;
   }
@@ -234,23 +250,34 @@ export async function gitPathsChanged(
 }
 
 /**
- * The subset of `paths` Git reports as untracked (`?? `). An interrupted write
- * can leave a file on disk that no commit mentions, and only those leftovers
- * may be swept into a repair commit: a tracked file the user edited stays
- * theirs. Callers always pass explicit paths, so Git answers with file paths
- * rather than collapsing wholly untracked directories into `dir/`.
+ * The subset of `paths` that no commit in `HEAD` mentions yet — whether the file
+ * is untracked (`?? `) or was staged (`A `) before an interrupted commit. A
+ * file already committed in `HEAD` is never returned, so a user's manual edit to
+ * a tracked document can never be swept into a Kuro repair commit.
+ *
+ * Callers always pass concrete file paths, so `ls-tree` answers with those paths
+ * rather than collapsing a wholly untracked directory into `dir/`.
  */
-export async function gitUntrackedPaths(
+export async function gitPathsNotInHead(
   cwd: string,
   paths: readonly string[],
 ): Promise<string[]> {
   if (paths.length === 0) return [];
-  const status = await git(cwd, ["status", "--porcelain", "--", ...paths]);
-  return status
-    .split("\n")
-    .filter((line) => line.startsWith("?? "))
-    .map((line) => line.slice(3).trimEnd())
-    .filter((line) => line !== "");
+  const inHead = new Set<string>();
+  if ((await gitHead(cwd)) !== null) {
+    const listed = await git(cwd, [
+      "ls-tree",
+      "--name-only",
+      "HEAD",
+      "--",
+      ...paths,
+    ]);
+    for (const line of listed.split("\n")) {
+      const entry = line.trim();
+      if (entry !== "") inHead.add(entry);
+    }
+  }
+  return paths.filter((candidate) => !inHead.has(candidate));
 }
 
 export async function gitResetPaths(

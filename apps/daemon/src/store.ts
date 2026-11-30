@@ -3,7 +3,9 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   assertMissionTransition,
-  isInflightMissionState,
+  INFLIGHT_MISSION_STATES,
+  INFLIGHT_TASK_STATES,
+  INFLIGHT_WORKER_RUN_STATES,
 } from "@kuro/core";
 import { canonicalPath } from "./paths.ts";
 import type {
@@ -166,6 +168,11 @@ CREATE INDEX IF NOT EXISTS idx_mission_events_mission ON mission_events(mission_
 
 const SQLITE_BUSY_ERRCODE = 5;
 const SQLITE_LOCKED_ERRCODE = 6;
+
+/** `?, ?, ?` for a bound `IN (...)` list, so state lists are never retyped. */
+function placeholders(values: readonly string[]): string {
+  return values.map(() => "?").join(", ");
+}
 
 function isSqliteBusy(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
@@ -485,11 +492,14 @@ export class RuntimeStore {
     let workerRuns = 0;
 
     this.withTransaction(() => {
+      // Eligibility is defined once, in @kuro/core: the SQL placeholders below
+      // are derived from the same in-flight state lists the control plane uses.
       const missionRows = this.db
-        .prepare("SELECT * FROM missions")
-        .all() as unknown as MissionRow[];
+        .prepare(
+          `SELECT * FROM missions WHERE state IN (${placeholders(INFLIGHT_MISSION_STATES)})`,
+        )
+        .all(...INFLIGHT_MISSION_STATES) as unknown as MissionRow[];
       for (const row of missionRows) {
-        if (!isInflightMissionState(row.state as MissionState)) continue;
         this.db
           .prepare(
             `UPDATE missions
@@ -502,8 +512,10 @@ export class RuntimeStore {
       }
 
       const taskRows = this.db
-        .prepare("SELECT * FROM tasks WHERE state IN ('pending', 'running')")
-        .all() as unknown as TaskRow[];
+        .prepare(
+          `SELECT * FROM tasks WHERE state IN (${placeholders(INFLIGHT_TASK_STATES)})`,
+        )
+        .all(...INFLIGHT_TASK_STATES) as unknown as TaskRow[];
       for (const row of taskRows) {
         this.db
           .prepare("UPDATE tasks SET state = 'interrupted', updated_at = ? WHERE id = ?")
@@ -514,9 +526,9 @@ export class RuntimeStore {
 
       const runRows = this.db
         .prepare(
-          "SELECT * FROM worker_runs WHERE state IN ('pending', 'running')",
+          `SELECT * FROM worker_runs WHERE state IN (${placeholders(INFLIGHT_WORKER_RUN_STATES)})`,
         )
-        .all() as unknown as WorkerRunRow[];
+        .all(...INFLIGHT_WORKER_RUN_STATES) as unknown as WorkerRunRow[];
       for (const row of runRows) {
         this.db
           .prepare(

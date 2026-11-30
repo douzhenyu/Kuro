@@ -140,9 +140,9 @@ export class KuroDaemon {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    this.bus.clear();
-    this.runner.abortAll();
-    await this.runner.settledAll();
+    // Admission closes before draining: every Mission that starts from here on
+    // is rejected, so draining can never race a newly registered Worker Run.
+    this.runner.beginShutdown();
 
     const server = this.server;
     this.server = null;
@@ -154,6 +154,10 @@ export class KuroDaemon {
         .closeAllConnections?.();
       await closed;
     }
+
+    this.runner.abortAll();
+    await this.runner.settledAll();
+    this.bus.clear();
     // Closing the store releases SQLite's exclusive inode lock immediately.
     this.store.close();
   }
@@ -265,7 +269,7 @@ async function assertRuntimeStoreOutsideRepositories(
   if (enclosing === null) return;
   throw new RuntimeStoreIsolationError(
     stateDbPath,
-    enclosing,
+    enclosing.root,
     "a Git repository",
   );
 }

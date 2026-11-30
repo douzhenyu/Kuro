@@ -22,7 +22,10 @@ import {
   type HomeRepo,
 } from "./homeRepo.ts";
 import type { MissionRunner } from "./missionRunner.ts";
-import { UnsupportedSquadError } from "./missionRunner.ts";
+import {
+  DaemonShuttingDownError,
+  UnsupportedSquadError,
+} from "./missionRunner.ts";
 import type { RuntimeStore } from "./store.ts";
 
 export interface HttpDependencies {
@@ -62,6 +65,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof UnsupportedSquadError) {
       return jsonError(c, 400, "unsupported_squad", error.message);
+    }
+    if (error instanceof DaemonShuttingDownError) {
+      return jsonError(c, 503, "daemon_shutting_down", error.message);
     }
     return jsonError(
       c,
@@ -265,7 +271,7 @@ function eventCursor(after: string | undefined, header: string | undefined): num
 
 function jsonError(
   c: Context,
-  status: 400 | 404 | 409 | 500,
+  status: 400 | 404 | 409 | 500 | 503,
   code: string,
   message: string,
   issues?: ApiErrorBody["error"]["issues"],

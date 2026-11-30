@@ -34,9 +34,9 @@ import {
   gitHead,
   gitInit,
   gitPathsChanged,
+  gitPathsNotInHead,
   gitResetPaths,
   gitTopLevel,
-  gitUntrackedPaths,
 } from "./git.ts";
 import { canonicalPath } from "./paths.ts";
 import { DEFAULT_AGENT_ID, starterFiles } from "./starter.ts";
@@ -186,13 +186,18 @@ export class HomeRepo {
   }
 
   async init(options: HomeRepoInitOptions = {}): Promise<void> {
-    const enclosingTopLevel = await gitEnclosingRepository(this.path);
-    if (enclosingTopLevel !== null) {
-      if (canonicalPath(enclosingTopLevel) !== canonicalPath(this.path)) {
-        throw new HomeRepoNestedInRepositoryError(
-          this.path,
-          enclosingTopLevel,
-        );
+    const enclosing = await gitEnclosingRepository(this.path);
+    if (enclosing !== null) {
+      // Only the root of a work tree can be a Home Repo. Git's own metadata
+      // directory (`<repo>/.git`) and a bare repository also answer the
+      // repository probe, but writing documentation files into either would
+      // corrupt the business repository Kuro was pointed at, so they are
+      // rejected before any directory or file is created.
+      if (
+        enclosing.kind === "git-dir" ||
+        canonicalPath(enclosing.root) !== canonicalPath(this.path)
+      ) {
+        throw new HomeRepoNestedInRepositoryError(this.path, enclosing.root);
       }
       // Already the root of its own Git repository: reuse it and commit any
       // missing starter assets without touching the user's unrelated changes.
@@ -224,7 +229,7 @@ export class HomeRepo {
       pending.push({ relativePath, content });
     }
 
-    if (enclosingTopLevel === null) {
+    if (enclosing === null) {
       await gitInit(this.path);
     }
 
@@ -237,13 +242,17 @@ export class HomeRepo {
     // A boot interrupted before its first commit can leave the seeds on disk
     // with no HEAD; commit every starter path then so `init()` always ends on a
     // clean initial commit. Once a HEAD exists, only the seeds this boot wrote
-    // and the starter seeds an earlier interrupted boot left untracked are
-    // staged: a tracked seed the user has since edited stays uncommitted.
+    // and the starter seeds an earlier interrupted boot left on disk outside
+    // HEAD (untracked, or staged before its `git commit`) are staged: a tracked
+    // seed the user has since edited stays uncommitted.
     const seedPaths = hadHead
       ? [
           ...new Set([
             ...written,
-            ...(await gitUntrackedPaths(this.path, allStarterPaths)),
+            ...(await existingPaths(
+              this.path,
+              await gitPathsNotInHead(this.path, allStarterPaths),
+            )),
           ]),
         ]
       : allStarterPaths;
@@ -349,18 +358,31 @@ export class HomeRepo {
     if (existing) {
       // A crash between the binding writes and their commit leaves the documents
       // on disk but outside Git, so a retried registration repairs the Solo Squad
-      // and then commits whatever the interrupted run left behind.
-      await this.ensureSoloSquad(existing);
-      const bindingPaths = [
-        projectDocumentPath(existing.id),
-        squadDocumentPath(existing.squad),
+      // and then commits whatever the interrupted run left behind — both
+      // documents in ONE commit, so the binding is never half-committed.
+      const { squadPath, repaired } = await this.ensureSoloSquad(existing);
+      const projectPath = projectDocumentPath(existing.id);
+      const bindingPaths = [projectPath, squadPath];
+      const pendingPaths = [
+        ...new Set([
+          ...(repaired ? [squadPath] : []),
+          ...(await existingPaths(
+            this.path,
+            await gitPathsNotInHead(this.path, bindingPaths),
+          )),
+        ]),
       ];
-      if (await gitPathsChanged(this.path, bindingPaths)) {
-        await gitAdd(this.path, bindingPaths);
+      // Both documents already in HEAD means nothing is pending: a `project.md`
+      // or `squad-*.md` the user edited by hand is never committed implicitly.
+      if (
+        pendingPaths.length > 0 &&
+        (await gitPathsChanged(this.path, pendingPaths))
+      ) {
+        await gitAdd(this.path, pendingPaths);
         await gitCommit(
           this.path,
           `fix: commit the interrupted registration of Project "${existing.name}"`,
-          bindingPaths,
+          pendingPaths,
         );
       }
       return { project: existing, created: false };
@@ -498,15 +520,20 @@ export class HomeRepo {
   /**
    * A Project binding without its zero-member Solo Squad is unusable: a crash
    * between the two registration writes can leave `project.md` on disk without
-   * `squad-<id>.md`. The missing Squad is recreated and committed atomically, so
-   * a retried registration never hands back a binding no Mission can execute.
+   * `squad-<id>.md`. The missing Squad is recreated on disk and reported back so
+   * the caller can commit it together with the Project document in one commit.
    * A Squad that exists but has members is never overwritten — it may hold the
    * user's own edits — and the binding is reported as invalid instead.
    */
-  private async ensureSoloSquad(project: ProjectBinding): Promise<void> {
+  private async ensureSoloSquad(
+    project: ProjectBinding,
+  ): Promise<{ squadPath: string; repaired: boolean }> {
+    const squadRelativePath = squadDocumentPath(project.squad);
     const squad = await this.findSquad(project.squad);
     if (squad) {
-      if (squad.members.length === 0) return;
+      if (squad.members.length === 0) {
+        return { squadPath: squadRelativePath, repaired: false };
+      }
       throw new ProjectSquadInvalidError(
         project.id,
         project.squad,
@@ -514,7 +541,6 @@ export class HomeRepo {
       );
     }
 
-    const squadRelativePath = squadDocumentPath(project.squad);
     await this.assertNoSymlinkEscape(path.join(this.path, squadRelativePath));
     await this.writeHomeRepoFile(
       squadRelativePath,
@@ -529,17 +555,7 @@ export class HomeRepo {
         `# ${project.name} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
       ),
     );
-    await gitAdd(this.path, [squadRelativePath]);
-    await gitCommit(
-      this.path,
-      `fix: restore the missing Solo Squad for Project "${project.name}"`,
-      [squadRelativePath],
-    );
-    if (!(await this.findSquad(project.squad))) {
-      throw new Error(
-        `Solo Squad was not readable after it was restored: ${project.squad}`,
-      );
-    }
+    return { squadPath: squadRelativePath, repaired: true };
   }
 
   /**
@@ -693,6 +709,25 @@ async function fileExists(target: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Keeps only the relative paths that still exist on disk, so a document deleted
+ * from the Home Repo is never staged by a repair commit (Git would refuse a
+ * pathspec that matches no file).
+ */
+async function existingPaths(
+  root: string,
+  relativePaths: readonly string[],
+): Promise<string[]> {
+  const results = await Promise.all(
+    relativePaths.map(async (relativePath) =>
+      (await fileExists(path.join(root, relativePath))) ? relativePath : null,
+    ),
+  );
+  return results.filter((relativePath): relativePath is string =>
+    relativePath !== null,
+  );
 }
 
 async function directoryExists(target: string): Promise<boolean> {

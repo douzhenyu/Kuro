@@ -127,6 +127,24 @@ export function isInflightMissionState(state: MissionState): boolean {
   return INFLIGHT_MISSION_STATES.includes(state);
 }
 
+export const INFLIGHT_TASK_STATES: readonly TaskState[] = [
+  "pending",
+  "running",
+];
+
+export function isInflightTaskState(state: TaskState): boolean {
+  return INFLIGHT_TASK_STATES.includes(state);
+}
+
+export const INFLIGHT_WORKER_RUN_STATES: readonly WorkerRunState[] = [
+  "pending",
+  "running",
+];
+
+export function isInflightWorkerRunState(state: WorkerRunState): boolean {
+  return INFLIGHT_WORKER_RUN_STATES.includes(state);
+}
+
 export type MissionMode = "solo" | "squad";
 
 export const missionModeSchema = z.enum(["solo", "squad"]);

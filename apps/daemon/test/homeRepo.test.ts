@@ -782,6 +782,162 @@ test("init() commits an untracked starter file but never a user's edit to a trac
   );
 });
 
+test("init() commits a starter file staged before a crash but never a user's edit to a tracked one", async (t) => {
+  const root = await makeTempDir("home-staged-seed");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  // A boot that restored a missing starter file crashed between `git add` and
+  // `git commit`: the file is staged (`A `) while HEAD already exists.
+  const stagedRelativePath = "habits/global/verify-before-done.md";
+  const stagedPath = path.join(homeRepoPath, stagedRelativePath);
+  const starterContent = await readFile(stagedPath, "utf8");
+  await runGit(homeRepoPath, ["rm", "--", stagedRelativePath]);
+  await gitCommit(homeRepoPath, "test: simulate a deleted starter file");
+  await writeFile(stagedPath, starterContent, "utf8");
+  await runGit(homeRepoPath, ["add", "--", stagedRelativePath]);
+  assert.equal(
+    (await runGit(homeRepoPath, ["status", "--porcelain"]))
+      .split("\n")
+      .find((line) => line.endsWith(stagedRelativePath)),
+    `A  ${stagedRelativePath}`,
+    "the crash leftover must be staged, not untracked",
+  );
+
+  // A user's own edit to an already-tracked starter is not a crash leftover.
+  const editedRelativePath = "habits/global/reviewable-diffs.md";
+  const editedPath = path.join(homeRepoPath, editedRelativePath);
+  const userContent = `${await readFile(editedPath, "utf8")}\n- Prefer squashing fixups before merging.\n`;
+  await writeFile(editedPath, userContent, "utf8");
+
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  assert.equal(
+    await runGit(homeRepoPath, ["diff", "--cached", "--name-only"]),
+    "",
+    "nothing may stay staged after a boot that repairs starter assets",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["diff", "--name-only"]),
+    editedRelativePath,
+    "only the user's own edit may remain uncommitted",
+  );
+  assert.ok(
+    (await runGit(homeRepoPath, ["ls-files"])).split("\n").includes(
+      stagedRelativePath,
+    ),
+    "the starter file staged by an interrupted boot must be committed",
+  );
+  assert.equal(
+    await readFile(stagedPath, "utf8"),
+    starterContent,
+    "the crash leftover must land in Git with its starter content",
+  );
+  assert.equal(
+    await readFile(editedPath, "utf8"),
+    userContent,
+    "the user's uncommitted edit must survive untouched",
+  );
+});
+
+test("init() refuses a repository's .git directory and a bare repository root", async (t) => {
+  const root = await makeTempDir("home-git-dir-target");
+  t.after(() => removeDir(root));
+  const businessRepo = await makeGitRepository(root);
+  const businessBefore = await repositoryFingerprint(businessRepo);
+  const gitDir = path.join(businessRepo, ".git");
+  const gitDirEntriesBefore = (await readdir(gitDir)).sort();
+
+  // `.git` is not a work tree, but `--absolute-git-dir` still names it as the
+  // repository, so seeding it would write Starter assets into Git's own data.
+  await assert.rejects(
+    new HomeRepo({ path: gitDir }).init(),
+    (error: unknown) =>
+      error instanceof HomeRepoNestedInRepositoryError &&
+      canonicalPath(error.homeRepoPath) === canonicalPath(gitDir),
+  );
+  assert.deepEqual(
+    (await readdir(gitDir)).sort(),
+    gitDirEntriesBefore,
+    "no starter asset may be created inside .git",
+  );
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "the repository whose .git directory was targeted must stay untouched",
+  );
+
+  // A bare repository has no work tree either: its root is Git metadata, not a
+  // place Kuro may ever write human-readable knowledge.
+  const bareRepo = path.join(root, "bare-origin.git");
+  await runGit(root, ["init", "--bare", "--initial-branch=main", bareRepo]);
+  const bareBefore = (await readdir(bareRepo, { recursive: true })).sort();
+  await assert.rejects(
+    new HomeRepo({ path: bareRepo }).init(),
+    (error: unknown) =>
+      error instanceof HomeRepoNestedInRepositoryError &&
+      canonicalPath(error.homeRepoPath) === canonicalPath(bareRepo),
+  );
+  assert.deepEqual(
+    (await readdir(bareRepo, { recursive: true })).sort(),
+    bareBefore,
+    "a bare repository must stay byte-for-byte untouched",
+  );
+});
+
+test("re-registering a committed Project never commits the user's manual edits", async (t) => {
+  const root = await makeTempDir("home-register-user-edits");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+  const { project } = await homeRepo.registerProject({
+    name: "Edited Project",
+    path: businessRepo,
+  });
+  const projectRelativePath = `projects/${project.id}/project.md`;
+  const squadRelativePath = `squads/${project.squad}.md`;
+  const headBefore = await homeRepo.headCommit();
+
+  // The user hand-edits both committed binding documents.
+  const projectPath = path.join(homeRepoPath, projectRelativePath);
+  const squadPath = path.join(homeRepoPath, squadRelativePath);
+  const projectEdit = `${await readFile(projectPath, "utf8")}\nUser note about the project.\n`;
+  const squadEdit = `${await readFile(squadPath, "utf8")}\nUser note about the squad.\n`;
+  await writeFile(projectPath, projectEdit, "utf8");
+  await writeFile(squadPath, squadEdit, "utf8");
+
+  const again = await homeRepo.registerProject({
+    name: "Edited Project",
+    path: businessRepo,
+  });
+
+  assert.equal(again.created, false);
+  assert.equal(again.project.id, project.id);
+  assert.equal(
+    await homeRepo.headCommit(),
+    headBefore,
+    "a re-registration of a committed binding must not commit anything",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["diff", "--cached", "--name-only"]),
+    "",
+    "a re-registration must not stage the user's edits",
+  );
+  assert.deepEqual(
+    (await runGit(homeRepoPath, ["diff", "--name-only"]))
+      .split("\n")
+      .sort(),
+    [projectRelativePath, squadRelativePath].sort(),
+    "the user's manual edits must stay uncommitted",
+  );
+  assert.equal(await readFile(projectPath, "utf8"), projectEdit);
+  assert.equal(await readFile(squadPath, "utf8"), squadEdit);
+});
+
 test("a retried registration repairs a Project binding whose Solo Squad file never landed", async (t) => {
   const root = await makeTempDir("home-missing-squad");
   t.after(() => removeDir(root));
@@ -853,6 +1009,9 @@ test("a retried registration commits a Project binding left uncommitted without 
     squadRelativePath,
     { keepSquad: false },
   );
+  const commitsBefore = Number(
+    await runGit(homeRepoPath, ["rev-list", "--count", "HEAD"]),
+  );
 
   const retried = await homeRepo.registerProject({
     name: "Interrupted Project",
@@ -869,6 +1028,26 @@ test("a retried registration commits a Project binding left uncommitted without 
     await runGit(homeRepoPath, ["status", "--porcelain"]),
     "",
     "a retried registration must commit the interrupted writes",
+  );
+  assert.equal(
+    Number(await runGit(homeRepoPath, ["rev-list", "--count", "HEAD"])),
+    commitsBefore + 1,
+    "the binding and its repaired Squad must land in exactly one commit",
+  );
+  assert.deepEqual(
+    (
+      await runGit(homeRepoPath, [
+        "show",
+        "--name-only",
+        "--pretty=format:",
+        "HEAD",
+      ])
+    )
+      .split("\n")
+      .filter((file) => file !== "")
+      .sort(),
+    [projectRelativePath, squadRelativePath].sort(),
+    "one commit must contain both binding documents",
   );
   const tracked = (await runGit(homeRepoPath, ["ls-files"])).split("\n");
   assert.ok(
