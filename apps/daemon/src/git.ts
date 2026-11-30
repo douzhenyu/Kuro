@@ -122,9 +122,15 @@ export async function gitInit(cwd: string): Promise<void> {
   await git(cwd, ["init", "--initial-branch=main"]);
 }
 
-export async function gitTopLevel(cwd: string): Promise<string> {
+export async function gitTopLevel(
+  cwd: string,
+  options: GitOptions = {},
+): Promise<string> {
   return stripLineTerminator(
-    await git(cwd, ["rev-parse", "--show-toplevel"], { trim: false }),
+    await git(cwd, ["rev-parse", "--show-toplevel"], {
+      ...options,
+      trim: false,
+    }),
   );
 }
 

@@ -392,7 +392,10 @@ export class WorktreeManager {
   ): Promise<WorktreeCommit | null> {
     const gitOpts: GitOptions =
       options.signal !== undefined ? { signal: options.signal } : {};
-    const repoRoot = await this.assertRepositoryIdentity(provision.repoPath);
+    const repoRoot = await this.assertRepositoryIdentity(
+      provision.repoPath,
+      gitOpts,
+    );
     if (repoRoot !== provision.repoPath) {
       throw new WorkerBranchError(
         provision.worktreePath,
@@ -570,9 +573,35 @@ export class WorktreeManager {
         .filter((entry) => entry !== ""),
     );
 
+    const historyChanged = new Set(
+      (
+        await git(
+          provision.worktreePath,
+          [
+            "log",
+            "--format=",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=none",
+            `${provision.baseCommit}..${headCommit}`,
+          ],
+          { ...gitOpts, trim: false },
+        )
+      )
+        .split("\0")
+        .filter((entry) => entry !== ""),
+    );
+
     const leakedUntracked: string[] = [];
     const leakedTracked: string[] = [];
+    let needsHistorySquash = false;
     for (const artifact of provision.setupArtifacts) {
+      if (historyChanged.has(artifact.path)) {
+        // Even if the worker later removed a setup artifact, squash onto
+        // `baseCommit` so no intermediate commit keeps it in branch history.
+        needsHistorySquash = true;
+      }
       if (!changed.has(artifact.path)) continue;
       const current = await fingerprintPath(
         provision.worktreePath,
@@ -583,21 +612,31 @@ export class WorktreeManager {
       if (artifact.tracked) leakedTracked.push(artifact.path);
       else leakedUntracked.push(artifact.path);
     }
-    if (leakedUntracked.length === 0 && leakedTracked.length === 0) {
+    if (
+      leakedUntracked.length === 0 &&
+      leakedTracked.length === 0 &&
+      !needsHistorySquash
+    ) {
       return headCommit;
     }
 
+    // Reset the index to `HEAD` first so any staged-but-uncommitted setup file
+    // sitting in the index cannot be swept into the rewritten commit.
+    await git(provision.worktreePath, ["reset", "--quiet", "HEAD"], gitOpts);
+
+    // Index-only cleanup (`rm --cached` and `reset <baseCommit> --`) never
+    // invokes `post-checkout` hooks.
     if (leakedUntracked.length > 0) {
       await git(
         provision.worktreePath,
-        ["rm", "-r", "--force", "--quiet", "--", ...leakedUntracked],
+        ["rm", "--cached", "-r", "--force", "--quiet", "--", ...leakedUntracked],
         gitOpts,
       );
     }
     if (leakedTracked.length > 0) {
       await git(
         provision.worktreePath,
-        ["checkout", provision.baseCommit, "--", ...leakedTracked],
+        ["reset", "--quiet", provision.baseCommit, "--", ...leakedTracked],
         gitOpts,
       );
     }
@@ -795,8 +834,11 @@ export class WorktreeManager {
   }
 
   /** The registered Project repository, proven by Git's own toplevel answer. */
-  private async assertRepositoryIdentity(repoPath: string): Promise<string> {
-    const toplevel = canonicalPath(await gitTopLevel(repoPath));
+  private async assertRepositoryIdentity(
+    repoPath: string,
+    gitOpts: GitOptions = {},
+  ): Promise<string> {
+    const toplevel = canonicalPath(await gitTopLevel(repoPath, gitOpts));
     const expected = canonicalPath(repoPath);
     if (toplevel !== expected) {
       throw new WorktreeIsolationError(repoPath, toplevel);
@@ -960,9 +1002,23 @@ export class WorktreeManager {
             child.stdout?.destroy();
             child.stderr?.destroy();
           }
-          if (error) reject(error);
-          else if (reapError) reject(reapError);
-          else resolve();
+          if (error && reapError) {
+            const detail =
+              reapError instanceof Error ? reapError.message : String(reapError);
+            reject(
+              new WorktreeSetupError(
+                worktreePath,
+                hook,
+                `${output}${output ? "\n" : ""}${detail}`,
+              ),
+            );
+          } else if (error) {
+            reject(error);
+          } else if (reapError) {
+            reject(reapError);
+          } else {
+            resolve();
+          }
         })();
       };
 

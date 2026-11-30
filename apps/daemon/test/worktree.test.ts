@@ -553,7 +553,7 @@ test("commit overrides repository diff.ignoreSubmodules=all so gitlink changes s
   assert.match(committed.patch, /Subproject commit/);
 });
 
-test("commit aborts promptly when its AbortSignal is triggered", async (t) => {
+test("commit aborts promptly when its AbortSignal triggers in flight", async (t) => {
   const root = await makeTempDir("worktree-commit-abort");
   t.after(() => removeDir(root));
   const repo = await makeGitRepository(root, "business-repo");
@@ -563,13 +563,24 @@ test("commit aborts promptly when its AbortSignal is triggered", async (t) => {
     missionId: "mission-abort",
     workerRunId: "worker-run-abort",
   });
-  await writeFile(path.join(provision.worktreePath, "file.txt"), "data\n", "utf8");
-
-  const controller = new AbortController();
-  controller.abort("cancelled before capture");
-  await assert.rejects(
-    () => manager.commit(provision, "aborted delivery", { signal: controller.signal }),
+  const { randomBytes } = await import("node:crypto");
+  await writeFile(
+    path.join(provision.worktreePath, "heavy.bin"),
+    randomBytes(16 * 1024 * 1024),
   );
+
+  // Abort while Git is actively hashing/compressing the real payload in flight.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("cancelled in flight"), 20);
+  try {
+    await assert.rejects(() =>
+      manager.commit(provision, "aborted delivery", {
+        signal: controller.signal,
+      }),
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   await manager.discard({
     repoPath: repo,
     worktreePath: provision.worktreePath,
