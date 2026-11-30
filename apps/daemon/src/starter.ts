@@ -1,0 +1,152 @@
+import { serializeDocument } from "./documents.ts";
+
+/**
+ * Starter Home Repo assets: portable Markdown the user can edit freely.
+ * Runtime state never lands here (ADR-0009).
+ */
+
+export const DEFAULT_AGENT_ID = "solo-engineer";
+export const REVIEW_AGENT_ID = "code-reviewer";
+export const RESEARCH_AGENT_ID = "researcher";
+
+const globalHabits = {
+  "habits/global/verify-before-done.md": serializeDocument(
+    {
+      id: "verify-before-done",
+      title: "Verify before claiming done",
+      scope: "global",
+      priority: "high",
+      locked: true,
+      tags: ["quality", "evidence"],
+    },
+    `Run the relevant typecheck, tests, or build before reporting a task as complete.
+
+- State exactly which commands ran and what they printed.
+- If a check could not run, say so explicitly instead of implying success.
+- Never claim behaviour that no test or manual observation demonstrated.`,
+  ),
+  "habits/global/reviewable-diffs.md": serializeDocument(
+    {
+      id: "reviewable-diffs",
+      title: "Keep changes reviewable",
+      scope: "global",
+      priority: "normal",
+      locked: true,
+      tags: ["quality", "git"],
+    },
+    `Prefer small, coherent changes over sweeping rewrites.
+
+- Stay inside the Mission's write scope; do not refactor unrelated code.
+- Keep commits atomic and give them messages that explain intent.
+- Never rewrite or discard the user's uncommitted work.`,
+  ),
+  "habits/global/project-conventions.md": serializeDocument(
+    {
+      id: "project-conventions",
+      title: "Follow existing project conventions",
+      scope: "global",
+      priority: "normal",
+      locked: false,
+      tags: ["conventions"],
+    },
+    `Read the Project's own instructions, lint configuration, and neighbouring code first.
+
+- Match naming, formatting, and error-handling conventions already in the repository.
+- Reuse mature libraries the Project already depends on before adding new ones.`,
+  ),
+} as const;
+
+const agents = {
+  [`agents/${DEFAULT_AGENT_ID}.md`]: serializeDocument(
+    {
+      id: DEFAULT_AGENT_ID,
+      name: "Solo Engineer",
+      role: "Implements focused changes end-to-end",
+      harness: "claude",
+      skills: [],
+      locked: true,
+    },
+    `You are a pragmatic senior engineer working inside one Project.
+
+- Understand the objective, inspect the existing code, then make the smallest coherent change.
+- Verify the result with the Project's own checks before declaring completion.
+- Report what changed, what was verified, and any residual risk.`,
+  ),
+  [`agents/${REVIEW_AGENT_ID}.md`]: serializeDocument(
+    {
+      id: REVIEW_AGENT_ID,
+      name: "Code Reviewer",
+      role: "Reviews diffs for correctness and regressions",
+      harness: "codex",
+      skills: [],
+      locked: false,
+    },
+    `You review code against the originating objective and the repository's standards.
+
+- Look for correctness bugs, regressions, unsafe assumptions, and missing tests first.
+- Keep findings specific and actionable; do not restate the diff.
+- Approve only when the acceptance criteria are demonstrably covered.`,
+  ),
+  [`agents/${RESEARCH_AGENT_ID}.md`]: serializeDocument(
+    {
+      id: RESEARCH_AGENT_ID,
+      name: "Researcher",
+      role: "Investigates unknowns and reports evidence",
+      harness: "opencode",
+      skills: [],
+      locked: false,
+    },
+    `You investigate questions against primary sources and the actual codebase.
+
+- Prefer reading the real implementation, tests, and documentation over guessing.
+- Cite file paths, commands, and observed output in your findings.
+- Separate verified facts from open questions.`,
+  ),
+} as const;
+
+const squads = {
+  "squads/starter-squad.md": serializeDocument(
+    {
+      id: "starter-squad",
+      name: "Starter Squad",
+      leader: DEFAULT_AGENT_ID,
+      members: [REVIEW_AGENT_ID],
+      description:
+        "A solo engineer that implements, paired with a reviewer for acceptance.",
+    },
+    `# Starter Squad
+
+The Leader plans and implements; the reviewer inspects the resulting diff.
+
+To run without delegation overhead, register a Project in Solo mode: Solo is a
+Squad with zero subordinate members (ADR-0006).`,
+  ),
+} as const;
+
+const readme = `# Kuro Home Repo
+
+This repository is the single source of truth for your human-readable Kuro
+knowledge: Habits, reusable Agents, Squads, Project bindings, and (later) Skills
+and Evolution history. It is safe to sync to a private Git remote.
+
+Runtime state (Missions, Tasks, Worker Runs, events) lives outside this
+repository in the local SQLite store, by default \`~/.kuro/state.db\`.
+`;
+
+const gitignore = `# Kuro runtime state must never be committed to the Home Repo.
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+`;
+
+/** Seed assets are only written when missing so user edits are never clobbered. */
+export function starterFiles(): Record<string, string> {
+  return {
+    "README.md": readme,
+    ".gitignore": gitignore,
+    ...globalHabits,
+    ...agents,
+    ...squads,
+  };
+}

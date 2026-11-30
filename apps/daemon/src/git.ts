@@ -1,0 +1,145 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+/** Thin Git plumbing used only against the Home Repo and read-only target checks. */
+export class GitCommandError extends Error {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly stderr: string;
+
+  constructor(
+    args: readonly string[],
+    cwd: string,
+    stderr: string,
+    cause?: unknown,
+  ) {
+    super(
+      `git ${args.join(" ")} failed in ${cwd}${stderr ? `: ${stderr.trim()}` : ""}`,
+      { cause },
+    );
+    this.name = "GitCommandError";
+    this.args = args;
+    this.cwd = cwd;
+    this.stderr = stderr;
+  }
+}
+
+export async function git(
+  cwd: string,
+  args: readonly string[],
+): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync("git", [...args], {
+      cwd,
+      maxBuffer: 10 * 1024 * 1024,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_OPTIONAL_LOCKS: "0",
+      },
+    });
+    return stdout.trim();
+  } catch (error) {
+    const stderr = readStderr(error);
+    throw new GitCommandError(args, cwd, stderr, error);
+  }
+}
+
+/** Commits always use an explicit identity so fresh machines work offline. */
+const COMMIT_IDENTITY = [
+  "-c",
+  "user.name=Kuro",
+  "-c",
+  "user.email=kuro@localhost",
+  "-c",
+  "commit.gpgsign=false",
+];
+
+export async function gitInit(cwd: string): Promise<void> {
+  await git(cwd, ["init", "--initial-branch=main"]);
+}
+
+export async function gitIsRepository(cwd: string): Promise<boolean> {
+  try {
+    const result = await git(cwd, ["rev-parse", "--is-inside-work-tree"]);
+    return result === "true";
+  } catch {
+    return false;
+  }
+}
+
+export async function gitTopLevel(cwd: string): Promise<string> {
+  return git(cwd, ["rev-parse", "--show-toplevel"]);
+}
+
+export async function gitHead(cwd: string): Promise<string | null> {
+  try {
+    return await git(cwd, ["rev-parse", "--verify", "HEAD"]);
+  } catch {
+    return null;
+  }
+}
+
+export async function gitAdd(
+  cwd: string,
+  paths: readonly string[],
+): Promise<void> {
+  if (paths.length === 0) return;
+  await git(cwd, ["add", "--", ...paths]);
+}
+
+/**
+ * Commits only the given paths (when supplied) so user-staged changes in a
+ * pre-existing Home Repo are never swept into a Kuro commit.
+ */
+export async function gitCommit(
+  cwd: string,
+  message: string,
+  paths: readonly string[] = [],
+): Promise<string> {
+  const pathspec = paths.length > 0 ? ["--only", "--", ...paths] : [];
+  await git(cwd, [
+    ...COMMIT_IDENTITY,
+    "commit",
+    "--no-verify",
+    "-m",
+    message,
+    ...pathspec,
+  ]);
+  const head = await gitHead(cwd);
+  if (!head) throw new Error(`git commit did not produce a HEAD in ${cwd}`);
+  return head;
+}
+
+export async function gitPathsChanged(
+  cwd: string,
+  paths: readonly string[],
+): Promise<boolean> {
+  if (paths.length === 0) return false;
+  return (await git(cwd, ["status", "--porcelain", "--", ...paths])) !== "";
+}
+
+export async function gitResetPaths(
+  cwd: string,
+  paths: readonly string[],
+): Promise<void> {
+  try {
+    await git(cwd, ["reset", "--", ...paths]);
+  } catch {
+    // Best-effort rollback of a failed Home Repo write.
+  }
+}
+
+function readStderr(error: unknown): string {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "stderr" in error &&
+    typeof error.stderr === "string"
+  ) {
+    return error.stderr;
+  }
+  return "";
+}

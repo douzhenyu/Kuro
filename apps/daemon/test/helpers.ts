@@ -1,0 +1,181 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import assert from "node:assert/strict";
+import type { MissionEvent } from "@kuro/core";
+
+const execFileAsync = promisify(execFile);
+
+/** Real temporary directory used for Home Repos and business repositories. */
+export async function makeTempDir(prefix: string): Promise<string> {
+  return mkdtemp(path.join(tmpdir(), `kuro-${prefix}-`));
+}
+
+export async function removeDir(target: string): Promise<void> {
+  await rm(target, { recursive: true, force: true });
+}
+
+/** Real Git repository with one initial commit, as a user's business repo. */
+export async function makeGitRepository(
+  parent: string,
+  name = "business-repo",
+): Promise<string> {
+  const repo = path.join(parent, name);
+  await runGit(parent, ["init", "--initial-branch=main", repo]);
+  await writeFile(path.join(repo, "README.md"), "# Business repo\n", "utf8");
+  await writeFile(
+    path.join(repo, "src.ts"),
+    "export const answer = 42;\n",
+    "utf8",
+  );
+  await runGit(repo, ["add", "--all"]);
+  await gitCommit(repo, "chore: initial commit");
+  return repo;
+}
+
+export async function runGit(
+  cwd: string,
+  args: readonly string[],
+): Promise<string> {
+  const { stdout } = await execFileAsync("git", [...args], {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_OPTIONAL_LOCKS: "0",
+    },
+  });
+  return stdout.trim();
+}
+
+export async function gitCommit(cwd: string, message: string): Promise<void> {
+  await runGit(cwd, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "--no-verify",
+    "-m",
+    message,
+  ]);
+}
+
+/** Repository fingerprint proving Kuro wrote nothing into the target repo. */
+export async function repositoryFingerprint(
+  repo: string,
+): Promise<{ head: string; status: string; files: string[] }> {
+  return {
+    head: await runGit(repo, ["rev-parse", "HEAD"]),
+    status: await runGit(repo, ["status", "--porcelain"]),
+    files: (await readdir(repo, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile() && !entry.parentPath.includes(".git"))
+      .map((entry) => path.join(entry.parentPath, entry.name))
+      .sort(),
+  };
+}
+
+export async function getJson<T>(url: string): Promise<{ status: number; body: T }> {
+  const response = await fetch(url);
+  return { status: response.status, body: (await response.json()) as T };
+}
+
+export async function postJson<T>(
+  url: string,
+  body: unknown,
+): Promise<{ status: number; body: T }> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: (await response.json()) as T };
+}
+
+export interface SseResult {
+  status: number;
+  contentType: string | null;
+  events: MissionEvent[];
+}
+
+/**
+ * Consumes a real local SSE response until the Daemon closes the stream after a
+ * terminal Mission event (or the timeout aborts a hung connection).
+ */
+export async function readMissionSse(
+  url: string,
+  timeoutMs = 15_000,
+): Promise<SseResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok || !response.body) {
+      return {
+        status: response.status,
+        contentType: response.headers.get("content-type"),
+        events: [],
+      };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const events: MissionEvent[] = [];
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary = buffer.indexOf("\n\n");
+      while (boundary >= 0) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const data = frame
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice("data:".length).trimStart())
+          .join("\n");
+        if (data) events.push(JSON.parse(data) as MissionEvent);
+        boundary = buffer.indexOf("\n\n");
+      }
+    }
+
+    return {
+      status: response.status,
+      contentType: response.headers.get("content-type"),
+      events,
+    };
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+  }
+}
+
+export async function waitFor<T>(
+  check: () => Promise<T | null | undefined>,
+  options: { timeoutMs?: number; intervalMs?: number; label: string },
+): Promise<T> {
+  const deadline = Date.now() + (options.timeoutMs ?? 10_000);
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value !== null && value !== undefined) return value;
+    await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 10));
+  }
+  throw new Error(`Timed out waiting for ${options.label}`);
+}
+
+export function assertMissionSequence(events: MissionEvent[]): void {
+  let previous = 0;
+  for (const event of events) {
+    assert.ok(
+      event.sequence > previous,
+      `event sequences must increase: ${event.sequence} after ${previous}`,
+    );
+    previous = event.sequence;
+  }
+}

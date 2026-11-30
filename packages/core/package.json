@@ -8,9 +8,14 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit"
+    "build": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
   },
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "typescript": "^5.8.2"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
   }
 }
