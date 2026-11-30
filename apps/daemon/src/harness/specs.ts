@@ -147,6 +147,11 @@ export function cliInvocationFor(
           "stream-json",
           "--permission-mode",
           "plan",
+          // Keep the run read-only beyond the plan permission mode: no session
+          // files, no project MCP servers, and no project slash commands/skills.
+          "--no-session-persistence",
+          "--strict-mcp-config",
+          "--disable-slash-commands",
           "--append-system-prompt",
           input.agentInstructions,
           input.objective,
@@ -160,7 +165,9 @@ export function cliInvocationFor(
       };
     case "opencode":
       return {
-        args: ["run", "--format", "json", "--agent", "plan", prompt],
+        // `--pure` refuses external/project plugins so a target repository can
+        // never execute code inside the Daemon's read-only Solo run.
+        args: ["run", "--pure", "--format", "json", "--agent", "plan", prompt],
         env: { OPENCODE_PERMISSION: openCodePermissionEnv(env) },
       };
     case "pi":
@@ -171,7 +178,9 @@ export function cliInvocationFor(
           "json",
           "--no-session",
           "--no-mcp",
+          // No project extensions or skills may load during a read-only run.
           "--no-extensions",
+          "--no-skills",
           "--tools",
           "read,grep,find,ls",
           "--append-system-prompt",

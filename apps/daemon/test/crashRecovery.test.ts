@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
 import test from "node:test";
 import type { MissionDetail } from "@kuro/core";
-import { createDaemon, DaemonAlreadyRunningError } from "../src/daemon.ts";
+import {
+  createDaemon,
+  DaemonAlreadyRunningError,
+  type KuroDaemon,
+} from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
 import { RuntimeStore } from "../src/store.ts";
 import {
@@ -322,6 +326,106 @@ test("a corrupt lockfile is treated as stale and reclaimed", async (t) => {
 
   const owner = JSON.parse(await readFile(lockPath, "utf8")) as { pid: number };
   assert.equal(owner.pid, process.pid);
+});
+
+test("concurrent Daemon starts against one runtime store produce exactly one winner", async (t) => {
+  const root = await makeTempDir("crash-lock-race");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const lockPath = `${stateDbPath}.lock`;
+
+  // In-flight work already exists in the shared runtime store. Only the lock
+  // winner may recover it; the loser must fail before opening SQLite.
+  const seed = new RuntimeStore({ path: stateDbPath });
+  seed.createMission({
+    id: "mission-race",
+    projectId: "project-race",
+    objective: "Survive concurrent Daemon starts",
+    mode: "solo",
+    squadId: "squad-race",
+    leaderAgentId: "solo-engineer",
+  });
+  seed.close();
+
+  const results = await Promise.allSettled([
+    createDaemon({
+      homeRepoPath,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    createDaemon({
+      homeRepoPath,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+  ]);
+
+  const fulfilled = results.filter(
+    (result): result is PromiseFulfilledResult<KuroDaemon> =>
+      result.status === "fulfilled",
+  );
+  const rejected = results.filter(
+    (result): result is PromiseRejectedResult =>
+      result.status === "rejected",
+  );
+  assert.equal(fulfilled.length, 1, "exactly one Daemon may own the runtime store");
+  assert.equal(rejected.length, 1);
+  assert.ok(
+    rejected[0]?.reason instanceof DaemonAlreadyRunningError,
+    "the loser must be blocked by DaemonAlreadyRunningError",
+  );
+
+  const winner = fulfilled[0]?.value;
+  assert.ok(winner);
+  t.after(() => winner.stop());
+
+  const detail = winner.store.getMissionDetail("mission-race");
+  assert.ok(detail);
+  assert.equal(detail.mission.state, "interrupted");
+  assert.equal(
+    detail.events.filter((event) => event.type === "mission.interrupted")
+      .length,
+    1,
+    "the losing Daemon must never run recovery against the shared store",
+  );
+
+  await winner.stop();
+  await assert.rejects(access(lockPath), /ENOENT/);
+});
+
+test("the same runtime store reached through a symlink alias is rejected as already running", async (t) => {
+  const root = await makeTempDir("crash-lock-symlink");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDirectory = path.join(root, ".kuro");
+  await mkdir(stateDirectory, { recursive: true });
+
+  const aliasDirectory = path.join(root, "state-alias");
+  await symlink(stateDirectory, aliasDirectory, "dir");
+
+  const first = await createDaemon({
+    homeRepoPath,
+    stateDbPath: path.join(stateDirectory, "state.db"),
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => first.stop());
+
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath: path.join(aliasDirectory, "state.db"),
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    (error: unknown) =>
+      error instanceof DaemonAlreadyRunningError && error.pid === process.pid,
+  );
+
+  await access(`${path.join(stateDirectory, "state.db")}.lock`);
 });
 
 test("a bind failure after lock acquisition releases the Daemon lock", async (t) => {

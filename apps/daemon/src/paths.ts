@@ -14,6 +14,29 @@ export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 4317;
 
 /**
+ * The runtime store must stay physically separate from every Git-backed
+ * knowledge root (ADR-0009): it can never live inside the Home Repo or inside a
+ * registered Project repository.
+ */
+export class RuntimeStoreIsolationError extends Error {
+  readonly stateDbPath: string;
+  readonly containerPath: string;
+
+  constructor(
+    stateDbPath: string,
+    containerPath: string,
+    containerDescription = "the Home Repo",
+  ) {
+    super(
+      `Runtime store ${stateDbPath} must not live inside ${containerDescription} ${containerPath}`,
+    );
+    this.name = "RuntimeStoreIsolationError";
+    this.stateDbPath = stateDbPath;
+    this.containerPath = containerPath;
+  }
+}
+
+/**
  * Resolves Kuro's two storage roots (ADR-0009):
  * - Home Repo: human-readable Git-backed knowledge, default `~/kuro-home`.
  * - Local runtime store: `~/.kuro/state.db`, never inside the Home Repo.

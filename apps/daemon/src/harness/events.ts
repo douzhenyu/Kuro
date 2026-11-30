@@ -21,23 +21,14 @@ export class JsonlLineBuffer {
   flush(): string[] {
     const remainder = this.decoder.end();
     if (remainder) this.buffer += remainder;
-    const lines = this.drain(true);
-    if (this.buffer.trim().length > 0) lines.push(this.buffer);
-    this.buffer = "";
-    return lines;
+    return this.drain(true);
   }
 
   private drain(flush: boolean): string[] {
     const parts = this.buffer.split("\n");
+    // A partial trailing line is retained across chunk boundaries unless this
+    // is the final flush, which emits every remaining segment.
     this.buffer = flush ? "" : (parts.pop() ?? "");
-    if (flush) {
-      const last = parts.pop();
-      const lines = parts.map(stripCarriageReturn).filter(isNonEmpty);
-      if (last !== undefined && last.trim().length > 0) {
-        lines.push(stripCarriageReturn(last));
-      }
-      return lines;
-    }
     return parts.map(stripCarriageReturn).filter(isNonEmpty);
   }
 }

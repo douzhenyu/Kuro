@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
+import { isPathInside, RuntimeStoreIsolationError } from "./paths.ts";
 import type { z } from "zod";
 import {
   agentFrontmatterSchema,
@@ -53,6 +62,42 @@ export class ProjectPathNotRepositoryError extends Error {
   }
 }
 
+/**
+ * A Home Repo write would follow a pre-existing symlink out of the Home Repo
+ * (for example a symlinked `projects/` directory pointing into a business
+ * repository). The write is refused before anything is created or modified.
+ */
+export class HomeRepoSymlinkEscapeError extends Error {
+  readonly homeRepoPath: string;
+  readonly targetPath: string;
+  readonly linkPath: string;
+
+  constructor(homeRepoPath: string, targetPath: string, linkPath: string) {
+    super(
+      `Refusing to write ${targetPath} inside the Home Repo ${homeRepoPath}: ${linkPath} is a symbolic link or resolves outside the Home Repo`,
+    );
+    this.name = "HomeRepoSymlinkEscapeError";
+    this.homeRepoPath = homeRepoPath;
+    this.targetPath = targetPath;
+    this.linkPath = linkPath;
+  }
+}
+
+/** A Project may not be the Home Repo itself or overlap its checkout. */
+export class ProjectPathConflictError extends Error {
+  readonly projectPath: string;
+  readonly homeRepoPath: string;
+
+  constructor(projectPath: string, homeRepoPath: string) {
+    super(
+      `Project path ${projectPath} overlaps the Home Repo ${homeRepoPath}; register a standalone business repository instead`,
+    );
+    this.name = "ProjectPathConflictError";
+    this.projectPath = projectPath;
+    this.homeRepoPath = homeRepoPath;
+  }
+}
+
 export class UnknownAgentError extends Error {
   readonly agentId: string;
 
@@ -86,6 +131,8 @@ export interface RegisterProjectResult {
 
 export interface HomeRepoOptions {
   path: string;
+  /** Runtime store path checked when registering a Project (ADR-0009). */
+  stateDbPath?: string;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -101,11 +148,15 @@ export interface HomeRepoInitOptions {
  */
 export class HomeRepo {
   readonly path: string;
+  private readonly stateDbPath: string | null;
   private readonly now: () => Date;
   private readonly idFactory: () => string;
 
   constructor(options: HomeRepoOptions) {
     this.path = path.resolve(options.path);
+    this.stateDbPath = options.stateDbPath
+      ? path.resolve(options.stateDbPath)
+      : null;
     this.now = options.now ?? (() => new Date());
     this.idFactory = options.idFactory ?? (() => randomUUID());
   }
@@ -124,18 +175,30 @@ export class HomeRepo {
     }
 
     await mkdir(this.path, { recursive: true });
-    if (enclosingTopLevel === null) {
-      await gitInit(this.path);
-    }
 
     const hadHead = (await gitHead(this.path)) !== null;
     const files = starterFiles({
       availableHarnesses: options.availableHarnesses,
     });
-    const written: string[] = [];
+
+    // Validate every pending target before any write so a symlinked seed
+    // directory can never redirect a partial Home Repo seed into a business
+    // repository.
+    const pending: { relativePath: string; content: string; target: string }[] =
+      [];
     for (const [relativePath, content] of Object.entries(files)) {
       const target = path.join(this.path, relativePath);
       if (await fileExists(target)) continue;
+      await this.assertNoSymlinkEscape(target);
+      pending.push({ relativePath, content, target });
+    }
+
+    if (enclosingTopLevel === null) {
+      await gitInit(this.path);
+    }
+
+    const written: string[] = [];
+    for (const { relativePath, content, target } of pending) {
       await mkdir(path.dirname(target), { recursive: true });
       await writeFile(target, content, "utf8");
       written.push(relativePath);
@@ -218,8 +281,24 @@ export class HomeRepo {
     options: RegisterProjectOptions,
   ): Promise<RegisterProjectResult> {
     const repoPath = await resolveRepositoryPath(options.path);
+
+    // A Project must be a standalone business repository: never the Home Repo
+    // itself or a checkout that contains it.
+    if (pathsOverlap(repoPath, this.path)) {
+      throw new ProjectPathConflictError(repoPath, this.path);
+    }
+    // The runtime store may never be swallowed by a Project repository: doing
+    // so would mix disposable SQLite state into Git-tracked knowledge.
+    if (this.stateDbPath !== null && isPathInside(this.stateDbPath, repoPath)) {
+      throw new RuntimeStoreIsolationError(
+        this.stateDbPath,
+        repoPath,
+        "registered Project",
+      );
+    }
+
     const existing = (await this.listProjects()).find(
-      (project) => project.path === repoPath,
+      (project) => canonicalPath(project.path) === canonicalPath(repoPath),
     );
     if (existing) return { project: existing, created: false };
 
@@ -236,38 +315,46 @@ export class HomeRepo {
       "project.md",
     );
     const squadRelativePath = path.posix.join("squads", `${squadId}.md`);
+    const projectContent = serializeDocument(
+      {
+        id: projectId,
+        name: options.name,
+        path: repoPath,
+        squad: squadId,
+        leader: agent.id,
+        mode: "solo",
+        registeredAt,
+      },
+      `# ${options.name}\n\nBound to the Solo Agent \`${agent.name}\` (${agent.id}).\nKuro never writes configuration into this repository.`,
+    );
+    const squadContent = serializeDocument(
+      {
+        id: squadId,
+        name: `${options.name} Solo`,
+        leader: agent.id,
+        members: [],
+        description: `Zero-member Solo Squad for Project ${options.name}.`,
+      },
+      `# ${options.name} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
+    );
+
+    // Validate both targets before writing either file: a pre-existing symlink
+    // inside the Home Repo must never redirect a Project binding outside it.
+    for (const relativePath of [projectRelativePath, squadRelativePath]) {
+      await this.assertNoSymlinkEscape(path.join(this.path, relativePath));
+    }
 
     await mkdir(path.join(this.path, "projects", projectId), {
       recursive: true,
     });
     await writeFile(
       path.join(this.path, projectRelativePath),
-      serializeDocument(
-        {
-          id: projectId,
-          name: options.name,
-          path: repoPath,
-          squad: squadId,
-          leader: agent.id,
-          mode: "solo",
-          registeredAt,
-        },
-        `# ${options.name}\n\nBound to the Solo Agent \`${agent.name}\` (${agent.id}).\nKuro never writes configuration into this repository.`,
-      ),
+      projectContent,
       "utf8",
     );
     await writeFile(
       path.join(this.path, squadRelativePath),
-      serializeDocument(
-        {
-          id: squadId,
-          name: `${options.name} Solo`,
-          leader: agent.id,
-          members: [],
-          description: `Zero-member Solo Squad for Project ${options.name}.`,
-        },
-        `# ${options.name} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
-      ),
+      squadContent,
       "utf8",
     );
 
@@ -308,6 +395,43 @@ export class HomeRepo {
       squads,
       projects,
     };
+  }
+
+  /**
+   * Refuses any Home Repo write whose path traverses a symlink. `lstat` is used
+   * for every existing segment so a pre-existing symlinked subdirectory cannot
+   * redirect a write into a business repository before Git staging even runs.
+   */
+  private async assertNoSymlinkEscape(target: string): Promise<void> {
+    const root = path.resolve(this.path);
+    const relative = path.relative(root, path.resolve(target));
+    let current = root;
+    for (const segment of relative.split(path.sep)) {
+      if (segment === "" || segment === ".") continue;
+      current = path.join(current, segment);
+      let info;
+      try {
+        info = await lstat(current);
+      } catch (error) {
+        if (isErrno(error, "ENOENT")) continue;
+        throw error;
+      }
+      if (info.isSymbolicLink()) {
+        throw new HomeRepoSymlinkEscapeError(root, target, current);
+      }
+    }
+
+    const canonicalRoot = canonicalPath(root);
+    const canonicalTarget = canonicalPath(target);
+    const relativeCanonical = path.relative(canonicalRoot, canonicalTarget);
+    if (
+      relativeCanonical === "" ||
+      relativeCanonical === ".." ||
+      relativeCanonical.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeCanonical)
+    ) {
+      throw new HomeRepoSymlinkEscapeError(root, target, target);
+    }
   }
 
   private async readDocuments<TFrontmatter, TDocument>(
@@ -359,6 +483,24 @@ async function resolveRepositoryPath(projectPath: string): Promise<string> {
   } catch {
     throw new ProjectPathNotRepositoryError(projectPath);
   }
+}
+
+/** True when either path equals or contains the other after canonicalization. */
+function pathsOverlap(candidate: string, other: string): boolean {
+  return (
+    canonicalPath(candidate) === canonicalPath(other) ||
+    isPathInside(candidate, other) ||
+    isPathInside(other, candidate)
+  );
+}
+
+function isErrno(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
 }
 
 async function listMarkdownFiles(root: string): Promise<string[]> {

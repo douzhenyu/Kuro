@@ -14,6 +14,8 @@ export interface CliHarnessAdapterOptions {
 }
 
 const ABORT_ESCALATION_MS = 3_000;
+/** Grace period for a CLI to exit on its own after a terminal JSONL event. */
+const TERMINAL_EXIT_GRACE_MS = 200;
 
 /**
  * Single-turn non-interactive execution for an installed coding CLI.
@@ -71,15 +73,23 @@ export class CliHarnessAdapter implements HarnessAdapter {
     });
 
     let spawnError: Error | null = null;
+    let exitInfo: { code: number | null; signal: string | null } | null = null;
     const closed = new Promise<{ code: number | null; signal: string | null }>(
       (resolve) => {
+        const settle = (info: {
+          code: number | null;
+          signal: string | null;
+        }): void => {
+          exitInfo = info;
+          resolve(info);
+        };
         child.once("error", (error) => {
           spawnError = error;
           stderr = `${stderr}${error.message}`.slice(-8000);
-          resolve({ code: null, signal: null });
+          settle({ code: null, signal: null });
         });
         child.once("close", (code, exitSignal) =>
-          resolve({ code, signal: exitSignal }),
+          settle({ code, signal: exitSignal }),
         );
       },
     );
@@ -104,35 +114,52 @@ export class CliHarnessAdapter implements HarnessAdapter {
       terminate();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
+    // The signal may have aborted between the guard above and the listener
+    // registration; `abort` would never fire in that case.
+    if (signal?.aborted) onAbort();
+
+    const waitForExit = async (graceMs: number): Promise<boolean> => {
+      if (exitInfo !== null) return true;
+      let timer: NodeJS.Timeout | null = null;
+      const timedOut = new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), graceMs);
+      });
+      try {
+        return await Promise.race([closed.then(() => true as const), timedOut]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
 
     const harnessId = this.descriptor.id;
     const lineBuffer = new JsonlLineBuffer();
-    let terminalSeen = false;
     let lastOutput = "";
 
-    const consume = function* (lines: string[]): Generator<HarnessStreamEvent> {
+    // Terminal events are captured here instead of yielded so the caller never
+    // observes `completed`/`failed` while the CLI might still be running.
+    const consume = function* (
+      lines: string[],
+    ): Generator<HarnessStreamEvent, HarnessStreamEvent | null> {
       for (const line of lines) {
         for (const event of parseHarnessLine(harnessId, line)) {
           if (event.type === "output") lastOutput = event.text;
-          yield event;
           if (event.type === "completed" || event.type === "failed") {
-            terminalSeen = true;
-            return;
+            return event;
           }
+          yield event;
         }
       }
+      return null;
     };
+
+    let terminal: HarnessStreamEvent | null = null;
 
     try {
       if (child.stdout) {
         try {
           for await (const chunk of child.stdout) {
-            yield* consume(lineBuffer.push(chunk));
-            if (terminalSeen) {
-              terminate();
-              break;
-            }
-            if (signal?.aborted) break;
+            terminal = yield* consume(lineBuffer.push(chunk));
+            if (terminal || signal?.aborted) break;
           }
         } catch (error) {
           // Abort destroys the pipe on purpose; only genuine read failures
@@ -141,13 +168,24 @@ export class CliHarnessAdapter implements HarnessAdapter {
         }
       }
 
-      if (!terminalSeen && !signal?.aborted) {
-        yield* consume(lineBuffer.flush());
-        if (terminalSeen) terminate();
+      if (terminal === null && !signal?.aborted) {
+        terminal = yield* consume(lineBuffer.flush());
+      }
+
+      if (terminal !== null) {
+        // Give the CLI a brief graceful window to exit on its own, then force
+        // termination and wait for a real `close` before yielding the terminal
+        // event. The consumer must never see a finished Mission whose child
+        // process is still alive.
+        if (!(await waitForExit(TERMINAL_EXIT_GRACE_MS))) {
+          terminate();
+          await closed;
+        }
+        yield terminal;
+        return;
       }
 
       const { code, signal: exitSignal } = await closed;
-      if (terminalSeen) return;
 
       if (aborted || signal?.aborted) {
         yield {
@@ -186,8 +224,14 @@ export class CliHarnessAdapter implements HarnessAdapter {
         summary: lastOutput.trim() || stderr.trim() || undefined,
       };
     } finally {
-      if (escalation) clearTimeout(escalation);
       signal?.removeEventListener("abort", onAbort);
+      // A consumer that breaks early (or aborts) must never leave an orphan
+      // child process behind, so termination is awaited here too.
+      if (exitInfo === null) {
+        terminate();
+        await closed;
+      }
+      if (escalation) clearTimeout(escalation);
     }
   }
 }

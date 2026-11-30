@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import test from "node:test";
 import type {
@@ -212,8 +215,14 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
     "--permission-mode",
     "plan",
   ]);
-  assert.equal(call.args[6], "--append-system-prompt");
-  assert.equal(call.args[7], INSTRUCTIONS);
+  // Ticket #2 must not persist sessions, load project MCP servers, or run
+  // project-local slash commands/skills during a read-only Solo run.
+  assert.ok(call.args.includes("--no-session-persistence"));
+  assert.ok(call.args.includes("--strict-mcp-config"));
+  assert.ok(call.args.includes("--disable-slash-commands"));
+  const systemPromptIndex = call.args.indexOf("--append-system-prompt");
+  assert.ok(systemPromptIndex > 0);
+  assert.equal(call.args[systemPromptIndex + 1], INSTRUCTIONS);
   assert.equal(call.args.at(-1), OBJECTIVE);
   assert.equal(call.options.cwd, PROJECT_PATH);
   assert.equal(call.options.env?.KURO_TEST_ENV, "inherited");
@@ -301,14 +310,20 @@ test("OpenCode runs in plan mode with a read-only permission env and parses JSON
 
   const call = fake.calls[0];
   assert.ok(call);
-  assert.deepEqual(call.args.slice(0, 5), [
+  assert.deepEqual(call.args.slice(0, 6), [
     "run",
+    "--pure",
     "--format",
     "json",
     "--agent",
     "plan",
   ]);
-  const prompt = call.args[5] ?? "";
+  assert.equal(
+    call.args[1],
+    "--pure",
+    "OpenCode must not load project-local plugins during a read-only run",
+  );
+  const prompt = call.args[6] ?? "";
   assert.match(prompt, /pragmatic senior engineer/);
 
   const permission = JSON.parse(
@@ -364,18 +379,23 @@ test("Pi runs print JSON without sessions or MCP and parses deltas, tools, usage
 
   const call = fake.calls[0];
   assert.ok(call);
-  assert.deepEqual(call.args.slice(0, 9), [
+  assert.deepEqual(call.args.slice(0, 10), [
     "-p",
     "--mode",
     "json",
     "--no-session",
     "--no-mcp",
     "--no-extensions",
+    "--no-skills",
     "--tools",
     "read,grep,find,ls",
     "--append-system-prompt",
   ]);
-  assert.equal(call.args[9], INSTRUCTIONS);
+  assert.ok(
+    call.args.includes("--no-skills"),
+    "Pi must not load project-local skills during a read-only run",
+  );
+  assert.equal(call.args[10], INSTRUCTIONS);
   assert.equal(call.args.at(-1), OBJECTIVE);
 });
 
@@ -430,6 +450,49 @@ test("a spawn error fails the run with the underlying message", async () => {
   const event = events[0];
   assert.ok(event?.type === "failed");
   assert.match(event.reason, /ENOENT/);
+});
+
+test("a terminal event is yielded only after the CLI process has actually exited", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-terminal-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pidFile = path.join(directory, "child.pid");
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `echo $$ > ${JSON.stringify(pidFile)}`,
+      `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'`,
+      "exec sleep 30",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+  assert.deepEqual(events, [{ type: "completed", summary: "done" }]);
+
+  const childPid = Number.parseInt((await readFile(pidFile, "utf8")).trim(), 10);
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  assert.throws(
+    () => process.kill(childPid, 0),
+    (error: unknown) =>
+      (error as NodeJS.ErrnoException).code === "ESRCH",
+    "the CLI process must already be dead when the terminal event is yielded",
+  );
 });
 
 test("aborting a run terminates the CLI and reports an aborted failure", async () => {

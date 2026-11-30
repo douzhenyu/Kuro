@@ -5,11 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { HARNESS_IDS, type HarnessDescriptor } from "@kuro/core";
-import {
-  LocalHarnessDiscovery,
-  parseVersion,
-  resolveBinaryPath,
-} from "../src/harness/discovery.ts";
+import { LocalHarnessDiscovery, parseVersion } from "../src/harness/discovery.ts";
 import { HARNESS_SPECS } from "../src/harness/specs.ts";
 
 const CAPABILITY_KEYS = [
@@ -149,33 +145,6 @@ test("version parsing handles the real CLI output formats", () => {
   assert.equal(parseVersion("unversioned build"), null);
 });
 
-test("binary resolution only returns executable absolute paths", () => {
-  assert.equal(resolveBinaryPath("definitely-not-a-kuro-binary"), null);
-  const git = resolveBinaryPath("git", process.env);
-  assert.ok(git);
-  assert.ok(git.startsWith(path.sep));
-  accessSync(git, constants.X_OK);
-});
-
-test("real host PATH discovery returns valid descriptors for every Harness", async () => {
-  const descriptors = await new LocalHarnessDiscovery().discover();
-  assert.deepEqual(
-    descriptors.map((descriptor) => descriptor.id),
-    [...HARNESS_IDS],
-  );
-  for (const descriptor of descriptors) assertDescriptorShape(descriptor);
-});
-
-// Opt in with `pnpm --filter @kuro/daemon test:cli` on a developer machine that
-// actually has all four CLIs installed. The default suite must pass everywhere.
-const realCliTest = process.env.KURO_REAL_CLI_TESTS === "1" ? test : test.skip;
-
-realCliTest("opt-in: all four local Harnesses are really installed on this machine", async () => {
-  const descriptors = await new LocalHarnessDiscovery().discover();
-  const installed = descriptors.filter((descriptor) => descriptor.installed);
-  assert.deepEqual(
-    installed.map((descriptor) => descriptor.id).sort(),
-    [...HARNESS_IDS].sort(),
-    "expected claude, codex, opencode, and pi on PATH",
-  );
-});
+// Tests that probe the real host PATH or execute the locally installed CLIs
+// live in `test/cli/realCliDiscovery.test.ts` and only run via `pnpm test:cli`,
+// so the default suite is fully deterministic and spawns no host CLI.

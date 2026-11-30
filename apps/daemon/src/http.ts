@@ -12,7 +12,9 @@ import {
 } from "@kuro/core";
 import type { MissionEventBus } from "./eventBus.ts";
 import {
+  HomeRepoSymlinkEscapeError,
   ProjectNotFoundError,
+  ProjectPathConflictError,
   ProjectPathNotRepositoryError,
   UnknownAgentError,
   type HomeRepo,
@@ -43,6 +45,12 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof ProjectPathNotRepositoryError) {
       return jsonError(c, 400, "project_not_repository", error.message);
+    }
+    if (error instanceof ProjectPathConflictError) {
+      return jsonError(c, 400, "project_path_conflict", error.message);
+    }
+    if (error instanceof HomeRepoSymlinkEscapeError) {
+      return jsonError(c, 400, "home_repo_unsafe_write", error.message);
     }
     if (error instanceof UnknownAgentError) {
       return jsonError(c, 400, "unknown_agent", error.message);

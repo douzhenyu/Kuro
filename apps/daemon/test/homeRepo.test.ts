@@ -4,15 +4,22 @@ import path from "node:path";
 import test from "node:test";
 import { createDaemon, RuntimeStoreIsolationError } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
-import { HomeRepoNestedInRepositoryError } from "../src/homeRepo.ts";
+import {
+  HomeRepoNestedInRepositoryError,
+  HomeRepoSymlinkEscapeError,
+  ProjectPathConflictError,
+} from "../src/homeRepo.ts";
 import { canonicalPath } from "../src/paths.ts";
 import {
   makeGitRepository,
   makeTempDir,
+  postJson,
   removeDir,
   repositoryFingerprint,
   runGit,
 } from "./helpers.ts";
+
+const fakeAdapters = (): FakeHarnessAdapter[] => [new FakeHarnessAdapter()];
 
 test("starting the Daemon initializes a clean Home Repo with starter Global Habits, Agents, and a Squad", async (t) => {
   const root = await makeTempDir("home-bootstrap");
@@ -22,7 +29,12 @@ test("starting the Daemon initializes a clean Home Repo with starter Global Habi
   const businessRepo = await makeGitRepository(root);
   const businessBefore = await repositoryFingerprint(businessRepo);
 
-  const daemon = await createDaemon({ homeRepoPath, stateDbPath });
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: fakeAdapters(),
+  });
   t.after(() => daemon.stop());
 
   assert.equal(
@@ -85,7 +97,12 @@ test("registering a Project persists a Solo binding in the Home Repo and leaves 
   ]);
   const businessBefore = await repositoryFingerprint(businessRepo);
 
-  const daemon = await createDaemon({ homeRepoPath, stateDbPath });
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: fakeAdapters(),
+  });
   t.after(() => daemon.stop());
   const headBefore = await daemon.homeRepo.headCommit();
 
@@ -147,7 +164,12 @@ test("registering a path outside Git is rejected without polluting the Home Repo
   const notARepo = path.join(root, "plain-folder");
   await access(root);
 
-  const daemon = await createDaemon({ homeRepoPath, stateDbPath });
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: fakeAdapters(),
+  });
   t.after(() => daemon.stop());
   const headBefore = await daemon.homeRepo.headCommit();
 
@@ -179,7 +201,12 @@ test("reopening an initialized Home Repo is idempotent and preserves its commit"
   const homeRepoPath = path.join(root, "kuro-home");
   const stateDbPath = path.join(root, ".kuro", "state.db");
 
-  const first = await createDaemon({ homeRepoPath, stateDbPath });
+  const first = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: fakeAdapters(),
+  });
   const head = await first.homeRepo.headCommit();
   const files = await first.homeRepo.snapshot();
   await first.stop();
@@ -192,7 +219,12 @@ test("reopening an initialized Home Repo is idempotent and preserves its commit"
     "verify-before-done.md",
   );
   await rm(deletedHabit);
-  const second = await createDaemon({ homeRepoPath, stateDbPath });
+  const second = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: fakeAdapters(),
+  });
   t.after(() => second.stop());
 
   assert.equal(await second.homeRepo.headCommit(), head);
@@ -298,6 +330,20 @@ test("starter Agents bind to the only available Harness and a default Solo Proje
   );
   assert.ok(soloEngineer);
 
+  // Descriptors are derived from the injected adapters: no host CLI binary is
+  // ever probed, so an installed `claude` on this machine still reports absent.
+  assert.deepEqual(
+    daemon.descriptors.map((descriptor) => descriptor.id),
+    ["claude", "codex", "opencode", "pi"],
+  );
+  assert.equal(daemon.descriptors.find((d) => d.id === "claude")?.installed, false);
+  assert.equal(daemon.descriptors.find((d) => d.id === "claude")?.version, null);
+  assert.equal(daemon.descriptors.find((d) => d.id === "pi")?.installed, true);
+  assert.equal(
+    daemon.descriptors.find((d) => d.id === "pi")?.version,
+    "0.0.0-fake",
+  );
+
   const { project } = await daemon.homeRepo.registerProject({
     name: "Pi Solo Project",
     path: businessRepo,
@@ -323,5 +369,160 @@ test("starter Agents bind to the only available Harness and a default Solo Proje
     piAdapter.requests[0]?.agentInstructions ?? "",
     /pragmatic senior engineer/,
     "the Home Repo Agent instructions must reach the Harness request",
+  );
+});
+
+test("a pre-existing symlink subdirectory inside the Home Repo cannot redirect writes into a business repository", async (t) => {
+  const root = await makeTempDir("home-symlink-write");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const businessRepo = await makeGitRepository(root);
+  await mkdir(homeRepoPath, { recursive: true });
+  await symlink(businessRepo, path.join(homeRepoPath, "habits"), "dir");
+  const businessBefore = await repositoryFingerprint(businessRepo);
+
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    (error: unknown) =>
+      error instanceof HomeRepoSymlinkEscapeError &&
+      error.homeRepoPath === homeRepoPath,
+  );
+
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "the business repository must be untouched by the escaped write",
+  );
+  await assert.rejects(
+    access(`${stateDbPath}.lock`),
+    /ENOENT/,
+    "boot failure must release the Daemon lock",
+  );
+});
+
+test("Project registration refuses to follow a symlinked Home Repo subdirectory", async (t) => {
+  const root = await makeTempDir("home-register-symlink");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => daemon.stop());
+
+  const businessRepo = await makeGitRepository(root);
+  const businessBefore = await repositoryFingerprint(businessRepo);
+
+  // A pre-existing symlinked seed directory must not become a write path.
+  await rm(path.join(homeRepoPath, "squads"), { recursive: true, force: true });
+  await symlink(businessRepo, path.join(homeRepoPath, "squads"), "dir");
+
+  await assert.rejects(
+    daemon.homeRepo.registerProject({ name: "Escape", path: businessRepo }),
+    HomeRepoSymlinkEscapeError,
+  );
+
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
+  assert.deepEqual(
+    await daemon.homeRepo.listProjects(),
+    [],
+    "no partial Project binding may be written before the escape is detected",
+  );
+});
+
+test("the Home Repo itself cannot be registered as a Project", async (t) => {
+  const root = await makeTempDir("home-self-project");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => daemon.stop());
+  const { url } = await daemon.start();
+  const headBefore = await daemon.homeRepo.headCommit();
+
+  await assert.rejects(
+    daemon.homeRepo.registerProject({ name: "Self", path: homeRepoPath }),
+    ProjectPathConflictError,
+  );
+
+  const response = await postJson<{ error: { code: string } }>(
+    `${url}/api/projects`,
+    { name: "Self", path: homeRepoPath },
+  );
+  assert.equal(response.status, 400);
+  assert.equal(response.body.error.code, "project_path_conflict");
+
+  assert.equal(await daemon.homeRepo.headCommit(), headBefore);
+  assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "");
+});
+
+test("registering a Project that contains the runtime store is rejected", async (t) => {
+  const root = await makeTempDir("home-project-state-db");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+  const stateDbPath = path.join(businessRepo, ".kuro", "state.db");
+
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => daemon.stop());
+
+  await assert.rejects(
+    daemon.homeRepo.registerProject({ name: "Holds state", path: businessRepo }),
+    RuntimeStoreIsolationError,
+  );
+  assert.deepEqual(await daemon.homeRepo.listProjects(), []);
+});
+
+test("a Daemon whose runtime store lives inside an already registered Project refuses to boot", async (t) => {
+  const root = await makeTempDir("home-project-state-db-boot");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const businessRepo = await makeGitRepository(root);
+
+  const first = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  await first.homeRepo.registerProject({ name: "Registered", path: businessRepo });
+  await first.stop();
+
+  const conflictingStateDb = path.join(businessRepo, "state", "state.db");
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath: conflictingStateDb,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    RuntimeStoreIsolationError,
+  );
+  await assert.rejects(
+    access(`${conflictingStateDb}.lock`),
+    /ENOENT/,
+    "boot failure must release the Daemon lock",
   );
 });

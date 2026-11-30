@@ -20,14 +20,21 @@ Defaults:
 | Bind host | `127.0.0.1` | `KURO_HOST` |
 | Port | `4317` | `KURO_PORT` (0 = ephemeral) |
 
-The runtime store may not live inside the Home Repo; the Daemon refuses to boot
-in that configuration (symlink aliases into the Home Repo are canonicalized and
-rejected too). A Home Repo path nested inside another Git repository is rejected
-before any starter file is written or committed. Exactly one Daemon may own a
-runtime store at a time: `${KURO_STATE_DB}.lock` is held for the Daemon lifetime
-and a live owner fails fast with `DaemonAlreadyRunningError` before SQLite is
-opened or in-flight work is marked interrupted. Stale locks from dead processes
-are reclaimed on the next boot.
+The runtime store may not live inside the Home Repo or inside a registered
+Project repository; the Daemon refuses to boot in that configuration (symlink
+aliases are canonicalized and rejected too), and Project registration rejects a
+repository that would contain `${KURO_STATE_DB}`. A Home Repo path nested inside
+another Git repository is rejected before any starter file is written or
+committed, and registering the Home Repo itself as a Project fails with
+`ProjectPathConflictError` (HTTP 400 `project_path_conflict`). Home Repo writes
+are `lstat`-checked segment by segment, so a pre-existing symlinked subdirectory
+cannot redirect a seed or Project binding into a business repository
+(`HomeRepoSymlinkEscapeError`). Exactly one Daemon may own a runtime store at a
+time: `${canonical(KURO_STATE_DB)}.lock` is published atomically with a complete
+JSON payload via `link(2)`, so no empty-lock window exists, and a live owner
+fails fast with `DaemonAlreadyRunningError` before SQLite is opened or in-flight
+work is marked interrupted. Stale locks from dead processes are reclaimed under
+an atomic mutex directory and only the owning token may release a lock.
 
 Harness discovery runs before Home Repo seeding, so the starter Agents bind to a
 locally usable Harness (Solo Engineer prefers `claude`, Code Reviewer prefers
@@ -57,10 +64,16 @@ worktrees and interactive approval gates arrive in later tickets.
 
 | Harness | Command shape | Read-only boundary |
 | --- | --- | --- |
-| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --append-system-prompt <instructions> <objective>` | Plan mode; no writes |
+| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --no-session-persistence --strict-mcp-config --disable-slash-commands --append-system-prompt <instructions> <objective>` | Plan mode; no session writes, no project MCP servers, no project slash commands/skills |
 | Codex | `exec --sandbox read-only --json <prompt with role, instructions, objective>` | Read-only sandbox |
-| OpenCode | `run --format json --agent plan <prompt>` | Plan agent plus `OPENCODE_PERMISSION` denies edit, shell, web, task, and external-directory access |
-| Pi | `-p --mode json --no-session --no-mcp --no-extensions --tools read,grep,find,ls --append-system-prompt <instructions> <objective>` | Read-only tool allowlist, no session files, no MCP/extensions |
+| OpenCode | `run --pure --format json --agent plan <prompt>` | `--pure` disables external/project plugins; plan agent plus `OPENCODE_PERMISSION` denies edit, shell, web, task, and external-directory access |
+| Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools read,grep,find,ls --append-system-prompt <instructions> <objective>` | Read-only tool allowlist, no session files, no MCP/extensions/skills |
+
+No CLI can load project-local executable plugins, hooks, extensions, or skills
+during Ticket #2's read-only Solo run. A terminal `completed`/`failed` event is
+yielded only after the child process has actually exited; aborting or breaking
+out of `run()` sends `SIGTERM` (escalating to `SIGKILL`) and awaits `close`, so
+no orphan CLI process outlives a Mission.
 
 Each CLI's line-delimited JSON is parsed into structured `HarnessStreamEvent`
 items (`output`, `tool`, `token_usage`, terminal `completed`/`failed`), with
@@ -83,14 +96,16 @@ approval).
 ## Tests
 
 ```bash
-# Default suite: passes on any machine with 0 to 4 Harnesses installed.
+# Default suite: fully deterministic, 0 skipped tests, and 0 host CLI calls.
+# Harness descriptors are derived from injected FakeHarnessAdapter instances.
 pnpm test
 
 # Opt-in: requires all four real CLIs on this developer machine's PATH.
-pnpm --filter @kuro/daemon test:cli
+pnpm test:cli   # apps/daemon/test/cli/realCliDiscovery.test.ts
 ```
 
 Integration tests use real temporary Git repositories (business + Home Repo),
 real SQLite, real temporary CLI executables, and a real ephemeral HTTP/SSE
-server. `FakeHarnessAdapter` is the only mocked execution seam; discovery and
-adapter parsing are exercised with injected spawns and temporary PATH scripts.
+server. `FakeHarnessAdapter` is the only mocked execution seam; adapter parsing
+is exercised with injected spawns and temporary scripts. Only the opt-in
+`test/cli` suite probes the host `PATH` or executes locally installed CLIs.
