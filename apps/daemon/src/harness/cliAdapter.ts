@@ -209,8 +209,23 @@ export class CliHarnessAdapter implements HarnessAdapter {
     };
 
     const harnessId = this.descriptor.id;
+    const isNativeResume = request.continuity?.mode === "native_resume";
     const lineBuffer = new JsonlLineBuffer();
     let lastOutput = "";
+    let sawSessionStarted = false;
+    let sawOutput = false;
+
+    const markResumeFailure = (
+      event: Extract<HarnessStreamEvent, { type: "failed" }>,
+    ): Extract<HarnessStreamEvent, { type: "failed" }> => {
+      // A native-resume invocation that fails before starting a session or
+      // emitting any output could not resume its handle; flag it explicitly so
+      // ContinuityRunner never has to guess by regex-matching stderr prose.
+      if (isNativeResume && !sawSessionStarted && !sawOutput && !aborted) {
+        return { ...event, resumeFailed: true };
+      }
+      return event;
+    };
 
     /**
      * Converts an exit status into a terminal `failed` event, or `null` when the
@@ -220,7 +235,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
     const exitFailure = (
       outcome: ChildOutcome,
       stderrText: string,
-    ): HarnessStreamEvent | null => {
+    ): Extract<HarnessStreamEvent, { type: "failed" }> | null => {
       if (outcome.signal !== null) {
         return {
           type: "failed",
@@ -245,7 +260,11 @@ export class CliHarnessAdapter implements HarnessAdapter {
     ): Generator<HarnessStreamEvent, HarnessStreamEvent | null> {
       for (const line of lines) {
         for (const event of parseHarnessLine(harnessId, line)) {
-          if (event.type === "output") lastOutput = event.text;
+          if (event.type === "session_started") sawSessionStarted = true;
+          if (event.type === "output") {
+            sawOutput = true;
+            lastOutput = event.text;
+          }
           if (event.type === "completed" || event.type === "failed") {
             return event;
           }
@@ -309,11 +328,13 @@ export class CliHarnessAdapter implements HarnessAdapter {
             stderr,
           );
           if (failure) {
-            yield failure;
+            yield markResumeFailure(failure);
             return;
           }
         }
-        yield terminalEvent;
+        yield terminalEvent.type === "failed"
+          ? markResumeFailure(terminalEvent)
+          : terminalEvent;
         return;
       }
 
@@ -344,7 +365,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
       }
       const failure = exitFailure({ code, signal: exitSignal }, stderr);
       if (failure) {
-        yield failure;
+        yield markResumeFailure(failure);
         return;
       }
       yield {

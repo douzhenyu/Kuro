@@ -8,6 +8,8 @@ export interface DaemonPaths {
   host: string;
   /** 0 asks the OS for an ephemeral local port (used by integration tests). */
   port: number;
+  /** Optional runtime Context Budget cap in tokens (defaults to compiler cap). */
+  contextCapTokens?: number;
 }
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
@@ -51,11 +53,16 @@ export function resolveDaemonPaths(
     env.KURO_STATE_DB?.trim() || path.join(homedir(), ".kuro", "state.db"),
   );
   const port = parsePort(env.KURO_PORT);
+  const contextCapTokens = parseOptionalPositiveInt(
+    env.KURO_CONTEXT_CAP_TOKENS,
+    "KURO_CONTEXT_CAP_TOKENS",
+  );
   return {
     homeRepoPath,
     stateDbPath,
     host: env.KURO_HOST?.trim() || DEFAULT_DAEMON_HOST,
     port,
+    ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
   };
 }
 
@@ -147,4 +154,26 @@ function parsePort(value: string | undefined): number {
     throw new Error(`Invalid KURO_PORT: ${value}`);
   }
   return assertValidPort(Number.parseInt(trimmed, 10), "KURO_PORT");
+}
+
+export function assertValidContextCapTokens(
+  value: number,
+  label = "contextCapTokens",
+): number {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`Invalid ${label}: ${value}`);
+  }
+  return value;
+}
+
+function parseOptionalPositiveInt(
+  value: string | undefined,
+  label: string,
+): number | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${label}: ${value}`);
+  }
+  return assertValidContextCapTokens(Number.parseInt(trimmed, 10), label);
 }

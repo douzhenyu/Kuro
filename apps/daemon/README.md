@@ -19,6 +19,7 @@ Defaults:
 | Runtime store | `~/.kuro/state.db` | `KURO_STATE_DB` |
 | Bind host | `127.0.0.1` | `KURO_HOST` |
 | Port | `4317` | `KURO_PORT` (0 = ephemeral) |
+| Context Budget | `4000` tokens | `KURO_CONTEXT_CAP_TOKENS` |
 
 The runtime store may not live inside the Home Repo, inside a registered Project
 repository, or inside **any** other Git repository Kuro has not been told about
@@ -69,27 +70,37 @@ fallback). Existing Agent documents are never rewritten.
 | GET | `/api/harnesses` | Discovered Harnesses with versions and `HarnessCapabilities` |
 | GET/POST | `/api/projects` | List or register a local Git repository as a Project |
 | GET | `/api/projects/:id` | Read one Project binding |
-| GET/POST | `/api/missions` | List or start a single-turn Solo Mission |
+| GET/POST | `/api/missions` | List or start a Solo Mission |
 | GET | `/api/missions/:id` | Persisted Mission, Tasks, Worker Runs, and events |
+| GET/POST | `/api/missions/:id/turns` | List canonical turns or run a follow-up Leader turn (native resume or Handoff Packet fallback) |
+| GET | `/api/missions/:id/brief` | Read the Daemon-maintained Mission Brief |
+| GET/POST | `/api/missions/:id/pins` | List or manually add Mission Pins |
+| PATCH/DELETE | `/api/missions/:id/pins/:pinId` | Lock/unlock or remove a Mission Pin on demand |
+| GET | `/api/missions/:id/handoff-packets` | List persisted Handoff Packets |
+| GET | `/api/missions/:id/context-snapshots` | List immutable Context Snapshots |
+| GET | `/api/missions/:id/context-snapshots/:snapshotId` | Read one immutable Context Snapshot |
 | GET | `/api/missions/:id/events` | SSE replay + live structured events |
 
-All request bodies are validated with Zod. `404`/`400` responses use a consistent
+All request bodies are validated with Zod. `404`/`400`/`409` responses use a consistent
 `{ error: { code, message, issues? } }` shape.
 
 ## Execution boundary
 
-Ticket #2 runs one non-interactive, **read-only** turn per Worker Run. Isolated
-worktrees and interactive approval gates arrive in later tickets.
+Missions run non-interactive, **read-only** turns per Worker Run or follow-up Leader
+turn. Isolated worktrees and interactive approval gates arrive in later tickets.
+Same-Harness follow-up turns prefer native session resume when the Harness declares
+`sessionResume: true`; switching Harnesses or failing to resume automatically compiles
+and injects a `Handoff Packet` from the Daemon's canonical transcript.
 
 | Harness | Command shape | Read-only boundary |
 | --- | --- | --- |
-| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --safe-mode --disallowedTools mcp__* --settings <disableAllHooks + plansDirectory> --no-session-persistence --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <objective>` | Plan mode plus a read-only tool allowlist (no `Write`, `Edit`, `NotebookEdit`, or `Bash`); `--safe-mode` disables every user/repository customisation (MCP servers, hooks, plugins, skills, custom commands) while keeping auth and built-in tools intact; every `mcp__*` tool is additionally denied with `--disallowedTools`; `plansDirectory` pinned outside any repository; no session writes, no project slash commands/skills. `--strict-mcp-config` is deliberately not passed: it makes Claude exit at startup on machines with an enterprise `managed-mcp.json`, which `--safe-mode` handles cleanly instead |
-| Codex | `exec --sandbox read-only --json <prompt with role, instructions, objective>` | Read-only sandbox |
+| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --safe-mode --disallowedTools mcp__* --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Plan mode plus a read-only tool allowlist (no `Write`, `Edit`, `NotebookEdit`, or `Bash`); `--safe-mode` disables every user/repository customisation (MCP servers, hooks, plugins, skills, custom commands) while keeping auth and built-in tools intact; every `mcp__*` tool is additionally denied with `--disallowedTools`; `plansDirectory` pinned outside any repository; no project slash commands/skills. Declares `sessionResume: true`, so `--no-session-persistence` is omitted and `--resume <sessionId>` is passed on native-resume follow-up turns (Claude's session store lives outside any target repository). `--strict-mcp-config` is deliberately not passed: it makes Claude exit at startup on machines with an enterprise `managed-mcp.json`, which `--safe-mode` handles cleanly instead |
+| Codex | `exec --sandbox read-only --json <prompt>` | Read-only sandbox |
 | OpenCode | `run --pure --format json --agent plan <prompt>` | `--pure` disables external/project plugins; plan agent plus `OPENCODE_PERMISSION` denies edit, shell, web, task, and external-directory access |
 | Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools read,grep,find,ls --append-system-prompt <instructions> <objective>` | Read-only tool allowlist, no session files, no MCP/extensions/skills |
 
 No CLI can load project-local executable plugins, hooks, extensions, skills, or
-MCP servers during Ticket #2's read-only Solo run: Claude runs with both
+MCP servers during read-only Solo/follow-up runs: Claude runs with both
 `--safe-mode` and a `mcp__*` deny list (so an enterprise policy that re-enables a
 server is still refused), which avoids the startup failure `--strict-mcp-config`
 causes on `managed-mcp.json` machines. Plan mode alone is not the boundary: a
@@ -104,21 +115,26 @@ breaking out of `run()` sends `SIGTERM` (escalating to `SIGKILL`) and awaits the
 exit, so no orphan CLI process outlives a Mission.
 
 Each CLI's line-delimited JSON is parsed into structured `HarnessStreamEvent`
-items (`output`, `tool`, `token_usage`, terminal `completed`/`failed`), with
-partial lines buffered across stdout chunks and plain text falling back to
-`output`. Declared `HarnessCapabilities` describe only what this adapter really
-does today: `sessionResume`, `liveInterjection`, and `mcpTools` are `false`;
-`streaming`, `gracefulCancel`, `structuredEvents`, `tokenUsage`, and
-`permissionControl` are `true` (fixed read-only enforcement, not interactive
-approval).
+items (`output`, `session_started`, `tool`, `token_usage`, terminal `completed`/`failed`),
+with partial lines buffered across stdout chunks and plain text falling back to
+`output`. Declared `HarnessCapabilities` describe only what each adapter really
+does today: Claude Code declares `sessionResume: true` while `codex`, `opencode`,
+and `pi` declare `sessionResume: false` (falling back to Handoff Packets);
+`liveInterjection` and `mcpTools` are `false` across all Harnesses; `streaming`,
+`gracefulCancel`, `structuredEvents`, `tokenUsage`, and `permissionControl` are
+`true` (fixed read-only enforcement, not interactive approval).
 
 ## Storage split
 
-- **Home Repo** (`git`): starter Global Habits, reusable Agents, Squads, and
-  `projects/<id>/project.md` bindings. Committed as clean, human-readable
-  commits. Target business repositories are read-only.
-- **Runtime store** (`node:sqlite`): Missions, Tasks, Worker Runs, and ordered
-  execution events. A terminal Mission/Task/Worker Run transition and every event
+- **Home Repo** (`git`): starter Global Habits, reusable Agents, Squads, optional
+  Skills, and `projects/<id>/project.md` bindings. Committed as clean,
+  human-readable commits. Target business repositories are read-only, and
+  Context Budget filtering never deletes Habits from the Home Repo.
+- **Runtime store** (`node:sqlite`): Missions, Tasks, Worker Runs, ordered
+  execution events, canonical Mission turns, Mission Briefs, Mission Pins,
+  native Harness session handles, Handoff Packets, and append-only immutable
+  Context Snapshots (protected against `UPDATE`/`DELETE` by SQLite triggers).
+  A terminal Mission/Task/Worker Run transition and every event
   describing it commit in one `BEGIN IMMEDIATE` transaction, and the events are
   published to SSE only after that commit, so a crash can never leave a terminal
   Mission without its terminal event. On startup any in-flight row is marked

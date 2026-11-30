@@ -134,6 +134,79 @@ test("low-priority rules are filtered under the runtime budget and reported, not
   );
 });
 
+test("an oversized high-priority rule never admits a smaller normal-priority rule ahead of it", () => {
+  const hugeHigh = "H".repeat(400);
+  const compiled = compileMissionContext(
+    input({
+      capTokens: 200,
+      agent: { id: "solo-engineer", role: "Solo Engineer", instructions: "Do." },
+      habits: [
+        rule({ id: "high-huge", priority: "high", body: hugeHigh }),
+        rule({ id: "normal-tiny", priority: "normal", body: "Tiny." }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(compiled.includedRuleIds, []);
+  assert.deepEqual(compiled.excludedRuleIds, ["high-huge", "normal-tiny"]);
+  assert.ok(!compiled.prompt.includes("Tiny."));
+});
+
+test("native_resume keeps the static prefix byte-stable while omitting redundant history from the volatile suffix", () => {
+  const habits = [
+    rule({ id: "global-a", priority: "high", locked: true }),
+    rule({ id: "project-a", scope: "project" }),
+  ];
+  const fresh = compileMissionContext(
+    input({
+      habits,
+      mode: "fresh",
+      objective: "Initial objective",
+      pins: [{ id: "pin-1", text: "Never edit generated clients", locked: true }],
+      recentTurns: [{ id: "turn-1", role: "assistant", content: "Prior reply" }],
+    }),
+  );
+  const resumed = compileMissionContext(
+    input({
+      habits,
+      mode: "native_resume",
+      objective: "Follow-up objective",
+      pins: [{ id: "pin-1", text: "Never edit generated clients", locked: true }],
+      recentTurns: [{ id: "turn-1", role: "assistant", content: "Prior reply" }],
+    }),
+  );
+
+  assert.equal(resumed.staticPrefix, fresh.staticPrefix);
+  assert.equal(resumed.staticPrefixHash, fresh.staticPrefixHash);
+  assert.ok(resumed.prompt.includes("## Current request"));
+  assert.ok(resumed.prompt.includes("[locked] Never edit generated clients"));
+  assert.ok(!resumed.prompt.includes("## Recent canonical turns"));
+  assert.ok(!resumed.prompt.includes("## Mission brief"));
+});
+
+test("handoff mode renders included active Habit bodies and excludes budget-evicted Habits", () => {
+  const evictedBody = "E".repeat(300);
+  const compiled = compileMissionContext(
+    input({
+      capTokens: 220,
+      mode: "handoff",
+      agent: { id: "solo-engineer", role: "Solo Engineer", instructions: "Do." },
+      habits: [
+        rule({ id: "high-rule", priority: "high", title: "Strict Types", body: "No any." }),
+        rule({ id: "normal-rule", priority: "normal", title: "Verbose", body: evictedBody }),
+      ],
+      skills: [{ id: "tdd", name: "tdd", version: "abc:123", content: "Write a failing test first." }],
+      handoff: { fromHarness: "claude", toHarness: "codex", reason: "harness_switch" },
+    }),
+  );
+
+  assert.deepEqual(compiled.includedRuleIds, ["high-rule"]);
+  assert.deepEqual(compiled.excludedRuleIds, ["normal-rule"]);
+  assert.ok(compiled.prompt.includes("- [high-rule] Strict Types: No any."));
+  assert.ok(!compiled.prompt.includes("normal-rule"));
+  assert.ok(compiled.staticPrefix.includes("Write a failing test first."));
+});
+
 test("every Pin is injected in full even when it exceeds the context budget", () => {
   const longPin = `Never change ${"the legacy auth module ".repeat(40)}without approval`;
   const compiled = compileMissionContext(

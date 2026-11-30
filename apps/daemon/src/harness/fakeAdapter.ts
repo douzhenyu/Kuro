@@ -20,6 +20,8 @@ export interface FakeHarnessAdapterOptions {
    * back to a Handoff Packet from its own transcript.
    */
   resumeFailureOnce?: boolean;
+  /** Custom failure reason used when `resumeFailureOnce` triggers. */
+  resumeFailureReason?: string;
 }
 
 export const DEFAULT_FAKE_EVENTS: HarnessStreamEvent[] = [
@@ -45,6 +47,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   private readonly delayMs: number;
   private readonly sessionId: string;
   private resumeFailureOnce: boolean;
+  private readonly resumeFailureReason: string;
 
   constructor(options: FakeHarnessAdapterOptions = {}) {
     const spec = specFor(options.id ?? "claude");
@@ -58,6 +61,9 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     this.sessionId =
       options.sessionId ?? `fake-${this.descriptor.id}-session-1`;
     this.resumeFailureOnce = options.resumeFailureOnce ?? false;
+    this.resumeFailureReason =
+      options.resumeFailureReason ??
+      "native session not found: session resumed by the Harness is gone";
   }
 
   async *run(
@@ -73,7 +79,8 @@ export class FakeHarnessAdapter implements HarnessAdapter {
       this.resumeFailureOnce = false;
       yield {
         type: "failed",
-        reason: "native session not found: session resumed by the Harness is gone",
+        reason: this.resumeFailureReason,
+        resumeFailed: true,
       };
       return;
     }

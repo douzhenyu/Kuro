@@ -162,13 +162,27 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     return c.json(detail);
   });
 
-  app.get("/api/missions/:missionId/turns", (c) => {
-    const missionId = c.req.param("missionId");
-    if (!deps.store.getMission(missionId)) {
-      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+  const withMission = (
+    c: Context,
+    handler: (missionId: string) => Response | Promise<Response>,
+  ): Response | Promise<Response> => {
+    const missionId = c.req.param("missionId") ?? "";
+    if (!missionId || !deps.store.getMission(missionId)) {
+      return jsonError(
+        c,
+        404,
+        "mission_not_found",
+        `Mission not found: ${missionId}`,
+      );
     }
-    return c.json({ turns: deps.store.listMissionTurns(missionId) });
-  });
+    return handler(missionId);
+  };
+
+  app.get("/api/missions/:missionId/turns", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ turns: deps.store.listMissionTurns(missionId) }),
+    ),
+  );
 
   app.post("/api/missions/:missionId/turns", async (c) => {
     const parsed = await readJson(c, missionFollowUpInputSchema);
@@ -180,102 +194,78 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     return c.json(result);
   });
 
-  app.get("/api/missions/:missionId/brief", (c) => {
-    const missionId = c.req.param("missionId");
-    if (!deps.store.getMission(missionId)) {
-      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
-    }
-    return c.json({ brief: deps.store.getMissionBrief(missionId) });
-  });
+  app.get("/api/missions/:missionId/brief", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ brief: deps.store.getMissionBrief(missionId) }),
+    ),
+  );
 
-  app.get("/api/missions/:missionId/pins", (c) => {
-    const missionId = c.req.param("missionId");
-    if (!deps.store.getMission(missionId)) {
-      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
-    }
-    return c.json({ pins: deps.store.listMissionPins(missionId) });
-  });
+  app.get("/api/missions/:missionId/pins", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ pins: deps.store.listMissionPins(missionId) }),
+    ),
+  );
 
-  app.post("/api/missions/:missionId/pins", async (c) => {
-    const missionId = c.req.param("missionId");
-    if (!deps.store.getMission(missionId)) {
-      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
-    }
-    const parsed = await readJson(c, addMissionPinInputSchema);
-    if (!parsed.ok) return parsed.response;
-    const pin = deps.store.addMissionPin({
-      id: randomUUID(),
-      missionId,
-      text: parsed.data.text,
-      origin: "manual",
-      locked: parsed.data.locked ?? false,
-    });
-    return c.json({ pin }, 201);
-  });
+  app.post("/api/missions/:missionId/pins", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJson(c, addMissionPinInputSchema);
+      if (!parsed.ok) return parsed.response;
+      const pin = deps.store.addMissionPin({
+        id: randomUUID(),
+        missionId,
+        text: parsed.data.text,
+        origin: "manual",
+        locked: parsed.data.locked ?? false,
+      });
+      return c.json({ pin }, 201);
+    }),
+  );
 
-  app.patch("/api/missions/:missionId/pins/:pinId", async (c) => {
-    const missionId = c.req.param("missionId");
-    if (!deps.store.getMission(missionId)) {
-      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
-    }
-    const parsed = await readJson(c, updateMissionPinInputSchema);
-    if (!parsed.ok) return parsed.response;
-    const pin = deps.store.setMissionPinLocked(
-      missionId,
-      c.req.param("pinId"),
-      parsed.data.locked,
-    );
-    if (!pin) {
-      return jsonError(c, 404, "pin_not_found", "Mission Pin not found");
-    }
-    return c.json({ pin });
-  });
-
-  app.delete("/api/missions/:missionId/pins/:pinId", (c) => {
-    const missionId = c.req.param("missionId");
-    if (!deps.store.getMission(missionId)) {
-      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
-    }
-    const removed = deps.store.removeMissionPin(
-      missionId,
-      c.req.param("pinId"),
-    );
-    if (!removed) {
-      return jsonError(c, 404, "pin_not_found", "Mission Pin not found");
-    }
-    return c.json({ removed: true });
-  });
-
-  app.get("/api/missions/:missionId/handoff-packets", (c) => {
-    const missionId = c.req.param("missionId");
-    if (!deps.store.getMission(missionId)) {
-      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
-    }
-    return c.json({
-      handoffPackets: deps.store.listHandoffPackets(missionId),
-    });
-  });
-
-  app.get("/api/missions/:missionId/context-snapshots", (c) => {
-    const missionId = c.req.param("missionId");
-    if (!deps.store.getMission(missionId)) {
-      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
-    }
-    return c.json({ snapshots: deps.store.listContextSnapshots(missionId) });
-  });
-
-  app.get(
-    "/api/missions/:missionId/context-snapshots/:snapshotId",
-    (c) => {
-      const missionId = c.req.param("missionId");
-      if (!deps.store.getMission(missionId)) {
-        return jsonError(
-          c,
-          404,
-          "mission_not_found",
-          `Mission not found: ${missionId}`,
-        );
+  app.patch("/api/missions/:missionId/pins/:pinId", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJson(c, updateMissionPinInputSchema);
+      if (!parsed.ok) return parsed.response;
+      const pin = deps.store.setMissionPinLocked(
+        missionId,
+        c.req.param("pinId"),
+        parsed.data.locked,
+      );
+      if (!pin) {
+        return jsonError(c, 404, "pin_not_found", "Mission Pin not found");
       }
+      return c.json({ pin });
+    }),
+  );
+
+  app.delete("/api/missions/:missionId/pins/:pinId", (c) =>
+    withMission(c, (missionId) => {
+      const removed = deps.store.removeMissionPin(
+        missionId,
+        c.req.param("pinId"),
+      );
+      if (!removed) {
+        return jsonError(c, 404, "pin_not_found", "Mission Pin not found");
+      }
+      return c.json({ removed: true });
+    }),
+  );
+
+  app.get("/api/missions/:missionId/handoff-packets", (c) =>
+    withMission(c, (missionId) =>
+      c.json({
+        handoffPackets: deps.store.listHandoffPackets(missionId),
+      }),
+    ),
+  );
+
+  app.get("/api/missions/:missionId/context-snapshots", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ snapshots: deps.store.listContextSnapshots(missionId) }),
+    ),
+  );
+
+  app.get("/api/missions/:missionId/context-snapshots/:snapshotId", (c) =>
+    withMission(c, (missionId) => {
       const snapshot = deps.store.getContextSnapshot(
         missionId,
         c.req.param("snapshotId"),
@@ -289,7 +279,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         );
       }
       return c.json({ snapshot });
-    },
+    }),
   );
 
   app.get("/api/missions/:missionId/events", async (c) => {

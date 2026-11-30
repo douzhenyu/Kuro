@@ -770,3 +770,28 @@ test("aborting a run terminates the CLI and reports an aborted failure", async (
   assert.match(result.value.reason, /aborted/);
   assert.deepEqual(fake.children[0]?.killedSignals, ["SIGTERM"]);
 });
+
+test("CliHarnessAdapter flags resumeFailed when a native_resume run fails before session start", async () => {
+  const fake = fakeSpawn({
+    code: 1,
+    stderr: "conversation handle not found",
+  });
+  const adapter = adapterFor("claude", fake.spawnImpl);
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    continuity: {
+      mode: "native_resume",
+      nativeSessionId: "stale-session-id",
+      handoffPacketId: null,
+      turnIndex: 3,
+      reason: null,
+    },
+  });
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.type, "failed");
+  if (events[0]?.type === "failed") {
+    assert.equal(events[0].resumeFailed, true);
+    assert.match(events[0].reason, /conversation handle not found/);
+  }
+});

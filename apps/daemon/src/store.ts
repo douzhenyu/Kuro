@@ -825,6 +825,40 @@ export class RuntimeStore {
     return row ? toTurn(row) : null;
   }
 
+  /**
+   * Updates a user turn's continuity provenance after compilation or after a
+   * failed native resume falls back to a Handoff Packet.
+   */
+  updateMissionTurnContinuity(
+    turnId: string,
+    update: {
+      resumeMode: MissionResumeMode;
+      nativeSessionId: string | null;
+      handoffPacketId: string | null;
+      contextSnapshotId: string | null;
+    },
+  ): MissionTurnRecord {
+    this.db
+      .prepare(
+        `UPDATE mission_turns
+            SET resume_mode = ?,
+                native_session_id = ?,
+                handoff_packet_id = ?,
+                context_snapshot_id = ?
+          WHERE id = ?`,
+      )
+      .run(
+        update.resumeMode,
+        update.nativeSessionId,
+        update.handoffPacketId,
+        update.contextSnapshotId,
+        turnId,
+      );
+    const updated = this.getMissionTurn(turnId);
+    if (!updated) throw new Error(`Mission turn not found: ${turnId}`);
+    return updated;
+  }
+
   listMissionTurns(missionId: string): MissionTurnRecord[] {
     const rows = this.db
       .prepare(

@@ -12,6 +12,7 @@ import type {
   ContextSkill,
   ContextTurn,
   HandoffReason,
+  MissionResumeMode,
 } from "./continuity.ts";
 
 export const DEFAULT_CONTEXT_CAP_TOKENS = 4000;
@@ -152,9 +153,11 @@ export interface CompileMissionContextInput {
   objective: string;
   habits: ContextRule[];
   skills: ContextSkill[];
-  pins: Array<{ id: string; text: string }>;
+  pins: Array<{ id: string; text: string; locked?: boolean }>;
   brief: ThreadBrief;
   recentTurns: ContextTurn[];
+  /** Continuity delivery mode; `native_resume` keeps the volatile suffix lean. */
+  mode?: MissionResumeMode;
   handoff: {
     fromHarness: HarnessId;
     toHarness: HarnessId;
@@ -205,16 +208,25 @@ export function compileMissionContext(
   // Budget selection is independent of volatile layers, so the chosen Habit set
   // (and therefore the prefix bytes) cannot change merely because a Mission
   // accumulated more turns or Pins between two consecutive compiles.
+  // Priority tiers are strictly monotonic: once a higher-priority Habit cannot
+  // fit, no lower-priority Habit is admitted ahead of it.
   const candidates = [...input.habits].sort(compareRulesForBudget);
   const included: ContextRule[] = [];
   const excluded: ContextRule[] = [];
+  let lowestFailedPriorityRank = Number.POSITIVE_INFINITY;
   for (const rule of candidates) {
+    const rank = priorityRank(rule);
+    if (rank > lowestFailedPriorityRank) {
+      excluded.push(rule);
+      continue;
+    }
     const cost = estimateTokens(renderRule(rule));
     if (cost <= remaining) {
       included.push(rule);
       remaining -= cost;
     } else {
       excluded.push(rule);
+      lowestFailedPriorityRank = Math.min(lowestFailedPriorityRank, rank);
     }
   }
 
@@ -234,14 +246,21 @@ export function compileMissionContext(
     .filter((section) => section.length > 0)
     .join("\n\n");
 
+  const mode: MissionResumeMode =
+    input.mode ?? (input.handoff ? "handoff" : "fresh");
   const volatileSections: string[] = [];
-  if (input.handoff) {
-    volatileSections.push(renderHandoff(input, input.habits, input.skills));
+  if (mode === "handoff" && input.handoff) {
+    volatileSections.push(renderHandoff(input, included, input.skills));
+    volatileSections.push(renderTurns(input.recentTurns));
+  } else if (mode === "native_resume") {
+    // Native resume already holds the prior session history; keep the static
+    // prefix cache-hot and send only active Pins plus the new turn request.
+    volatileSections.push(renderPins(input.pins));
   } else {
     volatileSections.push(renderBrief(input.brief));
     volatileSections.push(renderPins(input.pins));
+    volatileSections.push(renderTurns(input.recentTurns));
   }
-  volatileSections.push(renderTurns(input.recentTurns));
   volatileSections.push(renderObjective(input.objective));
 
   const volatileSuffix = volatileSections
@@ -319,11 +338,15 @@ function renderRule(rule: ContextRule): string {
 
 function renderSkills(skills: ContextSkill[]): string {
   if (skills.length === 0) return "";
-  const lines = skills
-    .slice()
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((skill) => `- ${skill.name} (${skill.id})`);
-  return ["## Attached skills", "", ...lines].join("\n");
+  const sorted = skills.slice().sort((a, b) => a.id.localeCompare(b.id));
+  const rendered = sorted.map((skill) => {
+    const body = skill.content?.trim();
+    if (body) {
+      return [`### Skill [${skill.id}] ${skill.name}`, "", body].join("\n");
+    }
+    return `- ${skill.name} (${skill.id})`;
+  });
+  return ["## Attached skills", "", rendered.join("\n\n")].join("\n");
 }
 
 function renderBrief(brief: ThreadBrief): string {
@@ -348,13 +371,18 @@ function renderBrief(brief: ThreadBrief): string {
   ].join("\n");
 }
 
-function renderPins(pins: Array<{ id: string; text: string }>): string {
+function formatPinLine(pin: { text: string; locked?: boolean }): string {
+  const trimmed = pin.text.trim();
+  return pin.locked ? `- [locked] ${trimmed}` : `- ${trimmed}`;
+}
+
+function renderPins(pins: Array<{ id: string; text: string; locked?: boolean }>): string {
   if (pins.length === 0) return "";
   // No truncation and no budgeting: a Pin is a hard constraint.
   return [
     "## Mission pins (all hard constraints)",
     "",
-    ...pins.map((pin) => `- ${pin.text.trim()}`),
+    ...pins.map(formatPinLine),
   ].join("\n");
 }
 
@@ -379,9 +407,7 @@ function renderHandoff(
     "",
     "### Pins (all hard constraints)",
     "",
-    ...(input.pins.length > 0
-      ? input.pins.map((pin) => `- ${pin.text.trim()}`)
-      : ["- none"]),
+    ...(input.pins.length > 0 ? input.pins.map(formatPinLine) : ["- none"]),
     "",
     "### Active habits",
     "",
@@ -389,7 +415,7 @@ function renderHandoff(
       ? activeHabits
           .slice()
           .sort(compareRulesForEmission)
-          .map((rule) => `- ${rule.id}`)
+          .map((rule) => `- [${rule.id}] ${rule.title}: ${rule.body.trim()}`)
       : ["- none"]),
     "",
     "### Attached skills",

@@ -2,20 +2,24 @@ import { randomUUID } from "node:crypto";
 import {
   isInflightMissionState,
   type AgentDefinition,
+  type HandoffReason,
   type HarnessAdapter,
   type HarnessContinuity,
   type HarnessId,
   type HarnessRunRequest,
   type MissionFollowUpInput,
-  type MissionPinRecord,
   type MissionRecord,
   type MissionResumeMode,
   type MissionTurnRecord,
   type MissionTurnResult,
-  type HandoffReason,
   type ProjectBinding,
 } from "@kuro/core";
 import type { MissionEventBus } from "./eventBus.ts";
+import {
+  EMPTY_HARNESS_OUTPUT,
+  consumeHarnessStream,
+  type HarnessStreamOutcome,
+} from "./harness/consume.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
 import { UnknownAgentError, type HomeRepo } from "./homeRepo.ts";
 import type { MissionContextService } from "./missionContext.ts";
@@ -61,13 +65,6 @@ export interface ContinuityRunnerOptions {
   bus: MissionEventBus;
   context: MissionContextService;
   idFactory?: () => string;
-}
-
-interface AttemptResult {
-  output: string;
-  summary: string | undefined;
-  sessionId: string | null;
-  failure: string | null;
 }
 
 /**
@@ -197,9 +194,9 @@ export class ContinuityRunner {
     if (
       resolved.mode === "native_resume" &&
       attempt.failure !== null &&
-      isResumeFailure(attempt.failure)
+      attempt.resumeFailed
     ) {
-      // The Harness cannot honour its native session any more. Its handle is
+      // The Harness adapter reported that native resume failed. Its handle is
       // discarded and the same turn is retried from the Daemon's own transcript.
       fallback = true;
       this.store.deleteHarnessSession(mission.id, targetHarness);
@@ -240,6 +237,14 @@ export class ContinuityRunner {
       attempt = await this.dispatch(adapter, request, userTurn);
     }
 
+    const updatedUserTurn = this.store.updateMissionTurnContinuity(userTurn.id, {
+      resumeMode: finalMode,
+      nativeSessionId:
+        finalMode === "native_resume" ? resolved.nativeSessionId : null,
+      handoffPacketId: finalPrepared.handoffPacket?.id ?? null,
+      contextSnapshotId: finalPrepared.snapshot.id,
+    });
+
     const assistantTurn = this.store.appendMissionTurn({
       id: this.idFactory(),
       missionId: mission.id,
@@ -247,9 +252,7 @@ export class ContinuityRunner {
       content:
         attempt.failure !== null
           ? `[failed] ${attempt.failure}`
-          : attempt.output.trim() ||
-            attempt.summary ||
-            "(the Harness produced no output)",
+          : attempt.output.trim() || attempt.summary || EMPTY_HARNESS_OUTPUT,
       harnessId: targetHarness,
       nativeSessionId: attempt.sessionId,
       resumeMode: finalMode,
@@ -258,7 +261,7 @@ export class ContinuityRunner {
     });
 
     return {
-      turn: userTurn,
+      turn: updatedUserTurn,
       assistantTurn,
       resumeMode: finalMode,
       fallback,
@@ -278,12 +281,11 @@ export class ContinuityRunner {
     contextPrompt: string,
     continuity: HarnessContinuity,
   ): HarnessRunRequest {
-    const taskId =
-      this.store.listTasks(mission.id).at(-1)?.id ?? `leader-session-${mission.id}`;
     return {
       missionId: mission.id,
-      taskId,
-      workerRunId: turn.id,
+      taskId: null,
+      workerRunId: null,
+      turnId: turn.id,
       projectId: project.id,
       projectPath: project.path,
       agentId: agent.id,
@@ -305,69 +307,18 @@ export class ContinuityRunner {
     adapter: HarnessAdapter,
     request: HarnessRunRequest,
     turn: MissionTurnRecord,
-  ): Promise<AttemptResult> {
-    let output = "";
-    let summary: string | undefined;
-    let sessionId: string | null = null;
-    let failure: string | null = null;
-    let terminal = false;
-
-    try {
-      for await (const event of adapter.run(request)) {
-        switch (event.type) {
-          case "output":
-            output += event.text;
-            this.record(request.missionId, "harness.output", {
-              turnId: turn.id,
-              harnessId: request.harnessId,
-              text: event.text,
-            });
-            break;
-          case "tool":
-            this.record(request.missionId, "harness.tool", {
-              turnId: turn.id,
-              harnessId: request.harnessId,
-              tool: event.tool,
-              label: event.label,
-              status: event.status,
-            });
-            break;
-          case "token_usage":
-            this.record(request.missionId, "harness.token_usage", {
-              turnId: turn.id,
-              harnessId: request.harnessId,
-              inputTokens: event.inputTokens,
-              outputTokens: event.outputTokens,
-            });
-            break;
-          case "session_started":
-            sessionId = event.sessionId;
-            this.store.upsertHarnessSession({
-              missionId: request.missionId,
-              harnessId: request.harnessId,
-              sessionId: event.sessionId,
-            });
-            break;
-          case "failed":
-            failure = event.reason;
-            terminal = true;
-            break;
-          case "completed":
-            summary = event.summary;
-            terminal = true;
-            break;
-        }
-        if (terminal) break;
-      }
-    } catch (error) {
-      failure = error instanceof Error ? error.message : String(error);
-      terminal = true;
-    }
-
-    if (!terminal) {
-      failure = `Harness ${request.harnessId} ended without a terminal event`;
-    }
-    return { output, summary, sessionId, failure };
+  ): Promise<HarnessStreamOutcome> {
+    return consumeHarnessStream({
+      adapter,
+      request,
+      store: this.store,
+      eventScope: {
+        turnId: turn.id,
+        harnessId: request.harnessId,
+      },
+      record: (missionId, type, payload) =>
+        this.record(missionId, type, payload),
+    });
   }
 
   private record(
@@ -416,8 +367,4 @@ function resolveMode(params: {
       reason: params.sameHarness ? "resume_unavailable" : "harness_switch",
     },
   };
-}
-
-function isResumeFailure(reason: string): boolean {
-  return /resume|session/i.test(reason);
 }

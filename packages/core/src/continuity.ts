@@ -8,7 +8,7 @@ import type { HarnessId, ThreadBrief } from "./domain.ts";
  * a `Handoff Packet` is the deterministic fallback when that path is unavailable.
  */
 
-export const MISSION_TURN_ROLES = ["user", "assistant", "handoff"] as const;
+export const MISSION_TURN_ROLES = ["user", "assistant"] as const;
 
 export type MissionTurnRole = (typeof MISSION_TURN_ROLES)[number];
 
@@ -204,11 +204,12 @@ export interface ContextRule {
   body: string;
 }
 
-/** Attached Skill metadata; the version is reported in the snapshot only. */
+/** Attached Skill metadata; `version` is recorded in the snapshot provenance. */
 export interface ContextSkill {
   id: string;
   name: string;
   version: string;
+  content?: string;
 }
 
 /** One canonical turn injected as recent continuity context. */

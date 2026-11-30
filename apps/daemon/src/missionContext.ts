@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import {
   MAX_RECENT_CONTEXT_TURNS,
   compileMissionContext,
   extractPinText,
+  stableHash,
   type AgentDefinition,
   type CompiledMissionContext,
   type ContextRule,
+  type ContextSkill,
   type ContextSnapshotRecord,
   type ContextSnapshotScope,
   type HandoffPacketRecord,
@@ -18,7 +22,9 @@ import {
   type ProjectBinding,
   type ThreadBrief,
 } from "@kuro/core";
+import { gitWorkspaceState } from "./git.ts";
 import type { HomeRepo } from "./homeRepo.ts";
+import { isPathInside } from "./paths.ts";
 import type { RuntimeStore } from "./store.ts";
 
 export interface MissionContextServiceOptions {
@@ -52,12 +58,12 @@ export interface PreparedMissionContext {
   handoffPacket: HandoffPacketRecord | null;
 }
 
-/** A Mission's workspace state the first time the Daemon tracks it. */
-function defaultWorkspaceState(): ThreadBrief["workspaceState"] {
+/** Initial workspace state before the first read-only Git probe runs. */
+function initialWorkspaceState(): ThreadBrief["workspaceState"] {
   return {
     branch: "unknown",
     modifiedFiles: [],
-    statusSummary: "Daemon-tracked Mission workspace state",
+    statusSummary: "uninspected",
   };
 }
 
@@ -87,13 +93,16 @@ export class MissionContextService {
       missionId: mission.id,
       goal: mission.objective,
       settledDecisions: [],
-      workspaceState: defaultWorkspaceState(),
+      workspaceState: initialWorkspaceState(),
     });
   }
 
   /**
    * Silently anchors an explicit correction as a Mission Pin. No confirmation
    * modal exists: the user sees and curates Pins after the fact over HTTP.
+   * Pins are kept solely in `mission_pins` (never duplicated into
+   * `brief.settledDecisions`) so removing a Pin on demand completely removes
+   * the constraint from every subsequent compile and Handoff Packet.
    */
   extractPins(
     mission: MissionRecord,
@@ -105,7 +114,7 @@ export class MissionContextService {
     const existing = this.store.listMissionPins(mission.id);
     if (existing.some((pin) => pin.text === text)) return [];
 
-    const brief = this.ensureBrief(mission);
+    this.ensureBrief(mission);
     const pin = this.store.addMissionPin({
       id: this.idFactory(),
       missionId: mission.id,
@@ -114,14 +123,6 @@ export class MissionContextService {
       locked: false,
       sourceTurnId,
     });
-    if (!brief.settledDecisions.includes(text)) {
-      this.store.upsertMissionBrief({
-        missionId: brief.missionId,
-        goal: brief.goal,
-        settledDecisions: [...brief.settledDecisions, text],
-        workspaceState: brief.workspaceState,
-      });
-    }
     return [pin];
   }
 
@@ -133,11 +134,23 @@ export class MissionContextService {
   async prepare(
     input: PrepareMissionContextInput,
   ): Promise<PreparedMissionContext> {
-    const [homeCommit, habitDocuments] = await Promise.all([
+    const [homeCommit, habitDocuments, workspaceState] = await Promise.all([
       this.homeRepo.headCommit(),
       this.homeRepo.listHabits(),
+      gitWorkspaceState(input.project.path),
     ]);
-    const brief = this.ensureBrief(input.mission);
+    const existingBrief = this.ensureBrief(input.mission);
+    const brief = this.store.upsertMissionBrief({
+      missionId: existingBrief.missionId,
+      goal: existingBrief.goal,
+      settledDecisions: existingBrief.settledDecisions,
+      workspaceState,
+    });
+    const threadBrief: ThreadBrief = {
+      goal: brief.goal,
+      settledDecisions: brief.settledDecisions,
+      workspaceState: brief.workspaceState,
+    };
     const pins = this.store.listMissionPins(input.mission.id);
     const recentTurns = this.store
       .listMissionTurns(input.mission.id)
@@ -160,9 +173,11 @@ export class MissionContextService {
       }))
       .sort((a, b) => a.id.localeCompare(b.id));
 
-    const skills = [...input.agent.skills]
-      .sort()
-      .map((id) => ({ id, name: id, version: homeCommit ?? "unversioned" }));
+    const skills = await Promise.all(
+      [...input.agent.skills]
+        .sort()
+        .map((id) => resolveSkill(this.homeRepo.path, id, homeCommit)),
+    );
 
     const compiled = compileMissionContext({
       missionId: input.mission.id,
@@ -175,8 +190,9 @@ export class MissionContextService {
       habits,
       skills,
       pins,
-      brief: toThreadBrief(brief),
+      brief: threadBrief,
       recentTurns,
+      mode: input.mode,
       handoff: input.handoff,
       capTokens: this.capTokens,
     });
@@ -192,11 +208,11 @@ export class MissionContextService {
               fromHarness: input.handoff.fromHarness,
               toHarness: input.handoff.toHarness,
               reason: input.handoff.reason,
-              brief: toThreadBrief(brief),
+              brief: threadBrief,
               pins,
-              // Every active Habit is referenced by the packet; the compiled
-              // static prefix still honours the runtime budget.
-              includedHabitIds: habits.map((habit) => habit.id),
+              // Record the exact Habits admitted under the runtime budget so
+              // the Handoff Packet and Context Snapshot agree.
+              includedHabitIds: compiled.includedRuleIds,
               includedSkillIds: compiled.includedSkillIds,
               recentTurnIds: recentTurns.map((turn) => turn.id),
               totalTokens: compiled.tokenEstimate,
@@ -228,10 +244,37 @@ export class MissionContextService {
   }
 }
 
-function toThreadBrief(brief: MissionBriefRecord): ThreadBrief {
+/**
+ * Loads an attached Skill from the Home Repo when present (`skills/<id>/SKILL.md`
+ * or `skills/<id>.md`), deriving a deterministic per-skill version hash from
+ * its bytes. Missing skill files fall back to the Home Repo commit without
+ * failing the turn.
+ */
+async function resolveSkill(
+  homeRepoPath: string,
+  id: string,
+  homeCommit: string | null,
+): Promise<ContextSkill> {
+  const candidates = [
+    path.resolve(homeRepoPath, "skills", id, "SKILL.md"),
+    path.resolve(homeRepoPath, "skills", `${id}.md`),
+  ];
+  for (const candidate of candidates) {
+    if (!isPathInside(candidate, homeRepoPath)) continue;
+    try {
+      const content = await readFile(candidate, "utf8");
+      const digest = stableHash(content);
+      const version = homeCommit
+        ? `${homeCommit.slice(0, 12)}:${digest}`
+        : digest;
+      return { id, name: id, version, content };
+    } catch {
+      // Try the next convention; missing files fall back to metadata only.
+    }
+  }
   return {
-    goal: brief.goal,
-    settledDecisions: brief.settledDecisions,
-    workspaceState: brief.workspaceState,
+    id,
+    name: id,
+    version: homeCommit ?? "unversioned",
   };
 }

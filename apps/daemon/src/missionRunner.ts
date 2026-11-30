@@ -17,6 +17,7 @@ import {
   type WorkerRunRecord,
 } from "@kuro/core";
 import type { MissionEventBus } from "./eventBus.ts";
+import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "./harness/consume.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
 import { UnknownAgentError, type HomeRepo } from "./homeRepo.ts";
 import type { MissionContextService } from "./missionContext.ts";
@@ -242,11 +243,18 @@ export class MissionRunner {
         excludeTurnId: userTurn.id,
       });
       contextSnapshotId = prepared.snapshot.id;
+      this.store.updateMissionTurnContinuity(userTurn.id, {
+        resumeMode: "fresh",
+        nativeSessionId: null,
+        handoffPacketId: null,
+        contextSnapshotId,
+      });
 
       const request: HarnessRunRequest = {
         missionId: created.id,
         taskId: task.id,
         workerRunId: workerRun.id,
+        turnId: userTurn.id,
         projectId: project.id,
         projectPath: project.path,
         agentId: agent.id,
@@ -269,10 +277,7 @@ export class MissionRunner {
         id: this.idFactory(),
         missionId: created.id,
         role: "assistant",
-        content:
-          result.output.trim() ||
-          result.summary ||
-          "(the Harness produced no output)",
+        content: result.output.trim() || result.summary || EMPTY_HARNESS_OUTPUT,
         harnessId: agent.harness,
         nativeSessionId: result.sessionId,
         resumeMode: "fresh",
@@ -306,62 +311,24 @@ export class MissionRunner {
     request: HarnessRunRequest,
     signal: AbortSignal,
   ): Promise<{ output: string; summary: string | undefined; sessionId: string | null }> {
-    let terminal = false;
-    let output = "";
-    let summary: string | undefined;
-    let sessionId: string | null = null;
-
-    for await (const event of adapter.run(request, signal)) {
-      switch (event.type) {
-        case "output":
-          output += event.text;
-          this.record(request.missionId, "harness.output", {
-            workerRunId: request.workerRunId,
-            text: event.text,
-          });
-          break;
-        case "tool":
-          this.record(request.missionId, "harness.tool", {
-            workerRunId: request.workerRunId,
-            tool: event.tool,
-            label: event.label,
-            status: event.status,
-          });
-          break;
-        case "token_usage":
-          this.record(request.missionId, "harness.token_usage", {
-            workerRunId: request.workerRunId,
-            inputTokens: event.inputTokens,
-            outputTokens: event.outputTokens,
-          });
-          break;
-        case "session_started":
-          // A native session handle is a cache, never the canonical history.
-          sessionId = event.sessionId;
-          this.store.upsertHarnessSession({
-            missionId: request.missionId,
-            harnessId: request.harnessId,
-            sessionId: event.sessionId,
-          });
-          break;
-        case "failed":
-          throw new MissionExecutionError(event.reason);
-        case "completed": {
-          summary = event.summary;
-          this.complete(request.missionId, event.summary);
-          terminal = true;
-          break;
-        }
-      }
-      if (terminal) break;
+    const outcome = await consumeHarnessStream({
+      adapter,
+      request,
+      store: this.store,
+      signal,
+      eventScope: { workerRunId: request.workerRunId },
+      record: (missionId, type, payload) =>
+        this.record(missionId, type, payload),
+      onCompleted: (summary) => this.complete(request.missionId, summary),
+    });
+    if (outcome.failure !== null) {
+      throw new MissionExecutionError(outcome.failure);
     }
-
-    if (!terminal) {
-      throw new MissionExecutionError(
-        `Harness ${request.harnessId} ended without a terminal event`,
-      );
-    }
-    return { output, summary, sessionId };
+    return {
+      output: outcome.output,
+      summary: outcome.summary,
+      sessionId: outcome.sessionId,
+    };
   }
 
   /**

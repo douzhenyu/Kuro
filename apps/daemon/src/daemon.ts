@@ -18,6 +18,7 @@ import { createHttpApp } from "./http.ts";
 import { MissionContextService } from "./missionContext.ts";
 import { DaemonShuttingDownError, MissionRunner } from "./missionRunner.ts";
 import {
+  assertValidContextCapTokens,
   assertValidPort,
   canonicalPath,
   isPathInside,
@@ -43,6 +44,8 @@ export interface CreateDaemonOptions {
   adapters?: readonly HarnessAdapter[];
   /** Replace host CLI discovery entirely (takes precedence over adapters). */
   discovery?: HarnessDiscovery;
+  /** Runtime Context Budget cap in tokens passed to the Context Compiler. */
+  contextCapTokens?: number;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -231,11 +234,17 @@ export async function createDaemon(
   options: CreateDaemonOptions = {},
 ): Promise<KuroDaemon> {
   const envPaths = resolveDaemonPaths();
+  const contextCapTokens =
+    options.contextCapTokens ?? envPaths.contextCapTokens;
+  if (contextCapTokens !== undefined) {
+    assertValidContextCapTokens(contextCapTokens);
+  }
   const paths: DaemonPaths = {
     homeRepoPath: path.resolve(options.homeRepoPath ?? envPaths.homeRepoPath),
     stateDbPath: path.resolve(options.stateDbPath ?? envPaths.stateDbPath),
     host: options.host ?? envPaths.host,
     port: options.port ?? envPaths.port,
+    ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
   };
 
   // The port is validated before anything touches the disk so an invalid port
@@ -293,6 +302,7 @@ export async function createDaemon(
       store,
       homeRepo,
       idFactory: options.idFactory,
+      capTokens: paths.contextCapTokens,
     });
     const runner = new MissionRunner({
       store,
