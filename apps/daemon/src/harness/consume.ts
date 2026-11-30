@@ -31,6 +31,11 @@ export interface ConsumeHarnessStreamOptions {
   ) => void;
   /** Optional hook invoked immediately when a `completed` event arrives. */
   onCompleted?: (summary: string | undefined) => void;
+  /**
+   * Whether a `session_started` handle may be cached for native resume. Only a
+   * Leader turn may own that handle: a Worker Run must never overwrite it.
+   */
+  persistSession?: boolean;
 }
 
 /**
@@ -41,8 +46,16 @@ export interface ConsumeHarnessStreamOptions {
 export async function consumeHarnessStream(
   options: ConsumeHarnessStreamOptions,
 ): Promise<HarnessStreamOutcome> {
-  const { adapter, request, store, signal, eventScope, record, onCompleted } =
-    options;
+  const {
+    adapter,
+    request,
+    store,
+    signal,
+    eventScope,
+    record,
+    onCompleted,
+    persistSession = true,
+  } = options;
   let output = "";
   let summary: string | undefined;
   let sessionId: string | null = null;
@@ -79,6 +92,7 @@ export async function consumeHarnessStream(
           // Only cache native handles for Harnesses that actually support resume.
           if (adapter.descriptor.capabilities.sessionResume) {
             sessionId = event.sessionId;
+            if (!persistSession) break;
             store.upsertHarnessSession({
               missionId: request.missionId,
               harnessId: request.harnessId,

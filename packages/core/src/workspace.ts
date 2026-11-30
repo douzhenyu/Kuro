@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { harnessIdSchema } from "./harness.ts";
+import { agentPermissionModeSchema, harnessIdSchema } from "./harness.ts";
 
 /**
  * Home Repo documents (ADR-0003, ADR-0009). These are parse/serialize
@@ -32,6 +32,8 @@ export const agentFrontmatterSchema = z.object({
   role: z.string().min(1),
   harness: harnessIdSchema,
   skills: z.array(z.string().min(1)).default([]),
+  /** `workspace-write` Agents run in Daemon-managed worktrees and deliver ChangeSets. */
+  permissionMode: agentPermissionModeSchema.default("read-only"),
   locked: z.boolean().default(false),
 });
 
@@ -83,6 +85,11 @@ export const projectFrontmatterSchema = z.object({
   squad: z.string().min(1),
   leader: z.string().min(1),
   mode: projectModeSchema.default("solo"),
+  /**
+   * Optional shell command run inside every Daemon-managed worktree before a
+   * writable Worker Run starts (for example symlinking `.env*` files).
+   */
+  setupHook: z.string().trim().min(1).optional(),
   registeredAt: timestampSchema,
 });
 

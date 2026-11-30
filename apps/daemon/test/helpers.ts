@@ -1,5 +1,14 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  lstat,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -121,18 +130,82 @@ export async function gitCommit(cwd: string, message: string): Promise<void> {
   ]);
 }
 
-/** Repository fingerprint proving Kuro wrote nothing into the target repo. */
-export async function repositoryFingerprint(
-  repo: string,
-): Promise<{ head: string; status: string; files: string[] }> {
+/**
+ * Repository fingerprint proving Kuro wrote nothing into the target repo. It
+ * covers entry type, symlink target, POSIX mode, and content hashes (not just
+ * names) so a rewritten ignored file such as `.env`, a retargeted symlink, a
+ * `chmod`, or a leaked worktree cannot hide behind an identical file listing.
+ */
+export async function repositoryFingerprint(repo: string): Promise<{
+  head: string;
+  status: string;
+  files: string[];
+  contentHashes: Record<string, string>;
+  ignoredHashes: Record<string, string>;
+  entries: Record<string, string>;
+}> {
+  const found = await readdir(repo, { recursive: true, withFileTypes: true });
+  const entries: Record<string, string> = {};
+  const files: string[] = [];
+  for (const entry of found.sort((a, b) =>
+    a.parentPath.localeCompare(b.parentPath) || a.name.localeCompare(b.name),
+  )) {
+    const absolute = path.join(entry.parentPath, entry.name);
+    const relative = path.relative(repo, absolute);
+    if (relative.split(path.sep).includes(".git")) continue;
+    entries[relative] = await describeEntry(absolute);
+    if (entry.isFile()) files.push(absolute);
+  }
+  files.sort();
+
+  const contentHashes: Record<string, string> = {};
+  for (const file of files) {
+    contentHashes[file] = createHash("sha256")
+      .update(await readFile(file))
+      .digest("hex");
+  }
+
+  const ignored = await runGit(repo, [
+    "status",
+    "--porcelain",
+    "--ignored",
+    "--untracked-files=all",
+  ]);
+  const ignoredHashes: Record<string, string> = {};
+  for (const line of ignored.split("\n")) {
+    if (!line.startsWith("!! ")) continue;
+    const relative = line.slice(3).replace(/\/$/, "");
+    // Symlinks and POSIX modes are first-class evidence: an ignored file that
+    // only changes its mode or symlink target must still register as drift.
+    ignoredHashes[relative] = entries[relative] ?? "not-a-regular-file";
+  }
   return {
     head: await runGit(repo, ["rev-parse", "HEAD"]),
     status: await runGit(repo, ["status", "--porcelain"]),
-    files: (await readdir(repo, { recursive: true, withFileTypes: true }))
-      .filter((entry) => entry.isFile() && !entry.parentPath.includes(".git"))
-      .map((entry) => path.join(entry.parentPath, entry.name))
-      .sort(),
+    files,
+    contentHashes,
+    ignoredHashes,
+    entries,
   };
+}
+
+/** Type, POSIX mode, symlink target, and (for files) content of one entry. */
+async function describeEntry(absolute: string): Promise<string> {
+  const info = await lstat(absolute);
+  const mode = (info.mode & 0o777).toString(8).padStart(3, "0");
+  if (info.isSymbolicLink()) {
+    return `symlink:${await readlink(absolute)}:mode:${mode}`;
+  }
+  if (info.isDirectory()) {
+    return `directory:mode:${mode}`;
+  }
+  if (!info.isFile()) {
+    return `other:mode:${mode}`;
+  }
+  const digest = createHash("sha256")
+    .update(await readFile(absolute))
+    .digest("hex");
+  return `file:sha256:${digest}:mode:${mode}`;
 }
 
 export async function getJson<T>(url: string): Promise<{ status: number; body: T }> {

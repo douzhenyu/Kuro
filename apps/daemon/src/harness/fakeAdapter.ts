@@ -9,6 +9,15 @@ import { descriptorFor, specFor } from "./specs.ts";
 
 export interface FakeHarnessAdapterOptions {
   id?: HarnessId;
+  /**
+   * Scripted Worker behaviour: the seam where a deterministic test Agent writes
+   * files into its isolated worktree or calls the Commander MCP endpoint. A
+   * thrown error becomes the Run's failure evidence.
+   */
+  onRun?: (
+    request: HarnessRunRequest,
+    context: { signal: AbortSignal | undefined },
+  ) => void | Promise<void>;
   events?: HarnessStreamEvent[];
   /** Simulated latency between structured events, in milliseconds. */
   delayMs?: number;
@@ -46,6 +55,12 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   private readonly events: HarnessStreamEvent[];
   private readonly delayMs: number;
   private readonly sessionId: string;
+  private readonly onRun:
+    | ((
+        request: HarnessRunRequest,
+        context: { signal: AbortSignal | undefined },
+      ) => void | Promise<void>)
+    | undefined;
   private resumeFailureOnce: boolean;
   private readonly resumeFailureReason: string;
 
@@ -60,6 +75,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     this.delayMs = options.delayMs ?? 0;
     this.sessionId =
       options.sessionId ?? `fake-${this.descriptor.id}-session-1`;
+    this.onRun = options.onRun;
     this.resumeFailureOnce = options.resumeFailureOnce ?? false;
     this.resumeFailureReason =
       options.resumeFailureReason ??
@@ -85,6 +101,26 @@ export class FakeHarnessAdapter implements HarnessAdapter {
       return;
     }
 
+    if (this.onRun) {
+      try {
+        await this.onRun(request, { signal });
+      } catch (error) {
+        if (signal?.aborted) {
+          yield { type: "failed", reason: "Fake Harness Run aborted" };
+          return;
+        }
+        yield {
+          type: "failed",
+          reason: error instanceof Error ? error.message : String(error),
+        };
+        return;
+      }
+      if (signal?.aborted) {
+        yield { type: "failed", reason: "Fake Harness Run aborted" };
+        return;
+      }
+    }
+
     if (this.descriptor.capabilities.sessionResume) {
       yield {
         type: "session_started",
@@ -97,9 +133,34 @@ export class FakeHarnessAdapter implements HarnessAdapter {
         throw new Error("Fake Harness Run aborted");
       }
       if (this.delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, this.delayMs));
+        await abortableDelay(this.delayMs, signal);
+      }
+      if (signal?.aborted) {
+        throw new Error("Fake Harness Run aborted");
       }
       yield event;
     }
   }
+}
+
+/** A delay that resolves early when the Run is cancelled, so tests stay fast. */
+function abortableDelay(
+  delayMs: number,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Fake Harness Run aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error("Fake Harness Run aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

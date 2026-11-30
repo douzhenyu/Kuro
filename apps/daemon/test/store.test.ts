@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { canonicalPath } from "../src/paths.ts";
 import { RuntimeStore } from "../src/store.ts";
 
 function createStore(): RuntimeStore {
@@ -104,6 +114,106 @@ test("a nested withTransaction joins the outer transaction instead of failing", 
   }
 });
 
+test("closing the runtime store keeps its lock sidecar inode stable and never deletes a user's .lock.db file", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "kuro-store-lock-sidecar-"));
+  try {
+    const dbPath = path.join(root, "state.db");
+    // A user database literally named `state.db.lock.db` must never be swept by
+    // Daemon ownership bookkeeping.
+    const userDatabase = path.join(root, "state.db.lock.db");
+    writeFileSync(userDatabase, "user database, do not touch", "utf8");
+
+    const lockPath = `${path.join(canonicalPath(root), "state.db")}.kuro-lock`;
+    assert.equal(existsSync(lockPath), false, "the sidecar is created on demand");
+
+    const store = new RuntimeStore({ path: dbPath });
+    const inode = statSync(lockPath).ino;
+    store.close();
+
+    assert.equal(
+      existsSync(lockPath),
+      true,
+      "releasing ownership must never unlink the lock inode",
+    );
+    assert.equal(
+      statSync(lockPath).ino,
+      inode,
+      "the next owner must contend for the same inode, not a fresh one",
+    );
+    assert.equal(
+      readFileSync(userDatabase, "utf8"),
+      "user database, do not touch",
+      "a .lock.db profile database must survive a Daemon close",
+    );
+
+    const reopened = new RuntimeStore({ path: dbPath });
+    assert.equal(
+      statSync(lockPath).ino,
+      inode,
+      "reopening the store reuses the stable lock inode",
+    );
+    reopened.close();
+    assert.equal(statSync(lockPath).ino, inode);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rapid overlapping lock handoff across processes keeps exactly one owner", async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "kuro-store-lock-handoff-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDbPath = path.join(root, "state.db");
+  const ownerFile = path.join(root, "owner.txt");
+  const reportFile = path.join(root, "report.jsonl");
+  writeFileSync(reportFile, "", "utf8");
+  writeFileSync(ownerFile, "", "utf8");
+  const fixture = path.join(import.meta.dirname, "fixtures", "lockHandoff.ts");
+
+  const children = Array.from({ length: 4 }, () =>
+    spawn(
+      process.execPath,
+      [fixture, stateDbPath, ownerFile, reportFile, "1000"],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    ),
+  );
+  const stderr: string[] = children.map(() => "");
+  children.forEach((child, index) => {
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr[index] = `${stderr[index]}${chunk.toString()}`;
+    });
+  });
+  const exits = await Promise.all(children.map((child) => once(child, "exit")));
+  exits.forEach(([code], index) => {
+    assert.equal(
+      code,
+      0,
+      `contender ${index} exited with ${String(code)}: ${stderr[index]}`,
+    );
+  });
+
+  const reports = readFileSync(reportFile, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as { pid: number; result: string });
+  assert.equal(reports.length, 4, "every contender must report exactly once");
+  assert.deepEqual(
+    reports.map((entry) => entry.result),
+    ["ok", "ok", "ok", "ok"],
+    "no contender may ever observe another owner while it holds the store",
+  );
+  assert.equal(
+    new Set(reports.map((entry) => entry.pid)).size,
+    4,
+    "all four handoffs came from distinct processes",
+  );
+
+  const lockPath = `${canonicalPath(stateDbPath)}.kuro-lock`;
+  assert.equal(existsSync(lockPath), true, "the lock inode survives every handoff");
+  // A final owner can still acquire the store after the churn.
+  const finalStore = new RuntimeStore({ path: stateDbPath });
+  finalStore.close();
+});
+
 test("Context Snapshots are immutable even for a direct SQLite writer", () => {
   const root = mkdtempSync(path.join(tmpdir(), "kuro-store-snapshot-"));
   try {
@@ -155,6 +265,397 @@ test("Context Snapshots are immutable even for a direct SQLite writer", () => {
       );
     } finally {
       reopened.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * `main`'s exact schema from before the Commander delegation ticket (#4). It
+ * lacks `tasks.acceptance_criteria`/`write_scope`/`depends_on` and every
+ * `worker_runs` column added for attempts and provenance, and it has no
+ * `changesets`/`friction_events` tables at all. Kept verbatim on purpose: the
+ * upgrade path is only trustworthy if it is exercised against the real schema a
+ * running Daemon already wrote to disk.
+ */
+const PRE_COMMANDER_SCHEMA = `
+
+CREATE TABLE IF NOT EXISTS missions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  objective TEXT NOT NULL,
+  state TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  squad_id TEXT NOT NULL,
+  leader_agent_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  failure_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  objective TEXT NOT NULL,
+  state TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_runs (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  agent_id TEXT NOT NULL,
+  harness_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  failure_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS mission_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  sequence INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (mission_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS mission_briefs (
+  mission_id TEXT PRIMARY KEY REFERENCES missions(id),
+  goal TEXT NOT NULL,
+  settled_decisions TEXT NOT NULL,
+  workspace_state TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mission_pins (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  text TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  locked INTEGER NOT NULL DEFAULT 0,
+  source_turn_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mission_turns (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  turn_index INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  harness_id TEXT,
+  content TEXT NOT NULL,
+  native_session_id TEXT,
+  resume_mode TEXT,
+  handoff_packet_id TEXT,
+  context_snapshot_id TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (mission_id, turn_index)
+);
+
+CREATE TABLE IF NOT EXISTS harness_sessions (
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  harness_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (mission_id, harness_id)
+);
+
+CREATE TABLE IF NOT EXISTS handoff_packets (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  from_harness TEXT NOT NULL,
+  to_harness TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  brief TEXT NOT NULL,
+  pins TEXT NOT NULL,
+  included_habit_ids TEXT NOT NULL,
+  included_skill_ids TEXT NOT NULL,
+  recent_turn_ids TEXT NOT NULL,
+  recent_turns_included INTEGER NOT NULL,
+  total_tokens INTEGER NOT NULL,
+  prompt TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS context_snapshots (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  scope TEXT NOT NULL,
+  turn_id TEXT,
+  worker_run_id TEXT,
+  home_commit TEXT,
+  included_rule_ids TEXT NOT NULL,
+  excluded_rule_ids TEXT NOT NULL,
+  skill_versions TEXT NOT NULL,
+  token_estimate INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  static_prefix_hash TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Context Snapshots are provenance: an audit trail must never be rewritten.
+CREATE TRIGGER IF NOT EXISTS context_snapshots_immutable_update
+BEFORE UPDATE ON context_snapshots
+BEGIN
+  SELECT RAISE(ABORT, 'Context Snapshots are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS context_snapshots_immutable_delete
+BEFORE DELETE ON context_snapshots
+BEGIN
+  SELECT RAISE(ABORT, 'Context Snapshots are immutable');
+END;
+
+CREATE INDEX IF NOT EXISTS idx_missions_project ON missions(project_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_mission ON tasks(mission_id);
+CREATE INDEX IF NOT EXISTS idx_worker_runs_mission ON worker_runs(mission_id);
+CREATE INDEX IF NOT EXISTS idx_mission_events_mission ON mission_events(mission_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_mission_pins_mission ON mission_pins(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mission_turns_mission ON mission_turns(mission_id, turn_index);
+CREATE INDEX IF NOT EXISTS idx_handoff_packets_mission ON handoff_packets(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_context_snapshots_mission ON context_snapshots(mission_id, created_at);
+
+`;
+
+test("a runtime store written by the pre-Commander schema upgrades in place", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "kuro-store-migration-"));
+  try {
+    const dbPath = path.join(root, "state.db");
+    const legacy = new DatabaseSync(dbPath);
+    try {
+      legacy.exec(PRE_COMMANDER_SCHEMA);
+      legacy
+        .prepare(
+          `INSERT INTO missions
+            (id, project_id, objective, state, mode, squad_id, leader_agent_id,
+             created_at, updated_at, completed_at, failure_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          "legacy-mission",
+          "legacy-project",
+          "Ship the legacy Mission",
+          "executing",
+          "solo",
+          "legacy-squad",
+          "solo-engineer",
+          "2025-01-01T00:00:00.000Z",
+          "2025-01-01T00:00:01.000Z",
+        );
+      legacy
+        .prepare(
+          `INSERT INTO tasks
+            (id, mission_id, objective, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "legacy-task",
+          "legacy-mission",
+          "Legacy objective",
+          "running",
+          "2025-01-01T00:00:00.000Z",
+          "2025-01-01T00:00:01.000Z",
+        );
+      legacy
+        .prepare(
+          `INSERT INTO worker_runs
+            (id, mission_id, task_id, agent_id, harness_id, state, started_at,
+             finished_at, failure_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          "legacy-worker-run",
+          "legacy-mission",
+          "legacy-task",
+          "solo-engineer",
+          "claude",
+          "running",
+          "2025-01-01T00:00:00.000Z",
+        );
+    } finally {
+      legacy.close();
+    }
+
+    const store = new RuntimeStore({ path: dbPath });
+    try {
+      const mission = store.getMission("legacy-mission");
+      assert.equal(mission?.state, "executing");
+
+      const task = store.getTask("legacy-task");
+      assert.ok(task);
+      assert.deepEqual(task.acceptanceCriteria, []);
+      assert.deepEqual(task.writeScope, []);
+      assert.deepEqual(task.dependsOn, []);
+
+      const workerRun = store.getWorkerRun("legacy-worker-run");
+      assert.equal(workerRun?.attempt, 1);
+      assert.equal(workerRun?.permissionMode, "read-only");
+      assert.equal(workerRun?.summary, null);
+      assert.equal(workerRun?.contextSnapshotId, null);
+      assert.equal(workerRun?.worktreePath, null);
+
+      // The index that references the migrated `attempt` column now exists, so
+      // the per-Task attempt listing the Commander relies on works.
+      assert.deepEqual(
+        store.listWorkerRunsForTask("legacy-task").map((run) => run.id),
+        ["legacy-worker-run"],
+      );
+
+      // New tables created by the upgrade are usable immediately.
+      assert.deepEqual(store.listChangeSets("legacy-mission"), []);
+      assert.deepEqual(store.listFriction("legacy-mission"), []);
+    } finally {
+      store.close();
+    }
+
+    // Re-opening an already upgraded store is a no-op.
+    const reopened = new RuntimeStore({ path: dbPath });
+    try {
+      assert.equal(reopened.getMission("legacy-mission")?.state, "executing");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a Worker Run's Context Snapshot link is write-once and Mission-scoped", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "kuro-store-provenance-"));
+  try {
+    const dbPath = path.join(root, "state.db");
+    const store = new RuntimeStore({ path: dbPath });
+    const mission = store.createMission({
+      id: "mission-a",
+      projectId: "project-1",
+      objective: "Provenance",
+      mode: "squad",
+      squadId: "squad-1",
+      leaderAgentId: "solo-engineer",
+    });
+    const otherMission = store.createMission({
+      id: "mission-b",
+      projectId: "project-1",
+      objective: "Another Mission",
+      mode: "squad",
+      squadId: "squad-1",
+      leaderAgentId: "solo-engineer",
+    });
+    const task = store.createTask({
+      id: "task-a",
+      missionId: mission.id,
+      objective: "Work",
+    });
+    const workerRun = store.createWorkerRun({
+      id: "run-a",
+      missionId: mission.id,
+      taskId: task.id,
+      agentId: "coder",
+      harnessId: "codex",
+      permissionMode: "workspace-write",
+    });
+    const snapshot = store.createContextSnapshot({
+      id: "snapshot-a",
+      missionId: mission.id,
+      scope: "worker_run",
+      turnId: null,
+      workerRunId: workerRun.id,
+      homeCommit: null,
+      includedRuleIds: [],
+      excludedRuleIds: [],
+      skillVersions: {},
+      tokenEstimate: 1,
+      contentHash: "a".repeat(64),
+      staticPrefixHash: "b".repeat(64),
+      prompt: "compiled",
+    });
+    const foreignSnapshot = store.createContextSnapshot({
+      id: "snapshot-b",
+      missionId: otherMission.id,
+      scope: "worker_run",
+      turnId: null,
+      workerRunId: null,
+      homeCommit: null,
+      includedRuleIds: [],
+      excludedRuleIds: [],
+      skillVersions: {},
+      tokenEstimate: 1,
+      contentHash: "c".repeat(64),
+      staticPrefixHash: "d".repeat(64),
+      prompt: "other",
+    });
+
+    assert.throws(
+      () =>
+        store.setWorkerRunWorkspace(workerRun.id, {
+          contextSnapshotId: foreignSnapshot.id,
+        }),
+      /does not belong to Mission/,
+    );
+
+    const linked = store.setWorkerRunWorkspace(workerRun.id, {
+      contextSnapshotId: snapshot.id,
+      worktreePath: "/tmp/worktree",
+      branch: "kuro/mission-a/run-a",
+    });
+    assert.equal(linked.contextSnapshotId, snapshot.id);
+    assert.equal(linked.permissionMode, "workspace-write");
+    assert.equal(linked.summary, null);
+
+    const restated = store.setWorkerRunWorkspace(workerRun.id, {
+      contextSnapshotId: snapshot.id,
+    });
+    assert.equal(
+      restated.contextSnapshotId,
+      snapshot.id,
+      "re-stating the same snapshot is idempotent",
+    );
+    const secondSnapshot = store.createContextSnapshot({
+      id: "snapshot-a2",
+      missionId: mission.id,
+      scope: "worker_run",
+      turnId: null,
+      workerRunId: workerRun.id,
+      homeCommit: null,
+      includedRuleIds: [],
+      excludedRuleIds: [],
+      skillVersions: {},
+      tokenEstimate: 1,
+      contentHash: "e".repeat(64),
+      staticPrefixHash: "f".repeat(64),
+      prompt: "recompiled",
+    });
+    assert.throws(
+      () =>
+        store.setWorkerRunWorkspace(workerRun.id, {
+          contextSnapshotId: secondSnapshot.id,
+        }),
+      /already cites Context Snapshot/,
+    );
+    store.close();
+
+    // SQLite itself refuses to rewrite provenance, even for a direct writer.
+    const direct = new DatabaseSync(dbPath);
+    try {
+      assert.throws(
+        () =>
+          direct
+            .prepare(
+              "UPDATE worker_runs SET context_snapshot_id = ? WHERE id = ?",
+            )
+            .run(secondSnapshot.id, workerRun.id),
+        /write-once/i,
+      );
+    } finally {
+      direct.close();
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -11,11 +11,15 @@ import {
   type MissionEventType,
   type MissionRecord,
   type ProjectBinding,
+  type SquadDefinition,
   type StartMissionInput,
   type TaskRecord,
   type TaskState,
   type WorkerRunRecord,
 } from "@kuro/core";
+import type { CommanderSessionAuth } from "./commander/auth.ts";
+import { commanderMcpUrl } from "./commander/mcp.ts";
+import type { WorkerDispatchService } from "./commander/dispatch.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "./harness/consume.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
@@ -26,8 +30,12 @@ import type { RuntimeStore } from "./store.ts";
 export class HarnessUnavailableError extends Error {
   readonly harnessId: string;
 
-  constructor(harnessId: string) {
-    super(`Harness is not installed or has no adapter: ${harnessId}`);
+  constructor(harnessId: string, detail?: string) {
+    super(
+      detail
+        ? `Harness ${harnessId} ${detail}`
+        : `Harness is not installed or has no adapter: ${harnessId}`,
+    );
     this.name = "HarnessUnavailableError";
     this.harnessId = harnessId;
   }
@@ -45,7 +53,7 @@ export class UnsupportedSquadError extends Error {
 
   constructor(projectId: string) {
     super(
-      `Project ${projectId} is not bound to a Solo Squad; Ticket #2 executes single-turn Solo Missions only`,
+      `Project ${projectId} is bound to a Squad with members but its binding says Solo; re-register it in Squad mode instead`,
     );
     this.name = "UnsupportedSquadError";
     this.projectId = projectId;
@@ -66,6 +74,12 @@ export interface MissionRunnerOptions {
   adapters: HarnessAdapterRegistry;
   bus: MissionEventBus;
   context: MissionContextService;
+  /** Executes the Worker Runs a Squad Leader dispatches. */
+  dispatch?: WorkerDispatchService;
+  /** Base URL of the Daemon's Commander MCP endpoint, once listening. */
+  commanderBaseUrl?: () => string | null;
+  /** Mints and revokes the per-Leader-Session Commander bearer token. */
+  commanderAuth?: CommanderSessionAuth;
   idFactory?: () => string;
   now?: () => Date;
 }
@@ -99,6 +113,9 @@ export class MissionRunner {
   private readonly adapters: HarnessAdapterRegistry;
   private readonly bus: MissionEventBus;
   private readonly context: MissionContextService;
+  private readonly dispatch: WorkerDispatchService | null;
+  private readonly commanderBaseUrl: () => string | null;
+  private readonly commanderAuth: CommanderSessionAuth | null;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
   private readonly executions = new Map<string, Promise<void>>();
@@ -111,6 +128,9 @@ export class MissionRunner {
     this.adapters = options.adapters;
     this.bus = options.bus;
     this.context = options.context;
+    this.dispatch = options.dispatch ?? null;
+    this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
+    this.commanderAuth = options.commanderAuth ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date());
   }
@@ -121,6 +141,7 @@ export class MissionRunner {
    */
   beginShutdown(): void {
     this.shuttingDown = true;
+    this.dispatch?.beginShutdown();
   }
 
   async start(input: StartMissionInput): Promise<MissionRecord> {
@@ -164,6 +185,9 @@ export class MissionRunner {
     for (const controller of this.controllers.values()) {
       controller.abort(reason);
     }
+    for (const missionId of this.controllers.keys()) {
+      this.dispatch?.abortMission(missionId, reason);
+    }
   }
 
   private assertAdmitting(): void {
@@ -182,7 +206,21 @@ export class MissionRunner {
 
     try {
       const squad = await this.homeRepo.findSquad(project.squad);
-      if (project.mode !== "solo" || !squad || squad.members.length > 0) {
+      if (!squad) {
+        throw new MissionExecutionError(
+          `Project ${project.id} is bound to unknown Squad ${project.squad}`,
+        );
+      }
+      if (project.mode === "squad") {
+        if (squad.members.length === 0) {
+          throw new MissionExecutionError(
+            `Project ${project.id} is bound to Squad ${squad.id} with no subordinate members; bind a Solo Agent instead`,
+          );
+        }
+        await this.executeSquad(created, project, agent, squad, controller.signal);
+        return;
+      }
+      if (squad.members.length > 0) {
         throw new UnsupportedSquadError(project.id);
       }
 
@@ -243,6 +281,7 @@ export class MissionRunner {
         excludeTurnId: userTurn.id,
       });
       contextSnapshotId = prepared.snapshot.id;
+      this.store.setWorkerRunWorkspace(workerRun.id, { contextSnapshotId });
       this.store.updateMissionTurnContinuity(userTurn.id, {
         resumeMode: "fresh",
         nativeSessionId: null,
@@ -263,6 +302,9 @@ export class MissionRunner {
         harnessId: agent.harness,
         objective: created.objective,
         contextPrompt: prepared.compiled.prompt,
+        // A Solo Mission is a single read-only turn (Ticket #2): writable work
+        // only ever happens through a Commander-dispatched worktree.
+        permissionMode: "read-only",
         continuity: {
           mode: "fresh",
           nativeSessionId: null,
@@ -300,10 +342,181 @@ export class MissionRunner {
           // The terminal failure below is the authoritative record.
         }
       }
-      this.fail(created.id, error);
+      await this.fail(created.id, error);
     } finally {
       this.controllers.delete(created.id);
     }
+  }
+
+  /**
+   * Runs one isolated Squad Leader Session (ADR-0006, ADR-0007). The Leader gets
+   * the Mission-scoped Commander MCP endpoint and dispatches every Task through
+   * it; the Daemon waits for the dispatched Worker Runs before settling.
+   */
+  private async executeSquad(
+    mission: MissionRecord,
+    project: ProjectBinding,
+    leader: AgentDefinition,
+    squad: SquadDefinition,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.dispatch) {
+      throw new MissionExecutionError(
+        "Commander dispatch is not configured for this Daemon",
+      );
+    }
+    if (!this.commanderAuth) {
+      throw new MissionExecutionError(
+        "Commander authentication is not configured for this Daemon",
+      );
+    }
+    const baseUrl = this.commanderBaseUrl();
+    if (!baseUrl) {
+      throw new MissionExecutionError(
+        "Commander MCP endpoint is not listening yet",
+      );
+    }
+    const adapter = this.adapters.find(leader.harness);
+    if (!adapter) throw new HarnessUnavailableError(leader.harness);
+    if (!adapter.descriptor.capabilities.mcpTools) {
+      throw new MissionExecutionError(
+        `Harness ${leader.harness} cannot host a Squad Leader Session: it does not support MCP tools`,
+      );
+    }
+
+    this.transition(mission.id, "planning");
+    this.transition(mission.id, "executing");
+
+    const userTurn = this.store.appendMissionTurn({
+      id: this.idFactory(),
+      missionId: mission.id,
+      role: "user",
+      content: mission.objective,
+      harnessId: leader.harness,
+      resumeMode: "fresh",
+    });
+    this.context.extractPins(mission, mission.objective, userTurn.id);
+
+    const prepared = await this.context.prepare({
+      mission,
+      project,
+      agent: leader,
+      objective: mission.objective,
+      scope: "leader_turn",
+      turnId: userTurn.id,
+      workerRunId: null,
+      mode: "fresh",
+      handoff: null,
+      excludeTurnId: userTurn.id,
+    });
+    this.store.updateMissionTurnContinuity(userTurn.id, {
+      resumeMode: "fresh",
+      nativeSessionId: null,
+      handoffPacketId: null,
+      contextSnapshotId: prepared.snapshot.id,
+    });
+
+    // A fresh Leader Session re-opens the Mission's admission gate.
+    this.dispatch.reopenAdmission(mission.id);
+    // The token exists only for this Leader turn: it is minted immediately
+    // before the Harness starts and revoked as soon as the turn ends or aborts.
+    const session = this.commanderAuth.mint(mission.id);
+    let outcome;
+    try {
+      const request: HarnessRunRequest = {
+        missionId: mission.id,
+        taskId: null,
+        workerRunId: null,
+        turnId: userTurn.id,
+        projectId: project.id,
+        projectPath: project.path,
+        agentId: leader.id,
+        agentRole: leader.role,
+        agentInstructions: leader.instructions,
+        harnessId: leader.harness,
+        objective: mission.objective,
+        contextPrompt: prepared.compiled.prompt,
+        // The Leader decides and dispatches; it never writes the business
+        // repository directly, so its own session stays read-only.
+        permissionMode: "read-only",
+        mcpServers: [
+          {
+            name: "kuro-commander",
+            url: commanderMcpUrl(baseUrl, mission.id),
+            headers: { Authorization: session.authorization },
+          },
+        ],
+        continuity: {
+          mode: "fresh",
+          nativeSessionId: null,
+          handoffPacketId: null,
+          turnIndex: userTurn.turnIndex,
+          reason: null,
+        },
+      };
+
+      outcome = await consumeHarnessStream({
+        adapter,
+        request,
+        store: this.store,
+        signal,
+        eventScope: {
+          leaderSession: true,
+          turnId: userTurn.id,
+          squadId: squad.id,
+        },
+        record: (missionId, type, payload) =>
+          this.record(missionId, type, payload),
+      });
+    } finally {
+      // The Leader Harness has exited (or failed to start): its Commander token
+      // dies here, BEFORE the `dispatch.settled()` drain below, so no tool call
+      // can be admitted while already-dispatched Worker Runs are settling.
+      this.commanderAuth.revoke(session);
+    }
+
+    this.store.appendMissionTurn({
+      id: this.idFactory(),
+      missionId: mission.id,
+      role: "assistant",
+      content:
+        outcome.failure !== null
+          ? `[failed] ${outcome.failure}`
+          : outcome.output.trim() || outcome.summary || EMPTY_HARNESS_OUTPUT,
+      harnessId: leader.harness,
+      nativeSessionId: outcome.sessionId,
+      resumeMode: "fresh",
+      contextSnapshotId: prepared.snapshot.id,
+    });
+
+    // The Leader turn is over, so no further dispatch may be admitted; a Leader
+    // that reported completion must never leave a still-deciding tool call
+    // starting work under a Mission that is already completing.
+    this.dispatch.beginSettling(mission.id);
+
+    if (outcome.failure !== null) {
+      this.dispatch.abortMission(mission.id, outcome.failure);
+      await this.dispatch.settled(mission.id);
+      throw new MissionExecutionError(outcome.failure);
+    }
+
+    // A Leader that reported completion before its dispatched work settled must
+    // not complete the Mission under a still-running Worker Run.
+    await this.dispatch.settled(mission.id);
+
+    const failedTask = this.store
+      .listTasks(mission.id)
+      .find((task) => task.state === "failed");
+    if (failedTask) {
+      const failure = this.store
+        .listWorkerRunsForTask(failedTask.id)
+        .at(-1)?.failureReason;
+      throw new MissionExecutionError(
+        `Task ${failedTask.id} failed: ${failure ?? "unknown failure"}`,
+      );
+    }
+
+    this.complete(mission.id, outcome.summary);
   }
 
   private async consume(
@@ -347,8 +560,14 @@ export class MissionRunner {
    * completion: the authoritative rows, not stale execution memory, decide what
    * still needs a terminal state.
    */
-  private fail(missionId: string, error: unknown): void {
+  private async fail(missionId: string, error: unknown): Promise<void> {
     const reason = error instanceof Error ? error.message : String(error);
+    // A failed Leader Session must never leave a dispatched child process (or its
+    // worktree) running after the Mission is terminal. The admission gate closes
+    // first, then the children are drained, so recovery never races an active
+    // Worker Run to overwrite the same rows.
+    this.dispatch?.abortMission(missionId, reason);
+    await this.dispatch?.settled(missionId);
     try {
       this.settleMission(missionId, { state: "failed", reason });
     } catch {

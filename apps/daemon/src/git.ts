@@ -31,38 +31,22 @@ export class GitCommandError extends Error {
 }
 
 /**
- * Environment variables that let Git resolve a repository other than `cwd`.
- * A Daemon started from a Git hook or any shell may inherit them, so they are
- * deleted from every Kuro Git call: staging and committing must only ever touch
- * the directory Kuro was explicitly given.
+ * Removes every inherited `GIT_*` variable. A Daemon started from a Git hook
+ * (or any shell) inherits repository locators (`GIT_DIR`, `GIT_WORK_TREE`, …)
+ * and config overrides (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, …); a
+ * Harness child process that kept them could resolve Git against an enclosing
+ * repository instead of the worktree it was given, and an inherited `-c` could
+ * override Kuro's own hermetic settings.
  */
-const GIT_REPOSITORY_LOCATOR_ENV = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_COMMON_DIR",
-  "GIT_NAMESPACE",
-  "GIT_CEILING_DIRECTORIES",
-  "GIT_SUPER_PREFIX",
-] as const;
-
-/**
- * Config-injection variables. `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT` let an
- * inherited environment override any `-c` option, and the global/system files
- * would apply a user's hooks and settings to Kuro's own commits. They are all
- * removed, then user/system config is replaced by the empty device so every
- * Kuro Git call is hermetic.
- */
-const GIT_CONFIG_OVERRIDE_ENV = [
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_COUNT",
-  "GIT_CONFIG_GLOBAL",
-  "GIT_CONFIG_SYSTEM",
-  "GIT_CONFIG_NOSYSTEM",
-] as const;
-const GIT_CONFIG_ENTRY_ENV = /^GIT_CONFIG_(?:KEY|VALUE)_/;
+export function sanitizeGitEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  for (const name of Object.keys(sanitized)) {
+    if (name.startsWith("GIT_")) delete sanitized[name];
+  }
+  return sanitized;
+}
 
 /**
  * Sanitized environment for every Git child process: repository and config
@@ -72,16 +56,7 @@ const GIT_CONFIG_ENTRY_ENV = /^GIT_CONFIG_(?:KEY|VALUE)_/;
 export function gitEnvironment(
   env: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const sanitized: NodeJS.ProcessEnv = { ...env };
-  for (const name of GIT_REPOSITORY_LOCATOR_ENV) delete sanitized[name];
-  for (const name of Object.keys(sanitized)) {
-    if (
-      GIT_CONFIG_ENTRY_ENV.test(name) ||
-      (GIT_CONFIG_OVERRIDE_ENV as readonly string[]).includes(name)
-    ) {
-      delete sanitized[name];
-    }
-  }
+  const sanitized: NodeJS.ProcessEnv = sanitizeGitEnv(env);
   sanitized.GIT_CONFIG_NOSYSTEM = "1";
   sanitized.GIT_CONFIG_GLOBAL = devNull;
   sanitized.GIT_TERMINAL_PROMPT = "0";
@@ -100,6 +75,8 @@ export interface GitOptions {
    * against its C-quoted form.
    */
   trim?: boolean;
+  /** Aborts the Git subprocess immediately when the Worker Run cancels or times out. */
+  signal?: AbortSignal;
 }
 
 export async function git(
@@ -112,6 +89,8 @@ export async function git(
       cwd,
       maxBuffer: 10 * 1024 * 1024,
       env: gitEnvironment(),
+      signal: options.signal,
+      killSignal: "SIGKILL",
     });
     return options.trim === false ? stdout : stdout.trim();
   } catch (error) {
@@ -143,9 +122,15 @@ export async function gitInit(cwd: string): Promise<void> {
   await git(cwd, ["init", "--initial-branch=main"]);
 }
 
-export async function gitTopLevel(cwd: string): Promise<string> {
+export async function gitTopLevel(
+  cwd: string,
+  options: GitOptions = {},
+): Promise<string> {
   return stripLineTerminator(
-    await git(cwd, ["rev-parse", "--show-toplevel"], { trim: false }),
+    await git(cwd, ["rev-parse", "--show-toplevel"], {
+      ...options,
+      trim: false,
+    }),
   );
 }
 
@@ -252,10 +237,14 @@ async function directoryExists(target: string): Promise<boolean> {
   }
 }
 
-export async function gitHead(cwd: string): Promise<string | null> {
+export async function gitHead(
+  cwd: string,
+  options: GitOptions = {},
+): Promise<string | null> {
   try {
-    return await git(cwd, ["rev-parse", "--verify", "HEAD"]);
-  } catch {
+    return await git(cwd, ["rev-parse", "--verify", "HEAD"], options);
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
     return null;
   }
 }
@@ -305,6 +294,35 @@ export async function gitCommit(
     ...pathspec,
   ]);
   const head = await gitHead(cwd);
+  if (!head) throw new Error(`git commit did not produce a HEAD in ${cwd}`);
+  return head;
+}
+
+/**
+ * Commits exactly the current index, with no pathspec. Used for disposable
+ * worker checkouts, where a deleted path (the source side of a rename) makes a
+ * pathspec commit fail with `pathspec ... did not match any files` — which would
+ * silently drop the deletion from the delivery.
+ */
+export async function gitCommitStaged(
+  cwd: string,
+  message: string,
+  options: GitOptions = {},
+): Promise<string> {
+  await git(
+    cwd,
+    [
+      ...COMMIT_IDENTITY,
+      "-c",
+      DISABLED_HOOKS_PATH,
+      "commit",
+      "--no-verify",
+      "-m",
+      message,
+    ],
+    options,
+  );
+  const head = await gitHead(cwd, options);
   if (!head) throw new Error(`git commit did not produce a HEAD in ${cwd}`);
   return head;
 }
@@ -398,6 +416,47 @@ export interface GitWorkspaceState {
   statusSummary: string;
 }
 
+/** One record of `git status --porcelain=v1 -z`. */
+export interface GitPorcelainEntry {
+  /** The two-letter `XY` status code. */
+  status: string;
+  /** The working-tree path; the destination of a rename or copy. */
+  path: string;
+  /** The source of a rename or copy, when Git recorded one. */
+  originalPath: string | null;
+}
+
+/**
+ * The single decoder for `git status --porcelain[=v1] -z` output. In `-z` mode a
+ * rename or copy is TWO NUL-terminated tokens (`XY <new-path>\0<old-path>\0`),
+ * so a parser that only looks at the first token silently turns a staged rename
+ * into an unrelated copy and loses the deleted source path. Both `git.ts` and
+ * the worktree manager decode through this function so they can never drift.
+ */
+export function parseGitPorcelainZ(output: string): GitPorcelainEntry[] {
+  if (!output) return [];
+  const tokens = output.split("\0");
+  const entries: GitPorcelainEntry[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    // `XY <path>` is the shortest well-formed record.
+    if (!token || token.length < 4) continue;
+    const status = token.slice(0, 2);
+    const path = token.slice(3);
+    if (!path) continue;
+    let originalPath: string | null = null;
+    if (status.includes("R") || status.includes("C")) {
+      const original = tokens[index + 1];
+      if (original !== undefined && original !== "") {
+        originalPath = original;
+        index += 1;
+      }
+    }
+    entries.push({ status, path, originalPath });
+  }
+  return entries;
+}
+
 const MAX_WORKSPACE_MODIFIED_FILES = 20;
 
 /**
@@ -426,7 +485,9 @@ export async function gitWorkspaceState(
     const porcelain = await git(cwd, ["status", "--porcelain", "-z"], {
       trim: false,
     });
-    const modifiedFiles = parsePorcelainPaths(porcelain);
+    const modifiedFiles = parseGitPorcelainZ(porcelain).map(
+      (entry) => entry.path,
+    );
     const total = modifiedFiles.length;
     const capped = modifiedFiles.slice(0, MAX_WORKSPACE_MODIFIED_FILES);
     const statusSummary =
@@ -443,26 +504,6 @@ export async function gitWorkspaceState(
       statusSummary: "unavailable",
     };
   }
-}
-
-/** Parses `git status --porcelain -z` entries, skipping rename source paths. */
-function parsePorcelainPaths(output: string): string[] {
-  if (!output) return [];
-  const tokens = output.split("\0");
-  const paths: string[] = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const entry = tokens[i];
-    if (!entry || entry.length < 4) continue;
-    const status = entry.slice(0, 2);
-    const filePath = entry.slice(3);
-    if (filePath) paths.push(filePath);
-    // In `-z` mode, rename/copy entries are followed by an extra NUL-terminated
-    // original path token that must be skipped.
-    if (status.includes("R") || status.includes("C")) {
-      i += 1;
-    }
-  }
-  return paths;
 }
 
 function readStderr(error: unknown): string {

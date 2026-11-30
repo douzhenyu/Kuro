@@ -1,0 +1,1298 @@
+import { randomUUID } from "node:crypto";
+import {
+  isInflightWorkerRunState,
+  isTerminalMissionState,
+  type ArtifactInspectInput,
+  type ArtifactInspectResult,
+  type CommanderSquadMember,
+  type HarnessAdapter,
+  type HarnessRunRequest,
+  type MissionEventType,
+  type MissionRecord,
+  type ProjectBinding,
+  type SquadListResult,
+  type TaskRecord,
+  type WorkerCancelResult,
+  type WorkerRunRecord,
+  type WorkerRunView,
+  type WorkerStatusResult,
+  type AgentDefinition,
+  type WorkerDispatchInput,
+} from "@kuro/core";
+import type { CommanderSessionAuth } from "./auth.ts";
+import type { MissionEventBus } from "../eventBus.ts";
+import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "../harness/consume.ts";
+import type { HarnessAdapterRegistry } from "../harness/registry.ts";
+import { UnknownAgentError, type HomeRepo } from "../homeRepo.ts";
+import type { MissionContextService } from "../missionContext.ts";
+import { HarnessUnavailableError } from "../missionRunner.ts";
+import type { RuntimeStore } from "../store.ts";
+import type {
+  WorktreeCommit,
+  WorktreeManager,
+  WorktreeProvision,
+} from "./worktree.ts";
+import { WorktreeSetupError } from "./worktree.ts";
+
+/** A Commander call named a record that belongs to another Mission. */
+export class CommanderScopeError extends Error {
+  readonly missionId: string;
+  readonly detail: string;
+
+  constructor(missionId: string, detail: string) {
+    super(`Commander scope violation for Mission ${missionId}: ${detail}`);
+    this.name = "CommanderScopeError";
+    this.missionId = missionId;
+    this.detail = detail;
+  }
+}
+
+/** Only a Squad Mission with subordinate members may dispatch Worker Runs. */
+export class SquadDispatchError extends Error {
+  readonly missionId: string;
+  readonly detail: string;
+
+  constructor(missionId: string, detail: string) {
+    super(`Mission ${missionId} cannot dispatch a Worker Run: ${detail}`);
+    this.name = "SquadDispatchError";
+    this.missionId = missionId;
+    this.detail = detail;
+  }
+}
+
+/** A Task is already executing an attempt; a second one must not be admitted. */
+export class TaskAlreadyRunningError extends Error {
+  readonly taskId: string;
+
+  constructor(taskId: string) {
+    super(`Task ${taskId} already has an active Worker Run`);
+    this.name = "TaskAlreadyRunningError";
+    this.taskId = taskId;
+  }
+}
+
+export class WorkerRunNotFoundError extends Error {
+  readonly workerRunId: string;
+
+  constructor(workerRunId: string) {
+    super(`Worker Run not found: ${workerRunId}`);
+    this.name = "WorkerRunNotFoundError";
+    this.workerRunId = workerRunId;
+  }
+}
+
+export class ChangeSetNotFoundError extends Error {
+  readonly detail: string;
+
+  constructor(detail: string) {
+    super(`ChangeSet not found: ${detail}`);
+    this.name = "ChangeSetNotFoundError";
+    this.detail = detail;
+  }
+}
+
+export interface WorkerDispatchServiceOptions {
+  store: RuntimeStore;
+  homeRepo: HomeRepo;
+  adapters: HarnessAdapterRegistry;
+  bus: MissionEventBus;
+  context: MissionContextService;
+  worktrees: WorktreeManager;
+  /**
+   * Proves whether a Leader Session is still active. A follow-up Leader turn may
+   * dispatch on an otherwise settled Mission; without an active session, a
+   * terminal Mission accepts no new Worker Runs.
+   */
+  auth?: CommanderSessionAuth;
+  idFactory?: () => string;
+  /** Wall-clock bound applied when `worker_dispatch` omits `timeoutMs`. */
+  defaultTimeoutMs?: number;
+}
+
+/** The single reason a Worker Run is being terminated, decided once. */
+type TerminalReason = "cancelled" | "timed_out";
+
+interface ActiveRun {
+  missionId: string;
+  workerRunId: string;
+  controller: AbortController;
+  promise: Promise<WorkerRunRecord>;
+  /** The one terminal reason that will settle this attempt, if any. */
+  terminalReason: TerminalReason | null;
+  cancelReason: string | null;
+  timer: NodeJS.Timeout | null;
+  summary: string | null;
+}
+
+/** The terminal outcome a failed attempt is settled with. */
+interface AttemptFailure {
+  state: "failed" | "cancelled" | "timed_out";
+  kind:
+    | "worker_failed"
+    | "worker_cancelled"
+    | "worker_timed_out"
+    | "worktree_setup_failed"
+    | "write_scope_violation";
+  reason: string;
+  event: "worker_run.failed" | "worker_run.cancelled" | "worker_run.timed_out";
+}
+
+const DEFAULT_WORKER_TIMEOUT_MS = 15 * 60 * 1000;
+
+/**
+ * Executes Mission-scoped Worker Runs under Daemon control (ADR-0007): it owns
+ * Task/Worker Run attempts, isolated worktrees, ChangeSets, cancellation, and
+ * structured Friction. Harnesses only stream output through their adapter.
+ */
+export class WorkerDispatchService {
+  private readonly store: RuntimeStore;
+  private readonly homeRepo: HomeRepo;
+  private readonly adapters: HarnessAdapterRegistry;
+  private readonly bus: MissionEventBus;
+  private readonly context: MissionContextService;
+  private readonly worktrees: WorktreeManager;
+  private readonly auth: CommanderSessionAuth | null;
+  private readonly idFactory: () => string;
+  private readonly defaultTimeoutMs: number;
+  private readonly active = new Map<string, ActiveRun>();
+  /** In-flight `dispatch()` admissions, so settlement cannot race admission. */
+  private readonly admissions = new Map<string, number>();
+  private readonly admissionWaiters = new Map<string, (() => void)[]>();
+  /** Missions whose admission gate is closed for settlement/abort. */
+  private readonly settling = new Set<string>();
+  private shuttingDown = false;
+
+  constructor(options: WorkerDispatchServiceOptions) {
+    this.store = options.store;
+    this.homeRepo = options.homeRepo;
+    this.adapters = options.adapters;
+    this.bus = options.bus;
+    this.context = options.context;
+    this.worktrees = options.worktrees;
+    this.auth = options.auth ?? null;
+    this.idFactory = options.idFactory ?? (() => randomUUID());
+    this.defaultTimeoutMs =
+      options.defaultTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
+  }
+
+  /** Closes admission for good; the Daemon calls this before draining. */
+  beginShutdown(): void {
+    this.shuttingDown = true;
+  }
+
+  /**
+   * Closes one Mission's admission gate. Called the moment its Leader turn ends
+   * or is aborted, so no later tool call can register new work under a Mission
+   * that is already settling.
+   */
+  beginSettling(missionId: string): void {
+    this.settling.add(missionId);
+  }
+
+  /**
+   * Re-opens the admission gate for a new Leader Session (a follow-up turn on a
+   * Mission that already settled). Nothing is admitted until the caller has
+   * authenticated that session.
+   */
+  reopenAdmission(missionId: string): void {
+    this.settling.delete(missionId);
+  }
+
+  /**
+   * Creates (or retries under) a Task and starts exactly one new Worker Run
+   * attempt. Every rejection happens before a Task or Worker Run row exists, so
+   * an invalid dispatch never leaves an orphaned `pending` Task behind. The call
+   * returns as soon as the attempt is registered; the Leader observes progress
+   * through `worker_status`.
+   *
+   * `sessionId` is the Leader turn that authorized the call. It is re-verified
+   * inside the registration transaction, so a request authenticated during one
+   * turn can never register work after that turn exited.
+   */
+  async dispatch(
+    missionId: string,
+    input: WorkerDispatchInput,
+    sessionId: string | null = null,
+  ): Promise<WorkerRunView> {
+    this.assertAdmitting(missionId);
+    this.beginAdmission(missionId);
+    try {
+      const admission = await this.admit(missionId, input);
+      this.assertAdmitting(missionId);
+      return this.register(admission, sessionId);
+    } finally {
+      this.endAdmission(missionId);
+    }
+  }
+
+  async status(missionId: string, workerRunId: string): Promise<WorkerStatusResult> {
+    const workerRun = this.requireWorkerRun(missionId, workerRunId);
+    return {
+      workerRun: this.buildWorkerRunStatus(missionId, workerRun),
+      changeSet: this.store.getChangeSetByWorkerRun(workerRun.id),
+      friction: this.store.listFrictionForWorkerRun(workerRun.id),
+    };
+  }
+
+  /**
+   * Cancels one Worker Run and waits for its child process and worktree to be
+   * released, so the returned status is the authoritative terminal one. The
+   * cancellation is only reported as `cancelled: true` when this call — rather
+   * than a timeout or an earlier abort — decided the outcome.
+   */
+  async cancel(
+    missionId: string,
+    workerRunId: string,
+    reason = "cancelled by the Leader",
+  ): Promise<WorkerCancelResult> {
+    const workerRun = this.requireWorkerRun(missionId, workerRunId);
+    const handle = this.active.get(workerRun.id);
+    if (!handle) {
+      return {
+        workerRun: this.buildWorkerRunStatus(missionId, workerRun),
+        cancelled: false,
+      };
+    }
+    let requested = false;
+    if (handle.terminalReason === null) {
+      handle.terminalReason = "cancelled";
+      handle.cancelReason = reason;
+      this.clearTimer(handle);
+      requested = true;
+      handle.controller.abort(reason);
+    }
+    await handle.promise.catch(() => {
+      // The Worker Run's terminal row is the authoritative outcome.
+    });
+    const settled = this.requireWorkerRun(missionId, workerRunId);
+    return {
+      workerRun: this.buildWorkerRunStatus(missionId, settled),
+      cancelled: requested && settled.state === "cancelled",
+    };
+  }
+
+  /**
+   * Resolves once the Mission has no in-flight admission and no active Worker
+   * Worker Run. The loop is required: an admission can register a new attempt while the
+   * previous drain is still running.
+   */
+  async settled(missionId: string): Promise<void> {
+    while (true) {
+      const runs = [...this.active.values()]
+        .filter((handle) => handle.missionId === missionId)
+        .map((handle) => handle.promise);
+      if ((this.admissions.get(missionId) ?? 0) > 0) {
+        await this.nextAdmissionChange(missionId);
+        continue;
+      }
+      if (runs.length === 0) return;
+      await Promise.allSettled(runs);
+    }
+  }
+
+  async settledAll(): Promise<void> {
+    await Promise.allSettled([...this.active.values()].map((handle) => handle.promise));
+  }
+
+  abortAll(reason = "Daemon stopped while the Worker Run was in flight"): void {
+    this.shuttingDown = true;
+    for (const handle of this.active.values()) {
+      this.terminate(handle, "cancelled", reason);
+    }
+  }
+
+  /**
+   * Closes one Mission's admission gate and signals every Worker Run it started.
+   * The caller awaits `settled()` so a failed Leader never races its children to
+   * overwrite the same rows.
+   */
+  abortMission(missionId: string, reason: string): void {
+    this.beginSettling(missionId);
+    for (const handle of this.active.values()) {
+      if (handle.missionId !== missionId) continue;
+      this.terminate(handle, "cancelled", reason);
+    }
+  }
+
+  inspect(missionId: string, input: ArtifactInspectInput): ArtifactInspectResult {
+    let changeSet;
+    if (input.changeSetId) {
+      changeSet = this.store.getChangeSet(missionId, input.changeSetId);
+    } else if (input.workerRunId) {
+      changeSet = this.store.getChangeSetByWorkerRun(
+        this.requireWorkerRun(missionId, input.workerRunId).id,
+      );
+    } else if (input.taskId) {
+      const task = this.requireTask(missionId, input.taskId);
+      const latest = this.store.listWorkerRunsForTask(task.id).at(-1);
+      changeSet = latest
+        ? this.store.getChangeSetByWorkerRun(latest.id)
+        : null;
+    }
+    if (!changeSet) {
+      throw new ChangeSetNotFoundError(
+        input.changeSetId ??
+          input.workerRunId ??
+          input.taskId ??
+          "unknown",
+      );
+    }
+    return { missionId, changeSet };
+  }
+
+  async squadList(missionId: string): Promise<SquadListResult> {
+    const mission = this.requireMission(missionId);
+    const project = await this.homeRepo.requireProject(mission.projectId);
+    const squad = await this.homeRepo.findSquad(mission.squadId);
+    if (!squad) throw new Error(`Unknown Squad in Home Repo: ${mission.squadId}`);
+
+    const agentIds = [...new Set([squad.leader, ...squad.members])];
+    const members: CommanderSquadMember[] = [];
+    for (const agentId of agentIds) {
+      const agent = await this.homeRepo.findAgent(agentId);
+      if (!agent) throw new UnknownAgentError(agentId);
+      members.push({
+        agentId: agent.id,
+        name: agent.name,
+        role: agent.role,
+        harnessId: agent.harness,
+        permissionMode: agent.permissionMode,
+        isLeader: agent.id === squad.leader,
+      });
+    }
+    return {
+      missionId: mission.id,
+      missionObjective: mission.objective,
+      missionState: mission.state,
+      projectId: project.id,
+      squadId: squad.id,
+      squadName: squad.name,
+      leaderAgentId: squad.leader,
+      members,
+    };
+  }
+
+  /**
+   * Validates every precondition of a dispatch before any row is written: the
+   * Mission is active and in Squad mode, the named Agent is a subordinate member
+   * of its bound Squad, the Harness can honor the permission mode, every
+   * dependency Task is complete, and an existing Task has no active attempt.
+   */
+  private async admit(
+    missionId: string,
+    input: WorkerDispatchInput,
+  ): Promise<{
+    mission: MissionRecord;
+    project: ProjectBinding;
+    agent: AgentDefinition;
+    adapter: HarnessAdapter;
+    task: TaskRecord | null;
+    dependsOn: string[];
+    input: WorkerDispatchInput;
+  }> {
+    const mission = this.requireMission(missionId);
+    // A terminal Mission may only receive work from a follow-up Leader Session
+    // that is still active; otherwise its Commander surface is closed.
+    if (
+      isTerminalMissionState(mission.state) &&
+      !(this.auth?.hasActiveSession(missionId) ?? false)
+    ) {
+      throw new SquadDispatchError(
+        missionId,
+        `it is ${mission.state} and cannot accept new Worker Runs`,
+      );
+    }
+    if (mission.mode !== "squad") {
+      throw new SquadDispatchError(missionId, "only Squad Missions delegate");
+    }
+    const project = await this.homeRepo.requireProject(mission.projectId);
+    const squad = await this.homeRepo.findSquad(mission.squadId);
+    if (!squad) {
+      throw new SquadDispatchError(
+        missionId,
+        `its bound Squad ${mission.squadId} no longer exists`,
+      );
+    }
+    // The Leader plans and dispatches; it never takes a Worker Run of its own.
+    if (input.agentId === squad.leader) {
+      throw new SquadDispatchError(
+        missionId,
+        `Agent ${input.agentId} is the Leader and cannot execute a Worker Run`,
+      );
+    }
+    if (!squad.members.includes(input.agentId)) {
+      throw new SquadDispatchError(
+        missionId,
+        `Agent ${input.agentId} is not a subordinate member of Squad ${squad.id}`,
+      );
+    }
+
+    const agent = await this.homeRepo.findAgent(input.agentId);
+    if (!agent) throw new UnknownAgentError(input.agentId);
+    const harnessId = input.harnessId ?? agent.harness;
+    const adapter = this.adapters.find(harnessId);
+    if (!adapter) throw new HarnessUnavailableError(harnessId);
+    if (
+      agent.permissionMode === "workspace-write" &&
+      !adapter.descriptor.capabilities.permissionControl
+    ) {
+      throw new HarnessUnavailableError(harnessId);
+    }
+
+    const task = input.taskId ? this.requireTask(missionId, input.taskId) : null;
+    if (task !== null) {
+      const activeRun = this.store
+        .listWorkerRunsForTask(task.id)
+        .find((workerRun) => isInflightWorkerRunState(workerRun.state));
+      if (activeRun) throw new TaskAlreadyRunningError(task.id);
+    }
+
+    const dependsOn = task ? task.dependsOn : input.dependsOn;
+    for (const dependencyId of dependsOn) {
+      const dependency = this.store.getTask(dependencyId);
+      if (!dependency) {
+        throw new SquadDispatchError(
+          missionId,
+          `dependency Task ${dependencyId} does not exist`,
+        );
+      }
+      if (dependency.missionId !== missionId) {
+        throw new CommanderScopeError(
+          missionId,
+          `dependency Task ${dependencyId} belongs to another Mission`,
+        );
+      }
+      if (dependency.state !== "completed") {
+        throw new SquadDispatchError(
+          missionId,
+          `dependency Task ${dependencyId} is ${dependency.state}, not completed`,
+        );
+      }
+    }
+
+    return { mission, project, agent, adapter, task, dependsOn, input };
+  }
+
+  /**
+   * Re-verifies every admission invariant against SQLite inside the
+   * registration transaction. `admit()` awaits the Home Repo, so its checks can
+   * go stale; these are the authoritative ones.
+   */
+  private assertRegistrationInvariants(
+    missionId: string,
+    existingTask: TaskRecord | null,
+    dependsOn: readonly string[],
+    sessionId: string | null,
+  ): void {
+    const mission = this.store.getMission(missionId);
+    if (!mission) throw new Error(`Mission not found: ${missionId}`);
+
+    // The Leader turn that authorized this call must still be the active one.
+    // The MCP surface always supplies its session id; internal callers without
+    // one fall back to "some session is active", exactly like `admit()`.
+    const authorized = this.auth?.hasActiveSession(missionId) ?? false;
+    if (
+      this.auth !== null &&
+      sessionId !== null &&
+      !this.auth.isSessionActive(missionId, sessionId)
+    ) {
+      throw new SquadDispatchError(
+        missionId,
+        "its Leader Session is no longer active",
+      );
+    }
+    if (isTerminalMissionState(mission.state) && !authorized) {
+      throw new SquadDispatchError(
+        missionId,
+        `it is ${mission.state} and cannot accept new Worker Runs`,
+      );
+    }
+
+    if (existingTask !== null) {
+      const task = this.store.getTask(existingTask.id);
+      if (!task) {
+        throw new SquadDispatchError(
+          missionId,
+          `Task ${existingTask.id} no longer exists`,
+        );
+      }
+      if (task.missionId !== missionId) {
+        throw new CommanderScopeError(
+          missionId,
+          `Task ${task.id} belongs to another Mission`,
+        );
+      }
+      const activeRun = this.store
+        .listWorkerRunsForTask(task.id)
+        .find((workerRun) => isInflightWorkerRunState(workerRun.state));
+      if (activeRun) throw new TaskAlreadyRunningError(task.id);
+    }
+
+    for (const dependencyId of dependsOn) {
+      const dependency = this.store.getTask(dependencyId);
+      if (!dependency) {
+        throw new SquadDispatchError(
+          missionId,
+          `dependency Task ${dependencyId} does not exist`,
+        );
+      }
+      if (dependency.missionId !== missionId) {
+        throw new CommanderScopeError(
+          missionId,
+          `dependency Task ${dependencyId} belongs to another Mission`,
+        );
+      }
+      if (dependency.state !== "completed") {
+        throw new SquadDispatchError(
+          missionId,
+          `dependency Task ${dependencyId} is ${dependency.state}, not completed`,
+        );
+      }
+    }
+  }
+
+  /** Registers the Task attempt and its Worker Run in one durable step. */
+  private register(
+    admission: {
+      mission: MissionRecord;
+      project: ProjectBinding;
+      agent: AgentDefinition;
+      adapter: HarnessAdapter;
+      task: TaskRecord | null;
+      dependsOn: string[];
+      input: WorkerDispatchInput;
+    },
+    sessionId: string | null,
+  ): WorkerRunView {
+    const { mission, agent, adapter, dependsOn, input } = admission;
+    const harnessId = adapter.descriptor.id;
+    const writable = agent.permissionMode === "workspace-write";
+
+    const { task, workerRun } = this.commit(mission.id, (append) => {
+      // admit() awaited Home Repo I/O, so every invariant it checked is
+      // re-verified against SQLite inside this `BEGIN IMMEDIATE` transaction.
+      // Two concurrent retries of one Task can no longer both be admitted.
+      this.assertRegistrationInvariants(
+        mission.id,
+        admission.task,
+        dependsOn,
+        sessionId,
+      );
+
+      const task =
+        admission.task ??
+        this.store.createTask({
+          id: this.idFactory(),
+          missionId: mission.id,
+          objective: input.objective,
+          acceptanceCriteria: input.acceptanceCriteria,
+          writeScope: input.writeScope,
+          dependsOn,
+        });
+      if (admission.task === null) {
+        append("task.created", {
+          taskId: task.id,
+          objective: task.objective,
+          acceptanceCriteria: task.acceptanceCriteria,
+          writeScope: task.writeScope,
+          state: task.state,
+        });
+      }
+      this.transitionTask(task, "running", append);
+
+      const attempt = this.store.listWorkerRunsForTask(task.id).length + 1;
+      const workerRun = this.store.createWorkerRun({
+        id: this.idFactory(),
+        missionId: mission.id,
+        taskId: task.id,
+        agentId: agent.id,
+        harnessId,
+        attempt,
+        permissionMode: agent.permissionMode,
+      });
+      if (writable) {
+        // Persist the deterministic checkout and branch BEFORE Git creates
+        // either of them: a crash during the setup hook must still leave enough
+        // evidence for the next boot to reclaim the registration and branch.
+        this.store.setWorkerRunWorkspace(workerRun.id, {
+          worktreePath: this.worktrees.worktreePathFor(mission.id, workerRun.id),
+          branch: this.worktrees.branchFor(mission.id, workerRun.id),
+        });
+      }
+      append("worker_run.started", {
+        workerRunId: workerRun.id,
+        taskId: task.id,
+        attempt,
+        agentId: agent.id,
+        harnessId,
+      });
+      return { task, workerRun };
+    });
+
+    const handle: ActiveRun = {
+      missionId: mission.id,
+      workerRunId: workerRun.id,
+      controller: new AbortController(),
+      promise: Promise.resolve(workerRun),
+      terminalReason: null,
+      cancelReason: null,
+      timer: null,
+      summary: null,
+    };
+    this.active.set(workerRun.id, handle);
+    handle.promise = this.execute({
+      mission,
+      project: admission.project,
+      task,
+      agent,
+      harnessId,
+      adapter,
+      workerRun,
+      timeoutMs: input.timeoutMs ?? this.defaultTimeoutMs,
+      handle,
+    }).finally(() => {
+      this.active.delete(workerRun.id);
+      this.notifyAdmission(mission.id);
+    });
+
+    return this.buildWorkerRunStatus(mission.id, workerRun);
+  }
+
+  private async execute(input: {
+    mission: MissionRecord;
+    project: ProjectBinding;
+    task: TaskRecord;
+    agent: AgentDefinition;
+    harnessId: HarnessRunRequest["harnessId"];
+    adapter: HarnessAdapter;
+    workerRun: WorkerRunRecord;
+    timeoutMs: number;
+    handle: ActiveRun;
+  }): Promise<WorkerRunRecord> {
+    const { mission, project, task, agent, harnessId, adapter, workerRun } =
+      input;
+    const handle = input.handle;
+    const writable = agent.permissionMode === "workspace-write";
+
+    handle.timer = setTimeout(() => {
+      this.terminate(handle, "timed_out", `Worker Run timed out after ${input.timeoutMs}ms`);
+    }, input.timeoutMs);
+    handle.timer.unref?.();
+
+    let provision: WorktreeProvision | null = null;
+    let provisionError: unknown = null;
+    if (writable) {
+      try {
+        provision = await this.worktrees.provision({
+          repoPath: project.path,
+          missionId: mission.id,
+          workerRunId: workerRun.id,
+          ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+          signal: handle.controller.signal,
+        });
+      } catch (error) {
+        provisionError = error;
+      }
+    }
+
+    try {
+      // Every attempt — including one whose setup hook failed — is linked to an
+      // immutable Context Snapshot compiled from the workspace it actually ran in.
+      const prepared = await this.context.prepare({
+        mission,
+        project,
+        agent,
+        objective: buildWorkerObjective(task),
+        scope: "worker_run",
+        turnId: null,
+        workerRunId: workerRun.id,
+        workspacePath: provision?.worktreePath ?? project.path,
+        mode: "fresh",
+        handoff: null,
+      });
+      this.store.setWorkerRunWorkspace(workerRun.id, {
+        contextSnapshotId: prepared.snapshot.id,
+        worktreePath: provision?.worktreePath ?? null,
+        branch: provision?.branch ?? null,
+      });
+
+      if (provisionError !== null) throw provisionError;
+
+      const failure = this.terminalFailure(handle, input.timeoutMs);
+      if (failure !== null) {
+        return this.failAttempt({ mission, task, workerRun, provision, project, failure });
+      }
+
+      const request: HarnessRunRequest = {
+        missionId: mission.id,
+        taskId: task.id,
+        workerRunId: workerRun.id,
+        turnId: null,
+        projectId: project.id,
+        projectPath: provision?.worktreePath ?? project.path,
+        agentId: agent.id,
+        agentRole: agent.role,
+        agentInstructions: agent.instructions,
+        harnessId,
+        objective: task.objective,
+        contextPrompt: prepared.compiled.prompt,
+        permissionMode: agent.permissionMode,
+        continuity: {
+          mode: "fresh",
+          nativeSessionId: null,
+          handoffPacketId: null,
+          turnIndex: 0,
+          reason: null,
+        },
+      };
+
+      // The deadline is deliberately NOT cleared here: Git commit and capture
+      // are part of the attempt, so a run that blows its deadline while
+      // delivering must still settle as `timed_out`.
+      const outcome = await consumeHarnessStream({
+        adapter,
+        request,
+        store: this.store,
+        signal: handle.controller.signal,
+        eventScope: {
+          workerRunId: workerRun.id,
+          taskId: task.id,
+          attempt: workerRun.attempt,
+          agentId: agent.id,
+        },
+        record: (missionId, type, payload) =>
+          this.record(missionId, type, payload),
+        // A Worker Run must never overwrite the Leader's native resume handle.
+        persistSession: false,
+      });
+
+      const afterRun = this.terminalFailure(handle, input.timeoutMs);
+      if (afterRun !== null) {
+        return this.failAttempt({ mission, task, workerRun, provision, project, failure: afterRun });
+      }
+      if (outcome.failure !== null) {
+        return this.failAttempt({
+          mission,
+          task,
+          workerRun,
+          provision,
+          project,
+          failure: {
+            state: "failed",
+            kind: "worker_failed",
+            reason: outcome.failure,
+            event: "worker_run.failed",
+          },
+        });
+      }
+
+      const summary =
+        outcome.summary ??
+        (outcome.output.trim().slice(0, 400) || EMPTY_HARNESS_OUTPUT);
+      handle.summary = summary;
+
+      let pendingChangeSet: {
+        id: string;
+        baseCommit: string;
+        headCommit: string;
+        branch: string;
+        changedFiles: string[];
+        diffStat: WorktreeCommit["diffStat"];
+        patch: string;
+      } | null = null;
+      if (provision !== null) {
+        // Cancellation and timeout stay live through commit and capture, and
+        // abort any blocked Git subprocess immediately via `signal`.
+        const commit = await this.worktrees.commit(
+          provision,
+          `feat(${agent.id}): ${task.objective.slice(0, 72)}`,
+          { signal: handle.controller.signal },
+        );
+        const afterCommit = this.terminalFailure(handle, input.timeoutMs);
+        if (afterCommit !== null) {
+          return this.failAttempt({
+            mission,
+            task,
+            workerRun,
+            provision,
+            project,
+            failure: afterCommit,
+          });
+        }
+        if (commit !== null) {
+          const outOfScope = writeScopeViolations(
+            task.writeScope,
+            commit.changedFiles,
+          );
+          if (outOfScope.length > 0) {
+            return this.failAttempt({
+              mission,
+              task,
+              workerRun,
+              provision,
+              project,
+              failure: {
+                state: "failed",
+                kind: "write_scope_violation",
+                reason: `Worker Run changed files outside its write scope: ${outOfScope.join(", ")}`,
+                event: "worker_run.failed",
+              },
+            });
+          }
+          pendingChangeSet = {
+            id: this.idFactory(),
+            baseCommit: provision.baseCommit,
+            headCommit: commit.headCommit,
+            branch: provision.branch,
+            changedFiles: commit.changedFiles,
+            diffStat: commit.diffStat,
+            patch: commit.patch,
+          };
+        }
+        // The branch keeps the delivery; the checkout itself is disposable.
+        // A cleanup failure must never turn a fully captured delivery into a
+        // failed attempt, so it is logged instead of thrown.
+        try {
+          await this.worktrees.release({
+            repoPath: project.path,
+            worktreePath: provision.worktreePath,
+          });
+        } catch (error) {
+          this.reportCleanupFailure("release", provision.worktreePath, error);
+        }
+      }
+
+      // Re-check the terminal reason inside the same turn as the final
+      // transaction: `worker_cancel` must never report a Worker Run cancelled that then
+      // commits as completed.
+      const beforeSettlement = this.terminalFailure(handle, input.timeoutMs);
+      if (beforeSettlement !== null) {
+        return this.failAttempt({
+          mission,
+          task,
+          workerRun,
+          provision,
+          project,
+          failure: beforeSettlement,
+        });
+      }
+
+      const completed = this.commit(mission.id, (append) => {
+        // The delivery, the terminal Worker Run, the Task, and every event that
+        // describes them commit together, or not at all.
+        let changeSetId: string | null = null;
+        if (pendingChangeSet !== null) {
+          const changeSet = this.store.createChangeSet({
+            id: pendingChangeSet.id,
+            missionId: mission.id,
+            taskId: task.id,
+            workerRunId: workerRun.id,
+            baseCommit: pendingChangeSet.baseCommit,
+            headCommit: pendingChangeSet.headCommit,
+            branch: pendingChangeSet.branch,
+            changedFiles: pendingChangeSet.changedFiles,
+            diffStat: pendingChangeSet.diffStat,
+            patch: pendingChangeSet.patch,
+          });
+          changeSetId = changeSet.id;
+          append("changeset.created", {
+            changeSetId: changeSet.id,
+            workerRunId: workerRun.id,
+            taskId: task.id,
+            branch: changeSet.branch,
+            baseCommit: changeSet.baseCommit,
+            headCommit: changeSet.headCommit,
+          });
+        }
+        const completed = this.store.updateWorkerRunState(workerRun.id, "completed", {
+          summary,
+        });
+        this.transitionTaskIfLatest(task.id, workerRun, "completed", append);
+        append("worker_run.completed", {
+          workerRunId: workerRun.id,
+          taskId: task.id,
+          attempt: workerRun.attempt,
+          changeSetId,
+          summary,
+        });
+        return completed;
+      });
+      // Only now, after the terminal transaction committed, does the deadline
+      // stop applying to this attempt.
+      this.clearTimer(handle);
+      return completed;
+    } catch (error) {
+      this.clearTimer(handle);
+      const failure = this.terminalFailure(handle, input.timeoutMs);
+      if (failure !== null) {
+        return this.failAttempt({ mission, task, workerRun, provision, project, failure });
+      }
+      const setupFailed = error instanceof WorktreeSetupError;
+      return this.failAttempt({
+        mission,
+        task,
+        workerRun,
+        provision,
+        project,
+        failure: {
+          state: "failed",
+          kind: setupFailed ? "worktree_setup_failed" : "worker_failed",
+          reason: error instanceof Error ? error.message : String(error),
+          event: "worker_run.failed",
+        },
+      });
+    }
+  }
+
+  /**
+   * Settles a failed attempt in ONE transaction: terminal Worker Run state, the
+   * Task's state (only while this is still its latest attempt), and its Friction
+   * record with the Mission events that describe them. The checkout and branch
+   * are discarded first: nothing unfinished may survive as a deliverable, and a
+   * rollback of the terminal rows must not leave a branch behind.
+   */
+  private async failAttempt(input: {
+    mission: MissionRecord;
+    task: TaskRecord;
+    workerRun: WorkerRunRecord;
+    provision: WorktreeProvision | null;
+    project: ProjectBinding;
+    failure: AttemptFailure;
+  }): Promise<WorkerRunRecord> {
+    this.clearTimer(this.active.get(input.workerRun.id) ?? null);
+    if (input.provision !== null) {
+      // Cleanup is best-effort: a repository removed out from under the Daemon
+      // must never skip the terminal SQLite transaction or its Friction record.
+      try {
+        await this.worktrees.discard({
+          repoPath: input.project.path,
+          worktreePath: input.provision.worktreePath,
+          branch: input.provision.branch,
+        });
+      } catch (error) {
+        this.reportCleanupFailure(
+          "discard",
+          input.provision.worktreePath,
+          error,
+        );
+      }
+    }
+    return this.commit(input.mission.id, (append) => {
+      const failed = this.store.updateWorkerRunState(
+        input.workerRun.id,
+        input.failure.state,
+        { failureReason: input.failure.reason },
+      );
+      this.transitionTaskIfLatest(
+        input.task.id,
+        input.workerRun,
+        "failed",
+        append,
+      );
+      append(input.failure.event, {
+        workerRunId: input.workerRun.id,
+        taskId: input.task.id,
+        attempt: input.workerRun.attempt,
+        reason: input.failure.reason,
+      });
+      const friction = this.store.addFriction({
+        id: this.idFactory(),
+        missionId: input.mission.id,
+        workerRunId: input.workerRun.id,
+        kind: input.failure.kind,
+        message: input.failure.reason,
+      });
+      append("friction.recorded", {
+        frictionId: friction.id,
+        workerRunId: input.workerRun.id,
+        kind: friction.kind,
+        message: friction.message,
+      });
+      return failed;
+    });
+  }
+
+  /**
+   * The single classification of a Worker Run's terminal reason, used on every
+   * path so cancellation and timeout can never be decided twice.
+   */
+  private terminalFailure(
+    handle: ActiveRun,
+    timeoutMs: number,
+  ): AttemptFailure | null {
+    if (handle.terminalReason === "timed_out") {
+      return {
+        state: "timed_out",
+        kind: "worker_timed_out",
+        reason: `Worker Run timed out after ${timeoutMs}ms`,
+        event: "worker_run.timed_out",
+      };
+    }
+    if (handle.terminalReason === "cancelled") {
+      return {
+        state: "cancelled",
+        kind: "worker_cancelled",
+        reason: handle.cancelReason ?? "cancelled",
+        event: "worker_run.cancelled",
+      };
+    }
+    return null;
+  }
+
+  /** Decides a Worker Run's terminal reason once and signals its child. */
+  private terminate(
+    handle: ActiveRun,
+    reason: TerminalReason,
+    message: string,
+  ): void {
+    if (handle.terminalReason !== null) return;
+    handle.terminalReason = reason;
+    handle.cancelReason ??= message;
+    this.clearTimer(handle);
+    handle.controller.abort(message);
+  }
+
+  private clearTimer(handle: ActiveRun | null): void {
+    if (handle === null || handle.timer === null) return;
+    clearTimeout(handle.timer);
+    handle.timer = null;
+  }
+
+  /**
+   * Records a cleanup failure without letting it replace the authoritative
+   * terminal state a Worker Run is about to commit.
+   */
+  private reportCleanupFailure(
+    action: "discard" | "release",
+    worktreePath: string,
+    error: unknown,
+  ): void {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(
+      `Worker Run worktree ${action} failed for ${worktreePath}: ${detail}`,
+    );
+  }
+
+  private assertAdmitting(missionId: string): void {
+    if (this.shuttingDown) {
+      throw new Error("Daemon is shutting down and no longer accepts Worker Runs");
+    }
+    if (this.settling.has(missionId)) {
+      throw new SquadDispatchError(
+        missionId,
+        "its Leader Session is settling and the admission gate is closed",
+      );
+    }
+  }
+
+  private beginAdmission(missionId: string): void {
+    this.admissions.set(missionId, (this.admissions.get(missionId) ?? 0) + 1);
+  }
+
+  private endAdmission(missionId: string): void {
+    const remaining = (this.admissions.get(missionId) ?? 1) - 1;
+    if (remaining > 0) {
+      this.admissions.set(missionId, remaining);
+      return;
+    }
+    this.admissions.delete(missionId);
+    this.notifyAdmission(missionId);
+  }
+
+  private nextAdmissionChange(missionId: string): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const waiters = this.admissionWaiters.get(missionId) ?? [];
+      waiters.push(resolve);
+      this.admissionWaiters.set(missionId, waiters);
+    });
+  }
+
+  private notifyAdmission(missionId: string): void {
+    const waiters = this.admissionWaiters.get(missionId);
+    if (!waiters) return;
+    this.admissionWaiters.delete(missionId);
+    for (const resolve of waiters) resolve();
+  }
+
+  /**
+   * Applies a Task state transition and its event inside the enclosing
+   * transaction, using the authoritative row for the event's `from` value.
+   */
+  private transitionTask(
+    task: TaskRecord,
+    to: TaskRecord["state"],
+    append: (type: MissionEventType, payload: Record<string, unknown>) => void,
+  ): void {
+    const current = this.store.getTask(task.id) ?? task;
+    if (current.state === to) return;
+    const updated = this.store.updateTaskState(current.id, to);
+    append("task.state_changed", {
+      taskId: current.id,
+      from: current.state,
+      to: updated.state,
+      attemptCount: this.store.listWorkerRunsForTask(current.id).length,
+    });
+  }
+
+  /**
+   * Applies a terminal Task state only when this Worker Run is still the Task's
+   * latest attempt, so a superseded attempt can never clobber a newer one.
+   */
+  private transitionTaskIfLatest(
+    taskId: string,
+    workerRun: WorkerRunRecord,
+    to: TaskRecord["state"],
+    append: (type: MissionEventType, payload: Record<string, unknown>) => void,
+  ): void {
+    const latest = this.store.listWorkerRunsForTask(taskId).at(-1);
+    if (latest?.id !== workerRun.id) return;
+    const current = this.store.getTask(taskId);
+    if (!current || current.state === to) return;
+    const updated = this.store.updateTaskState(taskId, to);
+    append("task.state_changed", {
+      taskId,
+      from: current.state,
+      to: updated.state,
+      attemptCount: this.store.listWorkerRunsForTask(taskId).length,
+    });
+  }
+
+  private buildWorkerRunStatus(
+    missionId: string,
+    workerRun: WorkerRunRecord,
+  ): WorkerRunView {
+    const task = this.store.getTask(workerRun.taskId);
+    if (!task) throw new Error(`Task not found: ${workerRun.taskId}`);
+    const changeSet = this.store.getChangeSetByWorkerRun(workerRun.id);
+    return {
+      workerRunId: workerRun.id,
+      missionId,
+      taskId: workerRun.taskId,
+      attempt: workerRun.attempt,
+      agentId: workerRun.agentId,
+      harnessId: workerRun.harnessId,
+      state: workerRun.state,
+      taskState: task.state,
+      // Historical, not live Home Repo YAML: the Agent document may have changed.
+      permissionMode: workerRun.permissionMode,
+      startedAt: workerRun.startedAt,
+      finishedAt: workerRun.finishedAt,
+      failureReason: workerRun.failureReason,
+      contextSnapshotId: workerRun.contextSnapshotId,
+      worktreePath: workerRun.worktreePath,
+      branch: workerRun.branch,
+      changeSetId: changeSet?.id ?? null,
+      summary: workerRun.summary,
+    };
+  }
+
+  private requireMission(missionId: string): MissionRecord {
+    const mission = this.store.getMission(missionId);
+    if (!mission) throw new Error(`Mission not found: ${missionId}`);
+    return mission;
+  }
+
+  private requireTask(missionId: string, taskId: string): TaskRecord {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (task.missionId !== missionId) {
+      throw new CommanderScopeError(missionId, `Task ${taskId} belongs to another Mission`);
+    }
+    return task;
+  }
+
+  private requireWorkerRun(
+    missionId: string,
+    workerRunId: string,
+  ): WorkerRunRecord {
+    const workerRun = this.store.getWorkerRun(workerRunId);
+    if (!workerRun) throw new WorkerRunNotFoundError(workerRunId);
+    if (workerRun.missionId !== missionId) {
+      throw new CommanderScopeError(
+        missionId,
+        `Worker Run ${workerRunId} belongs to another Mission`,
+      );
+    }
+    return workerRun;
+  }
+
+  /**
+   * Runs `apply` in one immediate SQLite transaction and publishes the events it
+   * appended only after the commit, so the SSE stream never observes state that
+   * a rollback erased.
+   */
+  private commit<T>(
+    missionId: string,
+    apply: (
+      append: (type: MissionEventType, payload: Record<string, unknown>) => void,
+    ) => T,
+  ): T {
+    const { result, events } = this.store.withTransaction(() => {
+      const appended: ReturnType<RuntimeStore["appendEvent"]>[] = [];
+      const value = apply((type, payload) => {
+        appended.push(this.store.appendEvent({ missionId, type, payload }));
+      });
+      return { result: value, events: appended };
+    });
+    for (const event of events) this.bus.publish(event);
+    return result;
+  }
+
+  private record(
+    missionId: string,
+    type: Parameters<RuntimeStore["appendEvent"]>[0]["type"],
+    payload: Record<string, unknown>,
+  ): void {
+    const event = this.store.appendEvent({ missionId, type, payload });
+    this.bus.publish(event);
+  }
+}
+
+/**
+ * The objective a Worker Run receives: the Task, its acceptance criteria, the
+ * paths it may write, and the Tasks that had to complete first.
+ */
+function buildWorkerObjective(task: TaskRecord): string {
+  const sections = [task.objective];
+  if (task.acceptanceCriteria.length > 0) {
+    sections.push(
+      "",
+      "Acceptance criteria:",
+      ...task.acceptanceCriteria.map((criterion) => `- ${criterion}`),
+    );
+  }
+  if (task.writeScope.length > 0) {
+    sections.push(
+      "",
+      "Write scope (modify only these paths; any other change is rejected):",
+      ...task.writeScope.map((entry) => `- ${entry}`),
+    );
+  }
+  if (task.dependsOn.length > 0) {
+    sections.push(
+      "",
+      "Depends on completed Tasks:",
+      ...task.dependsOn.map((entry) => `- ${entry}`),
+    );
+  }
+  return sections.join("\n");
+}
+
+/** Changed files that fall outside a non-empty write scope. */
+function writeScopeViolations(
+  writeScope: readonly string[],
+  changedFiles: readonly string[],
+): string[] {
+  if (writeScope.length === 0) return [];
+  return changedFiles.filter(
+    (file) => !writeScope.some((scope) => pathScopeMatches(scope, file)),
+  );
+}
+
+/** A scope entry matches itself, a directory prefix, or a glob-free subtree. */
+function pathScopeMatches(scope: string, file: string): boolean {
+  const normalizedScope = scope.replace(/^\.\//, "").replace(/\/$/, "");
+  const normalizedFile = file.replace(/^\.\//, "");
+  if (normalizedScope === normalizedFile) return true;
+  return normalizedFile.startsWith(`${normalizedScope}/`);
+}

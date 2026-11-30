@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { harnessIdSchema } from "./harness.ts";
+import {
+  agentPermissionModeSchema,
+  harnessIdSchema,
+  type AgentPermissionMode,
+} from "./harness.ts";
 
 /**
  * Authoritative control-plane state machine (ADR-0007). The Daemon owns every
@@ -37,6 +41,8 @@ export const WORKER_RUN_STATES = [
   "completed",
   "failed",
   "interrupted",
+  "cancelled",
+  "timed_out",
 ] as const;
 
 export type WorkerRunState = (typeof WORKER_RUN_STATES)[number];
@@ -181,6 +187,12 @@ export interface TaskRecord {
   id: string;
   missionId: string;
   objective: string;
+  /** Explicit acceptance criteria the dispatched Agent must satisfy. */
+  acceptanceCriteria: string[];
+  /** Files or directories the Agent is expected to write, for scoping. */
+  writeScope: string[];
+  /** Tasks of the same Mission that must complete before this one may run. */
+  dependsOn: string[];
   state: TaskState;
   createdAt: string;
   updatedAt: string;
@@ -190,6 +202,9 @@ export const taskRecordSchema = z.object({
   id: z.string().min(1),
   missionId: z.string().min(1),
   objective: z.string().min(1),
+  acceptanceCriteria: z.array(z.string()).default([]),
+  writeScope: z.array(z.string()).default([]),
+  dependsOn: z.array(z.string()).default([]),
   state: taskStateSchema,
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -199,9 +214,20 @@ export interface WorkerRunRecord {
   id: string;
   missionId: string;
   taskId: string;
+  /** 1-based attempt ordinal under the Task, across Harness reroutes. */
+  attempt: number;
   agentId: string;
   harnessId: z.infer<typeof harnessIdSchema>;
   state: WorkerRunState;
+  /** The immutable Context Snapshot this attempt executed against. */
+  contextSnapshotId: string | null;
+  /** Daemon-managed worktree checkout for writable Runs; `null` otherwise. */
+  worktreePath: string | null;
+  branch: string | null;
+  /** The Agent's permission boundary captured when the attempt was admitted. */
+  permissionMode: AgentPermissionMode;
+  /** The attempt's own closing summary, persisted so status stays historical. */
+  summary: string | null;
   startedAt: string;
   finishedAt: string | null;
   failureReason: string | null;
@@ -211,12 +237,84 @@ export const workerRunRecordSchema = z.object({
   id: z.string().min(1),
   missionId: z.string().min(1),
   taskId: z.string().min(1),
+  attempt: z.number().int().positive().default(1),
   agentId: z.string().min(1),
   harnessId: harnessIdSchema,
   state: workerRunStateSchema,
+  contextSnapshotId: z.string().min(1).nullable().default(null),
+  worktreePath: z.string().min(1).nullable().default(null),
+  branch: z.string().min(1).nullable().default(null),
+  permissionMode: agentPermissionModeSchema.default("read-only"),
+  summary: z.string().nullable().default(null),
   startedAt: z.string().min(1),
   finishedAt: z.string().min(1).nullable(),
   failureReason: z.string().min(1).nullable(),
+});
+
+/** A commit-bounded delivery produced by one writable Worker Run. */
+export interface ChangeSetRecord {
+  id: string;
+  missionId: string;
+  taskId: string;
+  workerRunId: string;
+  baseCommit: string;
+  headCommit: string;
+  branch: string;
+  changedFiles: string[];
+  diffStat: { filesChanged: number; insertions: number; deletions: number };
+  /** Full unified diff `baseCommit..headCommit`, inspectable over MCP/HTTP. */
+  patch: string;
+  createdAt: string;
+}
+
+export const changeSetRecordSchema = z.object({
+  id: z.string().min(1),
+  missionId: z.string().min(1),
+  taskId: z.string().min(1),
+  workerRunId: z.string().min(1),
+  baseCommit: z.string().min(1),
+  headCommit: z.string().min(1),
+  branch: z.string().min(1),
+  changedFiles: z.array(z.string()),
+  diffStat: z.object({
+    filesChanged: z.number().int().nonnegative(),
+    insertions: z.number().int().nonnegative(),
+    deletions: z.number().int().nonnegative(),
+  }),
+  patch: z.string(),
+  createdAt: z.string().min(1),
+});
+
+export const FRICTION_KINDS = [
+  "worker_failed",
+  "worker_cancelled",
+  "worker_timed_out",
+  "worker_interrupted",
+  "worktree_setup_failed",
+  "write_scope_violation",
+] as const;
+
+export type FrictionKind = (typeof FRICTION_KINDS)[number];
+
+export const frictionKindSchema = z.enum(FRICTION_KINDS);
+
+/** Structured evidence a failed, cancelled, or timed-out Run was observed. */
+export interface FrictionRecord {
+  id: string;
+  missionId: string;
+  workerRunId: string | null;
+  kind: FrictionKind;
+  message: string;
+  createdAt: string;
+}
+
+export const frictionRecordSchema = z.object({
+  id: z.string().min(1),
+  missionId: z.string().min(1),
+  workerRunId: z.string().min(1).nullable(),
+  kind: frictionKindSchema,
+  message: z.string(),
+  createdAt: z.string().min(1),
 });
 
 export const MISSION_EVENT_TYPES = [
@@ -230,6 +328,10 @@ export const MISSION_EVENT_TYPES = [
   "worker_run.started",
   "worker_run.completed",
   "worker_run.failed",
+  "worker_run.cancelled",
+  "worker_run.timed_out",
+  "changeset.created",
+  "friction.recorded",
   "harness.output",
   "harness.tool",
   "harness.token_usage",
@@ -262,6 +364,8 @@ export interface MissionDetail {
   mission: MissionRecord;
   tasks: TaskRecord[];
   workerRuns: WorkerRunRecord[];
+  changeSets: ChangeSetRecord[];
+  friction: FrictionRecord[];
   events: MissionEvent[];
 }
 
@@ -269,6 +373,8 @@ export const missionDetailSchema = z.object({
   mission: missionRecordSchema,
   tasks: z.array(taskRecordSchema),
   workerRuns: z.array(workerRunRecordSchema),
+  changeSets: z.array(changeSetRecordSchema).default([]),
+  friction: z.array(frictionRecordSchema).default([]),
   events: z.array(missionEventSchema),
 });
 

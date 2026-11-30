@@ -23,8 +23,19 @@ import {
   ProjectPathNotRepositoryError,
   ProjectSquadInvalidError,
   UnknownAgentError,
+  UnknownSquadError,
   type HomeRepo,
 } from "./homeRepo.ts";
+import {
+  COMMANDER_MCP_PATH,
+  isLoopbackOrigin,
+  type CommanderMcpEndpoint,
+} from "./commander/mcp.ts";
+import {
+  ChangeSetNotFoundError,
+  CommanderScopeError,
+  WorkerRunNotFoundError,
+} from "./commander/dispatch.ts";
 import type { ContinuityRunner } from "./continuityRunner.ts";
 import {
   MissionInFlightError,
@@ -44,6 +55,7 @@ export interface HttpDependencies {
   store: RuntimeStore;
   runner: MissionRunner;
   continuity: ContinuityRunner;
+  commander: CommanderMcpEndpoint;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
@@ -55,6 +67,26 @@ export interface HttpDependencies {
  */
 export function createHttpApp(deps: HttpDependencies): Hono {
   const app = new Hono();
+
+  // Browser-originated mutations are only trusted from the local machine. A
+  // hostile page on a non-loopback origin could otherwise POST a `setupHook`
+  // (which runs with local developer privileges) or mutate Mission state on
+  // `127.0.0.1`. Requests without an `Origin` header (CLI, desktop app, tests)
+  // are unaffected.
+  const mutatingMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+  app.use("/api/*", async (c, next) => {
+    if (!mutatingMethods.has(c.req.method.toUpperCase())) return next();
+    const origin = c.req.header("origin");
+    if (origin !== undefined && !isLoopbackOrigin(origin)) {
+      return jsonError(
+        c,
+        403,
+        "forbidden_origin",
+        `Requests from non-loopback Origin ${origin} are rejected`,
+      );
+    }
+    return next();
+  });
 
   app.onError((error, c) => {
     if (error instanceof ProjectNotFoundError) {
@@ -74,6 +106,18 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof UnknownAgentError) {
       return jsonError(c, 400, "unknown_agent", error.message);
+    }
+    if (error instanceof UnknownSquadError) {
+      return jsonError(c, 400, "unknown_squad", error.message);
+    }
+    if (error instanceof CommanderScopeError) {
+      return jsonError(c, 403, "commander_scope_violation", error.message);
+    }
+    if (error instanceof WorkerRunNotFoundError) {
+      return jsonError(c, 404, "worker_run_not_found", error.message);
+    }
+    if (error instanceof ChangeSetNotFoundError) {
+      return jsonError(c, 404, "changeset_not_found", error.message);
     }
     if (error instanceof UnsupportedSquadError) {
       return jsonError(c, 400, "unsupported_squad", error.message);
@@ -177,6 +221,57 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     return handler(missionId);
   };
+
+  // The Mission-scoped Commander MCP endpoint (ADR-0007). A Leader Session is
+  // wired to exactly this path, so every tool call is scoped by the URL.
+  app.all(COMMANDER_MCP_PATH, async (c) => {
+    return deps.commander.handle(c.req.param("missionId"), c.req.raw);
+  });
+
+  app.get("/api/missions/:missionId/worker-runs", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ workerRuns: deps.store.listWorkerRuns(missionId) }),
+    ),
+  );
+
+  app.get("/api/missions/:missionId/changesets", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ changeSets: deps.store.listChangeSets(missionId) }),
+    ),
+  );
+
+  app.get("/api/missions/:missionId/changesets/:changeSetId", (c) =>
+    withMission(c, (missionId) => {
+      const changeSet = deps.store.getChangeSet(
+        missionId,
+        c.req.param("changeSetId"),
+      );
+      if (!changeSet) {
+        return jsonError(c, 404, "changeset_not_found", "ChangeSet not found");
+      }
+      return c.json({ changeSet });
+    }),
+  );
+
+  app.get("/api/missions/:missionId/worker-runs/:workerRunId/changeset", (c) =>
+    withMission(c, (missionId) => {
+      const workerRun = deps.store.getWorkerRun(c.req.param("workerRunId"));
+      if (!workerRun || workerRun.missionId !== missionId) {
+        return jsonError(c, 404, "worker_run_not_found", "Worker Run not found");
+      }
+      const changeSet = deps.store.getChangeSetByWorkerRun(workerRun.id);
+      if (!changeSet) {
+        return jsonError(c, 404, "changeset_not_found", "ChangeSet not found");
+      }
+      return c.json({ changeSet });
+    }),
+  );
+
+  app.get("/api/missions/:missionId/friction", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ friction: deps.store.listFriction(missionId) }),
+    ),
+  );
 
   app.get("/api/missions/:missionId/turns", (c) =>
     withMission(c, (missionId) =>
@@ -415,7 +510,7 @@ function eventCursor(after: string | undefined, header: string | undefined): num
 
 function jsonError(
   c: Context,
-  status: 400 | 404 | 409 | 500 | 503,
+  status: 400 | 403 | 404 | 409 | 500 | 503,
   code: string,
   message: string,
   issues?: ApiErrorBody["error"]["issues"],

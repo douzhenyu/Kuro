@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { harnessDescriptorSchema, harnessIdSchema } from "./harness.ts";
-import { missionDetailSchema, missionRecordSchema } from "./mission.ts";
+import {
+  changeSetRecordSchema,
+  frictionRecordSchema,
+  missionDetailSchema,
+  missionRecordSchema,
+  workerRunRecordSchema,
+} from "./mission.ts";
 import {
   contextSnapshotRecordSchema,
   handoffPacketRecordSchema,
@@ -31,6 +37,10 @@ export const registerProjectInputSchema = z.object({
     message: "Project path must not be blank",
   }),
   agentId: z.string().trim().min(1).optional(),
+  /** Bind a reusable Squad; a non-empty Squad runs in Squad mode. */
+  squadId: z.string().trim().min(1).optional(),
+  /** Optional per-Project worktree setup hook (shell command). */
+  setupHook: z.string().trim().min(1).max(4000).optional(),
 });
 
 export type RegisterProjectInput = z.infer<typeof registerProjectInputSchema>;
@@ -168,6 +178,22 @@ export const missionContextSnapshotsResponseSchema = z.object({
 
 export const missionContextSnapshotResponseSchema = z.object({
   snapshot: contextSnapshotRecordSchema,
+});
+
+export const missionChangeSetsResponseSchema = z.object({
+  changeSets: z.array(changeSetRecordSchema),
+});
+
+export const missionChangeSetResponseSchema = z.object({
+  changeSet: changeSetRecordSchema,
+});
+
+export const missionWorkerRunsResponseSchema = z.object({
+  workerRuns: z.array(workerRunRecordSchema),
+});
+
+export const missionFrictionResponseSchema = z.object({
+  friction: z.array(frictionRecordSchema),
 });
 
 export interface ApiErrorBody {

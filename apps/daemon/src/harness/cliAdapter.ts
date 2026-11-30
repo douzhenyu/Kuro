@@ -5,15 +5,19 @@ import type {
   HarnessRunRequest,
   HarnessStreamEvent,
 } from "@kuro/core";
+import { sanitizeGitEnv } from "../git.ts";
+import { createProcessGroupController } from "../processGroup.ts";
 import { JsonlLineBuffer, parseHarnessLine } from "./events.ts";
 import { cliInvocationFor } from "./specs.ts";
 
 export interface CliHarnessAdapterOptions {
   spawn?: typeof spawn;
   env?: NodeJS.ProcessEnv;
+  /** Grace period between `SIGTERM` and repeated `SIGKILL` on cancellation. */
+  abortEscalationMs?: number;
 }
 
-const ABORT_ESCALATION_MS = 3_000;
+const DEFAULT_ABORT_ESCALATION_MS = 3_000;
 /** Grace period for a CLI to exit on its own after a terminal JSONL event. */
 const TERMINAL_EXIT_GRACE_MS = 200;
 /**
@@ -41,6 +45,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
   readonly descriptor: HarnessDescriptor;
   private readonly spawnImpl: typeof spawn;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly abortEscalationMs: number;
 
   constructor(
     descriptor: HarnessDescriptor,
@@ -49,6 +54,8 @@ export class CliHarnessAdapter implements HarnessAdapter {
     this.descriptor = descriptor;
     this.spawnImpl = options.spawn ?? spawn;
     this.env = options.env ?? process.env;
+    this.abortEscalationMs =
+      options.abortEscalationMs ?? DEFAULT_ABORT_ESCALATION_MS;
   }
 
   async *run(
@@ -75,14 +82,21 @@ export class CliHarnessAdapter implements HarnessAdapter {
             ? request.continuity.nativeSessionId
             : null,
         sessionResume: this.descriptor.capabilities.sessionResume,
+        permissionMode: request.permissionMode,
+        mcpServers: request.mcpServers,
       },
       this.env,
     );
     const executable = this.descriptor.binaryPath ?? this.descriptor.command;
+    // The CLI owns its own process group on POSIX so a tool it spawns cannot
+    // outlive a cancelled Worker Run, and every inherited `GIT_*` locator is
+    // stripped so the child can never resolve Git against an enclosing repo.
+    const detached = process.platform !== "win32";
     const child = this.spawnImpl(executable, invocation.args, {
       cwd: request.projectPath,
-      env: { ...this.env, ...invocation.env },
+      env: sanitizeGitEnv({ ...this.env, ...invocation.env }),
       stdio: ["ignore", "pipe", "pipe"],
+      detached,
     });
 
     let stderr = "";
@@ -169,19 +183,11 @@ export class CliHarnessAdapter implements HarnessAdapter {
     });
 
     let aborted = false;
-    let escalation: NodeJS.Timeout | null = null;
-    const kill = (sig: NodeJS.Signals): void => {
-      try {
-        child.kill(sig);
-      } catch {
-        // The process may already have exited.
-      }
-    };
-    const terminate = (): void => {
-      kill("SIGTERM");
-      escalation ??= setTimeout(() => kill("SIGKILL"), ABORT_ESCALATION_MS);
-      escalation.unref?.();
-    };
+    const group = createProcessGroupController(child, {
+      detached,
+      escalationMs: this.abortEscalationMs,
+    });
+    const terminate = (): void => group.terminate();
 
     const onAbort = (): void => {
       aborted = true;
@@ -380,9 +386,15 @@ export class CliHarnessAdapter implements HarnessAdapter {
         terminate();
         await exited;
       }
-      releasePipes();
-      if (escalation) clearTimeout(escalation);
-      cancelPipeRelease();
+      // Reap any surviving descendants in the detached group unconditionally —
+      // whether the CLI was aborted or exited on its own with an error while
+      // leaving child processes running.
+      try {
+        await group.reap();
+      } finally {
+        releasePipes();
+        cancelPipeRelease();
+      }
     }
   }
 }

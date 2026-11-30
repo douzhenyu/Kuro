@@ -22,7 +22,11 @@ const PROJECT_PATH = "/tmp/kuro-project";
 interface SpawnCall {
   command: string;
   args: readonly string[];
-  options: { cwd?: string; env?: NodeJS.ProcessEnv };
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    detached?: boolean;
+  };
 }
 
 interface FakeSpawnOptions {
@@ -57,7 +61,11 @@ function fakeSpawn(options: FakeSpawnOptions = {}) {
   const spawnImpl = (
     command: string,
     args: readonly string[],
-    spawnOptions: { cwd?: string; env?: NodeJS.ProcessEnv },
+    spawnOptions: {
+      cwd?: string;
+      env?: NodeJS.ProcessEnv;
+      detached?: boolean;
+    },
   ): ChildProcess => {
     const child = new EventEmitter() as FakeChild;
     child.killedSignals = [];
@@ -813,5 +821,369 @@ test("Pi invocation delivers compiled contextPrompt (including Handoff Packets) 
     call.args.at(-1),
     handoffPrompt,
     "Pi must receive the compiled contextPrompt rather than only the raw objective",
+  );
+});
+
+test("every Harness switches between read-only and workspace-write invocations honestly", async () => {
+  const readOnly = await collect(
+    adapterFor("claude", fakeSpawn({ stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }) }).spawnImpl),
+    { ...requestFor("claude"), permissionMode: "read-only" },
+  );
+  assert.deepEqual(readOnly, [{ type: "completed", summary: "ok" }]);
+
+  const claude = fakeSpawn({
+    stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
+  });
+  await collect(adapterFor("claude", claude.spawnImpl), {
+    ...requestFor("claude"),
+    permissionMode: "workspace-write",
+  });
+  const claudeArgs = claude.calls[0]?.args ?? [];
+  assert.equal(claudeArgs[claudeArgs.indexOf("--permission-mode") + 1], "acceptEdits");
+  assert.equal(
+    claudeArgs[claudeArgs.indexOf("--tools") + 1],
+    "Read,Edit,Write,Glob,Grep",
+    "a writable Claude worker is confined to workspace file edits",
+  );
+  assert.ok(
+    !(claudeArgs[claudeArgs.indexOf("--tools") + 1] ?? "").includes("Bash"),
+    "no host-authority shell tool is exposed to a writable worker",
+  );
+
+  const claudeReadOnly = fakeSpawn({
+    stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
+  });
+  await collect(adapterFor("claude", claudeReadOnly.spawnImpl), {
+    ...requestFor("claude"),
+    permissionMode: "read-only",
+  });
+  const claudeReadOnlyArgs = claudeReadOnly.calls[0]?.args ?? [];
+  assert.equal(
+    claudeReadOnlyArgs[claudeReadOnlyArgs.indexOf("--permission-mode") + 1],
+    "plan",
+  );
+  assert.equal(
+    claudeReadOnlyArgs[claudeReadOnlyArgs.indexOf("--tools") + 1],
+    "Read,Grep,Glob",
+  );
+
+  const codexWritable = fakeSpawn({ stdout: lines({ type: "turn.completed" }) });
+  await collect(adapterFor("codex", codexWritable.spawnImpl), {
+    ...requestFor("codex"),
+    permissionMode: "workspace-write",
+  });
+  assert.deepEqual(codexWritable.calls[0]?.args.slice(0, 4), [
+    "exec",
+    "--sandbox",
+    "workspace-write",
+    "--json",
+  ]);
+
+  const codexReadOnly = fakeSpawn({ stdout: lines({ type: "turn.completed" }) });
+  await collect(adapterFor("codex", codexReadOnly.spawnImpl), {
+    ...requestFor("codex"),
+    permissionMode: "read-only",
+  });
+  assert.equal(codexReadOnly.calls[0]?.args[2], "read-only");
+
+  const opencodeWritable = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
+  await collect(adapterFor("opencode", opencodeWritable.spawnImpl), {
+    ...requestFor("opencode"),
+    permissionMode: "workspace-write",
+  });
+  const opencodeCall = opencodeWritable.calls[0];
+  assert.ok(opencodeCall);
+  assert.equal(opencodeCall.args[opencodeCall.args.indexOf("--agent") + 1], "build");
+  const writablePermission = JSON.parse(
+    opencodeCall.options.env?.OPENCODE_PERMISSION ?? "{}",
+  ) as Record<string, unknown>;
+  assert.equal(writablePermission.edit, "allow");
+  assert.equal(writablePermission.write, "allow");
+  assert.equal(writablePermission.read, "allow");
+  assert.equal(writablePermission.glob, "allow");
+  assert.equal(writablePermission.grep, "allow");
+  assert.equal(writablePermission.list, "allow");
+  assert.equal(
+    writablePermission.bash,
+    "deny",
+    "a writable OpenCode worker must not run host shell commands",
+  );
+  assert.equal(writablePermission.external_directory, "deny");
+
+  const opencodeReadOnly = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
+  await collect(adapterFor("opencode", opencodeReadOnly.spawnImpl), {
+    ...requestFor("opencode"),
+    permissionMode: "read-only",
+  });
+  const opencodeReadOnlyCall = opencodeReadOnly.calls[0];
+  assert.ok(opencodeReadOnlyCall);
+  assert.equal(
+    opencodeReadOnlyCall.args[opencodeReadOnlyCall.args.indexOf("--agent") + 1],
+    "plan",
+  );
+  const readOnlyPermission = JSON.parse(
+    opencodeReadOnlyCall.options.env?.OPENCODE_PERMISSION ?? "{}",
+  ) as Record<string, unknown>;
+  assert.equal(readOnlyPermission.edit, "deny");
+
+  const piWritable = fakeSpawn({ stdout: lines({ type: "message_update" }) });
+  await assert.rejects(
+    () =>
+      collect(adapterFor("pi", piWritable.spawnImpl), {
+        ...requestFor("pi"),
+        permissionMode: "workspace-write",
+      }),
+    /does not support workspace-write/,
+    "Pi lacks a workspace sandbox and must refuse workspace-write runs",
+  );
+  assert.equal(piWritable.calls.length, 0);
+
+  const piReadOnly = fakeSpawn({ stdout: lines({ type: "message_update" }) });
+  await collect(adapterFor("pi", piReadOnly.spawnImpl), {
+    ...requestFor("pi"),
+    permissionMode: "read-only",
+  });
+  const piReadOnlyCall = piReadOnly.calls[0];
+  assert.ok(piReadOnlyCall);
+  assert.equal(
+    piReadOnlyCall.args[piReadOnlyCall.args.indexOf("--tools") + 1],
+    "read,grep,find,ls",
+  );
+});
+
+test("a Claude Leader Session receives an authenticated Commander --mcp-config and pre-approved tools", async () => {
+  const fake = fakeSpawn({
+    stdout: lines({ type: "result", subtype: "success", is_error: false, result: "delegated" }),
+  });
+  const server = {
+    name: "kuro-commander",
+    url: "http://127.0.0.1:4317/mcp/missions/mission-1",
+    headers: { Authorization: "Bearer abc123" },
+  };
+  const events = await collect(adapterFor("claude", fake.spawnImpl), {
+    ...requestFor("claude"),
+    permissionMode: "read-only",
+    mcpServers: [server],
+  });
+  assert.deepEqual(events, [{ type: "completed", summary: "delegated" }]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.args[call.args.indexOf("--permission-mode") + 1], "plan");
+  assert.ok(call.args.includes("--strict-mcp-config"));
+  assert.ok(!call.args.includes("--safe-mode"));
+  assert.ok(
+    !call.args.includes("--disallowedTools"),
+    "the blanket MCP deny would block the Commander itself",
+  );
+  const configIndex = call.args.indexOf("--mcp-config");
+  assert.ok(configIndex > 0);
+  assert.deepEqual(JSON.parse(call.args[configIndex + 1] ?? "{}"), {
+    mcpServers: {
+      "kuro-commander": {
+        type: "http",
+        url: server.url,
+        headers: { Authorization: "Bearer abc123" },
+      },
+    },
+  });
+  const allowedIndex = call.args.indexOf("--allowedTools");
+  assert.ok(allowedIndex > 0);
+  assert.deepEqual(
+    (call.args[allowedIndex + 1] ?? "").split(","),
+    [
+      "mcp__kuro-commander__squad_list",
+      "mcp__kuro-commander__worker_dispatch",
+      "mcp__kuro-commander__worker_status",
+      "mcp__kuro-commander__worker_cancel",
+      "mcp__kuro-commander__artifact_inspect",
+    ],
+  );
+});
+
+test("a Harness child process never inherits Git repository locators and owns its process group", async () => {
+  const fake = fakeSpawn({ stdout: lines({ type: "turn.completed" }) });
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("codex"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: "/fake/codex",
+    }),
+    {
+      spawn: fake.spawnImpl,
+      env: {
+        PATH: "/fake/bin",
+        GIT_DIR: "/somewhere/else/.git",
+        GIT_WORK_TREE: "/somewhere/else",
+        GIT_CONFIG_COUNT: "1",
+        KURO_KEEP_ME: "yes",
+      },
+    },
+  );
+  await collect(adapter, requestFor("codex"));
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.options.env?.GIT_DIR, undefined);
+  assert.equal(call.options.env?.GIT_WORK_TREE, undefined);
+  assert.equal(call.options.env?.GIT_CONFIG_COUNT, undefined);
+  assert.equal(call.options.env?.KURO_KEEP_ME, "yes");
+  if (process.platform !== "win32") {
+    assert.equal(
+      call.options.detached,
+      true,
+      "the CLI must own its process group so cancellation can kill descendants",
+    );
+  }
+});
+
+test("cancelling a CLI kills a descendant that ignores SIGTERM before the run resolves", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-sigterm-group-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const cliPidFile = path.join(directory, "cli.pid");
+  const descendantPidFile = path.join(directory, "descendant.pid");
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `echo $$ > ${JSON.stringify(cliPidFile)}`,
+      // The descendant ignores SIGTERM and inherits that disposition across the
+      // exec into `sleep`, so only a repeated SIGKILL escalation reaps it.
+      `sh -c 'trap "" TERM; echo $$ > ${JSON.stringify(descendantPidFile)}; sleep 300' &`,
+      "wait",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    {
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      abortEscalationMs: 100,
+    },
+  );
+
+  const controller = new AbortController();
+  const eventsPromise = collect(
+    adapter,
+    { ...requestFor("claude"), projectPath: directory },
+    controller.signal,
+  );
+
+  // Wait until the SIGTERM-ignoring descendant is actually running.
+  const descendantDeadline = Date.now() + 10_000;
+  let descendantPid = Number.NaN;
+  while (Date.now() < descendantDeadline) {
+    try {
+      const raw = (await readFile(descendantPidFile, "utf8")).trim();
+      descendantPid = Number.parseInt(raw, 10);
+      if (Number.isInteger(descendantPid) && descendantPid > 0) break;
+    } catch {
+      // Not spawned yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(
+    Number.isInteger(descendantPid) && descendantPid > 0,
+    "the CLI must have spawned its descendant",
+  );
+
+  controller.abort("cancelled by the test");
+  const events = await eventsPromise;
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.type, "failed");
+  // Termination only resolves after the whole group is gone, so the descendant
+  // that ignored SIGTERM must be dead. Allow a short poll for the OS to reap
+  // an already-killed orphan (a killed process can linger briefly as a zombie).
+  const gone = async (pid: number): Promise<boolean> => {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return false;
+  };
+  assert.equal(
+    await gone(descendantPid),
+    true,
+    "a SIGTERM-ignoring descendant must not outlive the cancellation",
+  );
+  const cliPid = Number.parseInt((await readFile(cliPidFile, "utf8")).trim(), 10);
+  assert.equal(await gone(cliPid), true);
+});
+
+test("a CLI that exits with an error still reaps its surviving process-group descendants", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-error-group-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const descendantPidFile = path.join(directory, "descendant.pid");
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `sh -c 'trap "" TERM; echo $$ > ${JSON.stringify(descendantPidFile)}; sleep 300' >/dev/null 2>&1 &`,
+      "while [ ! -s " + JSON.stringify(descendantPidFile) + " ]; do sleep 0.01; done",
+      "echo 'boom' >&2",
+      "exit 1",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    {
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      abortEscalationMs: 80,
+    },
+  );
+
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+  assert.equal(events[0]?.type, "failed");
+
+  const descendantPid = Number.parseInt(
+    (await readFile(descendantPidFile, "utf8")).trim(),
+    10,
+  );
+  assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
+  const deadline = Date.now() + 2_000;
+  let gone = false;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(descendantPid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        gone = true;
+        break;
+      }
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    gone,
+    true,
+    "a descendant spawned by a failing CLI must be reaped before the run finishes",
   );
 });
