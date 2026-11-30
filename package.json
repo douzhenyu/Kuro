@@ -1,0 +1,15 @@
+{
+  "name": "kuro-monorepo",
+  "private": true,
+  "version": "0.0.1",
+  "description": "Kuro — Personal Agent Harness Control Plane with Home Repo & RSI",
+  "scripts": {
+    "dev": "pnpm --filter @kuro/desktop dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  }
+}

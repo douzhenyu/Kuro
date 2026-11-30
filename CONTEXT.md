@@ -1,0 +1,95 @@
+# Kuro
+
+A personal self-improving multi-agent engineering workspace where a developer configures reusable AI Agents, composes them into project Squads, delegates work through a Project Leader, and compounds personal engineering knowledge across external coding harnesses.
+
+## Language
+
+### Organization
+
+**Harness**:
+An external coding CLI runtime (such as Claude Code, Codex, OpenCode, or Pi) treated as a replaceable execution backend.
+_Avoid_: Model, backend, CLI wrapper
+
+**Agent**:
+A user-configured specialist persona defined by a role, Harness binding, attached Skills, and permission boundary, reusable across projects and Squads.
+_Avoid_: Bot, worker process, prompt preset
+
+**Squad**:
+A reusable team composition of one Leader and zero or more specialist Agents that can be bound to a Project; a solo Agent is a Squad with zero subordinate members.
+_Avoid_: Team workspace, static pipeline
+
+**Leader**:
+The logical orchestrating Agent of a Squad responsible for understanding user intent, planning work, dispatching members, and reviewing integrated output.
+_Avoid_: Singleton chat, project manager
+
+**Project**:
+A local code repository registered in Kuro and bound to either a Squad or a solo Agent, together with its own isolated engineering notes and setup rules.
+_Avoid_: Workspace tab, repo folder
+
+### Execution & Delivery
+
+**Mission**:
+A self-contained engineering objective inside a Project with its own isolated execution lifecycle, integration branch, and final human acceptance boundary.
+_Avoid_: Ticket, chat room, thread
+
+**Leader Session**:
+The isolated reasoning session of a Leader scoped to a single Mission, keeping concurrent Missions in the same Project from contaminating each other's context.
+_Avoid_: Shared leader thread, global session
+
+**Task**:
+A discrete unit of work inside a Mission specifying an objective, acceptance criteria, dependencies, and intended write scope.
+_Avoid_: Run, job, subagent
+
+**Worker Run**:
+A single concrete execution attempt of a Task by a specific Agent on a specific Harness inside an isolated workspace, yielding structured events and optionally a ChangeSet.
+_Avoid_: Task, agent instance
+
+**ChangeSet**:
+A verifiable, commit-bounded code delivery produced by a Worker Run and integrated into a Mission's reviewable diff before human acceptance.
+_Avoid_: Dirty folder, raw diff
+
+**Mission Brief**:
+A continuously maintained structured snapshot of a Mission's goal, settled decisions, and workspace state, owned independently of any Harness.
+_Avoid_: Chat summary, memory dump
+
+**Handoff Packet**:
+The compiled continuity bundle injected when switching Harnesses or recovering a broken native session so work resumes without restating prior context.
+_Avoid_: Prompt dump, transfer payload
+
+### Personal Memory & Evolution
+
+**Home Repo**:
+A standalone personal Git repository serving as the single source of truth for human-readable Agents, Squads, Habits, Skills, project notes, and Evolution history.
+_Avoid_: Config folder, runtime database
+
+**Context Compiler**:
+The mechanism that resolves scoped Habits, Agent role instructions, Skills, and Mission state under a runtime context budget into an auditable Context Snapshot.
+_Avoid_: Prompt template, string builder
+
+**Context Snapshot**:
+An immutable record of the exact Home Repo version, included rules, excluded rules, and compiled context delivered to a specific Worker Run or Leader Session.
+_Avoid_: Prompt log, trace blob
+
+**Habit**:
+An atomic, version-controlled personal or project guardrail stored in the Home Repo and compiled into context by scope; may be locked by the user against autonomous edits.
+_Avoid_: Global prompt, rule snippet
+
+**Skill**:
+A reusable multi-step workflow specification stored in the Home Repo or discovered read-only from external skill directories.
+_Avoid_: Playbook, macro
+
+**Pin**:
+A Mission-scoped hard constraint silently extracted from user corrections or manually locked so it survives compaction and cross-harness handoffs.
+_Avoid_: Sticky note, reminder
+
+**Friction**:
+An observed execution signal indicating misalignment—such as a user correction, live interjection, review rejection, failed run, or manual revert—recorded as structured evidence for Evolution.
+_Avoid_: Error log, bug report
+
+**Evolution**:
+An evidence-backed, atomic incremental improvement committed to the Home Repo (Habits, Agent checklists, Skills, or routing notes), reversible via one-click or automatic rollback.
+_Avoid_: Approval ticket, full memory rewrite
+
+**Dream**:
+An asynchronous idle-time consolidation pass in which the model audits accumulated Home Repo knowledge to merge duplicates, resolve conflicts, and archive obsolete rules without deleting useful low-frequency knowledge.
+_Avoid_: Cron cleanup, blind pruning
