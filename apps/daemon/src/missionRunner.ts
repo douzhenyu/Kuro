@@ -11,6 +11,7 @@ import {
   type ProjectBinding,
   type StartMissionInput,
   type TaskRecord,
+  type TaskState,
   type WorkerRunRecord,
 } from "@kuro/core";
 import type { MissionEventBus } from "./eventBus.ts";
@@ -265,12 +266,7 @@ export class MissionRunner {
         });
       }
       for (const task of inFlightTasks(detail)) {
-        const updated = this.store.updateTaskState(task.id, "completed");
-        append("task.state_changed", {
-          taskId: task.id,
-          from: task.state,
-          to: updated.state,
-        });
+        this.settleTask(task, "completed", append);
       }
       if (!isInflightMissionState(detail.mission.state)) return;
       const after = this.store.updateMissionState(missionId, "completed", {
@@ -306,12 +302,7 @@ export class MissionRunner {
           });
         }
         for (const task of inFlightTasks(detail)) {
-          const updated = this.store.updateTaskState(task.id, "failed");
-          append("task.state_changed", {
-            taskId: task.id,
-            from: task.state,
-            to: updated.state,
-          });
+          this.settleTask(task, "failed", append);
         }
         if (!isInflightMissionState(detail.mission.state)) return;
         this.store.updateMissionState(missionId, "failed", {
@@ -323,6 +314,23 @@ export class MissionRunner {
       // Failure reporting is best-effort; the original error is already lost
       // only if the store itself is gone (simulated crash/corruption).
     }
+  }
+
+  /**
+   * Applies a terminal Task state and records the event that describes it, so
+   * `complete()` and `fail()` cannot drift apart in what they persist.
+   */
+  private settleTask(
+    task: TaskRecord,
+    to: TaskState,
+    append: (type: MissionEventType, payload: Record<string, unknown>) => void,
+  ): void {
+    const updated = this.store.updateTaskState(task.id, to);
+    append("task.state_changed", {
+      taskId: task.id,
+      from: task.state,
+      to: updated.state,
+    });
   }
 
   /**

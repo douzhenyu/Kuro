@@ -226,8 +226,20 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
   ]);
   // Ticket #2 must not persist sessions or run project-local slash commands and
   // skills during a read-only Solo run. `--strict-mcp-config` is deliberately
-  // absent: Claude exits at startup with an enterprise `managed-mcp.json`, and
-  // the read-only tool allowlist already keeps MCP tools unreachable.
+  // absent: Claude exits at startup with an enterprise `managed-mcp.json`.
+  // `--safe-mode` disables every user customization (including MCP servers)
+  // without that startup failure, and the denied-tool pattern keeps MCP tools
+  // unreachable even when a policy setting re-enables a server.
+  assert.ok(call.args.includes("--safe-mode"));
+  const disallowedIndex = call.args.indexOf("--disallowedTools");
+  assert.ok(disallowedIndex > 0, "MCP tools must be denied explicitly");
+  assert.deepEqual(
+    (call.args[disallowedIndex + 1] ?? "")
+      .split(",")
+      .map((tool) => tool.trim())
+      .filter((tool) => tool.length > 0),
+    ["mcp__*"],
+  );
   assert.ok(call.args.includes("--no-session-persistence"));
   assert.ok(
     !call.args.includes("--strict-mcp-config"),

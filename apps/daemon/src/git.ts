@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -117,11 +118,11 @@ const COMMIT_IDENTITY = [
 /**
  * `--no-verify` only skips `pre-commit` and `commit-msg`, so a repository's
  * `post-commit` hook would still execute arbitrary code inside Kuro. Pointing
- * `core.hooksPath` at a directory that never exists disables every hook.
+ * `core.hooksPath` at the empty device disables every hook: it is a character
+ * device, so it can never become a hooks directory, and Git stays silent about
+ * it.
  */
-function disabledHooksPath(cwd: string): string {
-  return `core.hooksPath=${path.join(cwd, ".git", "kuro-disabled-hooks")}`;
-}
+const DISABLED_HOOKS_PATH = `core.hooksPath=${devNull}`;
 
 export async function gitInit(cwd: string): Promise<void> {
   await git(cwd, ["init", "--initial-branch=main"]);
@@ -129,6 +130,43 @@ export async function gitInit(cwd: string): Promise<void> {
 
 export async function gitTopLevel(cwd: string): Promise<string> {
   return git(cwd, ["rev-parse", "--show-toplevel"]);
+}
+
+/**
+ * Nearest Git repository containing `target`, walking up past path segments
+ * that do not exist yet. Returns `null` when no ancestor is a repository.
+ */
+export async function gitEnclosingRepository(
+  target: string,
+): Promise<string | null> {
+  const cwd = await nearestExistingDirectory(target);
+  try {
+    return await gitTopLevel(cwd);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A configured path may not exist yet while Git still needs an existing
+ * directory to answer `rev-parse`, so walk up until one resolves.
+ */
+async function nearestExistingDirectory(target: string): Promise<string> {
+  let current = path.resolve(target);
+  while (true) {
+    if (await directoryExists(current)) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return current;
+    current = parent;
+  }
+}
+
+async function directoryExists(target: string): Promise<boolean> {
+  try {
+    return (await stat(target)).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export async function gitHead(cwd: string): Promise<string | null> {
@@ -160,7 +198,7 @@ export async function gitCommit(
   await git(cwd, [
     ...COMMIT_IDENTITY,
     "-c",
-    disabledHooksPath(cwd),
+    DISABLED_HOOKS_PATH,
     "commit",
     "--no-verify",
     "-m",

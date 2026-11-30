@@ -17,17 +17,12 @@ const ABORT_ESCALATION_MS = 3_000;
 /** Grace period for a CLI to exit on its own after a terminal JSONL event. */
 const TERMINAL_EXIT_GRACE_MS = 200;
 /**
- * Window for the child's stdio pipes to drain after it exited. A descendant that
- * inherits stderr keeps Node's `close` pending, so the pipes are released once
- * this window expires instead of hanging the Worker Run.
+ * Window for the child's stdout/stderr pipes to drain. A descendant that
+ * inherits them keeps Node's `close` (and therefore `for await (child.stdout)`)
+ * pending, so the pipes are released once this single deadline expires on every
+ * path: after `exit`, after a terminal event, and when a run ends without one.
  */
-const STDIO_DRAIN_MS = 100;
-/**
- * Window between the CLI's `exit` and the forced release of its stdio pipes. A
- * descendant that inherits stdout keeps `for await (child.stdout)` pending, so
- * the read loop would otherwise wait for a process that may never end.
- */
-const POST_EXIT_DRAIN_MS = 100;
+const PIPE_RELEASE_DELAY_MS = 100;
 
 interface ChildOutcome {
   code: number | null;
@@ -94,9 +89,14 @@ export class CliHarnessAdapter implements HarnessAdapter {
      * can keep Node's `close` pending indefinitely, so they are dropped once the
      * drain window expires instead of blocking the Worker Run.
      */
+    let resolvePipesSettled!: () => void;
+    const pipesSettled = new Promise<void>((resolve) => {
+      resolvePipesSettled = resolve;
+    });
     const releasePipes = (): void => {
       child.stdout?.destroy();
       child.stderr?.destroy();
+      resolvePipesSettled();
     };
 
     let spawnError: Error | null = null;
@@ -110,10 +110,6 @@ export class CliHarnessAdapter implements HarnessAdapter {
     const exited = new Promise<ChildOutcome>((resolve) => {
       resolveExit = resolve;
     });
-    let resolveClosed!: (outcome: ChildOutcome) => void;
-    const closed = new Promise<ChildOutcome>((resolve) => {
-      resolveClosed = resolve;
-    });
 
     const settleExit = (outcome: ChildOutcome): void => {
       if (exitOutcome !== null) return;
@@ -123,7 +119,6 @@ export class CliHarnessAdapter implements HarnessAdapter {
     const settleClose = (outcome: ChildOutcome): void => {
       if (closeOutcome !== null) return;
       closeOutcome = outcome;
-      resolveClosed(outcome);
     };
 
     child.once("error", (error) => {
@@ -134,33 +129,37 @@ export class CliHarnessAdapter implements HarnessAdapter {
       settleExit(outcome);
       settleClose(outcome);
     });
-    let postExitDrain: NodeJS.Timeout | null = null;
-    const clearPostExitDrain = (): void => {
-      if (postExitDrain === null) return;
-      clearTimeout(postExitDrain);
-      postExitDrain = null;
+
+    let pipeRelease: NodeJS.Timeout | null = null;
+    const cancelPipeRelease = (): void => {
+      if (pipeRelease === null) return;
+      clearTimeout(pipeRelease);
+      pipeRelease = null;
     };
     /**
-     * Drops the pipes shortly after the CLI process itself ended. Without this a
-     * pipe-holding descendant keeps `for await (child.stdout)` pending forever
-     * and a terminal-event-less run could never report its exit status.
+     * The single pipe-release deadline. It arms once per run and resolves when
+     * the child closes its pipes or the deadline force-releases them, so every
+     * path that must not hang on an inherited pipe shares one schedule.
      */
-    const schedulePostExitDrain = (): void => {
-      if (closeOutcome !== null || postExitDrain !== null) return;
-      postExitDrain = setTimeout(() => {
-        postExitDrain = null;
+    const releasePipesAfter = (delayMs: number): Promise<void> => {
+      if (closeOutcome !== null) return Promise.resolve();
+      pipeRelease ??= setTimeout(() => {
+        pipeRelease = null;
         if (closeOutcome === null) releasePipes();
-      }, POST_EXIT_DRAIN_MS);
-      postExitDrain.unref?.();
+      }, delayMs);
+      pipeRelease.unref?.();
+      return pipesSettled;
     };
 
     child.once("exit", (code, exitSignal) => {
       settleExit({ code, signal: exitSignal });
-      schedulePostExitDrain();
+      // `void`: the drain is awaited by whichever path still needs the pipes.
+      void releasePipesAfter(PIPE_RELEASE_DELAY_MS);
     });
     child.once("close", (code, closeSignal) => {
       settleClose({ code, signal: closeSignal });
-      clearPostExitDrain();
+      cancelPipeRelease();
+      resolvePipesSettled();
     });
 
     let aborted = false;
@@ -203,11 +202,12 @@ export class CliHarnessAdapter implements HarnessAdapter {
       }
     };
 
-    /** Lets the pipes drain, dropping them if a descendant still holds them. */
-    const drainPipes = async (): Promise<void> => {
-      if (closeOutcome !== null) return;
-      if ((await withinGrace(closed, STDIO_DRAIN_MS)) === null) releasePipes();
-    };
+    /**
+     * Waits for the shared pipe-release deadline: the pipes either drained
+     * because the child closed, or were force-released by the deadline.
+     */
+    const drainPipes = (): Promise<void> =>
+      releasePipesAfter(PIPE_RELEASE_DELAY_MS);
 
     const harnessId = this.descriptor.id;
     const lineBuffer = new JsonlLineBuffer();
@@ -362,7 +362,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
       }
       releasePipes();
       if (escalation) clearTimeout(escalation);
-      clearPostExitDrain();
+      cancelPipeRelease();
     }
   }
 }

@@ -17,6 +17,7 @@ import {
   ProjectNotFoundError,
   ProjectPathConflictError,
   ProjectPathNotRepositoryError,
+  ProjectSquadInvalidError,
   UnknownAgentError,
   type HomeRepo,
 } from "./homeRepo.ts";
@@ -52,6 +53,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof HomeRepoSymlinkEscapeError) {
       return jsonError(c, 400, "home_repo_unsafe_write", error.message);
+    }
+    if (error instanceof ProjectSquadInvalidError) {
+      return jsonError(c, 400, "project_squad_invalid", error.message);
     }
     if (error instanceof UnknownAgentError) {
       return jsonError(c, 400, "unknown_agent", error.message);

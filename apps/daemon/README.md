@@ -20,20 +20,32 @@ Defaults:
 | Bind host | `127.0.0.1` | `KURO_HOST` |
 | Port | `4317` | `KURO_PORT` (0 = ephemeral) |
 
-The runtime store may not live inside the Home Repo or inside a registered
-Project repository; the Daemon refuses to boot in that configuration (symlink
-aliases are canonicalized and rejected too), and Project registration rejects a
+The runtime store may not live inside the Home Repo, inside a registered Project
+repository, or inside **any** other Git repository Kuro has not been told about
+(symlink aliases are canonicalized and rejected too): the Daemon inspects the
+nearest existing ancestor of `${KURO_STATE_DB}` with `git rev-parse
+--show-toplevel` and refuses to boot with `RuntimeStoreIsolationError` before it
+creates a single directory or SQLite file, and Project registration rejects a
 repository that would contain `${KURO_STATE_DB}`. A Home Repo path nested inside
 another Git repository is rejected before any starter file is written or
 committed, and registering the Home Repo itself as a Project fails with
 `ProjectPathConflictError` (HTTP 400 `project_path_conflict`). Home Repo writes
 are `lstat`-checked segment by segment, so a pre-existing symlinked subdirectory
 cannot redirect a seed or Project binding into a business repository
-(`HomeRepoSymlinkEscapeError`). Every Git child process runs with a sanitized
-environment: `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, and the other
-repository-locating `GIT_*` variables inherited from a shell or a Git hook are
-deleted, so staging and committing can only ever touch the directories Kuro was
-explicitly given.
+(`HomeRepoSymlinkEscapeError`), and every Home Repo file is written through a
+temp file in the same directory plus `rename`, so an interrupted write can never
+leave a truncated document behind. Before the first Home Repo commit an existing
+seed that no longer parses against its schema is rewritten, and a retried
+registration repairs a `project.md` whose Solo Squad document never landed
+(rather than returning a binding no Mission can execute). A failed registration
+rolls back both files, and cleanup failures never mask the original error. Every
+Git child process runs with a sanitized environment: `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_INDEX_FILE`, and the other repository-locating `GIT_*` variables inherited
+from a shell or a Git hook are deleted, so staging and committing can only ever
+touch the directories Kuro was explicitly given. Commits run with
+`core.hooksPath` pointed at the empty device, so no repository hook can execute
+inside Kuro — `/dev/null` is a character device and can never become a hooks
+directory.
 
 Exactly one Daemon may own a runtime store at a time. Ownership is SQLite-native
 (ADR-0009): the store is opened with `PRAGMA locking_mode = EXCLUSIVE` and a
@@ -71,13 +83,16 @@ worktrees and interactive approval gates arrive in later tickets.
 
 | Harness | Command shape | Read-only boundary |
 | --- | --- | --- |
-| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --settings <disableAllHooks + plansDirectory> --no-session-persistence --disable-slash-commands --append-system-prompt <instructions> <objective>` | Plan mode plus a read-only tool allowlist (no `Write`, `Edit`, `NotebookEdit`, or `Bash`); hooks disabled; `plansDirectory` pinned outside any repository; no session writes, no project slash commands/skills. `--strict-mcp-config` is deliberately not passed: it makes Claude exit at startup on machines with an enterprise `managed-mcp.json`, and the tool allowlist already leaves MCP tools unreachable |
+| Claude Code | `-p --verbose --output-format stream-json --permission-mode plan --tools Read,Grep,Glob --safe-mode --disallowedTools mcp__* --settings <disableAllHooks + plansDirectory> --no-session-persistence --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <objective>` | Plan mode plus a read-only tool allowlist (no `Write`, `Edit`, `NotebookEdit`, or `Bash`); `--safe-mode` disables every user/repository customisation (MCP servers, hooks, plugins, skills, custom commands) while keeping auth and built-in tools intact; every `mcp__*` tool is additionally denied with `--disallowedTools`; `plansDirectory` pinned outside any repository; no session writes, no project slash commands/skills. `--strict-mcp-config` is deliberately not passed: it makes Claude exit at startup on machines with an enterprise `managed-mcp.json`, which `--safe-mode` handles cleanly instead |
 | Codex | `exec --sandbox read-only --json <prompt with role, instructions, objective>` | Read-only sandbox |
 | OpenCode | `run --pure --format json --agent plan <prompt>` | `--pure` disables external/project plugins; plan agent plus `OPENCODE_PERMISSION` denies edit, shell, web, task, and external-directory access |
 | Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools read,grep,find,ls --append-system-prompt <instructions> <objective>` | Read-only tool allowlist, no session files, no MCP/extensions/skills |
 
-No CLI can load project-local executable plugins, hooks, extensions, or skills
-during Ticket #2's read-only Solo run. Plan mode alone is not the boundary: a
+No CLI can load project-local executable plugins, hooks, extensions, skills, or
+MCP servers during Ticket #2's read-only Solo run: Claude runs with both
+`--safe-mode` and a `mcp__*` deny list (so an enterprise policy that re-enables a
+server is still refused), which avoids the startup failure `--strict-mcp-config`
+causes on `managed-mcp.json` machines. Plan mode alone is not the boundary: a
 user-level Claude `plansDirectory` could redirect plan-file writes into the
 target business repository, so `--settings` disables all hooks and pins the plans
 directory under the OS temp directory (`kuro-claude-plans`) while `--tools`

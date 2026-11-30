@@ -7,6 +7,7 @@ import type {
   InterruptedRecoverySummary,
 } from "@kuro/core";
 import { MissionEventBus } from "./eventBus.ts";
+import { gitEnclosingRepository } from "./git.ts";
 import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
 import { LocalHarnessDiscovery } from "./harness/discovery.ts";
 import { HarnessAdapterRegistry } from "./harness/registry.ts";
@@ -185,6 +186,12 @@ export async function createDaemon(
     "the Home Repo",
   );
 
+  // The runtime store may never live inside ANY Git repository — the Home Repo,
+  // a registered Project, or a business repository Kuro has not been told about
+  // yet. SQLite would otherwise create its directory and database file inside
+  // Git-tracked knowledge before Project registration could reject the binding.
+  await assertRuntimeStoreOutsideRepositories(paths.stateDbPath);
+
   // Discovery runs before Home Repo seeding so starter Agents can bind to a
   // Harness that is actually usable on this machine.
   const descriptors = await resolveDescriptors(options);
@@ -207,18 +214,6 @@ export async function createDaemon(
     now: options.now,
     idFactory: options.idFactory,
   });
-
-  // The runtime store may also never hide inside an already registered Project
-  // repository (ADR-0009). Registered Projects are read straight from the Home
-  // Repo documents, which needs no initialization, so this check still runs
-  // before the runtime store creates its parent directory anywhere.
-  for (const project of await homeRepo.listProjects()) {
-    assertRuntimeStoreOutside(
-      paths.stateDbPath,
-      project.path,
-      "registered Project",
-    );
-  }
 
   // Ownership is claimed before the Home Repo is seeded so exactly one Daemon
   // ever writes starter assets, and a losing boot touches no knowledge root.
@@ -254,6 +249,25 @@ export async function createDaemon(
     store.close();
     throw error;
   }
+}
+
+/**
+ * The runtime store may never live inside a Git repository of any kind
+ * (ADR-0009), because SQLite would write Git-tracked state into a knowledge
+ * root Kuro does not own. The nearest existing ancestor is inspected so a store
+ * path that does not exist yet is judged by the repository it would land in,
+ * and nothing is created here.
+ */
+async function assertRuntimeStoreOutsideRepositories(
+  stateDbPath: string,
+): Promise<void> {
+  const enclosing = await gitEnclosingRepository(canonicalPath(stateDbPath));
+  if (enclosing === null) return;
+  throw new RuntimeStoreIsolationError(
+    stateDbPath,
+    enclosing,
+    "a Git repository",
+  );
 }
 
 /**

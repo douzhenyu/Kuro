@@ -113,6 +113,13 @@ export const CLAUDE_PLANS_DIRECTORY = path.join(
  */
 export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 
+/**
+ * Tools denied on top of the allowlist. MCP servers are a remote execution
+ * surface Kuro does not control, so every `mcp__*` tool is refused even when an
+ * enterprise policy re-enables a server that `--safe-mode` disabled.
+ */
+export const CLAUDE_DISALLOWED_TOOLS = "mcp__*";
+
 /** Settings applied on top of user-level settings for a read-only run. */
 export function claudeSettingsJson(
   plansDirectory: string = CLAUDE_PLANS_DIRECTORY,
@@ -176,15 +183,22 @@ export function cliInvocationFor(
           // the actual read-only boundary and no plan-file writer may run.
           "--tools",
           CLAUDE_READ_ONLY_TOOLS,
+          // `--safe-mode` disables every customisation a user or repository could
+          // inject — MCP servers, hooks, plugins, skills, and custom commands —
+          // while keeping auth and built-in tools intact. It succeeds on machines
+          // with an enterprise `managed-mcp.json`, which `--strict-mcp-config`
+          // would turn into a startup failure.
+          "--safe-mode",
+          // Belt and braces: deny every MCP tool so a policy-managed server can
+          // never become reachable during a read-only run.
+          "--disallowedTools",
+          CLAUDE_DISALLOWED_TOOLS,
           // A user-level `plansDirectory` would let plan-mode writes land in the
           // business repository; pin it outside and disable all hooks.
           "--settings",
           claudeSettingsJson(),
           // Keep the run read-only beyond the plan permission mode: no session
-          // files and no project slash commands/skills. `--strict-mcp-config` is
-          // intentionally absent: Claude exits at startup on machines with an
-          // enterprise `managed-mcp.json`, and the read-only tool allowlist
-          // already leaves no MCP tool reachable.
+          // files and no project slash commands/skills.
           "--no-session-persistence",
           "--disable-slash-commands",
           // Only user-level settings may load. `project` and `local` sources

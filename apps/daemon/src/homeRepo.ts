@@ -4,6 +4,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   writeFile,
@@ -29,6 +30,7 @@ import { parseDocument, serializeDocument } from "./documents.ts";
 import {
   gitAdd,
   gitCommit,
+  gitEnclosingRepository,
   gitHead,
   gitInit,
   gitPathsChanged,
@@ -118,6 +120,27 @@ export class ProjectNotFoundError extends Error {
   }
 }
 
+/**
+ * A Project binding points at a Squad that is not a zero-member Solo Squad, so
+ * no Mission could ever execute through it. The binding is never silently
+ * rewritten, because the Squad document may hold the user's own edits.
+ */
+export class ProjectSquadInvalidError extends Error {
+  readonly projectId: string;
+  readonly squadId: string;
+  readonly memberCount: number;
+
+  constructor(projectId: string, squadId: string, memberCount: number) {
+    super(
+      `Project ${projectId} is bound to Squad ${squadId} with ${memberCount} member(s); Ticket #2 executes zero-member Solo Squads only`,
+    );
+    this.name = "ProjectSquadInvalidError";
+    this.projectId = projectId;
+    this.squadId = squadId;
+    this.memberCount = memberCount;
+  }
+}
+
 export interface RegisterProjectOptions {
   name: string;
   path: string;
@@ -162,7 +185,7 @@ export class HomeRepo {
   }
 
   async init(options: HomeRepoInitOptions = {}): Promise<void> {
-    const enclosingTopLevel = await gitTopLevelOfNearestExisting(this.path);
+    const enclosingTopLevel = await gitEnclosingRepository(this.path);
     if (enclosingTopLevel !== null) {
       if (canonicalPath(enclosingTopLevel) !== canonicalPath(this.path)) {
         throw new HomeRepoNestedInRepositoryError(
@@ -184,14 +207,20 @@ export class HomeRepo {
 
     // Validate every pending target before any write so a symlinked seed
     // directory can never redirect a partial Home Repo seed into a business
-    // repository.
-    const pending: { relativePath: string; content: string; target: string }[] =
-      [];
+    // repository. Before the first commit an existing seed that no longer parses
+    // is treated as pending too: an interrupted first boot can leave a truncated
+    // document on disk, which must be repaired rather than committed broken.
+    const pending: { relativePath: string; content: string }[] = [];
     for (const [relativePath, content] of Object.entries(files)) {
       const target = path.join(this.path, relativePath);
-      if (await fileExists(target)) continue;
+      if (
+        (await fileExists(target)) &&
+        (hadHead || (await this.starterFileParses(target, relativePath)))
+      ) {
+        continue;
+      }
       await this.assertNoSymlinkEscape(target);
-      pending.push({ relativePath, content, target });
+      pending.push({ relativePath, content });
     }
 
     if (enclosingTopLevel === null) {
@@ -199,9 +228,8 @@ export class HomeRepo {
     }
 
     const written: string[] = [];
-    for (const { relativePath, content, target } of pending) {
-      await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, content, "utf8");
+    for (const { relativePath, content } of pending) {
+      await this.writeHomeRepoFile(relativePath, content);
       written.push(relativePath);
     }
 
@@ -309,7 +337,10 @@ export class HomeRepo {
     const existing = (await this.listProjects()).find(
       (project) => canonicalPath(project.path) === canonicalPath(repoPath),
     );
-    if (existing) return { project: existing, created: false };
+    if (existing) {
+      await this.ensureSoloSquad(existing);
+      return { project: existing, created: false };
+    }
 
     const agentId = options.agentId ?? DEFAULT_AGENT_ID;
     const agent = await this.findAgent(agentId);
@@ -353,13 +384,9 @@ export class HomeRepo {
       await this.assertNoSymlinkEscape(path.join(this.path, relativePath));
     }
 
-    const projectDirectory = path.join(this.path, "projects", projectId);
-    const projectFile = path.join(this.path, projectRelativePath);
-    const squadFile = path.join(this.path, squadRelativePath);
     try {
-      await mkdir(projectDirectory, { recursive: true });
-      await writeFile(projectFile, projectContent, "utf8");
-      await writeFile(squadFile, squadContent, "utf8");
+      await this.writeHomeRepoFile(projectRelativePath, projectContent);
+      await this.writeHomeRepoFile(squadRelativePath, squadContent);
       await gitAdd(this.path, [projectRelativePath, squadRelativePath]);
       await gitCommit(
         this.path,
@@ -369,9 +396,7 @@ export class HomeRepo {
     } catch (error) {
       // A failed second write or Git step must never leave an orphaned binding:
       // both files and the directory created for them are rolled back together.
-      await rm(projectDirectory, { recursive: true, force: true });
-      await rm(squadFile, { force: true });
-      await gitResetPaths(this.path, [projectRelativePath, squadRelativePath]);
+      await this.rollbackProjectWrite(projectRelativePath, squadRelativePath);
       throw error;
     }
 
@@ -398,6 +423,125 @@ export class HomeRepo {
       squads,
       projects,
     };
+  }
+
+  /**
+   * Writes one Home Repo file atomically: the content goes to a temp file in the
+   * same directory and is renamed onto the target, so an interrupted write can
+   * never leave a truncated document behind for the next reader to parse — or
+   * for the next `init()` to commit.
+   */
+  private async writeHomeRepoFile(
+    relativePath: string,
+    content: string,
+  ): Promise<void> {
+    const target = path.join(this.path, relativePath);
+    const directory = path.dirname(target);
+    await mkdir(directory, { recursive: true });
+    const temporary = path.join(
+      directory,
+      `${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
+    );
+    try {
+      await writeFile(temporary, content, "utf8");
+      await rename(temporary, target);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {
+        // A leftover temp file must never mask the original write failure.
+      });
+      throw error;
+    }
+  }
+
+  /**
+   * Rollback of a failed registration. Every step is best-effort and attempted
+   * independently, so a cleanup failure — for example a directory squatting on
+   * the Squad document's path — can never mask the write or commit error that
+   * caused the rollback.
+   */
+  private async rollbackProjectWrite(
+    projectRelativePath: string,
+    squadRelativePath: string,
+  ): Promise<void> {
+    await ignoreFailure(() =>
+      rm(path.join(this.path, path.dirname(projectRelativePath)), {
+        recursive: true,
+        force: true,
+      }),
+    );
+    await ignoreFailure(() =>
+      rm(path.join(this.path, squadRelativePath), { force: true }),
+    );
+    await gitResetPaths(this.path, [projectRelativePath, squadRelativePath]);
+  }
+
+  /**
+   * A Project binding without its zero-member Solo Squad is unusable: a crash
+   * between the two registration writes can leave `project.md` on disk without
+   * `squad-<id>.md`. The missing Squad is recreated and committed atomically, so
+   * a retried registration never hands back a binding no Mission can execute.
+   * A Squad that exists but has members is never overwritten — it may hold the
+   * user's own edits — and the binding is reported as invalid instead.
+   */
+  private async ensureSoloSquad(project: ProjectBinding): Promise<void> {
+    const squad = await this.findSquad(project.squad);
+    if (squad) {
+      if (squad.members.length === 0) return;
+      throw new ProjectSquadInvalidError(
+        project.id,
+        project.squad,
+        squad.members.length,
+      );
+    }
+
+    const squadRelativePath = path.posix.join(
+      "squads",
+      `${project.squad}.md`,
+    );
+    await this.assertNoSymlinkEscape(path.join(this.path, squadRelativePath));
+    await this.writeHomeRepoFile(
+      squadRelativePath,
+      serializeDocument(
+        {
+          id: project.squad,
+          name: `${project.name} Solo`,
+          leader: project.leader,
+          members: [],
+          description: `Zero-member Solo Squad for Project ${project.name}.`,
+        },
+        `# ${project.name} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
+      ),
+    );
+    await gitAdd(this.path, [squadRelativePath]);
+    await gitCommit(
+      this.path,
+      `fix: restore the missing Solo Squad for Project "${project.name}"`,
+      [squadRelativePath],
+    );
+    if (!(await this.findSquad(project.squad))) {
+      throw new Error(
+        `Solo Squad was not readable after it was restored: ${project.squad}`,
+      );
+    }
+  }
+
+  /**
+   * True when a pre-existing seed still parses against its document schema.
+   * Only consulted before the first commit, where nothing on disk can be user
+   * history yet.
+   */
+  private async starterFileParses(
+    target: string,
+    relativePath: string,
+  ): Promise<boolean> {
+    const schema = starterSchemaFor(relativePath);
+    if (!schema) return true;
+    try {
+      parseDocument(target, await readFile(target, "utf8"), schema);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -454,31 +598,6 @@ export class HomeRepo {
   }
 }
 
-async function gitTopLevelOfNearestExisting(
-  target: string,
-): Promise<string | null> {
-  const cwd = await nearestExistingDirectory(target);
-  try {
-    return await gitTopLevel(cwd);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * A Home Repo path may not exist yet. Git still needs an existing directory to
- * answer `rev-parse`, so walk up until one resolves.
- */
-async function nearestExistingDirectory(target: string): Promise<string> {
-  let current = path.resolve(target);
-  while (true) {
-    if (await directoryExists(current)) return current;
-    const parent = path.dirname(current);
-    if (parent === current) return current;
-    current = parent;
-  }
-}
-
 async function resolveRepositoryPath(projectPath: string): Promise<string> {
   try {
     const topLevel = await gitTopLevel(path.resolve(projectPath));
@@ -504,6 +623,32 @@ function isErrno(error: unknown, code: string): boolean {
     "code" in error &&
     (error as { code?: unknown }).code === code
   );
+}
+
+/** Runs a best-effort cleanup step whose failure must not mask another error. */
+async function ignoreFailure(step: () => Promise<unknown>): Promise<void> {
+  try {
+    await step();
+  } catch {
+    // Best effort: the error that caused the rollback is the one that matters.
+  }
+}
+
+/** Document schema for a starter seed path, or `null` for plain files. */
+function starterSchemaFor(relativePath: string): z.ZodType | null {
+  const [directory] = relativePath.split("/");
+  switch (directory) {
+    case "habits":
+      return habitFrontmatterSchema;
+    case "agents":
+      return agentFrontmatterSchema;
+    case "squads":
+      return squadFrontmatterSchema;
+    case "projects":
+      return projectFrontmatterSchema;
+    default:
+      return null;
+  }
 }
 
 async function listMarkdownFiles(root: string): Promise<string[]> {

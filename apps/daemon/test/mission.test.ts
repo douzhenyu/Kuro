@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import type {
   HarnessStreamEvent,
@@ -8,6 +9,7 @@ import type {
 } from "@kuro/core";
 import { createDaemon } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
+import { RuntimeStore } from "../src/store.ts";
 import {
   assertMissionSequence,
   getJson,
@@ -186,19 +188,50 @@ test("a failing Harness Run marks the Worker Run, Task, and Mission failed with 
   assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
 });
 
-test("a completion transaction that rolls back still fails Mission, Task, and Worker Run", async (t) => {
-  const { daemon, url, projectId } = await setup(t);
+/**
+ * Fails only the `completed` Mission transition with a real SQLite trigger, so
+ * the real `RuntimeStore` transaction — not a mocked method — rolls back after
+ * the Task and Worker Run rows inside it were already updated.
+ */
+function installCompletionFailureTrigger(stateDbPath: string): void {
+  // Opening and closing a store creates the real schema the trigger attaches to.
+  new RuntimeStore({ path: stateDbPath }).close();
+  const sqlite = new DatabaseSync(stateDbPath);
+  try {
+    sqlite.exec(`
+      CREATE TRIGGER fail_mission_complete
+      BEFORE UPDATE ON missions
+      WHEN NEW.state = 'completed'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated commit failure');
+      END;
+    `);
+  } finally {
+    sqlite.close();
+  }
+}
 
-  // Fail the `completed` transition *after* the Task and Worker Run rows were
-  // updated inside the same transaction, so the whole completion rolls back
-  // while the in-memory execution state may already claim success.
-  const originalUpdateMissionState = daemon.store.updateMissionState.bind(
-    daemon.store,
-  );
-  daemon.store.updateMissionState = (missionId, to, options) => {
-    if (to === "completed") throw new Error("simulated commit failure");
-    return originalUpdateMissionState(missionId, to, options);
-  };
+test("a completion transaction that rolls back still fails Mission, Task, and Worker Run", async (t) => {
+  const root = await makeTempDir("mission-rollback");
+  t.after(() => removeDir(root));
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  installCompletionFailureTrigger(stateDbPath);
+
+  const daemon = await createDaemon({
+    homeRepoPath: path.join(root, "kuro-home"),
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter({ delayMs: 15 })],
+  });
+  t.after(() => daemon.stop());
+  const { url } = await daemon.start();
+  const businessRepo = await makeGitRepository(root);
+  const project = await postJson<{ id: string }>(`${url}/api/projects`, {
+    name: "Rollback Project",
+    path: businessRepo,
+  });
+  assert.equal(project.status, 201);
+  const projectId = project.body.id;
 
   const started = await postJson<{ mission: MissionRecord }>(
     `${url}/api/missions`,

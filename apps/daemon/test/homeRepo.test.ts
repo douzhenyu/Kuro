@@ -15,6 +15,7 @@ import {
 import { starterFiles } from "../src/starter.ts";
 import { canonicalPath } from "../src/paths.ts";
 import {
+  gitCommit,
   makeGitRepository,
   makeTempDir,
   postJson,
@@ -613,7 +614,8 @@ test("registerProject() rolls back when the second binding write fails", async (
   const headBefore = await homeRepo.headCommit();
 
   // A directory at the Squad document's path makes the second write fail after
-  // the Project document was already written.
+  // the Project document was already written, and makes removing that path fail
+  // too: the rollback cleanup itself now errors.
   const squadPath = path.join(
     homeRepoPath,
     "squads",
@@ -623,6 +625,13 @@ test("registerProject() rolls back when the second binding write fails", async (
 
   await assert.rejects(
     homeRepo.registerProject({ name: "Orphan", path: businessRepo }),
+    (error: unknown) =>
+      error instanceof Error &&
+      // The failure came from writing/renaming the Squad document, not from the
+      // rollback's own `rm` of that path.
+      (error as NodeJS.ErrnoException).syscall !== "rm" &&
+      error.message.includes(squadPath),
+    "the original write error must survive a failing rollback cleanup",
   );
 
   assert.equal(
@@ -647,26 +656,147 @@ test("registerProject() rolls back when the second binding write fails", async (
   );
 });
 
+test("init() repairs a truncated starter file left by an interrupted first boot", async (t) => {
+  const root = await makeTempDir("home-truncated-seed");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await mkdir(homeRepoPath, { recursive: true });
+  await runGit(homeRepoPath, ["init", "--initial-branch=main"]);
+
+  // A boot interrupted mid-write can leave a half-written starter document and
+  // no HEAD, so the next boot must not commit that broken document.
+  const files = starterFiles();
+  for (const [relativePath, content] of Object.entries(files)) {
+    const target = path.join(homeRepoPath, relativePath);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, content, "utf8");
+  }
+  const truncatedRelativePath = path.join("agents", "solo-engineer.md");
+  const truncatedPath = path.join(homeRepoPath, truncatedRelativePath);
+  await writeFile(truncatedPath, "---\nid: solo-engineer\nname: Sol", "utf8");
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+
+  assert.equal(
+    await readFile(truncatedPath, "utf8"),
+    files[truncatedRelativePath],
+    "a truncated starter document must be rewritten, not committed broken",
+  );
+  const agents = await homeRepo.listAgents();
+  assert.ok(
+    agents.some((agent) => agent.id === "solo-engineer"),
+    "the repaired starter Agent must parse against its schema",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "the repaired seed must be committed cleanly",
+  );
+});
+
+test("a retried registration repairs a Project binding whose Solo Squad file never landed", async (t) => {
+  const root = await makeTempDir("home-missing-squad");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+  const { project } = await homeRepo.registerProject({
+    name: "Interrupted Project",
+    path: businessRepo,
+  });
+
+  // Simulate a crash between the two registration writes: `project.md` is
+  // committed but its Solo Squad document is gone.
+  await runGit(homeRepoPath, ["rm", `squads/${project.squad}.md`]);
+  await gitCommit(
+    homeRepoPath,
+    "test: simulate a crash between registration writes",
+  );
+  assert.equal(await homeRepo.findSquad(project.squad), null);
+
+  const retried = await homeRepo.registerProject({
+    name: "Interrupted Project",
+    path: businessRepo,
+  });
+
+  assert.equal(retried.created, false);
+  const squad = await homeRepo.findSquad(retried.project.squad);
+  assert.ok(
+    squad,
+    "a retried registration must never return an unusable Project binding",
+  );
+  assert.deepEqual(squad.members, [], "Solo is a zero-member Squad");
+  assert.equal(squad.leader, project.leader);
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "the repaired Squad document must be committed cleanly",
+  );
+  assert.ok(
+    (await runGit(homeRepoPath, ["ls-files"])).split("\n").includes(
+      `squads/${project.squad}.md`,
+    ),
+    "the repaired Squad document must be tracked by Git",
+  );
+});
+
+test("booting with the runtime store inside an unregistered business repository is rejected before any write", async (t) => {
+  const root = await makeTempDir("home-unregistered-state-db");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  // A business repository Kuro has never been told about: Project registration
+  // would reject it later, but startup must already refuse to write there.
+  const businessRepo = await makeGitRepository(root);
+  const businessBefore = await repositoryFingerprint(businessRepo);
+  const nestDirectory = path.join(businessRepo, ".kuro");
+  const stateDbPath = path.join(nestDirectory, "state.db");
+
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    (error: unknown) =>
+      error instanceof RuntimeStoreIsolationError &&
+      error.stateDbPath === stateDbPath,
+  );
+
+  await assert.rejects(
+    access(nestDirectory),
+    /ENOENT/,
+    "no runtime store directory may be created inside an unregistered repository",
+  );
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "an unregistered business repository must stay byte-for-byte untouched",
+  );
+});
+
 test("registering a Project that contains the runtime store is rejected", async (t) => {
   const root = await makeTempDir("home-project-state-db");
   t.after(() => removeDir(root));
   const homeRepoPath = path.join(root, "kuro-home");
   const businessRepo = await makeGitRepository(root);
+  const businessBefore = await repositoryFingerprint(businessRepo);
   const stateDbPath = path.join(businessRepo, ".kuro", "state.db");
 
-  const daemon = await createDaemon({
-    homeRepoPath,
-    stateDbPath,
-    port: 0,
-    adapters: [new FakeHarnessAdapter()],
-  });
-  t.after(() => daemon.stop());
+  // Registration keeps its own guard: a store path that is only decided later
+  // must still never be swallowed by a Project repository.
+  const homeRepo = new HomeRepo({ path: homeRepoPath, stateDbPath });
+  await homeRepo.init();
 
   await assert.rejects(
-    daemon.homeRepo.registerProject({ name: "Holds state", path: businessRepo }),
+    homeRepo.registerProject({ name: "Holds state", path: businessRepo }),
     RuntimeStoreIsolationError,
   );
-  assert.deepEqual(await daemon.homeRepo.listProjects(), []);
+  assert.deepEqual(await homeRepo.listProjects(), []);
+  assert.deepEqual(await repositoryFingerprint(businessRepo), businessBefore);
 });
 
 test("a Daemon whose runtime store lives inside an already registered Project refuses to boot", async (t) => {

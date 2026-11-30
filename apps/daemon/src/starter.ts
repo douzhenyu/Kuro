@@ -151,6 +151,8 @@ const gitignore = `# Kuro runtime state must never be committed to the Home Repo
 *.db
 *.db-wal
 *.db-shm
+# Temp files from atomic Home Repo writes, left behind by a killed process.
+*.tmp
 .DS_Store
 `;
 
