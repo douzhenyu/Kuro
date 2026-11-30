@@ -11,6 +11,7 @@ import {
 import type {
   AgentDefinition,
   HabitDocument,
+  HarnessId,
   HomeReposSnapshot,
   ProjectBinding,
   SquadDefinition,
@@ -21,12 +22,26 @@ import {
   gitCommit,
   gitHead,
   gitInit,
-  gitIsRepository,
   gitPathsChanged,
   gitResetPaths,
   gitTopLevel,
 } from "./git.ts";
+import { canonicalPath } from "./paths.ts";
 import { DEFAULT_AGENT_ID, starterFiles } from "./starter.ts";
+
+export class HomeRepoNestedInRepositoryError extends Error {
+  readonly homeRepoPath: string;
+  readonly enclosingRepositoryPath: string;
+
+  constructor(homeRepoPath: string, enclosingRepositoryPath: string) {
+    super(
+      `Home Repo path ${homeRepoPath} is nested inside Git repository ${enclosingRepositoryPath}; initialize it as a standalone repository instead`,
+    );
+    this.name = "HomeRepoNestedInRepositoryError";
+    this.homeRepoPath = homeRepoPath;
+    this.enclosingRepositoryPath = enclosingRepositoryPath;
+  }
+}
 
 export class ProjectPathNotRepositoryError extends Error {
   readonly projectPath: string;
@@ -75,6 +90,11 @@ export interface HomeRepoOptions {
   idFactory?: () => string;
 }
 
+export interface HomeRepoInitOptions {
+  /** Locally usable Harnesses used to pick starter Agent bindings. */
+  availableHarnesses?: readonly HarnessId[];
+}
+
 /**
  * The Git-backed knowledge brain (ADR-0003, ADR-0009). This class only ever
  * writes inside the Home Repo; target business repositories are read-only.
@@ -90,15 +110,30 @@ export class HomeRepo {
     this.idFactory = options.idFactory ?? (() => randomUUID());
   }
 
-  async init(): Promise<void> {
+  async init(options: HomeRepoInitOptions = {}): Promise<void> {
+    const enclosingTopLevel = await gitTopLevelOfNearestExisting(this.path);
+    if (enclosingTopLevel !== null) {
+      if (canonicalPath(enclosingTopLevel) !== canonicalPath(this.path)) {
+        throw new HomeRepoNestedInRepositoryError(
+          this.path,
+          enclosingTopLevel,
+        );
+      }
+      // Already the root of its own Git repository: reuse it and commit any
+      // missing starter assets without touching the user's unrelated changes.
+    }
+
     await mkdir(this.path, { recursive: true });
-    if (!(await gitIsRepository(this.path))) {
+    if (enclosingTopLevel === null) {
       await gitInit(this.path);
     }
 
     const hadHead = (await gitHead(this.path)) !== null;
+    const files = starterFiles({
+      availableHarnesses: options.availableHarnesses,
+    });
     const written: string[] = [];
-    for (const [relativePath, content] of Object.entries(starterFiles())) {
+    for (const [relativePath, content] of Object.entries(files)) {
       const target = path.join(this.path, relativePath);
       if (await fileExists(target)) continue;
       await mkdir(path.dirname(target), { recursive: true });
@@ -289,6 +324,31 @@ export class HomeRepo {
       documents.push(assemble(data, body));
     }
     return documents;
+  }
+}
+
+async function gitTopLevelOfNearestExisting(
+  target: string,
+): Promise<string | null> {
+  const cwd = await nearestExistingDirectory(target);
+  try {
+    return await gitTopLevel(cwd);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A Home Repo path may not exist yet. Git still needs an existing directory to
+ * answer `rev-parse`, so walk up until one resolves.
+ */
+async function nearestExistingDirectory(target: string): Promise<string> {
+  let current = path.resolve(target);
+  while (true) {
+    if (await directoryExists(current)) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return current;
+    current = parent;
   }
 }
 

@@ -8,6 +8,7 @@ import {
   type ProjectBinding,
   type StartMissionInput,
   type TaskRecord,
+  type TaskState,
   type WorkerRunRecord,
 } from "@kuro/core";
 import type { MissionEventBus } from "./eventBus.ts";
@@ -175,6 +176,7 @@ export class MissionRunner {
         projectPath: project.path,
         agentId: agent.id,
         agentRole: agent.role,
+        agentInstructions: agent.instructions,
         harnessId: agent.harness,
         objective: created.objective,
       };
@@ -252,15 +254,7 @@ export class MissionRunner {
         summary: summary ?? null,
       });
     }
-    if (task) {
-      const updated = this.store.updateTaskState(task.id, "completed");
-      this.record(missionId, "task.state_changed", {
-        taskId: task.id,
-        from: task.state,
-        to: updated.state,
-      });
-      state.task = updated;
-    }
+    this.transitionTask(missionId, state, "completed");
     this.transition(missionId, "completed", {
       completedAt: this.now().toISOString(),
     });
@@ -277,7 +271,7 @@ export class MissionRunner {
       const mission = this.store.getMission(missionId);
       if (!mission) return;
 
-      const { task, workerRun } = state;
+      const { workerRun } = state;
       if (workerRun && workerRun.state === "running") {
         state.workerRun = this.store.updateWorkerRunState(
           workerRun.id,
@@ -289,14 +283,7 @@ export class MissionRunner {
           reason,
         });
       }
-      if (task && (task.state === "pending" || task.state === "running")) {
-        state.task = this.store.updateTaskState(task.id, "failed");
-        this.record(missionId, "task.state_changed", {
-          taskId: task.id,
-          from: task.state,
-          to: "failed",
-        });
-      }
+      this.transitionTask(missionId, state, "failed", ["pending", "running"]);
       if (isInflightMissionState(mission.state)) {
         this.store.updateMissionState(missionId, "failed", {
           failureReason: reason,
@@ -307,6 +294,24 @@ export class MissionRunner {
       // Failure reporting is best-effort; the original error is already lost
       // only if the store itself is gone (simulated crash/corruption).
     }
+  }
+
+  private transitionTask(
+    missionId: string,
+    state: ExecutionState,
+    to: TaskState,
+    onlyFrom?: readonly TaskState[],
+  ): void {
+    const task = state.task;
+    if (!task) return;
+    if (onlyFrom && !onlyFrom.includes(task.state)) return;
+    const updated = this.store.updateTaskState(task.id, to);
+    this.record(missionId, "task.state_changed", {
+      taskId: task.id,
+      from: task.state,
+      to: updated.state,
+    });
+    state.task = updated;
   }
 
   private transition(

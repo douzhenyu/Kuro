@@ -7,10 +7,6 @@ import { HARNESS_SPECS, descriptorFor } from "./specs.ts";
 
 const execFileAsync = promisify(execFile);
 
-export interface HarnessDiscovery {
-  discover(): Promise<HarnessDescriptor[]>;
-}
-
 export interface LocalHarnessDiscoveryOptions {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
@@ -20,7 +16,7 @@ export interface LocalHarnessDiscoveryOptions {
  * Detects the locally installed Harnesses and reports their versions. Missing
  * binaries are reported as not installed rather than failing discovery.
  */
-export class LocalHarnessDiscovery implements HarnessDiscovery {
+export class LocalHarnessDiscovery {
   private readonly env: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
 

@@ -1,3 +1,4 @@
+import type { HarnessId } from "@kuro/core";
 import { serializeDocument } from "./documents.ts";
 
 /**
@@ -56,53 +57,66 @@ const globalHabits = {
   ),
 } as const;
 
-const agents = {
-  [`agents/${DEFAULT_AGENT_ID}.md`]: serializeDocument(
-    {
-      id: DEFAULT_AGENT_ID,
-      name: "Solo Engineer",
-      role: "Implements focused changes end-to-end",
-      harness: "claude",
-      skills: [],
-      locked: true,
-    },
-    `You are a pragmatic senior engineer working inside one Project.
+function chooseHarness(
+  preferred: HarnessId,
+  availableHarnesses: readonly HarnessId[] | undefined,
+): HarnessId {
+  if (!availableHarnesses || availableHarnesses.length === 0) return preferred;
+  if (availableHarnesses.includes(preferred)) return preferred;
+  return availableHarnesses[0] ?? preferred;
+}
+
+function agentFiles(
+  availableHarnesses: readonly HarnessId[] | undefined,
+): Record<string, string> {
+  return {
+    [`agents/${DEFAULT_AGENT_ID}.md`]: serializeDocument(
+      {
+        id: DEFAULT_AGENT_ID,
+        name: "Solo Engineer",
+        role: "Implements focused changes end-to-end",
+        harness: chooseHarness("claude", availableHarnesses),
+        skills: [],
+        locked: true,
+      },
+      `You are a pragmatic senior engineer working inside one Project.
 
 - Understand the objective, inspect the existing code, then make the smallest coherent change.
 - Verify the result with the Project's own checks before declaring completion.
 - Report what changed, what was verified, and any residual risk.`,
-  ),
-  [`agents/${REVIEW_AGENT_ID}.md`]: serializeDocument(
-    {
-      id: REVIEW_AGENT_ID,
-      name: "Code Reviewer",
-      role: "Reviews diffs for correctness and regressions",
-      harness: "codex",
-      skills: [],
-      locked: false,
-    },
-    `You review code against the originating objective and the repository's standards.
+    ),
+    [`agents/${REVIEW_AGENT_ID}.md`]: serializeDocument(
+      {
+        id: REVIEW_AGENT_ID,
+        name: "Code Reviewer",
+        role: "Reviews diffs for correctness and regressions",
+        harness: chooseHarness("codex", availableHarnesses),
+        skills: [],
+        locked: false,
+      },
+      `You review code against the originating objective and the repository's standards.
 
 - Look for correctness bugs, regressions, unsafe assumptions, and missing tests first.
 - Keep findings specific and actionable; do not restate the diff.
 - Approve only when the acceptance criteria are demonstrably covered.`,
-  ),
-  [`agents/${RESEARCH_AGENT_ID}.md`]: serializeDocument(
-    {
-      id: RESEARCH_AGENT_ID,
-      name: "Researcher",
-      role: "Investigates unknowns and reports evidence",
-      harness: "opencode",
-      skills: [],
-      locked: false,
-    },
-    `You investigate questions against primary sources and the actual codebase.
+    ),
+    [`agents/${RESEARCH_AGENT_ID}.md`]: serializeDocument(
+      {
+        id: RESEARCH_AGENT_ID,
+        name: "Researcher",
+        role: "Investigates unknowns and reports evidence",
+        harness: chooseHarness("opencode", availableHarnesses),
+        skills: [],
+        locked: false,
+      },
+      `You investigate questions against primary sources and the actual codebase.
 
 - Prefer reading the real implementation, tests, and documentation over guessing.
 - Cite file paths, commands, and observed output in your findings.
 - Separate verified facts from open questions.`,
-  ),
-} as const;
+    ),
+  };
+}
 
 const squads = {
   "squads/starter-squad.md": serializeDocument(
@@ -140,13 +154,20 @@ const gitignore = `# Kuro runtime state must never be committed to the Home Repo
 .DS_Store
 `;
 
+export interface StarterFileOptions {
+  /** Locally installed Harnesses; starter Agents bind to these when possible. */
+  availableHarnesses?: readonly HarnessId[];
+}
+
 /** Seed assets are only written when missing so user edits are never clobbered. */
-export function starterFiles(): Record<string, string> {
+export function starterFiles(
+  options: StarterFileOptions = {},
+): Record<string, string> {
   return {
     "README.md": readme,
     ".gitignore": gitignore,
     ...globalHabits,
-    ...agents,
+    ...agentFiles(options.availableHarnesses),
     ...squads,
   };
 }

@@ -180,13 +180,24 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         for (const event of deps.store.listEvents(missionId, after)) {
           await write(event);
         }
-        replaying = false;
-        const pending = buffered.sort((a, b) => a.sequence - b.sequence);
-        buffered = [];
-        for (const event of pending) {
-          await write(event);
+
+        // Stay in replay mode while draining: live events that arrive during an
+        // `await write(...)` are appended to `buffered` and drained here in
+        // sequence order instead of overtaking the replay. Only flip the flag
+        // once the buffer is synchronously empty.
+        while (buffered.length > 0) {
+          const pending = buffered.sort((a, b) => a.sequence - b.sequence);
+          buffered = [];
+          for (const event of pending) {
+            await write(event);
+          }
         }
-        if (isTerminalMissionState(mission.state)) {
+        replaying = false;
+
+        // Re-read authoritative state after replay; the earlier snapshot may
+        // have become terminal while events were being delivered.
+        const latest = deps.store.getMission(missionId);
+        if (!latest || isTerminalMissionState(latest.state)) {
           finish();
         }
         await finished;

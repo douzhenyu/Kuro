@@ -1,0 +1,452 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough, Readable } from "node:stream";
+import test from "node:test";
+import type {
+  HarnessId,
+  HarnessRunRequest,
+  HarnessStreamEvent,
+} from "@kuro/core";
+import { CliHarnessAdapter } from "../src/harness/cliAdapter.ts";
+import { descriptorFor, specFor } from "../src/harness/specs.ts";
+
+const INSTRUCTIONS =
+  "You are a pragmatic senior engineer. Never modify the target repository.";
+const OBJECTIVE = "Add a health check endpoint";
+const PROJECT_PATH = "/tmp/kuro-project";
+
+interface SpawnCall {
+  command: string;
+  args: readonly string[];
+  options: { cwd?: string; env?: NodeJS.ProcessEnv };
+}
+
+interface FakeSpawnOptions {
+  stdout?: string | Buffer | (string | Buffer)[];
+  stderr?: string;
+  code?: number | null;
+  exitSignal?: NodeJS.Signals | null;
+  error?: Error;
+  closeOnStdoutEnd?: boolean;
+  pendingStdout?: boolean;
+}
+
+interface FakeChild extends EventEmitter {
+  stdout: Readable;
+  stderr: Readable;
+  killedSignals: (NodeJS.Signals | number)[];
+  closed: boolean;
+  kill: (signal?: NodeJS.Signals | number) => boolean;
+}
+
+function toChunks(
+  value: string | Buffer | (string | Buffer)[] | undefined,
+): (string | Buffer)[] {
+  if (value === undefined) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function fakeSpawn(options: FakeSpawnOptions = {}) {
+  const calls: SpawnCall[] = [];
+  const children: FakeChild[] = [];
+
+  const spawnImpl = (
+    command: string,
+    args: readonly string[],
+    spawnOptions: { cwd?: string; env?: NodeJS.ProcessEnv },
+  ): ChildProcess => {
+    const child = new EventEmitter() as FakeChild;
+    child.killedSignals = [];
+    child.closed = false;
+    child.stdout = options.pendingStdout
+      ? new PassThrough()
+      : Readable.from(toChunks(options.stdout));
+    child.stderr = Readable.from(options.stderr ? [options.stderr] : []);
+    child.kill = (signal) => {
+      const normalized = signal ?? "SIGTERM";
+      child.killedSignals.push(normalized);
+      if (!child.closed) {
+        child.closed = true;
+        child.stdout.destroy();
+        child.emit(
+          "close",
+          null,
+          typeof normalized === "string" ? normalized : "SIGTERM",
+        );
+      }
+      return true;
+    };
+
+    calls.push({ command, args, options: spawnOptions });
+
+    if (options.error) {
+      setImmediate(() => {
+        if (child.closed) return;
+        child.closed = true;
+        child.emit("error", options.error);
+      });
+    } else if (!options.pendingStdout && (options.closeOnStdoutEnd ?? true)) {
+      child.stdout.on("end", () => {
+        setImmediate(() => {
+          if (child.closed) return;
+          child.closed = true;
+          child.emit("close", options.code ?? 0, options.exitSignal ?? null);
+        });
+      });
+    }
+
+    children.push(child);
+    return child as unknown as ChildProcess;
+  };
+
+  return { spawnImpl: spawnImpl as unknown as typeof spawn, calls, children };
+}
+
+function adapterFor(
+  id: HarnessId,
+  spawnImpl: typeof spawn,
+): CliHarnessAdapter {
+  return new CliHarnessAdapter(
+    descriptorFor(specFor(id), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: `/fake/${id}`,
+    }),
+    {
+      spawn: spawnImpl,
+      env: {
+        PATH: "/fake/bin",
+        KURO_TEST_ENV: "inherited",
+        OPENCODE_PERMISSION: '{"read":"allow"}',
+      },
+    },
+  );
+}
+
+function requestFor(id: HarnessId): HarnessRunRequest {
+  return {
+    missionId: "mission-1",
+    taskId: "task-1",
+    workerRunId: "worker-run-1",
+    projectId: "project-1",
+    projectPath: PROJECT_PATH,
+    agentId: "solo-engineer",
+    agentRole: "Solo Engineer",
+    agentInstructions: INSTRUCTIONS,
+    harnessId: id,
+    objective: OBJECTIVE,
+  };
+}
+
+async function collect(
+  adapter: CliHarnessAdapter,
+  request: HarnessRunRequest,
+  signal?: AbortSignal,
+): Promise<HarnessStreamEvent[]> {
+  const events: HarnessStreamEvent[] = [];
+  for await (const event of adapter.run(request, signal)) events.push(event);
+  return events;
+}
+
+function lines(...records: unknown[]): string {
+  return `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
+}
+
+test("Claude Code runs read-only stream-json with Agent instructions and parses split JSONL chunks", async () => {
+  const payload = lines(
+    {
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: "Inspecting 世界" },
+          {
+            type: "tool_use",
+            id: "tool-1",
+            name: "Read",
+            input: { file_path: "src/app.ts" },
+          },
+        ],
+      },
+    },
+    {
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "Mission complete",
+      usage: { input_tokens: 12, output_tokens: 34 },
+    },
+  );
+  const bytes = Buffer.from(payload, "utf8");
+  const chunks: Buffer[] = [];
+  for (let offset = 0; offset < bytes.length; offset += 5) {
+    chunks.push(bytes.subarray(offset, offset + 5));
+  }
+
+  const fake = fakeSpawn({ stdout: chunks });
+  const events = await collect(
+    adapterFor("claude", fake.spawnImpl),
+    requestFor("claude"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Inspecting 世界" },
+    {
+      type: "tool",
+      tool: "Read",
+      label: "src/app.ts",
+      status: "running",
+    },
+    { type: "token_usage", inputTokens: 12, outputTokens: 34 },
+    { type: "completed", summary: "Mission complete" },
+  ]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.command, "/fake/claude");
+  assert.deepEqual(call.args.slice(0, 6), [
+    "-p",
+    "--verbose",
+    "--output-format",
+    "stream-json",
+    "--permission-mode",
+    "plan",
+  ]);
+  assert.equal(call.args[6], "--append-system-prompt");
+  assert.equal(call.args[7], INSTRUCTIONS);
+  assert.equal(call.args.at(-1), OBJECTIVE);
+  assert.equal(call.options.cwd, PROJECT_PATH);
+  assert.equal(call.options.env?.KURO_TEST_ENV, "inherited");
+});
+
+test("Codex runs exec with a read-only sandbox and parses items, usage, and completion", async () => {
+  const payload = lines(
+    {
+      type: "item.completed",
+      item: { id: "item-1", type: "agent_message", text: "Reviewed the code" },
+    },
+    {
+      type: "item.completed",
+      item: {
+        id: "item-2",
+        type: "command_execution",
+        command: "pnpm test",
+        status: "completed",
+      },
+    },
+    {
+      type: "turn.completed",
+      usage: { input_tokens: 7, output_tokens: 9 },
+    },
+  );
+
+  const fake = fakeSpawn({ stdout: payload });
+  const events = await collect(
+    adapterFor("codex", fake.spawnImpl),
+    requestFor("codex"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Reviewed the code" },
+    { type: "tool", tool: "shell", label: "pnpm test", status: "done" },
+    { type: "token_usage", inputTokens: 7, outputTokens: 9 },
+    { type: "completed" },
+  ]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.args[0], "exec");
+  assert.equal(call.args[1], "--sandbox");
+  assert.equal(call.args[2], "read-only");
+  assert.equal(call.args[3], "--json");
+  const prompt = call.args[4] ?? "";
+  assert.match(prompt, /Solo Engineer/);
+  assert.match(prompt, /pragmatic senior engineer/);
+  assert.match(prompt, /Add a health check endpoint/);
+});
+
+test("OpenCode runs in plan mode with a read-only permission env and parses JSON events", async () => {
+  const payload = lines(
+    { type: "text", part: { type: "text", text: "Searching" } },
+    {
+      type: "tool_use",
+      part: {
+        type: "tool",
+        tool: "grep",
+        state: {
+          status: "completed",
+          title: "Grep repository",
+          input: { pattern: "foo" },
+        },
+      },
+    },
+    {
+      type: "step_finish",
+      part: { type: "step-finish", tokens: { input: 11, output: 22 } },
+    },
+  );
+
+  const fake = fakeSpawn({ stdout: payload });
+  const events = await collect(
+    adapterFor("opencode", fake.spawnImpl),
+    requestFor("opencode"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Searching" },
+    { type: "tool", tool: "grep", label: "Grep repository", status: "done" },
+    { type: "token_usage", inputTokens: 11, outputTokens: 22 },
+    { type: "completed", summary: "Searching" },
+  ]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.deepEqual(call.args.slice(0, 5), [
+    "run",
+    "--format",
+    "json",
+    "--agent",
+    "plan",
+  ]);
+  const prompt = call.args[5] ?? "";
+  assert.match(prompt, /pragmatic senior engineer/);
+
+  const permission = JSON.parse(
+    call.options.env?.OPENCODE_PERMISSION ?? "{}",
+  ) as Record<string, unknown>;
+  assert.equal(permission.read, "allow");
+  assert.equal(permission.edit, "deny");
+  assert.deepEqual(permission.bash, { "*": "deny" });
+  assert.equal(permission.webfetch, "deny");
+  assert.equal(permission.todowrite, "deny");
+});
+
+test("Pi runs print JSON without sessions or MCP and parses deltas, tools, usage, and settlement", async () => {
+  const payload = lines(
+    {
+      type: "message_update",
+      usage: { input: 1, output: 2 },
+      assistantMessageEvent: { type: "text_delta", delta: "Planning" },
+    },
+    {
+      type: "tool_execution_start",
+      toolCallId: "tool-1",
+      toolName: "read",
+      args: { path: "src/app.ts" },
+    },
+    {
+      type: "tool_execution_end",
+      toolCallId: "tool-1",
+      toolName: "read",
+      args: { path: "src/app.ts" },
+      isError: false,
+    },
+    {
+      type: "message_end",
+      message: { role: "assistant", usage: { input: 3, output: 4 } },
+    },
+    { type: "agent_settled", aborted: false },
+  );
+
+  const fake = fakeSpawn({ stdout: payload });
+  const events = await collect(
+    adapterFor("pi", fake.spawnImpl),
+    requestFor("pi"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Planning" },
+    { type: "tool", tool: "read", label: "src/app.ts", status: "running" },
+    { type: "tool", tool: "read", label: "src/app.ts", status: "done" },
+    { type: "token_usage", inputTokens: 3, outputTokens: 4 },
+    { type: "completed" },
+  ]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.deepEqual(call.args.slice(0, 9), [
+    "-p",
+    "--mode",
+    "json",
+    "--no-session",
+    "--no-mcp",
+    "--no-extensions",
+    "--tools",
+    "read,grep,find,ls",
+    "--append-system-prompt",
+  ]);
+  assert.equal(call.args[9], INSTRUCTIONS);
+  assert.equal(call.args.at(-1), OBJECTIVE);
+});
+
+test("plain text lines fall back to output and a nonzero exit fails with stderr evidence", async () => {
+  const fake = fakeSpawn({
+    stdout: "not json\n",
+    stderr: "compile error in src.ts\n",
+    code: 1,
+  });
+
+  const events = await collect(
+    adapterFor("codex", fake.spawnImpl),
+    requestFor("codex"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "output", text: "not json\n" },
+    { type: "failed", reason: "compile error in src.ts" },
+  ]);
+});
+
+test("a structured error event becomes a failed Harness event without synthesizing completion", async () => {
+  const fake = fakeSpawn({
+    stdout: lines(
+      { type: "output", text: "ignored" },
+      { type: "turn.failed", error: { message: "sandbox denied write" } },
+    ),
+  });
+
+  const events = await collect(
+    adapterFor("codex", fake.spawnImpl),
+    requestFor("codex"),
+  );
+
+  assert.deepEqual(events, [
+    { type: "failed", reason: "sandbox denied write" },
+  ]);
+});
+
+test("a spawn error fails the run with the underlying message", async () => {
+  const error = Object.assign(new Error("spawn /fake/codex ENOENT"), {
+    code: "ENOENT",
+  });
+  const fake = fakeSpawn({ error, closeOnStdoutEnd: false });
+
+  const events = await collect(
+    adapterFor("codex", fake.spawnImpl),
+    requestFor("codex"),
+  );
+
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(event?.type === "failed");
+  assert.match(event.reason, /ENOENT/);
+});
+
+test("aborting a run terminates the CLI and reports an aborted failure", async () => {
+  const fake = fakeSpawn({ pendingStdout: true });
+  const controller = new AbortController();
+  const adapter = adapterFor("claude", fake.spawnImpl);
+  const iterator = adapter
+    .run(requestFor("claude"), controller.signal)
+    [Symbol.asyncIterator]();
+
+  const pending = iterator.next();
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+
+  const result = await pending;
+  assert.equal(result.done, false);
+  assert.ok(result.value?.type === "failed");
+  assert.match(result.value.reason, /aborted/);
+  assert.deepEqual(fake.children[0]?.killedSignals, ["SIGTERM"]);
+});

@@ -8,7 +8,8 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "dev:daemon": "pnpm --filter @kuro/daemon dev",
-    "test": "pnpm -r --if-present test"
+    "test": "pnpm -r --if-present test",
+    "test:cli": "KURO_REAL_CLI_TESTS=1 pnpm --filter @kuro/daemon test:cli"
   },
   "engines": {
     "node": ">=24.0.0",

@@ -66,6 +66,8 @@ export interface HarnessRunRequest {
   projectPath: string;
   agentId: string;
   agentRole: string;
+  /** Markdown role instructions from the Home Repo Agent document. */
+  agentInstructions: string;
   harnessId: HarnessId;
   objective: string;
 }

@@ -16,71 +16,49 @@ interface HarnessSpec {
  * Capability declarations per Harness (ADR-0008). These describe what the
  * adapter can actually do today; unsupported actions degrade in the UI rather
  * than failing at call time.
+ *
+ * Ticket #2 executes a single read-only turn. Session resume, live interjection,
+ * and MCP tools therefore stay `false` until their tickets implement them.
  */
+const READ_ONLY_CAPABILITIES: HarnessCapabilities = {
+  streaming: true,
+  sessionResume: false,
+  liveInterjection: false,
+  gracefulCancel: true,
+  structuredEvents: true,
+  tokenUsage: true,
+  permissionControl: true,
+  mcpTools: false,
+};
+
 export const HARNESS_SPECS: readonly HarnessSpec[] = [
   {
     id: "claude",
     name: "Claude Code",
     command: "claude",
     protocol: "CLI",
-    capabilities: {
-      streaming: true,
-      sessionResume: true,
-      liveInterjection: false,
-      gracefulCancel: true,
-      structuredEvents: true,
-      tokenUsage: true,
-      permissionControl: true,
-      mcpTools: true,
-    },
+    capabilities: { ...READ_ONLY_CAPABILITIES },
   },
   {
     id: "codex",
     name: "Codex",
     command: "codex",
     protocol: "CLI",
-    capabilities: {
-      streaming: true,
-      sessionResume: true,
-      liveInterjection: false,
-      gracefulCancel: true,
-      structuredEvents: true,
-      tokenUsage: true,
-      permissionControl: true,
-      mcpTools: true,
-    },
+    capabilities: { ...READ_ONLY_CAPABILITIES },
   },
   {
     id: "opencode",
     name: "OpenCode",
     command: "opencode",
     protocol: "CLI",
-    capabilities: {
-      streaming: true,
-      sessionResume: true,
-      liveInterjection: false,
-      gracefulCancel: true,
-      structuredEvents: true,
-      tokenUsage: true,
-      permissionControl: true,
-      mcpTools: true,
-    },
+    capabilities: { ...READ_ONLY_CAPABILITIES },
   },
   {
     id: "pi",
     name: "Pi",
     command: "pi",
     protocol: "CLI",
-    capabilities: {
-      streaming: true,
-      sessionResume: true,
-      liveInterjection: false,
-      gracefulCancel: true,
-      structuredEvents: true,
-      tokenUsage: true,
-      permissionControl: false,
-      mcpTools: false,
-    },
+    capabilities: { ...READ_ONLY_CAPABILITIES },
   },
 ];
 
@@ -90,17 +68,118 @@ export function specFor(id: HarnessId): HarnessSpec {
   return spec;
 }
 
-/** Non-interactive argv used by the CLI adapter for a single-turn Worker Run. */
-export function cliArgsFor(id: HarnessId, prompt: string): string[] {
+export interface CliInvocationInput {
+  objective: string;
+  agentRole: string;
+  agentInstructions: string;
+}
+
+export interface CliInvocation {
+  args: string[];
+  /** Environment overrides merged over the Daemon's process environment. */
+  env: Record<string, string>;
+}
+
+/**
+ * OpenCode permissions are read from `OPENCODE_PERMISSION` as JSON. Deny every
+ * mutating tool and all shell execution so a Mission can never touch the target
+ * business repository during Ticket #2's read-only tracer bullet.
+ */
+const OPENCODE_READ_ONLY_PERMISSION = {
+  edit: "deny",
+  bash: { "*": "deny" },
+  webfetch: "deny",
+  websearch: "deny",
+  task: "deny",
+  todowrite: "deny",
+  external_directory: { "*": "deny" },
+} as const;
+
+/** Prompt for CLIs that have no separate system-prompt flag. */
+export function promptWithRoleAndInstructions(
+  input: CliInvocationInput,
+): string {
+  return [
+    input.agentRole.trim() ? `Agent role: ${input.agentRole.trim()}` : "",
+    input.agentInstructions.trim(),
+    `Mission objective:\n${input.objective.trim()}`,
+  ]
+    .filter((section) => section.length > 0)
+    .join("\n\n");
+}
+
+export function openCodePermissionEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let existing: Record<string, unknown> = {};
+  const raw = env.OPENCODE_PERMISSION?.trim();
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Invalid user configuration is replaced by the enforced read-only policy.
+    }
+  }
+  return JSON.stringify({ ...existing, ...OPENCODE_READ_ONLY_PERMISSION });
+}
+
+/**
+ * Non-interactive, read-only invocation for one single-turn Worker Run.
+ * Every Harness is pinned to a non-mutating mode; isolated worktrees and
+ * interactive approvals arrive in later tickets.
+ */
+export function cliInvocationFor(
+  id: HarnessId,
+  input: CliInvocationInput,
+  env: NodeJS.ProcessEnv = process.env,
+): CliInvocation {
+  const prompt = promptWithRoleAndInstructions(input);
   switch (id) {
     case "claude":
-      return ["-p", prompt];
+      return {
+        args: [
+          "-p",
+          "--verbose",
+          "--output-format",
+          "stream-json",
+          "--permission-mode",
+          "plan",
+          "--append-system-prompt",
+          input.agentInstructions,
+          input.objective,
+        ],
+        env: {},
+      };
     case "codex":
-      return ["exec", prompt];
+      return {
+        args: ["exec", "--sandbox", "read-only", "--json", prompt],
+        env: {},
+      };
     case "opencode":
-      return ["run", prompt];
+      return {
+        args: ["run", "--format", "json", "--agent", "plan", prompt],
+        env: { OPENCODE_PERMISSION: openCodePermissionEnv(env) },
+      };
     case "pi":
-      return ["-p", prompt];
+      return {
+        args: [
+          "-p",
+          "--mode",
+          "json",
+          "--no-session",
+          "--no-mcp",
+          "--no-extensions",
+          "--tools",
+          "read,grep,find,ls",
+          "--append-system-prompt",
+          input.agentInstructions,
+          input.objective,
+        ],
+        env: {},
+      };
   }
 }
 

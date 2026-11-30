@@ -4,10 +4,12 @@ import test, { type TestContext } from "node:test";
 import { createDaemon } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
 import {
+  assertMissionSequence,
   getJson,
   makeGitRepository,
   makeTempDir,
   postJson,
+  readMissionSse,
   removeDir,
   repositoryFingerprint,
   runGit,
@@ -171,5 +173,70 @@ test("the HTTP surface exposes health, Home Repo assets, and discovered Harness 
     assert.equal(Object.keys(harness.capabilities).length, 8);
     assert.equal(typeof harness.capabilities.streaming, "boolean");
     assert.equal(typeof harness.capabilities.mcpTools, "boolean");
+  }
+});
+
+test("SSE replay and live events are delivered in strictly monotonic sequence order", async (t) => {
+  const { daemon, url } = await setup(t);
+  const mission = daemon.store.createMission({
+    id: "mission-sse-order",
+    projectId: "project-sse-order",
+    objective: "Prove replay ordering",
+    mode: "solo",
+    squadId: "squad-sse-order",
+    leaderAgentId: "solo-engineer",
+  });
+
+  for (let index = 0; index < 600; index += 1) {
+    daemon.store.appendEvent({
+      missionId: mission.id,
+      type: "harness.output",
+      payload: { index },
+    });
+  }
+
+  const streamPromise = readMissionSse(
+    `${url}/api/missions/${mission.id}/events?after=0`,
+    30_000,
+  );
+
+  // Publish live events while the server is still replaying persisted history.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const liveSequences: number[] = [];
+  for (let index = 0; index < 80; index += 1) {
+    const event = daemon.store.appendEvent({
+      missionId: mission.id,
+      type: "harness.output",
+      payload: { live: index },
+    });
+    liveSequences.push(event.sequence);
+    daemon.bus.publish(event);
+    if (index % 8 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  }
+
+  const terminal = daemon.store.appendEvent({
+    missionId: mission.id,
+    type: "mission.completed",
+    payload: { summary: "ordering verified" },
+  });
+  liveSequences.push(terminal.sequence);
+  daemon.bus.publish(terminal);
+
+  const stream = await streamPromise;
+  assertMissionSequence(stream.events);
+  const sequences = stream.events.map((event) => event.sequence);
+  assert.equal(
+    new Set(sequences).size,
+    sequences.length,
+    "no event may be duplicated",
+  );
+  assert.equal(sequences.at(-1), terminal.sequence);
+  for (const sequence of liveSequences) {
+    assert.ok(
+      sequences.includes(sequence),
+      `live event ${sequence} must not be skipped`,
+    );
   }
 });

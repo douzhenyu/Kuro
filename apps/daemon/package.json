@@ -12,7 +12,8 @@
     "start": "node src/main.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "test:cli": "KURO_REAL_CLI_TESTS=1 node --test test/harnessDiscovery.test.ts"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",

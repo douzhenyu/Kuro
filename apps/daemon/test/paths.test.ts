@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
+  canonicalPath,
   isPathInside,
   resolveDaemonPaths,
 } from "../src/paths.ts";
@@ -40,4 +42,57 @@ test("isPathInside rejects sibling-prefix paths", () => {
   assert.equal(isPathInside("/tmp/a/b", "/tmp/a"), true);
   assert.equal(isPathInside("/tmp/ab", "/tmp/a"), false);
   assert.equal(isPathInside("/tmp/a", "/tmp/a"), false);
+});
+
+test("isPathInside treats a child literally named ..kuro as inside its parent", () => {
+  assert.equal(isPathInside("/tmp/a/..kuro", "/tmp/a"), true);
+  assert.equal(isPathInside("/tmp/a/..kuro/state.db", "/tmp/a"), true);
+  assert.equal(isPathInside("/tmp/a/../outside", "/tmp/a"), false);
+  assert.equal(isPathInside("/tmp/a", "/tmp/a"), false);
+});
+
+test("isPathInside canonicalizes real symlinks pointing into the parent", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "kuro-paths-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const homeRepo = path.join(root, "kuro-home");
+  await mkdir(path.join(homeRepo, ".kuro"), { recursive: true });
+  await writeFile(path.join(homeRepo, ".kuro", "state.db"), "", "utf8");
+
+  const aliasDir = path.join(root, "state-alias");
+  await symlink(path.join(homeRepo, ".kuro"), aliasDir, "dir");
+
+  const aliasFile = path.join(root, "state-db-link");
+  await symlink(path.join(homeRepo, ".kuro", "state.db"), aliasFile, "file");
+
+  const outside = path.join(root, "outside");
+  await mkdir(outside);
+
+  assert.equal(isPathInside(aliasDir, homeRepo), true);
+  assert.equal(isPathInside(aliasFile, homeRepo), true);
+  assert.equal(
+    isPathInside(path.join(aliasDir, "state.db"), homeRepo),
+    true,
+  );
+  assert.equal(
+    canonicalPath(aliasDir),
+    canonicalPath(path.join(homeRepo, ".kuro")),
+  );
+  assert.equal(isPathInside(outside, homeRepo), false);
+});
+
+test("canonicalPath resolves existing symlinks and preserves missing suffixes", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "kuro-canonical-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const real = path.join(root, "real");
+  await mkdir(real);
+  const alias = path.join(root, "alias");
+  await symlink(real, alias, "dir");
+
+  assert.equal(canonicalPath(alias), canonicalPath(real));
+  assert.equal(
+    canonicalPath(path.join(alias, "not", "created", "file.db")),
+    path.join(canonicalPath(real), "not", "created", "file.db"),
+  );
 });

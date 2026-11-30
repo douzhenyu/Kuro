@@ -1,3 +1,4 @@
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -36,12 +37,64 @@ export function resolveDaemonPaths(
 }
 
 export function isPathInside(candidate: string, parent: string): boolean {
-  const relative = path.relative(path.resolve(parent), path.resolve(candidate));
+  const relative = path.relative(
+    canonicalPath(parent),
+    canonicalPath(candidate),
+  );
   return (
     relative !== "" &&
-    !relative.startsWith("..") &&
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
     !path.isAbsolute(relative)
   );
+}
+
+/**
+ * Resolves symlinks in as much of `candidate` as currently exists, then re-joins
+ * the remaining segments. This lets containment checks canonicalize paths that
+ * have not been created yet without losing the real ancestor identity.
+ */
+export function canonicalPath(candidate: string): string {
+  return canonicalize(path.resolve(candidate), 0);
+}
+
+function canonicalize(resolved: string, depth: number): string {
+  const missing: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return missing.length === 0 ? real : path.join(real, ...missing.reverse());
+    } catch {
+      // `realpath` cannot resolve a symlink whose target does not exist yet.
+      // Follow it manually so a dangling alias into the parent cannot bypass
+      // containment checks merely because the target file was never created.
+      if (depth < 40) {
+        try {
+          if (lstatSync(current).isSymbolicLink()) {
+            const target = path.resolve(
+              path.dirname(current),
+              readlinkSync(current),
+            );
+            const remainder = missing.reverse();
+            return canonicalize(
+              remainder.length === 0
+                ? target
+                : path.join(target, ...remainder),
+              depth + 1,
+            );
+          }
+        } catch {
+          // Not a symlink (or already gone): keep walking up.
+        }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
 }
 
 function parsePort(value: string | undefined): number {

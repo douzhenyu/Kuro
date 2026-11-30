@@ -61,15 +61,6 @@ export async function gitInit(cwd: string): Promise<void> {
   await git(cwd, ["init", "--initial-branch=main"]);
 }
 
-export async function gitIsRepository(cwd: string): Promise<boolean> {
-  try {
-    const result = await git(cwd, ["rev-parse", "--is-inside-work-tree"]);
-    return result === "true";
-  } catch {
-    return false;
-  }
-}
-
 export async function gitTopLevel(cwd: string): Promise<string> {
   return git(cwd, ["rev-parse", "--show-toplevel"]);
 }

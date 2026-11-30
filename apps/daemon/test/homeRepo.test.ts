@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { access, readFile, rm } from "node:fs/promises";
+import { access, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { createDaemon, RuntimeStoreIsolationError } from "../src/daemon.ts";
+import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
+import { HomeRepoNestedInRepositoryError } from "../src/homeRepo.ts";
+import { canonicalPath } from "../src/paths.ts";
 import {
   makeGitRepository,
   makeTempDir,
@@ -196,4 +199,129 @@ test("reopening an initialized Home Repo is idempotent and preserves its commit"
   assert.equal((await second.homeRepo.snapshot()).habits.length, files.habits.length);
   assert.match(await readFile(deletedHabit, "utf8"), /verify-before-done/);
   assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "");
+});
+
+test("a Home Repo nested inside an enclosing business repository is rejected before any write", async (t) => {
+  const root = await makeTempDir("home-nested");
+  t.after(() => removeDir(root));
+  const businessRepo = await makeGitRepository(root);
+  const businessBefore = await repositoryFingerprint(businessRepo);
+  const nestedHome = path.join(businessRepo, "nested-kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath: nestedHome,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    (error: unknown) =>
+      error instanceof HomeRepoNestedInRepositoryError &&
+      error.homeRepoPath === nestedHome &&
+      canonicalPath(error.enclosingRepositoryPath) ===
+        canonicalPath(businessRepo),
+  );
+
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "the enclosing business repository must be untouched",
+  );
+  await assert.rejects(access(nestedHome), "no nested Home Repo directory may be created");
+  await assert.rejects(
+    access(`${stateDbPath}.lock`),
+    /ENOENT/,
+    "boot failure must release the Daemon lock",
+  );
+});
+
+test("a runtime store symlinked into the Home Repo is rejected", async (t) => {
+  const root = await makeTempDir("home-symlink-isolation");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await mkdir(path.join(homeRepoPath, ".kuro"), { recursive: true });
+  await writeFile(path.join(homeRepoPath, ".kuro", "state.db"), "", "utf8");
+
+  const alias = path.join(root, "state-alias");
+  await symlink(path.join(homeRepoPath, ".kuro"), alias, "dir");
+
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath: path.join(alias, "state.db"),
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    RuntimeStoreIsolationError,
+  );
+
+  // A dangling file symlink whose target would be created inside the Home Repo
+  // must be rejected too, not merely one pointing at an existing directory.
+  const dangling = path.join(root, "dangling-state-db");
+  await symlink(path.join(homeRepoPath, ".kuro", "new-state.db"), dangling, "file");
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath: dangling,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    RuntimeStoreIsolationError,
+  );
+});
+
+test("starter Agents bind to the only available Harness and a default Solo Project runs", async (t) => {
+  const root = await makeTempDir("home-harness-selection");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const businessRepo = await makeGitRepository(root);
+  const piAdapter = new FakeHarnessAdapter({ id: "pi" });
+
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [piAdapter],
+  });
+  t.after(() => daemon.stop());
+
+  const snapshot = await daemon.homeRepo.snapshot();
+  assert.equal(snapshot.agents.length, 3);
+  assert.ok(
+    snapshot.agents.every((agent) => agent.harness === "pi"),
+    "every starter Agent must bind to the only installed Harness",
+  );
+  const soloEngineer = snapshot.agents.find(
+    (agent) => agent.id === "solo-engineer",
+  );
+  assert.ok(soloEngineer);
+
+  const { project } = await daemon.homeRepo.registerProject({
+    name: "Pi Solo Project",
+    path: businessRepo,
+  });
+  const mission = await daemon.runner.start({
+    projectId: project.id,
+    objective: "Summarize the repository",
+  });
+  await daemon.runner.settledAll();
+
+  const detail = daemon.store.getMissionDetail(mission.id);
+  assert.ok(detail);
+  assert.equal(detail.mission.state, "completed");
+  assert.equal(detail.workerRuns[0]?.harnessId, "pi");
+  assert.equal(detail.workerRuns[0]?.agentId, "solo-engineer");
+
+  assert.equal(piAdapter.requests.length, 1);
+  assert.equal(
+    piAdapter.requests[0]?.objective,
+    "Summarize the repository",
+  );
+  assert.match(
+    piAdapter.requests[0]?.agentInstructions ?? "",
+    /pragmatic senior engineer/,
+    "the Home Repo Agent instructions must reach the Harness request",
+  );
 });
