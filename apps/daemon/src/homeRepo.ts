@@ -32,15 +32,21 @@ import {
   gitCommit,
   gitEnclosingRepository,
   gitHead,
-  gitHeadDirectories,
   gitInit,
   gitPathsChanged,
   gitPathsNotInHead,
   gitResetPaths,
+  gitShowFile,
   gitTopLevel,
+  gitTrackedPaths,
 } from "./git.ts";
 import { canonicalPath } from "./paths.ts";
-import { DEFAULT_AGENT_ID, starterFiles } from "./starter.ts";
+import {
+  DEFAULT_AGENT_ID,
+  KURO_HOME_MARKER_PATH,
+  isKuroHomeMarker,
+  starterFiles,
+} from "./starter.ts";
 
 export class HomeRepoNestedInRepositoryError extends Error {
   readonly homeRepoPath: string;
@@ -57,27 +63,35 @@ export class HomeRepoNestedInRepositoryError extends Error {
 }
 
 /**
- * The configured Home Repo path is the root of an existing repository that has
- * commits but none of Kuro's canonical directories. Seeding it would commit
- * Kuro's documentation into a business repository, so it is refused before a
- * single file is written.
+ * The configured Home Repo path is the root of an existing repository that is
+ * not Kuro's Home Repo: it carries no valid `kuro-home.yaml` marker (or, before
+ * its first commit, unrelated business files). Seeding it would commit Kuro's
+ * documentation into a business repository, so it is refused before a single
+ * file is written. This is deliberately its own failure rather than a kind of
+ * nested-repository error: nothing is nested, the target itself is foreign.
  */
-export class HomeRepoForeignRepositoryError extends HomeRepoNestedInRepositoryError {
+export class HomeRepoForeignRepositoryError extends Error {
+  readonly homeRepoPath: string;
+
   constructor(homeRepoPath: string) {
-    super(homeRepoPath, homeRepoPath);
+    super(
+      `Home Repo path ${homeRepoPath} is the root of an existing Git repository that is not a Kuro Home Repo (no valid ${KURO_HOME_MARKER_PATH} marker); point KURO_HOME_REPO at a new or Kuro-only directory instead`,
+    );
     this.name = "HomeRepoForeignRepositoryError";
-    this.message = `Home Repo path ${homeRepoPath} is the root of an existing Git repository that does not contain a Kuro Home Repo (no ${CANONICAL_HOME_REPO_DIRECTORIES.join("/, ")}/ in HEAD); point KURO_HOME_REPO at a new or Kuro-only directory instead`;
+    this.homeRepoPath = homeRepoPath;
   }
 }
 
-/**
- * Directories every Kuro Home Repo contains. A repository with commits but none
- * of them belongs to its owner, not to Kuro.
- */
-const CANONICAL_HOME_REPO_DIRECTORIES = ["habits", "agents", "squads"] as const;
-
 /** Suffix of the temporary file an atomic Home Repo write renames into place. */
 const TEMP_FILE_SUFFIX = ".kuro-tmp";
+
+/**
+ * Exactly the name `writeHomeRepoFile()` generates
+ * (`<base>.<pid>.<uuid>.kuro-tmp`). Only such names may ever be swept: a file
+ * the user named themselves is never Kuro's to delete.
+ */
+const TEMP_FILE_NAME =
+  /^.+\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.kuro-tmp$/;
 
 export class ProjectPathNotRepositoryError extends Error {
   readonly projectPath: string;
@@ -230,15 +244,21 @@ export class HomeRepo {
     await mkdir(this.path, { recursive: true });
 
     const hadHead = (await gitHead(this.path)) !== null;
-    // A repository that already has commits may be the user's business repo.
-    // Only a repository that carries Kuro's own directories is adopted; anything
-    // else is refused before a starter file or a temp file is written into it.
-    if (enclosing !== null && hadHead) {
-      await this.assertKuroOwnedRepository();
+    if (enclosing !== null) {
+      // The root of an existing repository is adopted only when it proves it is
+      // Kuro's own repository: a committed repository must carry the marker in
+      // `HEAD`, and one without commits must still be provably empty or an
+      // interrupted first Kuro boot. Anything else is a business repository and
+      // is refused before a starter file or a temp file is written into it.
+      if (hadHead) {
+        await this.assertKuroHomeRepoInHead();
+      } else {
+        await this.assertInitializableRepository();
+      }
     }
     // A crashed rename can leave a temp file behind. It is never knowledge, so
     // it is removed before the repair commit so recovery ends on a clean tree.
-    await this.removeStaleTempFiles();
+    await this.removeStaleTempFiles(enclosing !== null);
 
     const files = starterFiles({
       availableHarnesses: options.availableHarnesses,
@@ -283,6 +303,10 @@ export class HomeRepo {
       hadHead
         ? "chore: add missing starter Home Repo assets"
         : "chore: initialize Kuro Home Repo",
+      // Seeding this boot rewrote these files, so they are Kuro's own writes
+      // even when `HEAD` already mentions them: a starter deleted from the
+      // working tree and regenerated must end committed, not dirty.
+      written,
     );
 
     // Pre-existing user changes are never committed implicitly: only the seed
@@ -375,13 +399,16 @@ export class HomeRepo {
       // on disk but outside Git, so a retried registration repairs the Solo Squad
       // and then commits whatever the interrupted run left behind — both
       // documents in ONE commit, so the binding is never half-committed.
-      const { squadPath } = await this.ensureSoloSquad(existing);
+      const { squadPath, repaired } = await this.ensureSoloSquad(existing);
       const projectPath = projectDocumentPath(existing.id);
-      // Both documents already in HEAD means nothing is pending: a `project.md`
-      // or `squad-*.md` the user edited by hand is never committed implicitly.
+      // Both documents already in `HEAD` and untouched means nothing is
+      // pending: a `project.md` or `squad-*.md` the user edited by hand is never
+      // committed implicitly. A Squad this retry just rewrote is an exception:
+      // it is Kuro's own write, so it is committed instead of left dirty.
       await this.commitPendingPaths(
         [projectPath, squadPath],
         `fix: commit the interrupted registration of Project "${existing.name}"`,
+        repaired ? [squadPath] : [],
       );
       return { project: existing, created: false };
     }
@@ -466,19 +493,27 @@ export class HomeRepo {
   }
 
   /**
-   * Stages and commits exactly the given paths that are not yet in `HEAD`, then
-   * leaves everything else untouched. Shared by `init()` and re-registration so
-   * both repair paths agree on what a Kuro commit may contain: an existing user
-   * edit to a tracked document is never swept in.
+   * Stages and commits exactly the paths this call is allowed to touch, then
+   * leaves everything else untouched. A candidate is committed when `HEAD` does
+   * not mention it yet; a forced path is committed even when `HEAD` does, because
+   * the caller just wrote it itself.
+   *
+   * Shared by `init()` and re-registration so both repair paths agree on what a
+   * Kuro commit may contain: an existing user edit to a tracked document is
+   * neither a candidate outside `HEAD` nor forced, so it is never swept in.
    */
   private async commitPendingPaths(
-    paths: readonly string[],
+    candidatePaths: readonly string[],
     message: string,
+    forcedPaths: readonly string[] = [],
   ): Promise<void> {
-    const pendingPaths = await existingPaths(
-      this.path,
-      await gitPathsNotInHead(this.path, paths),
-    );
+    const toCommit = [
+      ...new Set([
+        ...(await gitPathsNotInHead(this.path, candidatePaths)),
+        ...forcedPaths,
+      ]),
+    ];
+    const pendingPaths = await existingPaths(this.path, toCommit);
     if (
       pendingPaths.length === 0 ||
       !(await gitPathsChanged(this.path, pendingPaths))
@@ -490,64 +525,60 @@ export class HomeRepo {
   }
 
   /**
-   * Refuses a repository with commits that is not a Kuro Home Repo. Discovery is
-   * name-based: a top-level `habits/`, `agents/`, or `squads/` directory in
-   * `HEAD` is the only evidence that this repository is Kuro's own.
+   * Refuses a committed repository that is not a Kuro Home Repo. Only the
+   * explicit `kuro-home.yaml` marker in `HEAD` proves ownership: a business
+   * repository may legitimately contain an `agents/` directory of its own.
    */
-  private async assertKuroOwnedRepository(): Promise<void> {
-    const directories = new Set(
-      await gitHeadDirectories(this.path, CANONICAL_HOME_REPO_DIRECTORIES),
-    );
-    if (
-      CANONICAL_HOME_REPO_DIRECTORIES.some((directory) =>
-        directories.has(directory),
-      )
-    ) {
-      return;
-    }
+  private async assertKuroHomeRepoInHead(): Promise<void> {
+    const marker = await gitShowFile(this.path, `HEAD:${KURO_HOME_MARKER_PATH}`);
+    if (marker !== null && isKuroHomeMarker(marker)) return;
     throw new HomeRepoForeignRepositoryError(this.path);
   }
 
   /**
-   * Removes temp files an interrupted atomic write left inside the Home Repo, so
-   * recovery never ends on a dirty working tree. A `lstat` is consulted for every
-   * candidate: a symlink that merely looks like a temp file belongs to its owner
-   * and is never followed or deleted.
+   * Refuses a repository without commits that holds anything other than a
+   * brand-new `git init`, an interrupted first Kuro boot's marker, and that
+   * boot's starter or temp files. A business repository `git init`'d but not
+   * yet committed would otherwise be seeded and committed by Kuro.
    */
-  private async removeStaleTempFiles(): Promise<void> {
-    let entries;
-    try {
-      entries = await readdir(this.path, {
-        recursive: true,
-        withFileTypes: true,
-      });
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return;
-      throw error;
+  private async assertInitializableRepository(): Promise<void> {
+    const relativePaths = await listRegularFiles(this.path);
+    if (relativePaths.length === 0) return;
+    const marker = await readFileIfExists(
+      path.join(this.path, KURO_HOME_MARKER_PATH),
+    );
+    if (marker === null || !isKuroHomeMarker(marker)) {
+      throw new HomeRepoForeignRepositoryError(this.path);
     }
+    const starterPaths = new Set(Object.keys(starterFiles()));
+    const foreign = relativePaths.some(
+      (relativePath) =>
+        !starterPaths.has(relativePath) &&
+        !TEMP_FILE_NAME.test(path.basename(relativePath)),
+    );
+    if (foreign) throw new HomeRepoForeignRepositoryError(this.path);
+  }
 
-    for (const entry of entries) {
-      if (!entry.name.endsWith(TEMP_FILE_SUFFIX)) continue;
-      const target = path.join(entry.parentPath, entry.name);
-      const relative = path.relative(this.path, target);
-      if (
-        relative === "" ||
-        relative === ".." ||
-        relative.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relative) ||
-        relative.split(path.sep)[0] === ".git"
-      ) {
-        continue;
-      }
-      let info;
-      try {
-        info = await lstat(target);
-      } catch (error) {
-        if (isErrno(error, "ENOENT")) continue;
-        throw error;
-      }
-      if (!info.isFile() || info.isSymbolicLink()) continue;
-      await rm(target, { force: true });
+  /**
+   * Removes temp files an interrupted atomic write left inside the Home Repo, so
+   * recovery never ends on a dirty working tree. Only names `writeHomeRepoFile()`
+   * generates are candidates, and only while Git does not track them: a file the
+   * user named, a committed file, a symlink, and anything inside Git metadata or
+   * a nested repository belong to their owner and are never touched.
+   */
+  private async removeStaleTempFiles(isRepository: boolean): Promise<void> {
+    const files: string[] = [];
+    await walkRegularFiles(this.path, this.path, files);
+    const relativePaths = files
+      .filter((file) => TEMP_FILE_NAME.test(path.basename(file)))
+      .map((file) => path.relative(this.path, file));
+    if (relativePaths.length === 0) return;
+    const tracked = new Set(
+      isRepository ? await gitTrackedPaths(this.path, relativePaths) : [],
+    );
+    for (const relativePath of relativePaths) {
+      if (tracked.has(relativePath)) continue;
+      await rm(path.join(this.path, relativePath), { force: true });
     }
   }
 
@@ -793,6 +824,55 @@ async function fileExists(target: string): Promise<boolean> {
     return (await stat(target)).isFile();
   } catch {
     return false;
+  }
+}
+
+/** File contents, or `null` when the file does not exist. */
+async function readFileIfExists(target: string): Promise<string | null> {
+  try {
+    return await readFile(target, "utf8");
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return null;
+    throw error;
+  }
+}
+
+/**
+ * Regular files under `root`, relative to it and sorted. Git metadata and nested
+ * repositories are never entered: their contents belong to their own owner, so
+ * Kuro neither inspects nor stages nor deletes anything inside them.
+ */
+async function listRegularFiles(root: string): Promise<string[]> {
+  const files: string[] = [];
+  await walkRegularFiles(root, root, files);
+  return files.map((file) => path.relative(root, file)).sort();
+}
+
+async function walkRegularFiles(
+  root: string,
+  directory: string,
+  into: string[],
+): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return;
+    throw error;
+  }
+  if (directory !== root && entries.some((entry) => entry.name === ".git")) {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.name === ".git") continue;
+    const target = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      await walkRegularFiles(root, target, into);
+      continue;
+    }
+    // A symlink is reported as neither a file nor a directory: it is left to
+    // its owner instead of being followed out of the Home Repo.
+    if (entry.isFile()) into.push(target);
   }
 }
 

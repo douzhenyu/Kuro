@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import {
   access,
   chmod,
@@ -37,6 +38,9 @@ import {
 
 const fakeAdapters = (): FakeHarnessAdapter[] => [new FakeHarnessAdapter()];
 
+/** Suffix `writeHomeRepoFile()` gives the temp file an atomic write renames. */
+const TEMP_SUFFIX = ".kuro-tmp";
+
 /**
  * Leaves a registered Project's documents on disk but outside Git, exactly as a
  * crash between the binding writes and their commit would.
@@ -63,9 +67,11 @@ async function simulateCrashedRegistration(
   }
 }
 
-test("gitEnvironment isolates config overrides, user/system config, and hooks", () => {
+test("gitEnvironment isolates config overrides, user/system config, hooks, and locale", () => {
   const env = gitEnvironment({
     PATH: "/usr/local/bin:/usr/bin",
+    LC_ALL: "de_DE.UTF-8",
+    LANG: "de_DE.UTF-8",
     GIT_CONFIG_PARAMETERS: "'core.hooksPath=/tmp/evil-hooks'",
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "core.hooksPath",
@@ -93,6 +99,10 @@ test("gitEnvironment isolates config overrides, user/system config, and hooks", 
   assert.equal(env.GIT_TERMINAL_PROMPT, "0");
   assert.equal(env.GIT_OPTIONAL_LOCKS, "0");
   assert.equal(env.PATH, "/usr/local/bin:/usr/bin");
+  // Git diagnostics are parsed to tell "not a repository" apart from a real
+  // failure, so their locale must never vary with the user's environment.
+  assert.equal(env.LC_ALL, "C");
+  assert.equal(env.LANG, "C");
 });
 
 test("registering a Project never runs a repository post-commit hook", async (t) => {
@@ -349,6 +359,41 @@ test("reopening an initialized Home Repo is idempotent and preserves its commit"
   assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "");
 });
 
+test("a repository whose directory name ends in a space keeps that path verbatim", async (t) => {
+  const root = await makeTempDir("home-trailing-space");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const nameWithTrailingSpace = "repo-with-space ";
+  const businessRepo = await makeGitRepository(root, nameWithTrailingSpace);
+  await mkdir(path.join(businessRepo, "src"), { recursive: true });
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+  const { project } = await homeRepo.registerProject({
+    name: "Spaced Repository",
+    // Registered from a subdirectory: `rev-parse --show-toplevel` is what names
+    // the repository, and it must not be trimmed of meaningful spaces.
+    path: path.join(businessRepo, "src"),
+  });
+
+  assert.equal(project.path.endsWith(nameWithTrailingSpace), true);
+  assert.equal(
+    path.basename(project.path),
+    nameWithTrailingSpace,
+    "the trailing space of the repository name must survive registration",
+  );
+  assert.equal(
+    canonicalPath(project.path),
+    canonicalPath(businessRepo),
+    "registration must name the same repository Git reported",
+  );
+  assert.equal(
+    path.basename((await homeRepo.requireProject(project.id)).path),
+    nameWithTrailingSpace,
+    "the committed binding must preserve the path byte-for-byte",
+  );
+});
+
 test("a Home Repo nested inside an enclosing business repository is rejected before any write", async (t) => {
   const root = await makeTempDir("home-nested");
   t.after(() => removeDir(root));
@@ -415,6 +460,76 @@ test("pointing the Home Repo at an existing business repository root is rejected
   );
 });
 
+test("a committed business repository that happens to contain an agents/ directory is refused before any write", async (t) => {
+  const root = await makeTempDir("home-foreign-agents-directory");
+  t.after(() => removeDir(root));
+  const businessRepo = await makeGitRepository(root);
+  await mkdir(path.join(businessRepo, "agents"), { recursive: true });
+  await writeFile(
+    path.join(businessRepo, "agents", "team.md"),
+    "# Business agent roster\n",
+    "utf8",
+  );
+  await runGit(businessRepo, ["add", "--all"]);
+  await gitCommit(businessRepo, "feat: add the business agent roster");
+  const businessBefore = await repositoryFingerprint(businessRepo);
+
+  // A top-level `agents/` directory is not evidence of a Home Repo: only the
+  // explicit `kuro-home.yaml` marker is.
+  await assert.rejects(
+    new HomeRepo({ path: businessRepo }).init(),
+    (error: unknown) =>
+      error instanceof HomeRepoForeignRepositoryError &&
+      canonicalPath(error.homeRepoPath) === canonicalPath(businessRepo),
+  );
+
+  assert.equal(
+    new HomeRepoForeignRepositoryError(businessRepo) instanceof
+      HomeRepoNestedInRepositoryError,
+    false,
+    "a foreign repository is its own failure, not a kind of nested repository",
+  );
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "a business repository that merely has an agents/ folder must stay untouched",
+  );
+});
+
+test("an uncommitted business repository with no HEAD is refused before any write", async (t) => {
+  const root = await makeTempDir("home-foreign-uncommitted");
+  t.after(() => removeDir(root));
+  const businessRepo = path.join(root, "uncommitted-business");
+  await mkdir(businessRepo, { recursive: true });
+  await runGit(businessRepo, ["init", "--initial-branch=main"]);
+  await writeFile(
+    path.join(businessRepo, "src.ts"),
+    "export const answer = 42;\n",
+    "utf8",
+  );
+  const entriesBefore = (await readdir(businessRepo, { recursive: true })).sort();
+
+  // `git init` without a commit bypasses a HEAD-based check, so the directory
+  // itself must be proven safe before a single Kuro file is written.
+  await assert.rejects(
+    new HomeRepo({ path: businessRepo }).init(),
+    (error: unknown) =>
+      error instanceof HomeRepoForeignRepositoryError &&
+      canonicalPath(error.homeRepoPath) === canonicalPath(businessRepo),
+  );
+
+  assert.deepEqual(
+    (await readdir(businessRepo, { recursive: true })).sort(),
+    entriesBefore,
+    "an uncommitted business repository must gain no Kuro file",
+  );
+  assert.equal(
+    await runGit(businessRepo, ["status", "--porcelain"]),
+    "?? src.ts",
+    "the business file must stay untracked and nothing may be staged",
+  );
+});
+
 test("a corrupt .git/config is reported instead of being mistaken for a non-repository location", async (t) => {
   const root = await makeTempDir("home-corrupt-git-config");
   t.after(() => removeDir(root));
@@ -454,6 +569,44 @@ test("a corrupt .git/config is reported instead of being mistaken for a non-repo
     (await readdir(businessRepo, { recursive: true })).sort(),
     entriesBefore,
     "the broken repository must not gain any Kuro file",
+  );
+});
+
+test("an invalid Daemon port is rejected before the runtime store is opened", async (t) => {
+  const root = await makeTempDir("daemon-invalid-port");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+
+  for (const port of [-1, 65536, 1.5]) {
+    await assert.rejects(
+      createDaemon({
+        homeRepoPath,
+        stateDbPath,
+        port,
+        adapters: fakeAdapters(),
+      }),
+      (error: unknown) => error instanceof Error && /port/i.test(error.message),
+      `port ${port} must be rejected`,
+    );
+  }
+
+  // A rejected port must never acquire SQLite ownership of `state.db`, and must
+  // never seed the Home Repo either.
+  await assert.rejects(
+    access(stateDbPath),
+    /ENOENT/,
+    "no runtime store file may be created for an invalid port",
+  );
+  await assert.rejects(
+    access(path.dirname(stateDbPath)),
+    /ENOENT/,
+    "no runtime store directory may be created for an invalid port",
+  );
+  await assert.rejects(
+    access(homeRepoPath),
+    /ENOENT/,
+    "an invalid port must be rejected before the Home Repo is seeded",
   );
 });
 
@@ -1064,6 +1217,65 @@ test("a re-registration never commits a manual edit to a Project with a non-ASCI
   assert.equal(await readFile(projectPath, "utf8"), projectEdit);
 });
 
+test("a retried registration commits a regenerated tracked Solo Squad cleanly", async (t) => {
+  const root = await makeTempDir("home-regenerated-squad");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const businessRepo = await makeGitRepository(root);
+
+  const homeRepo = new HomeRepo({ path: homeRepoPath });
+  await homeRepo.init();
+  const { project } = await homeRepo.registerProject({
+    name: "Regenerated Squad",
+    path: businessRepo,
+  });
+  const squadRelativePath = `squads/${project.squad}.md`;
+  const squadPath = path.join(homeRepoPath, squadRelativePath);
+
+  // The user customizes the Zero-member Squad and commits that edit.
+  await writeFile(
+    squadPath,
+    `${await readFile(squadPath, "utf8")}\nUser customization.\n`,
+    "utf8",
+  );
+  await runGit(homeRepoPath, ["add", "--", squadRelativePath]);
+  await gitCommit(homeRepoPath, "chore: customize the Solo Squad");
+
+  // The Squad file then vanishes from the working tree without a committed
+  // deletion, exactly as a crash during a rewrite would leave it.
+  await rm(squadPath);
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain", "--", squadRelativePath]),
+    `D ${squadRelativePath}`,
+    "the deleted Squad must start out uncommitted",
+  );
+
+  const again = await homeRepo.registerProject({
+    name: "Regenerated Squad",
+    path: businessRepo,
+  });
+
+  assert.equal(again.created, false);
+  await access(squadPath);
+  assert.match(
+    await readFile(squadPath, "utf8"),
+    new RegExp(`id: ${project.squad}`),
+    "the regenerated Squad must be the repaired Solo Squad",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["status", "--porcelain"]),
+    "",
+    "a reparsed Squad that Kuro rewrote must be committed instead of left dirty",
+  );
+  assert.equal(
+    await homeRepo
+      .findSquad(project.squad)
+      .then((squad) => squad?.members.length),
+    0,
+    "the committed Squad must stay a Zero-member Solo Squad",
+  );
+});
+
 test("init() removes atomic-write temp files left behind by a crashed rename", async (t) => {
   const root = await makeTempDir("home-stale-temp-file");
   t.after(() => removeDir(root));
@@ -1073,7 +1285,7 @@ test("init() removes atomic-write temp files left behind by a crashed rename", a
   const leftoverPath = path.join(
     homeRepoPath,
     "agents",
-    "solo-engineer.md.999.abcd.kuro-tmp",
+    `solo-engineer.md.999.${randomUUID()}${TEMP_SUFFIX}`,
   );
   await writeFile(leftoverPath, "# truncated write", "utf8");
   assert.notEqual(
@@ -1113,6 +1325,66 @@ test("init() removes atomic-write temp files left behind by a crashed rename", a
     (await lstat(strayLink)).isSymbolicLink(),
     true,
     "a symlink that merely looks like a temp file is left for its owner",
+  );
+});
+
+test("init() only sweeps untracked Kuro temp files and never enters a nested repository", async (t) => {
+  const root = await makeTempDir("home-temp-scope");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  // A file the user named themselves is never Kuro's to delete, even when it
+  // ends in the temp suffix.
+  const userNamedPath = path.join(homeRepoPath, `notes${TEMP_SUFFIX}`);
+  await writeFile(userNamedPath, "user notes", "utf8");
+
+  // A tracked file that merely matches the writer pattern belongs to Git.
+  const trackedRelativePath = `agents/foo.123.${randomUUID()}${TEMP_SUFFIX}`;
+  const trackedPath = path.join(homeRepoPath, trackedRelativePath);
+  await writeFile(trackedPath, "tracked", "utf8");
+  await runGit(homeRepoPath, ["add", "--", trackedRelativePath]);
+  await gitCommit(homeRepoPath, "test: track a temp-looking file");
+
+  // A nested repository is somebody's Project: its files are never swept.
+  const nestedRepo = path.join(homeRepoPath, "projects", "nested-repo");
+  await mkdir(nestedRepo, { recursive: true });
+  await runGit(nestedRepo, ["init", "--initial-branch=main"]);
+  const nestedTempPath = path.join(
+    nestedRepo,
+    `notes.md.999.${randomUUID()}${TEMP_SUFFIX}`,
+  );
+  await writeFile(nestedTempPath, "nested", "utf8");
+
+  // A genuine crashed-rename leftover inside the Home Repo is still swept.
+  const leftoverPath = path.join(
+    homeRepoPath,
+    "agents",
+    `solo-engineer.md.999.${randomUUID()}${TEMP_SUFFIX}`,
+  );
+  await writeFile(leftoverPath, "# truncated write", "utf8");
+
+  await new HomeRepo({ path: homeRepoPath }).init();
+
+  assert.equal(
+    await readFile(userNamedPath, "utf8"),
+    "user notes",
+    "a user-named *.kuro-tmp file must never be deleted",
+  );
+  assert.equal(
+    await readFile(trackedPath, "utf8"),
+    "tracked",
+    "a tracked file must never be deleted, even when its name matches the writer pattern",
+  );
+  assert.equal(
+    await readFile(nestedTempPath, "utf8"),
+    "nested",
+    "cleanup must never descend into a nested repository",
+  );
+  await assert.rejects(
+    access(leftoverPath),
+    /ENOENT/,
+    "an untracked writer-shaped temp file must still be swept",
   );
 });
 

@@ -16,6 +16,7 @@ import { HomeRepo } from "./homeRepo.ts";
 import { createHttpApp } from "./http.ts";
 import { DaemonShuttingDownError, MissionRunner } from "./missionRunner.ts";
 import {
+  assertValidPort,
   canonicalPath,
   isPathInside,
   resolveDaemonPaths,
@@ -119,21 +120,23 @@ export class KuroDaemon {
   }
 
   /**
-   * Boots the HTTP listener and hands back its address. A `stop()` that runs
-   * while the bind is still in flight closes the server out from under it, so the
-   * wait also settles on `'close'` and reports shutdown instead of resolving a
-   * URL that was already decommissioned.
+   * Boots the HTTP listener and hands back its address. `serve()` itself is
+   * entered inside the `try` so a synchronous throw from it releases the
+   * runtime store through the same teardown path as a failed bind. A `stop()`
+   * that runs while the bind is still in flight closes the server out from
+   * under it, so the wait also settles on `'close'` and reports shutdown
+   * instead of resolving a URL that was already decommissioned.
    */
   private async bind(): Promise<DaemonAddress> {
-    const server = serve({
-      fetch: this.app.fetch,
-      hostname: this.paths.host,
-      port: this.paths.port,
-    });
-    // Published before `'listening'`: a concurrent `stop()` owns a handle it can
-    // close even while the OS bind is still pending.
-    this.server = server;
     try {
+      const server = serve({
+        fetch: this.app.fetch,
+        hostname: this.paths.host,
+        port: this.paths.port,
+      });
+      // Published before `'listening'`: a concurrent `stop()` owns a handle it
+      // can close even while the OS bind is still pending.
+      this.server = server;
       await new Promise<void>((resolve, reject) => {
         const cleanup = (): void => {
           server.off("listening", onListening);
@@ -225,6 +228,10 @@ export async function createDaemon(
     host: options.host ?? envPaths.host,
     port: options.port ?? envPaths.port,
   };
+
+  // The port is validated before anything touches the disk so an invalid port
+  // never acquires SQLite ownership of the runtime store.
+  assertValidPort(paths.port);
 
   // The Home Repo check runs first: it needs no disk reads and no writes.
   assertRuntimeStoreOutside(

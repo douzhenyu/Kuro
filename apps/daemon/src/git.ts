@@ -67,7 +67,7 @@ const GIT_CONFIG_ENTRY_ENV = /^GIT_CONFIG_(?:KEY|VALUE)_/;
 /**
  * Sanitized environment for every Git child process: repository and config
  * overrides are removed before the non-interactive, lock-free settings are
- * applied.
+ * applied, and the locale is pinned so Git diagnostics stay parseable.
  */
 export function gitEnvironment(
   env: NodeJS.ProcessEnv = process.env,
@@ -86,6 +86,10 @@ export function gitEnvironment(
   sanitized.GIT_CONFIG_GLOBAL = devNull;
   sanitized.GIT_TERMINAL_PROMPT = "0";
   sanitized.GIT_OPTIONAL_LOCKS = "0";
+  // Git diagnostics are matched to tell "not a repository" apart from a real
+  // failure, so their language must never vary with the user's environment.
+  sanitized.LC_ALL = "C";
+  sanitized.LANG = "C";
   return sanitized;
 }
 
@@ -140,11 +144,23 @@ export async function gitInit(cwd: string): Promise<void> {
 }
 
 export async function gitTopLevel(cwd: string): Promise<string> {
-  return git(cwd, ["rev-parse", "--show-toplevel"]);
+  return stripLineTerminator(
+    await git(cwd, ["rev-parse", "--show-toplevel"], { trim: false }),
+  );
+}
+
+/**
+ * Strips only the single line terminator Git ends a path with. A trailing space
+ * is a meaningful part of a directory name and must never be trimmed away.
+ */
+function stripLineTerminator(output: string): string {
+  return output.replace(/\r?\n$/, "");
 }
 
 async function gitAbsoluteGitDir(cwd: string): Promise<string> {
-  return git(cwd, ["rev-parse", "--absolute-git-dir"]);
+  return stripLineTerminator(
+    await git(cwd, ["rev-parse", "--absolute-git-dir"], { trim: false }),
+  );
 }
 
 /**
@@ -164,10 +180,12 @@ export interface EnclosingRepository {
  * Every other failure (a corrupt `.git/config`, a permission error, a broken
  * object store) is a real error and must be reported instead of being answered
  * with "no repository here" — otherwise SQLite state could be written into a
- * Git-tracked tree Kuro could not even read.
+ * Git-tracked tree Kuro could not even read. The patterns are anchored to a
+ * whole `fatal:` line so a diagnostic that merely quotes the phrase somewhere
+ * in the middle can never be mistaken for "not a repository".
  */
-const NOT_A_REPOSITORY_ERROR = /not a git repository/i;
-const NOT_A_WORK_TREE_ERROR = /must be run in a work tree/i;
+const NOT_A_REPOSITORY_ERROR = /^fatal: not a git repository\b/m;
+const NOT_A_WORK_TREE_ERROR = /^fatal: this operation must be run in a work tree\b/m;
 
 /**
  * Nearest Git repository containing `target`, walking up past path segments
@@ -242,6 +260,22 @@ export async function gitHead(cwd: string): Promise<string | null> {
   }
 }
 
+/**
+ * The contents of `objectPath` (for example `HEAD:kuro-home.yaml`), or `null`
+ * when `HEAD` or that path does not exist. Used to prove a repository carries
+ * Kuro's own marker before it is adopted as the Home Repo.
+ */
+export async function gitShowFile(
+  cwd: string,
+  objectPath: string,
+): Promise<string | null> {
+  try {
+    return await git(cwd, ["show", objectPath], { trim: false });
+  } catch {
+    return null;
+  }
+}
+
 export async function gitAdd(
   cwd: string,
   paths: readonly string[],
@@ -283,30 +317,6 @@ export async function gitPathsChanged(
   return (await git(cwd, ["status", "--porcelain", "--", ...paths])) !== "";
 }
 
-/**
- * The entries `HEAD` commits as a directory among `names`. The `ls-tree` type
- * column is what identifies a tree, so a plain file that happens to share a
- * canonical name is not mistaken for one. `-z` keeps names verbatim.
- */
-export async function gitHeadDirectories(
-  cwd: string,
-  names: readonly string[],
-): Promise<string[]> {
-  if (names.length === 0) return [];
-  const listed = await git(cwd, ["ls-tree", "-z", "HEAD", "--", ...names], {
-    trim: false,
-  });
-  const directories: string[] = [];
-  for (const record of splitNulSeparated(listed)) {
-    const separator = record.indexOf("\t");
-    if (separator < 0) continue;
-    const type = record.slice(0, separator).split(" ")[1];
-    const name = record.slice(separator + 1);
-    if (type === "tree" && name !== "") directories.push(name);
-  }
-  return directories;
-}
-
 /** Splits `-z` output, which separates entries with — and ends on — a NUL. */
 function splitNulSeparated(output: string): string[] {
   return output.split("\0").filter((entry) => entry !== "");
@@ -338,6 +348,22 @@ export async function gitPathsNotInHead(
     for (const entry of splitNulSeparated(listed)) inHead.add(entry);
   }
   return paths.filter((candidate) => !inHead.has(candidate));
+}
+
+/**
+ * The subset of `paths` that Git tracks (they exist in the index). Used to
+ * guarantee a sweep of leftover temp files never deletes a file that belongs to
+ * Git — a tracked file is its owner's, whatever its name looks like.
+ */
+export async function gitTrackedPaths(
+  cwd: string,
+  paths: readonly string[],
+): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const listed = await git(cwd, ["ls-files", "-z", "--", ...paths], {
+    trim: false,
+  });
+  return splitNulSeparated(listed);
 }
 
 export async function gitResetPaths(

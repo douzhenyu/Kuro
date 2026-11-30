@@ -1,10 +1,38 @@
 import type { HarnessId } from "@kuro/core";
+import { parse as parseYaml } from "yaml";
 import { serializeDocument } from "./documents.ts";
 
 /**
  * Starter Home Repo assets: portable Markdown the user can edit freely.
  * Runtime state never lands here (ADR-0009).
  */
+
+/**
+ * Explicit evidence that a Git repository is Kuro's Home Repo. Directory names
+ * such as `agents/` are not evidence — a business repository may well have one
+ * — so adoption of an existing repository requires this committed marker.
+ */
+export const KURO_HOME_MARKER_PATH = "kuro-home.yaml";
+export const KURO_HOME_MARKER_SCHEMA = "kuro-home-repo";
+export const KURO_HOME_MARKER_VERSION = 1;
+
+const kuroHomeMarker = `schema: ${KURO_HOME_MARKER_SCHEMA}\nversion: ${KURO_HOME_MARKER_VERSION}\n`;
+
+/** True when `content` is a Kuro Home Repo marker document for this version. */
+export function isKuroHomeMarker(content: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(content);
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== "object" || parsed === null) return false;
+  const marker = parsed as { schema?: unknown; version?: unknown };
+  return (
+    marker.schema === KURO_HOME_MARKER_SCHEMA &&
+    marker.version === KURO_HOME_MARKER_VERSION
+  );
+}
 
 export const DEFAULT_AGENT_ID = "solo-engineer";
 export const REVIEW_AGENT_ID = "code-reviewer";
@@ -143,6 +171,10 @@ This repository is the single source of truth for your human-readable Kuro
 knowledge: Habits, reusable Agents, Squads, Project bindings, and (later) Skills
 and Evolution history. It is safe to sync to a private Git remote.
 
+\`kuro-home.yaml\` is the marker that identifies this directory as a Kuro Home
+Repo. Keep it: without it Kuro refuses to adopt the repository, so a business
+repository pointed at by mistake is never seeded with Kuro's documentation.
+
 Runtime state (Missions, Tasks, Worker Runs, events) lives outside this
 repository in the local SQLite store, by default \`~/.kuro/state.db\`.
 `;
@@ -166,6 +198,10 @@ export function starterFiles(
   options: StarterFileOptions = {},
 ): Record<string, string> {
   return {
+    // The marker is written first: a first boot interrupted early must never
+    // leave a directory that looks foreign merely because it crashed before the
+    // marker landed on disk.
+    [KURO_HOME_MARKER_PATH]: kuroHomeMarker,
     "README.md": readme,
     ".gitignore": gitignore,
     ...globalHabits,

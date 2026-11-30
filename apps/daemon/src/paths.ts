@@ -120,6 +120,18 @@ function canonicalize(resolved: string, depth: number): string {
   }
 }
 
+/**
+ * Validates a resolved listening port before anything binds. `0` asks the OS
+ * for an ephemeral local port; any other non-integer or out-of-range value could
+ * never bind, so it must fail before the runtime store claims SQLite ownership.
+ */
+export function assertValidPort(port: number): number {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid Daemon port: ${port}`);
+  }
+  return port;
+}
+
 function parsePort(value: string | undefined): number {
   if (!value?.trim()) return DEFAULT_DAEMON_PORT;
   const parsed = Number.parseInt(value, 10);
