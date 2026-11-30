@@ -153,6 +153,9 @@ export class CliHarnessAdapter implements HarnessAdapter {
     };
 
     let terminal: HarnessStreamEvent | null = null;
+    // True once our own post-terminal cleanup killed the CLI. Its exit status is
+    // then meaningless as evidence about the run's outcome.
+    let terminatedAfterTerminal = false;
 
     try {
       if (child.stdout) {
@@ -178,10 +181,38 @@ export class CliHarnessAdapter implements HarnessAdapter {
         // event. The consumer must never see a finished Mission whose child
         // process is still alive.
         if (!(await waitForExit(TERMINAL_EXIT_GRACE_MS))) {
+          terminatedAfterTerminal = true;
           terminate();
           await closed;
         }
-        yield terminal;
+
+        const terminalEvent = terminal;
+        if (terminalEvent.type === "completed" && !terminatedAfterTerminal) {
+          // A CLI that announces `completed` and then exits on its own with a
+          // failure status is reporting a broken run (e.g. a crash during
+          // cleanup), so its voluntary exit status wins over the event.
+          const { code, signal: exitSignal } = exitInfo ?? {
+            code: null,
+            signal: null,
+          };
+          if (exitSignal !== null) {
+            yield {
+              type: "failed",
+              reason: `Harness ${this.descriptor.id} terminated by ${exitSignal}`,
+            };
+            return;
+          }
+          if (code !== 0) {
+            yield {
+              type: "failed",
+              reason:
+                stderr.trim() ||
+                `Harness ${this.descriptor.id} exited with code ${code ?? "unknown"}`,
+            };
+            return;
+          }
+        }
+        yield terminalEvent;
         return;
       }
 

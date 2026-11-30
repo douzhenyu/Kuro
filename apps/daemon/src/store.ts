@@ -5,6 +5,7 @@ import {
   assertMissionTransition,
   isInflightMissionState,
 } from "@kuro/core";
+import { canonicalPath } from "./paths.ts";
 import type {
   HarnessId,
   InterruptedRecoverySummary,
@@ -66,6 +67,20 @@ interface EventRow {
 export interface RuntimeStoreOptions {
   path: string;
   now?: () => Date;
+}
+
+/**
+ * Thrown when a second Daemon tries to own a runtime store that another Daemon
+ * (in this process or any other) already owns.
+ */
+export class DaemonAlreadyRunningError extends Error {
+  readonly stateDbPath: string;
+
+  constructor(stateDbPath: string) {
+    super(`Another Kuro Daemon already owns the runtime store ${stateDbPath}`);
+    this.name = "DaemonAlreadyRunningError";
+    this.stateDbPath = stateDbPath;
+  }
 }
 
 export interface CreateMissionInput {
@@ -149,6 +164,57 @@ CREATE INDEX IF NOT EXISTS idx_worker_runs_mission ON worker_runs(mission_id);
 CREATE INDEX IF NOT EXISTS idx_mission_events_mission ON mission_events(mission_id, sequence);
 `;
 
+const SQLITE_BUSY_ERRCODE = 5;
+const SQLITE_LOCKED_ERRCODE = 6;
+
+function isSqliteBusy(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { errcode, message } = error as { errcode?: unknown; message?: unknown };
+  if (errcode === SQLITE_BUSY_ERRCODE || errcode === SQLITE_LOCKED_ERRCODE) {
+    return true;
+  }
+  return typeof message === "string" && message.includes("database is locked");
+}
+
+/**
+ * Opens the runtime store and takes exclusive ownership of it (ADR-0009).
+ *
+ * SQLite holds an OS-kernel `fcntl` inode lock (plus a per-inode lock table for
+ * same-process handles) from the first write until the handle is closed. Taking
+ * that lock inside one immediate write transaction therefore grants ownership
+ * atomically: symlink aliases, concurrent in-process boots, and separate OS
+ * processes all observe `SQLITE_BUSY` before they can read or mutate a row, and
+ * an abruptly killed Daemon releases the lock with no stale lock files.
+ */
+function openExclusiveRuntimeStore(dbPath: string): DatabaseSync {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath);
+    // Fail fast instead of waiting for another owner to release the store.
+    db.exec("PRAGMA busy_timeout = 0;");
+    db.exec("PRAGMA locking_mode = EXCLUSIVE;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      db.exec(SCHEMA);
+      db.exec("COMMIT;");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK;");
+      } catch {
+        // SQLite may have rolled the transaction back on its own.
+      }
+      throw error;
+    }
+    return db;
+  } catch (error) {
+    db?.close();
+    if (isSqliteBusy(error)) throw new DaemonAlreadyRunningError(dbPath);
+    throw error;
+  }
+}
+
 /**
  * The local runtime store (ADR-0009): SQLite is authoritative for Missions,
  * Tasks, Worker Runs, and execution events. It is never the Home Repo.
@@ -159,15 +225,21 @@ export class RuntimeStore {
   private readonly now: () => Date;
 
   constructor(options: RuntimeStoreOptions) {
-    this.path = options.path === ":memory:" ? options.path : path.resolve(options.path);
     this.now = options.now ?? (() => new Date());
-    if (this.path !== ":memory:") {
-      mkdirSync(path.dirname(this.path), { recursive: true });
+    if (options.path === ":memory:") {
+      this.path = options.path;
+      this.db = new DatabaseSync(this.path);
+      this.db.exec("PRAGMA foreign_keys = ON;");
+      this.db.exec(SCHEMA);
+      return;
     }
-    this.db = new DatabaseSync(this.path);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA foreign_keys = ON;");
-    this.db.exec(SCHEMA);
+
+    const resolvedPath = path.resolve(options.path);
+    mkdirSync(path.dirname(resolvedPath), { recursive: true });
+    // Every alias of the same database must report the same identity.
+    const canonicalDbPath = canonicalPath(resolvedPath);
+    this.path = canonicalDbPath;
+    this.db = openExclusiveRuntimeStore(canonicalDbPath);
   }
 
   createMission(input: CreateMissionInput): MissionRecord {

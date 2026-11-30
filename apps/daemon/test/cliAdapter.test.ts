@@ -220,6 +220,11 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
   assert.ok(call.args.includes("--no-session-persistence"));
   assert.ok(call.args.includes("--strict-mcp-config"));
   assert.ok(call.args.includes("--disable-slash-commands"));
+  // `project` and `local` setting sources can run startup hooks that write into
+  // the target business repository, so only user-level settings may load.
+  const settingSourcesIndex = call.args.indexOf("--setting-sources");
+  assert.ok(settingSourcesIndex > 0);
+  assert.equal(call.args[settingSourcesIndex + 1], "user");
   const systemPromptIndex = call.args.indexOf("--append-system-prompt");
   assert.ok(systemPromptIndex > 0);
   assert.equal(call.args[systemPromptIndex + 1], INSTRUCTIONS);
@@ -493,6 +498,42 @@ test("a terminal event is yielded only after the CLI process has actually exited
       (error as NodeJS.ErrnoException).code === "ESRCH",
     "the CLI process must already be dead when the terminal event is yielded",
   );
+});
+
+test("a completed event followed by a voluntary non-zero exit fails the run", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-cli-exit-code-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = path.join(directory, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/bin/sh",
+      `printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'`,
+      "exit 1",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+
+  const events = await collect(adapter, {
+    ...requestFor("claude"),
+    projectPath: directory,
+  });
+
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.ok(event?.type === "failed", "a voluntary non-zero exit must win over `completed`");
+  assert.match(event.reason, /exited with code 1/);
 });
 
 test("aborting a run terminates the CLI and reports an aborted failure", async () => {

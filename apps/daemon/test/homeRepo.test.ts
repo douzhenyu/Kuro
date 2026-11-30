@@ -261,11 +261,16 @@ test("a Home Repo nested inside an enclosing business repository is rejected bef
     "the enclosing business repository must be untouched",
   );
   await assert.rejects(access(nestedHome), "no nested Home Repo directory may be created");
-  await assert.rejects(
-    access(`${stateDbPath}.lock`),
-    /ENOENT/,
-    "boot failure must release the Daemon lock",
-  );
+
+  // A failed boot must release runtime ownership so the next boot is not
+  // blocked as "already running".
+  const recovered = await createDaemon({
+    homeRepoPath: path.join(root, "valid-kuro-home"),
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  await recovered.stop();
 });
 
 test("a runtime store symlinked into the Home Repo is rejected", async (t) => {
@@ -399,11 +404,16 @@ test("a pre-existing symlink subdirectory inside the Home Repo cannot redirect w
     businessBefore,
     "the business repository must be untouched by the escaped write",
   );
-  await assert.rejects(
-    access(`${stateDbPath}.lock`),
-    /ENOENT/,
-    "boot failure must release the Daemon lock",
-  );
+
+  // A failed boot must release runtime ownership so the next boot is not
+  // blocked as "already running".
+  const recovered = await createDaemon({
+    homeRepoPath: path.join(root, "valid-kuro-home"),
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  await recovered.stop();
 });
 
 test("Project registration refuses to follow a symlinked Home Repo subdirectory", async (t) => {
@@ -510,7 +520,9 @@ test("a Daemon whose runtime store lives inside an already registered Project re
   await first.homeRepo.registerProject({ name: "Registered", path: businessRepo });
   await first.stop();
 
-  const conflictingStateDb = path.join(businessRepo, "state", "state.db");
+  const businessBefore = await repositoryFingerprint(businessRepo);
+  const nestDirectory = path.join(businessRepo, "nested-new-dir");
+  const conflictingStateDb = path.join(nestDirectory, "state.db");
   await assert.rejects(
     createDaemon({
       homeRepoPath,
@@ -518,11 +530,21 @@ test("a Daemon whose runtime store lives inside an already registered Project re
       port: 0,
       adapters: [new FakeHarnessAdapter()],
     }),
-    RuntimeStoreIsolationError,
+    (error: unknown) =>
+      error instanceof RuntimeStoreIsolationError &&
+      error.stateDbPath === conflictingStateDb,
   );
+
+  // The isolation check must precede any disk write, including the runtime
+  // store's own parent directory inside the business repository.
   await assert.rejects(
-    access(`${conflictingStateDb}.lock`),
+    access(nestDirectory),
     /ENOENT/,
-    "boot failure must release the Daemon lock",
+    "no runtime store directory may be created inside a registered Project",
+  );
+  assert.deepEqual(
+    await repositoryFingerprint(businessRepo),
+    businessBefore,
+    "the registered business repository must be byte-for-byte untouched",
   );
 });

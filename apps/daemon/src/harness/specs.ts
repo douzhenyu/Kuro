@@ -152,6 +152,11 @@ export function cliInvocationFor(
           "--no-session-persistence",
           "--strict-mcp-config",
           "--disable-slash-commands",
+          // Only user-level settings may load. `project` and `local` sources
+          // would execute `.claude/settings*.json` startup hooks inside the
+          // target business repository, which a read-only run must never do.
+          "--setting-sources",
+          "user",
           "--append-system-prompt",
           input.agentInstructions,
           input.objective,

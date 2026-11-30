@@ -1,13 +1,3 @@
-import { randomUUID } from "node:crypto";
-import {
-  linkSync,
-  mkdirSync,
-  rmdirSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { mkdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { serve, type ServerType } from "@hono/node-server";
 import type { Hono } from "hono";
@@ -31,245 +21,9 @@ import {
   type DaemonPaths,
   RuntimeStoreIsolationError,
 } from "./paths.ts";
-import { RuntimeStore } from "./store.ts";
+import { DaemonAlreadyRunningError, RuntimeStore } from "./store.ts";
 
-export { RuntimeStoreIsolationError };
-
-export class DaemonAlreadyRunningError extends Error {
-  readonly lockPath: string;
-  readonly pid: number;
-
-  constructor(lockPath: string, pid: number) {
-    super(
-      `Another Kuro Daemon is already using this runtime store (pid ${pid}, lock ${lockPath})`,
-    );
-    this.name = "DaemonAlreadyRunningError";
-    this.lockPath = lockPath;
-    this.pid = pid;
-  }
-}
-
-interface DaemonLockOwner {
-  pid: number;
-  token: string;
-  startedAt: string;
-}
-
-interface LockFileSnapshot {
-  raw: string;
-  owner: DaemonLockOwner | null;
-}
-
-const LOCK_RETRY_ATTEMPTS = 50;
-const LOCK_RETRY_DELAY_MS = 5;
-/** A reclaim mutex older than this was left behind by a crashed reclaimer. */
-const RECLAIM_MUTEX_STALE_MS = 5_000;
-
-/**
- * Exclusive ownership of one runtime store.
- *
- * Symlink aliases to the same SQLite file resolve to the same canonical lock
- * path. The lock is published with `link(2)` from a fully written temporary
- * file, so a competing Daemon can never observe an empty/torn lock file and
- * mistake a live owner for a stale one. Stale reclamation is serialized through
- * an atomic mutex directory and re-verifies the owner before unlinking.
- */
-class DaemonRuntimeLock {
-  readonly lockPath: string;
-  private readonly token: string;
-
-  private constructor(lockPath: string, token: string) {
-    this.lockPath = lockPath;
-    this.token = token;
-  }
-
-  static async acquire(stateDbPath: string): Promise<DaemonRuntimeLock> {
-    await mkdir(path.dirname(stateDbPath), { recursive: true });
-    // Any symlink alias of the same database must map to the same lock file.
-    const lockPath = `${canonicalPath(stateDbPath)}.lock`;
-    await mkdir(path.dirname(lockPath), { recursive: true });
-
-    const token = randomUUID();
-    const payload = JSON.stringify({
-      pid: process.pid,
-      token,
-      startedAt: new Date().toISOString(),
-    } satisfies DaemonLockOwner);
-
-    for (let attempt = 0; attempt < LOCK_RETRY_ATTEMPTS; attempt += 1) {
-      if (publishLock(lockPath, payload)) {
-        return new DaemonRuntimeLock(lockPath, token);
-      }
-
-      // `EEXIST`: the lock was published atomically with complete JSON, so a
-      // live owner is detected before SQLite is opened or recovery runs.
-      const observed = await readLockFile(lockPath);
-      const owner = observed?.owner ?? null;
-      if (owner !== null && isProcessAlive(owner.pid)) {
-        throw new DaemonAlreadyRunningError(lockPath, owner.pid);
-      }
-
-      await reclaimStaleLock(lockPath);
-      await delay(LOCK_RETRY_DELAY_MS);
-    }
-
-    throw new Error(`Could not acquire Kuro Daemon lock: ${lockPath}`);
-  }
-
-  async release(): Promise<void> {
-    // Only the instance that still owns the lock may delete it.
-    const current = await readLockFile(this.lockPath);
-    if (current === null || current.owner?.token !== this.token) return;
-    try {
-      await unlink(this.lockPath);
-    } catch (error) {
-      if (!isErrno(error, "ENOENT")) throw error;
-    }
-  }
-}
-
-/**
- * Writes the complete lock payload to a unique temporary file and atomically
- * publishes it with a hard link. `lockPath` is therefore born with its content
- * already present: there is no empty-file window for a rival Daemon to observe.
- */
-function publishLock(lockPath: string, payload: string): boolean {
-  const tmpPath = `${lockPath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-    linkSync(tmpPath, lockPath);
-    return true;
-  } catch (error) {
-    if (isErrno(error, "EEXIST")) return false;
-    throw error;
-  } finally {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Already published (the link shares the inode) or never created.
-    }
-  }
-}
-
-async function reclaimStaleLock(lockPath: string): Promise<void> {
-  const mutexPath = `${lockPath}.reclaiming`;
-  if (!(await acquireReclaimMutex(mutexPath))) return;
-
-  try {
-    // Re-read inside the mutex: a lock published by a concurrently starting
-    // Daemon is live and must win; only a still-dead/invalid lock is reclaimed.
-    const current = await readLockFile(lockPath);
-    if (current === null) return;
-    if (current.owner !== null && isProcessAlive(current.owner.pid)) {
-      throw new DaemonAlreadyRunningError(lockPath, current.owner.pid);
-    }
-    try {
-      await unlink(lockPath);
-    } catch (error) {
-      if (!isErrno(error, "ENOENT")) throw error;
-    }
-  } finally {
-    try {
-      rmdirSync(mutexPath);
-    } catch {
-      // Best effort: a leftover empty mutex is aged out by the next reclaimer.
-    }
-  }
-}
-
-async function acquireReclaimMutex(mutexPath: string): Promise<boolean> {
-  for (let attempt = 0; attempt < LOCK_RETRY_ATTEMPTS; attempt += 1) {
-    try {
-      mkdirSync(mutexPath, { mode: 0o700 });
-      return true;
-    } catch (error) {
-      if (!isErrno(error, "EEXIST")) throw error;
-    }
-
-    if (reclaimMutexIsStale(mutexPath)) {
-      try {
-        rmdirSync(mutexPath);
-      } catch {
-        // Another reclaimer removed it first.
-      }
-      continue;
-    }
-
-    await delay(LOCK_RETRY_DELAY_MS * (1 + (attempt % 5)));
-  }
-  return false;
-}
-
-function reclaimMutexIsStale(mutexPath: string): boolean {
-  try {
-    return Date.now() - statSync(mutexPath).mtimeMs > RECLAIM_MUTEX_STALE_MS;
-  } catch {
-    return false;
-  }
-}
-
-async function readLockFile(
-  lockPath: string,
-): Promise<LockFileSnapshot | null> {
-  let raw: string;
-  try {
-    raw = await readFile(lockPath, "utf8");
-  } catch (error) {
-    if (isErrno(error, "ENOENT")) return null;
-    // Unreadable (e.g. a directory): treat it as an invalid, reclaimable lock.
-    return { raw: "", owner: null };
-  }
-  return { raw, owner: parseLockOwner(raw) };
-}
-
-function parseLockOwner(raw: string): DaemonLockOwner | null {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const { pid, token, startedAt } = parsed as {
-      pid?: unknown;
-      token?: unknown;
-      startedAt?: unknown;
-    };
-    if (
-      typeof pid !== "number" ||
-      !Number.isInteger(pid) ||
-      pid <= 0 ||
-      typeof startedAt !== "string"
-    ) {
-      return null;
-    }
-    return {
-      pid,
-      token: typeof token === "string" ? token : "",
-      startedAt,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return isErrno(error, "EPERM");
-  }
-}
-
-function isErrno(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === code
-  );
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+export { DaemonAlreadyRunningError, RuntimeStoreIsolationError };
 
 /** Minimal seam so tests can inject deterministic Harness discovery. */
 export interface HarnessDiscovery {
@@ -311,7 +65,6 @@ export class KuroDaemon {
   readonly paths: DaemonPaths;
   readonly recovery: InterruptedRecoverySummary;
 
-  private readonly lock: DaemonRuntimeLock;
   private server: ServerType | null = null;
   private address: DaemonAddress | null = null;
   private stopped = false;
@@ -325,7 +78,6 @@ export class KuroDaemon {
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
     recovery: InterruptedRecoverySummary;
-    lock: DaemonRuntimeLock;
   }) {
     this.paths = params.paths;
     this.homeRepo = params.homeRepo;
@@ -335,7 +87,6 @@ export class KuroDaemon {
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
     this.recovery = params.recovery;
-    this.lock = params.lock;
     this.app = createHttpApp({
       homeRepo: this.homeRepo,
       store: this.store,
@@ -378,8 +129,8 @@ export class KuroDaemon {
       };
       return this.address;
     } catch (error) {
-      // A bind failure after lock acquisition must release ownership so the
-      // next Daemon boot can recover the interrupted runtime state.
+      // A bind failure after ownership acquisition must release the runtime
+      // store so the next Daemon boot can recover the interrupted state.
       await this.stop();
       throw error;
     }
@@ -402,14 +153,20 @@ export class KuroDaemon {
         .closeAllConnections?.();
       await closed;
     }
-    try {
-      this.store.close();
-    } finally {
-      await this.lock.release();
-    }
+    // Closing the store releases SQLite's exclusive inode lock immediately.
+    this.store.close();
   }
 }
 
+/**
+ * Boots the Daemon (ADR-0002, ADR-0007).
+ *
+ * The runtime store is validated against the Home Repo and every registered
+ * Project before its parent directory or database file is touched, so a
+ * misconfigured store can never create an empty directory (or a file) inside a
+ * Git-backed knowledge root. Ownership of the store is then claimed before the
+ * Home Repo is seeded, so a losing boot writes no starter assets either.
+ */
 export async function createDaemon(
   options: CreateDaemonOptions = {},
 ): Promise<KuroDaemon> {
@@ -421,91 +178,103 @@ export async function createDaemon(
     port: options.port ?? envPaths.port,
   };
 
-  if (
-    canonicalPath(paths.stateDbPath) === canonicalPath(paths.homeRepoPath) ||
-    isPathInside(paths.stateDbPath, paths.homeRepoPath)
-  ) {
-    throw new RuntimeStoreIsolationError(
+  // The Home Repo check runs first: it needs no disk reads and no writes.
+  assertRuntimeStoreOutside(
+    paths.stateDbPath,
+    paths.homeRepoPath,
+    "the Home Repo",
+  );
+
+  // Discovery runs before Home Repo seeding so starter Agents can bind to a
+  // Harness that is actually usable on this machine.
+  const descriptors = await resolveDescriptors(options);
+  const injectedAdapters = options.adapters;
+  const adapters = new HarnessAdapterRegistry(
+    injectedAdapters ??
+      descriptors
+        .filter((descriptor) => descriptor.installed)
+        .map((descriptor) => new CliHarnessAdapter(descriptor)),
+  );
+  const availableHarnesses = injectedAdapters
+    ? [...new Set(injectedAdapters.map((adapter) => adapter.descriptor.id))]
+    : descriptors
+        .filter((descriptor) => descriptor.installed)
+        .map((descriptor) => descriptor.id);
+
+  const homeRepo = new HomeRepo({
+    path: paths.homeRepoPath,
+    stateDbPath: paths.stateDbPath,
+    now: options.now,
+    idFactory: options.idFactory,
+  });
+
+  // The runtime store may also never hide inside an already registered Project
+  // repository (ADR-0009). Registered Projects are read straight from the Home
+  // Repo documents, which needs no initialization, so this check still runs
+  // before the runtime store creates its parent directory anywhere.
+  for (const project of await homeRepo.listProjects()) {
+    assertRuntimeStoreOutside(
       paths.stateDbPath,
-      paths.homeRepoPath,
+      project.path,
+      "registered Project",
     );
   }
 
-  const lock = await DaemonRuntimeLock.acquire(paths.stateDbPath);
-
+  // Ownership is claimed before the Home Repo is seeded so exactly one Daemon
+  // ever writes starter assets, and a losing boot touches no knowledge root.
+  const store = new RuntimeStore({
+    path: paths.stateDbPath,
+    now: options.now,
+  });
   try {
-    // Discovery runs before Home Repo seeding so starter Agents can bind to a
-    // Harness that is actually usable on this machine.
-    const descriptors = await resolveDescriptors(options);
-    const injectedAdapters = options.adapters;
-    const adapters = new HarnessAdapterRegistry(
-      injectedAdapters ??
-        descriptors
-          .filter((descriptor) => descriptor.installed)
-          .map((descriptor) => new CliHarnessAdapter(descriptor)),
-    );
-    const availableHarnesses = injectedAdapters
-      ? [...new Set(injectedAdapters.map((adapter) => adapter.descriptor.id))]
-      : descriptors
-          .filter((descriptor) => descriptor.installed)
-          .map((descriptor) => descriptor.id);
-
-    const homeRepo = new HomeRepo({
-      path: paths.homeRepoPath,
-      stateDbPath: paths.stateDbPath,
-      now: options.now,
-      idFactory: options.idFactory,
-    });
     await homeRepo.init({ availableHarnesses });
+    const recovery = store.markInflightAsInterrupted("daemon_restart");
 
-    // The runtime store may also never hide inside an already registered
-    // Project repository (ADR-0009).
-    for (const project of await homeRepo.listProjects()) {
-      if (isPathInside(paths.stateDbPath, project.path)) {
-        throw new RuntimeStoreIsolationError(
-          paths.stateDbPath,
-          project.path,
-          "registered Project",
-        );
-      }
-    }
+    const bus = new MissionEventBus();
+    const runner = new MissionRunner({
+      store,
+      homeRepo,
+      adapters,
+      bus,
+      idFactory: options.idFactory,
+      now: options.now,
+    });
 
-    let store: RuntimeStore | null = null;
-    try {
-      store = new RuntimeStore({
-        path: paths.stateDbPath,
-        now: options.now,
-      });
-      const recovery = store.markInflightAsInterrupted("daemon_restart");
-
-      const bus = new MissionEventBus();
-      const runner = new MissionRunner({
-        store,
-        homeRepo,
-        adapters,
-        bus,
-        idFactory: options.idFactory,
-        now: options.now,
-      });
-
-      return new KuroDaemon({
-        paths,
-        homeRepo,
-        store,
-        bus,
-        runner,
-        adapters,
-        descriptors,
-        recovery,
-        lock,
-      });
-    } catch (error) {
-      store?.close();
-      throw error;
-    }
+    return new KuroDaemon({
+      paths,
+      homeRepo,
+      store,
+      bus,
+      runner,
+      adapters,
+      descriptors,
+      recovery,
+    });
   } catch (error) {
-    await lock.release();
+    store.close();
     throw error;
+  }
+}
+
+/**
+ * The runtime store may never equal or live inside a Git-backed knowledge root
+ * (ADR-0009). Symlink aliases are canonicalized so both sides compare real
+ * identities, and no filesystem write happens here.
+ */
+function assertRuntimeStoreOutside(
+  stateDbPath: string,
+  containerPath: string,
+  containerDescription: string,
+): void {
+  if (
+    canonicalPath(stateDbPath) === canonicalPath(containerPath) ||
+    isPathInside(stateDbPath, containerPath)
+  ) {
+    throw new RuntimeStoreIsolationError(
+      stateDbPath,
+      containerPath,
+      containerDescription,
+    );
   }
 }
 

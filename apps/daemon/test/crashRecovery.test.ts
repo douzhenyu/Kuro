@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { access, readFile, symlink } from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -12,13 +12,21 @@ import {
   type KuroDaemon,
 } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
+import { canonicalPath } from "../src/paths.ts";
 import { RuntimeStore } from "../src/store.ts";
 import {
   assertMissionSequence,
   getJson,
   makeTempDir,
   removeDir,
+  waitFor,
 } from "./helpers.ts";
+
+const HOLD_STORE_FIXTURE = path.join(
+  import.meta.dirname,
+  "fixtures",
+  "holdRuntimeStore.ts",
+);
 
 test("restarting the Daemon after an unexpected termination marks in-flight Mission, Task, and Worker Run interrupted", async (t) => {
   const root = await makeTempDir("crash-recovery");
@@ -160,11 +168,10 @@ test("crash recovery is idempotent when the Daemon restarts again with no in-fli
 });
 
 test("a second Daemon cannot steal an active runtime store or interrupt its in-flight work", async (t) => {
-  const root = await makeTempDir("crash-lock-active");
+  const root = await makeTempDir("crash-owner-active");
   t.after(() => removeDir(root));
   const homeRepoPath = path.join(root, "kuro-home");
   const stateDbPath = path.join(root, ".kuro", "state.db");
-  const lockPath = `${stateDbPath}.lock`;
 
   const first = await createDaemon({
     homeRepoPath,
@@ -202,7 +209,6 @@ test("a second Daemon cannot steal an active runtime store or interrupt its in-f
     agentId: "solo-engineer",
     harnessId: "claude",
   });
-  await access(lockPath);
 
   await assert.rejects(
     createDaemon({
@@ -212,7 +218,8 @@ test("a second Daemon cannot steal an active runtime store or interrupt its in-f
       adapters: [new FakeHarnessAdapter()],
     }),
     (error: unknown) =>
-      error instanceof DaemonAlreadyRunningError && error.pid === process.pid,
+      error instanceof DaemonAlreadyRunningError &&
+      error.stateDbPath === canonicalPath(stateDbPath),
   );
 
   const untouched = first.store.getMissionDetail(mission.id);
@@ -227,9 +234,9 @@ test("a second Daemon cannot steal an active runtime store or interrupt its in-f
     "the active Daemon's work must not be marked interrupted",
   );
 
-  // Stopping releases the lock, and the next boot performs real crash recovery.
+  // Closing the store releases SQLite's inode lock, and the next boot performs
+  // real crash recovery.
   await first.stop();
-  await assert.rejects(access(lockPath), /ENOENT/);
 
   const second = await createDaemon({
     homeRepoPath,
@@ -246,97 +253,14 @@ test("a second Daemon cannot steal an active runtime store or interrupt its in-f
   assert.equal(second.store.getMission(mission.id)?.state, "interrupted");
 });
 
-test("a stale lockfile from a dead PID is reclaimed and in-flight work is recovered", async (t) => {
-  const root = await makeTempDir("crash-lock-stale");
-  t.after(() => removeDir(root));
-  const homeRepoPath = path.join(root, "kuro-home");
-  const stateDbPath = path.join(root, ".kuro", "state.db");
-  const lockPath = `${stateDbPath}.lock`;
-
-  const exited = spawn(process.execPath, ["-e", "process.exit(0)"], {
-    stdio: "ignore",
-  });
-  const deadPid = exited.pid;
-  assert.ok(deadPid);
-  await once(exited, "exit");
-
-  const seed = new RuntimeStore({ path: stateDbPath });
-  seed.createMission({
-    id: "mission-stale-lock",
-    projectId: "project-1",
-    objective: "Recover me",
-    mode: "solo",
-    squadId: "squad-1",
-    leaderAgentId: "solo-engineer",
-  });
-  seed.close();
-
-  await mkdir(path.dirname(lockPath), { recursive: true });
-  await writeFile(
-    lockPath,
-    JSON.stringify({ pid: deadPid, startedAt: new Date().toISOString() }),
-    "utf8",
-  );
-
-  const daemon = await createDaemon({
-    homeRepoPath,
-    stateDbPath,
-    port: 0,
-    adapters: [new FakeHarnessAdapter()],
-  });
-  t.after(() => daemon.stop());
-
-  assert.deepEqual(daemon.recovery, {
-    missions: 1,
-    tasks: 0,
-    workerRuns: 0,
-  });
-  assert.equal(
-    daemon.store.getMission("mission-stale-lock")?.state,
-    "interrupted",
-  );
-  const reclaimed = JSON.parse(await readFile(lockPath, "utf8")) as {
-    pid: number;
-    startedAt: string;
-  };
-  assert.equal(reclaimed.pid, process.pid);
-  assert.match(reclaimed.startedAt, /^\d{4}-\d{2}-\d{2}T/);
-
-  await daemon.stop();
-  await assert.rejects(access(lockPath), /ENOENT/);
-});
-
-test("a corrupt lockfile is treated as stale and reclaimed", async (t) => {
-  const root = await makeTempDir("crash-lock-corrupt");
-  t.after(() => removeDir(root));
-  const homeRepoPath = path.join(root, "kuro-home");
-  const stateDbPath = path.join(root, ".kuro", "state.db");
-  const lockPath = `${stateDbPath}.lock`;
-
-  await mkdir(path.dirname(lockPath), { recursive: true });
-  await writeFile(lockPath, "this is not json", "utf8");
-
-  const daemon = await createDaemon({
-    homeRepoPath,
-    stateDbPath,
-    port: 0,
-    adapters: [new FakeHarnessAdapter()],
-  });
-  t.after(() => daemon.stop());
-
-  const owner = JSON.parse(await readFile(lockPath, "utf8")) as { pid: number };
-  assert.equal(owner.pid, process.pid);
-});
-
 test("concurrent Daemon starts against one runtime store produce exactly one winner", async (t) => {
-  const root = await makeTempDir("crash-lock-race");
+  const root = await makeTempDir("crash-owner-race");
   t.after(() => removeDir(root));
   const homeRepoPath = path.join(root, "kuro-home");
   const stateDbPath = path.join(root, ".kuro", "state.db");
-  const lockPath = `${stateDbPath}.lock`;
 
   // In-flight work already exists in the shared runtime store. Only the lock
-  // winner may recover it; the loser must fail before opening SQLite.
+  // winner may recover it; the loser must fail before touching a single row.
   const seed = new RuntimeStore({ path: stateDbPath });
   seed.createMission({
     id: "mission-race",
@@ -391,28 +315,25 @@ test("concurrent Daemon starts against one runtime store produce exactly one win
     1,
     "the losing Daemon must never run recovery against the shared store",
   );
-
-  await winner.stop();
-  await assert.rejects(access(lockPath), /ENOENT/);
 });
 
 test("the same runtime store reached through a symlink alias is rejected as already running", async (t) => {
-  const root = await makeTempDir("crash-lock-symlink");
+  const root = await makeTempDir("crash-owner-symlink");
   t.after(() => removeDir(root));
   const homeRepoPath = path.join(root, "kuro-home");
   const stateDirectory = path.join(root, ".kuro");
-  await mkdir(stateDirectory, { recursive: true });
-
-  const aliasDirectory = path.join(root, "state-alias");
-  await symlink(stateDirectory, aliasDirectory, "dir");
+  const stateDbPath = path.join(stateDirectory, "state.db");
 
   const first = await createDaemon({
     homeRepoPath,
-    stateDbPath: path.join(stateDirectory, "state.db"),
+    stateDbPath,
     port: 0,
     adapters: [new FakeHarnessAdapter()],
   });
   t.after(() => first.stop());
+
+  const aliasDirectory = path.join(root, "state-alias");
+  await symlink(stateDirectory, aliasDirectory, "dir");
 
   await assert.rejects(
     createDaemon({
@@ -422,18 +343,99 @@ test("the same runtime store reached through a symlink alias is rejected as alre
       adapters: [new FakeHarnessAdapter()],
     }),
     (error: unknown) =>
-      error instanceof DaemonAlreadyRunningError && error.pid === process.pid,
+      error instanceof DaemonAlreadyRunningError &&
+      error.stateDbPath === canonicalPath(stateDbPath),
   );
-
-  await access(`${path.join(stateDirectory, "state.db")}.lock`);
 });
 
-test("a bind failure after lock acquisition releases the Daemon lock", async (t) => {
-  const root = await makeTempDir("crash-lock-bind-failure");
+test("a SIGKILLed Daemon releases runtime ownership immediately and the next boot recovers its in-flight work", async (t) => {
+  const root = await makeTempDir("crash-owner-sigkill");
   t.after(() => removeDir(root));
   const homeRepoPath = path.join(root, "kuro-home");
   const stateDbPath = path.join(root, ".kuro", "state.db");
-  const lockPath = `${stateDbPath}.lock`;
+  const readyMarker = path.join(root, "child-ready.json");
+
+  const child = spawn(
+    process.execPath,
+    [HOLD_STORE_FIXTURE, stateDbPath, readyMarker],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+
+  let childStderr = "";
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    childStderr = `${childStderr}${chunk.toString()}`;
+  });
+  const childExited = once(child, "exit");
+
+  const ready = await Promise.race([
+    waitFor(
+      async () => {
+        try {
+          return JSON.parse(await readFile(readyMarker, "utf8")) as {
+            missionId: string;
+          };
+        } catch {
+          return null;
+        }
+      },
+      { label: "the child Daemon to own the runtime store", timeoutMs: 30_000 },
+    ),
+    childExited.then(() => {
+      throw new Error(
+        `the child Daemon exited before taking ownership: ${childStderr}`,
+      );
+    }),
+  ]);
+
+  // While the child process holds the store, a second Daemon anywhere on the
+  // machine is blocked by SQLite's kernel-level inode lock.
+  await assert.rejects(
+    createDaemon({
+      homeRepoPath,
+      stateDbPath,
+      port: 0,
+      adapters: [new FakeHarnessAdapter()],
+    }),
+    DaemonAlreadyRunningError,
+  );
+
+  // SIGKILL leaves no chance for cleanup handlers: the OS kernel must release
+  // the lock and leave no stale lock file behind.
+  child.kill("SIGKILL");
+  await childExited;
+
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => daemon.stop());
+
+  assert.deepEqual(daemon.recovery, {
+    missions: 1,
+    tasks: 1,
+    workerRuns: 1,
+  });
+
+  const detail = daemon.store.getMissionDetail(ready.missionId);
+  assert.ok(detail);
+  assert.equal(detail.mission.state, "interrupted");
+  assert.equal(detail.mission.failureReason, "daemon_restart");
+  assert.equal(detail.tasks[0]?.state, "interrupted");
+  assert.equal(detail.workerRuns[0]?.state, "interrupted");
+  assert.equal(detail.workerRuns[0]?.failureReason, "daemon_restart");
+  assert.ok(detail.workerRuns[0]?.finishedAt);
+});
+
+test("a bind failure after ownership acquisition releases the runtime store", async (t) => {
+  const root = await makeTempDir("crash-owner-bind-failure");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
 
   const blocker = createServer();
   await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
@@ -450,9 +452,14 @@ test("a bind failure after lock acquisition releases the Daemon lock", async (t)
   });
 
   await assert.rejects(daemon.start());
-  await assert.rejects(
-    access(lockPath),
-    /ENOENT/,
-    "a failed bind must release runtime ownership",
-  );
+
+  const next = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => next.stop());
+  assert.equal(next.paths.stateDbPath, stateDbPath);
+  await access(stateDbPath);
 });
