@@ -13,6 +13,13 @@ export interface FakeHarnessAdapterOptions {
   /** Simulated latency between structured events, in milliseconds. */
   delayMs?: number;
   version?: string;
+  /** Native session handle reported to the Daemon; one is generated if omitted. */
+  sessionId?: string;
+  /**
+   * Fails the first native-resume attempt so tests can prove the Daemon falls
+   * back to a Handoff Packet from its own transcript.
+   */
+  resumeFailureOnce?: boolean;
 }
 
 export const DEFAULT_FAKE_EVENTS: HarnessStreamEvent[] = [
@@ -36,6 +43,8 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   readonly requests: HarnessRunRequest[] = [];
   private readonly events: HarnessStreamEvent[];
   private readonly delayMs: number;
+  private readonly sessionId: string;
+  private resumeFailureOnce: boolean;
 
   constructor(options: FakeHarnessAdapterOptions = {}) {
     const spec = specFor(options.id ?? "claude");
@@ -46,6 +55,9 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     });
     this.events = options.events ?? DEFAULT_FAKE_EVENTS;
     this.delayMs = options.delayMs ?? 0;
+    this.sessionId =
+      options.sessionId ?? `fake-${this.descriptor.id}-session-1`;
+    this.resumeFailureOnce = options.resumeFailureOnce ?? false;
   }
 
   async *run(
@@ -53,6 +65,26 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     signal?: AbortSignal,
   ): AsyncIterable<HarnessStreamEvent> {
     this.requests.push(request);
+
+    if (
+      request.continuity?.mode === "native_resume" &&
+      this.resumeFailureOnce
+    ) {
+      this.resumeFailureOnce = false;
+      yield {
+        type: "failed",
+        reason: "native session not found: session resumed by the Harness is gone",
+      };
+      return;
+    }
+
+    if (this.descriptor.capabilities.sessionResume) {
+      yield {
+        type: "session_started",
+        sessionId: request.continuity?.nativeSessionId ?? this.sessionId,
+      };
+    }
+
     for (const event of this.events) {
       if (signal?.aborted) {
         throw new Error("Fake Harness Run aborted");

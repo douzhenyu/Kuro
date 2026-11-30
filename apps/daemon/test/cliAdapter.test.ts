@@ -240,7 +240,12 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
       .filter((tool) => tool.length > 0),
     ["mcp__*"],
   );
-  assert.ok(call.args.includes("--no-session-persistence"));
+  // Claude declares `sessionResume`, so its own session files are kept for the
+  // next turn's native resume. The Daemon's SQLite transcript stays canonical.
+  assert.ok(
+    !call.args.includes("--no-session-persistence"),
+    "a resume-capable Harness keeps its session handle",
+  );
   assert.ok(
     !call.args.includes("--strict-mcp-config"),
     "--strict-mcp-config must not be passed so enterprise managed MCP config cannot abort startup",
@@ -293,6 +298,60 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
   assert.equal(call.args.at(-1), OBJECTIVE);
   assert.equal(call.options.cwd, PROJECT_PATH);
   assert.equal(call.options.env?.KURO_TEST_ENV, "inherited");
+});
+
+test("Claude Code resumes a native session by id while a non-resumable Harness never gets a resume flag", async () => {
+  const fake = fakeSpawn({
+    stdout: lines({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "continued",
+    }),
+  });
+  const request: HarnessRunRequest = {
+    ...requestFor("claude"),
+    contextPrompt: "compiled static prefix\n\nvolatile request",
+    continuity: {
+      mode: "native_resume",
+      nativeSessionId: "session-abc",
+      handoffPacketId: null,
+      turnIndex: 2,
+      reason: null,
+    },
+  };
+  const events = await collect(
+    adapterFor("claude", fake.spawnImpl),
+    request,
+  );
+  assert.deepEqual(events, [{ type: "completed", summary: "continued" }]);
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  const resumeIndex = call.args.indexOf("--resume");
+  assert.ok(resumeIndex > 0, "native resume must be requested");
+  assert.equal(call.args[resumeIndex + 1], "session-abc");
+  assert.equal(call.args.at(-1), request.contextPrompt);
+  assert.ok(!call.args.includes("--no-session-persistence"));
+
+  // Codex has no declared sessionResume capability, so it keeps the read-only
+  // no-session flag and never receives a resume argument.
+  const codex = fakeSpawn({
+    stdout: lines({ type: "turn.completed" }),
+  });
+  await collect(adapterFor("codex", codex.spawnImpl), {
+    ...requestFor("codex"),
+    continuity: {
+      mode: "handoff",
+      nativeSessionId: null,
+      handoffPacketId: "packet-1",
+      turnIndex: 2,
+      reason: "harness_switch",
+    },
+  });
+  const codexCall = codex.calls[0];
+  assert.ok(codexCall);
+  assert.ok(!codexCall.args.includes("--resume"));
 });
 
 test("Codex runs exec with a read-only sandbox and parses items, usage, and completion", async () => {

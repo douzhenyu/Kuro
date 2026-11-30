@@ -1,12 +1,16 @@
+import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
 import {
+  addMissionPinInputSchema,
   isTerminalMissionEventType,
   isTerminalMissionState,
+  missionFollowUpInputSchema,
   registerProjectInputSchema,
   startMissionInputSchema,
+  updateMissionPinInputSchema,
   type ApiErrorBody,
   type HarnessDescriptor,
   type MissionEvent,
@@ -21,9 +25,16 @@ import {
   UnknownAgentError,
   type HomeRepo,
 } from "./homeRepo.ts";
+import type { ContinuityRunner } from "./continuityRunner.ts";
+import {
+  MissionInFlightError,
+  MissionNotFoundError,
+  MissionTurnInProgressError,
+} from "./continuityRunner.ts";
 import type { MissionRunner } from "./missionRunner.ts";
 import {
   DaemonShuttingDownError,
+  HarnessUnavailableError,
   UnsupportedSquadError,
 } from "./missionRunner.ts";
 import type { RuntimeStore } from "./store.ts";
@@ -32,6 +43,7 @@ export interface HttpDependencies {
   homeRepo: HomeRepo;
   store: RuntimeStore;
   runner: MissionRunner;
+  continuity: ContinuityRunner;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
@@ -68,6 +80,18 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof DaemonShuttingDownError) {
       return jsonError(c, 503, "daemon_shutting_down", error.message);
+    }
+    if (error instanceof MissionNotFoundError) {
+      return jsonError(c, 404, "mission_not_found", error.message);
+    }
+    if (
+      error instanceof MissionInFlightError ||
+      error instanceof MissionTurnInProgressError
+    ) {
+      return jsonError(c, 409, "mission_in_flight", error.message);
+    }
+    if (error instanceof HarnessUnavailableError) {
+      return jsonError(c, 400, "harness_unavailable", error.message);
     }
     return jsonError(
       c,
@@ -137,6 +161,136 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     return c.json(detail);
   });
+
+  app.get("/api/missions/:missionId/turns", (c) => {
+    const missionId = c.req.param("missionId");
+    if (!deps.store.getMission(missionId)) {
+      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+    }
+    return c.json({ turns: deps.store.listMissionTurns(missionId) });
+  });
+
+  app.post("/api/missions/:missionId/turns", async (c) => {
+    const parsed = await readJson(c, missionFollowUpInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const result = await deps.continuity.followUp(
+      c.req.param("missionId"),
+      parsed.data,
+    );
+    return c.json(result);
+  });
+
+  app.get("/api/missions/:missionId/brief", (c) => {
+    const missionId = c.req.param("missionId");
+    if (!deps.store.getMission(missionId)) {
+      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+    }
+    return c.json({ brief: deps.store.getMissionBrief(missionId) });
+  });
+
+  app.get("/api/missions/:missionId/pins", (c) => {
+    const missionId = c.req.param("missionId");
+    if (!deps.store.getMission(missionId)) {
+      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+    }
+    return c.json({ pins: deps.store.listMissionPins(missionId) });
+  });
+
+  app.post("/api/missions/:missionId/pins", async (c) => {
+    const missionId = c.req.param("missionId");
+    if (!deps.store.getMission(missionId)) {
+      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+    }
+    const parsed = await readJson(c, addMissionPinInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const pin = deps.store.addMissionPin({
+      id: randomUUID(),
+      missionId,
+      text: parsed.data.text,
+      origin: "manual",
+      locked: parsed.data.locked ?? false,
+    });
+    return c.json({ pin }, 201);
+  });
+
+  app.patch("/api/missions/:missionId/pins/:pinId", async (c) => {
+    const missionId = c.req.param("missionId");
+    if (!deps.store.getMission(missionId)) {
+      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+    }
+    const parsed = await readJson(c, updateMissionPinInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const pin = deps.store.setMissionPinLocked(
+      missionId,
+      c.req.param("pinId"),
+      parsed.data.locked,
+    );
+    if (!pin) {
+      return jsonError(c, 404, "pin_not_found", "Mission Pin not found");
+    }
+    return c.json({ pin });
+  });
+
+  app.delete("/api/missions/:missionId/pins/:pinId", (c) => {
+    const missionId = c.req.param("missionId");
+    if (!deps.store.getMission(missionId)) {
+      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+    }
+    const removed = deps.store.removeMissionPin(
+      missionId,
+      c.req.param("pinId"),
+    );
+    if (!removed) {
+      return jsonError(c, 404, "pin_not_found", "Mission Pin not found");
+    }
+    return c.json({ removed: true });
+  });
+
+  app.get("/api/missions/:missionId/handoff-packets", (c) => {
+    const missionId = c.req.param("missionId");
+    if (!deps.store.getMission(missionId)) {
+      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+    }
+    return c.json({
+      handoffPackets: deps.store.listHandoffPackets(missionId),
+    });
+  });
+
+  app.get("/api/missions/:missionId/context-snapshots", (c) => {
+    const missionId = c.req.param("missionId");
+    if (!deps.store.getMission(missionId)) {
+      return jsonError(c, 404, "mission_not_found", `Mission not found: ${missionId}`);
+    }
+    return c.json({ snapshots: deps.store.listContextSnapshots(missionId) });
+  });
+
+  app.get(
+    "/api/missions/:missionId/context-snapshots/:snapshotId",
+    (c) => {
+      const missionId = c.req.param("missionId");
+      if (!deps.store.getMission(missionId)) {
+        return jsonError(
+          c,
+          404,
+          "mission_not_found",
+          `Mission not found: ${missionId}`,
+        );
+      }
+      const snapshot = deps.store.getContextSnapshot(
+        missionId,
+        c.req.param("snapshotId"),
+      );
+      if (!snapshot) {
+        return jsonError(
+          c,
+          404,
+          "context_snapshot_not_found",
+          "Context Snapshot not found",
+        );
+      }
+      return c.json({ snapshot });
+    },
+  );
 
   app.get("/api/missions/:missionId/events", async (c) => {
     const missionId = c.req.param("missionId");

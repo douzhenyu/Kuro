@@ -57,6 +57,17 @@ export const harnessDescriptorSchema = z.object({
   capabilities: harnessCapabilitiesSchema,
 });
 
+/** How a turn's continuity reaches its Harness (ADR-0008). */
+export type HarnessContinuityMode = "fresh" | "native_resume" | "handoff";
+
+export interface HarnessContinuity {
+  mode: HarnessContinuityMode;
+  nativeSessionId: string | null;
+  handoffPacketId: string | null;
+  turnIndex: number;
+  reason: "harness_switch" | "resume_failure" | "resume_unavailable" | null;
+}
+
 /** Everything a Harness needs to execute one Worker Run for a Mission Task. */
 export interface HarnessRunRequest {
   missionId: string;
@@ -70,11 +81,20 @@ export interface HarnessRunRequest {
   agentInstructions: string;
   harnessId: HarnessId;
   objective: string;
+  /**
+   * The Context Compiler's prompt: cache-friendly static prefix first, volatile
+   * Mission state last. Adapters that need a free-form prompt use this instead
+   * of assembling their own from the fields above.
+   */
+  contextPrompt?: string;
+  /** Canonical continuity decision made by the Daemon, never by the Harness. */
+  continuity?: HarnessContinuity;
 }
 
 /** Structured stream emitted by a Harness adapter while a Worker Run executes. */
 export type HarnessStreamEvent =
   | { type: "output"; text: string }
+  | { type: "session_started"; sessionId: string }
   | { type: "tool"; tool: string; label: string; status: "running" | "done" }
   | { type: "token_usage"; inputTokens: number; outputTokens: number }
   | { type: "completed"; summary?: string }

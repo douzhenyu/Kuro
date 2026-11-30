@@ -69,6 +69,12 @@ export class CliHarnessAdapter implements HarnessAdapter {
         objective: request.objective,
         agentRole: request.agentRole,
         agentInstructions: request.agentInstructions,
+        prompt: request.contextPrompt,
+        nativeSessionId:
+          request.continuity?.mode === "native_resume"
+            ? request.continuity.nativeSessionId
+            : null,
+        sessionResume: this.descriptor.capabilities.sessionResume,
       },
       this.env,
     );

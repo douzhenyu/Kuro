@@ -19,6 +19,7 @@ import {
 import type { MissionEventBus } from "./eventBus.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
 import { UnknownAgentError, type HomeRepo } from "./homeRepo.ts";
+import type { MissionContextService } from "./missionContext.ts";
 import type { RuntimeStore } from "./store.ts";
 
 export class HarnessUnavailableError extends Error {
@@ -63,6 +64,7 @@ export interface MissionRunnerOptions {
   homeRepo: HomeRepo;
   adapters: HarnessAdapterRegistry;
   bus: MissionEventBus;
+  context: MissionContextService;
   idFactory?: () => string;
   now?: () => Date;
 }
@@ -95,6 +97,7 @@ export class MissionRunner {
   private readonly homeRepo: HomeRepo;
   private readonly adapters: HarnessAdapterRegistry;
   private readonly bus: MissionEventBus;
+  private readonly context: MissionContextService;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
   private readonly executions = new Map<string, Promise<void>>();
@@ -106,6 +109,7 @@ export class MissionRunner {
     this.homeRepo = options.homeRepo;
     this.adapters = options.adapters;
     this.bus = options.bus;
+    this.context = options.context;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date());
   }
@@ -140,6 +144,7 @@ export class MissionRunner {
       objective: mission.objective,
       mode: mission.mode,
     });
+    this.context.ensureBrief(mission);
 
     const execution = this.execute(mission, project, agent).catch(() => {
       // execute() records every failure; this guard prevents unhandled rejections.
@@ -171,6 +176,8 @@ export class MissionRunner {
   ): Promise<void> {
     const controller = new AbortController();
     this.controllers.set(created.id, controller);
+    let userTurnId: string | null = null;
+    let contextSnapshotId: string | null = null;
 
     try {
       const squad = await this.homeRepo.findSquad(project.squad);
@@ -209,6 +216,33 @@ export class MissionRunner {
         harnessId: agent.harness,
       });
 
+      // The canonical transcript exists before the Harness is invoked, so even
+      // a broken run leaves an inspectable user turn behind.
+      const userTurn = this.store.appendMissionTurn({
+        id: this.idFactory(),
+        missionId: created.id,
+        role: "user",
+        content: created.objective,
+        harnessId: agent.harness,
+        resumeMode: "fresh",
+      });
+      userTurnId = userTurn.id;
+      this.context.extractPins(created, created.objective, userTurn.id);
+
+      const prepared = await this.context.prepare({
+        mission: created,
+        project,
+        agent,
+        objective: created.objective,
+        scope: "worker_run",
+        turnId: userTurn.id,
+        workerRunId: workerRun.id,
+        mode: "fresh",
+        handoff: null,
+        excludeTurnId: userTurn.id,
+      });
+      contextSnapshotId = prepared.snapshot.id;
+
       const request: HarnessRunRequest = {
         missionId: created.id,
         taskId: task.id,
@@ -220,10 +254,47 @@ export class MissionRunner {
         agentInstructions: agent.instructions,
         harnessId: agent.harness,
         objective: created.objective,
+        contextPrompt: prepared.compiled.prompt,
+        continuity: {
+          mode: "fresh",
+          nativeSessionId: null,
+          handoffPacketId: null,
+          turnIndex: userTurn.turnIndex,
+          reason: null,
+        },
       };
 
-      await this.consume(adapter, request, controller.signal);
+      const result = await this.consume(adapter, request, controller.signal);
+      this.store.appendMissionTurn({
+        id: this.idFactory(),
+        missionId: created.id,
+        role: "assistant",
+        content:
+          result.output.trim() ||
+          result.summary ||
+          "(the Harness produced no output)",
+        harnessId: agent.harness,
+        nativeSessionId: result.sessionId,
+        resumeMode: "fresh",
+        contextSnapshotId,
+      });
     } catch (error) {
+      if (userTurnId !== null) {
+        const message = error instanceof Error ? error.message : String(error);
+        try {
+          this.store.appendMissionTurn({
+            id: this.idFactory(),
+            missionId: created.id,
+            role: "assistant",
+            content: `[failed] ${message}`,
+            harnessId: agent.harness,
+            resumeMode: "fresh",
+            contextSnapshotId,
+          });
+        } catch {
+          // The terminal failure below is the authoritative record.
+        }
+      }
       this.fail(created.id, error);
     } finally {
       this.controllers.delete(created.id);
@@ -234,12 +305,16 @@ export class MissionRunner {
     adapter: HarnessAdapter,
     request: HarnessRunRequest,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<{ output: string; summary: string | undefined; sessionId: string | null }> {
     let terminal = false;
+    let output = "";
+    let summary: string | undefined;
+    let sessionId: string | null = null;
 
     for await (const event of adapter.run(request, signal)) {
       switch (event.type) {
         case "output":
+          output += event.text;
           this.record(request.missionId, "harness.output", {
             workerRunId: request.workerRunId,
             text: event.text,
@@ -260,9 +335,19 @@ export class MissionRunner {
             outputTokens: event.outputTokens,
           });
           break;
+        case "session_started":
+          // A native session handle is a cache, never the canonical history.
+          sessionId = event.sessionId;
+          this.store.upsertHarnessSession({
+            missionId: request.missionId,
+            harnessId: request.harnessId,
+            sessionId: event.sessionId,
+          });
+          break;
         case "failed":
           throw new MissionExecutionError(event.reason);
         case "completed": {
+          summary = event.summary;
           this.complete(request.missionId, event.summary);
           terminal = true;
           break;
@@ -276,6 +361,7 @@ export class MissionRunner {
         `Harness ${request.harnessId} ended without a terminal event`,
       );
     }
+    return { output, summary, sessionId };
   }
 
   /**

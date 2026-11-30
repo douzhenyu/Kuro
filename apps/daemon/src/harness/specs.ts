@@ -19,8 +19,9 @@ interface HarnessSpec {
  * adapter can actually do today; unsupported actions degrade in the UI rather
  * than failing at call time.
  *
- * Ticket #2 executes a single read-only turn. Session resume, live interjection,
- * and MCP tools therefore stay `false` until their tickets implement them.
+ * Ticket #3 promotes native session resume for Harnesses whose non-interactive
+ * CLI exposes it. Live interjection and MCP tools stay `false` until their
+ * tickets implement them.
  */
 const READ_ONLY_CAPABILITIES: HarnessCapabilities = {
   streaming: true,
@@ -39,7 +40,9 @@ export const HARNESS_SPECS: readonly HarnessSpec[] = [
     name: "Claude Code",
     command: "claude",
     protocol: "CLI",
-    capabilities: { ...READ_ONLY_CAPABILITIES },
+    // `claude --resume <sessionId>` keeps one provider session warm across
+    // follow-up turns; the Daemon still owns the canonical transcript.
+    capabilities: { ...READ_ONLY_CAPABILITIES, sessionResume: true },
   },
   {
     id: "codex",
@@ -74,6 +77,12 @@ export interface CliInvocationInput {
   objective: string;
   agentRole: string;
   agentInstructions: string;
+  /** Context Compiler output; falls back to role + instructions + objective. */
+  prompt?: string;
+  /** Native Harness session handle when the Daemon chose resume. */
+  nativeSessionId?: string | null;
+  /** True when the adapter's declared capabilities include `sessionResume`. */
+  sessionResume?: boolean;
 }
 
 export interface CliInvocation {
@@ -168,7 +177,7 @@ export function cliInvocationFor(
   input: CliInvocationInput,
   env: NodeJS.ProcessEnv = process.env,
 ): CliInvocation {
-  const prompt = promptWithRoleAndInstructions(input);
+  const prompt = input.prompt ?? promptWithRoleAndInstructions(input);
   switch (id) {
     case "claude":
       return {
@@ -197,9 +206,14 @@ export function cliInvocationFor(
           // business repository; pin it outside and disable all hooks.
           "--settings",
           claudeSettingsJson(),
-          // Keep the run read-only beyond the plan permission mode: no session
-          // files and no project slash commands/skills.
-          "--no-session-persistence",
+          // Keep the run read-only beyond the plan permission mode: no project
+          // slash commands/skills. A Harness that declares `sessionResume` keeps
+          // its own session files so the next turn can resume natively; the
+          // Daemon's SQLite transcript stays authoritative either way.
+          ...(input.sessionResume ? [] : ["--no-session-persistence"]),
+          ...(input.nativeSessionId
+            ? ["--resume", input.nativeSessionId]
+            : []),
           "--disable-slash-commands",
           // Only user-level settings may load. `project` and `local` sources
           // would execute `.claude/settings*.json` startup hooks inside the
@@ -208,7 +222,7 @@ export function cliInvocationFor(
           "user",
           "--append-system-prompt",
           input.agentInstructions,
-          input.objective,
+          input.prompt ?? input.objective,
         ],
         env: {},
       };

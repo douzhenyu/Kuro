@@ -1,6 +1,13 @@
 import { z } from "zod";
-import { harnessDescriptorSchema } from "./harness.ts";
+import { harnessDescriptorSchema, harnessIdSchema } from "./harness.ts";
 import { missionDetailSchema, missionRecordSchema } from "./mission.ts";
+import {
+  contextSnapshotRecordSchema,
+  handoffPacketRecordSchema,
+  missionBriefRecordSchema,
+  missionPinRecordSchema,
+  missionTurnRecordSchema,
+} from "./continuity.ts";
 import {
   agentFrontmatterSchema,
   habitFrontmatterSchema,
@@ -34,6 +41,31 @@ export const startMissionInputSchema = z.object({
 });
 
 export type StartMissionInput = z.infer<typeof startMissionInputSchema>;
+
+/**
+ * A follow-up Leader turn. An explicit `harnessId` switches Harnesses mid-Mission;
+ * omitting it keeps the previous turn's Harness so the native resume fast path
+ * stays available.
+ */
+export const missionFollowUpInputSchema = z.object({
+  message: z.string().trim().min(1).max(4000),
+  harnessId: harnessIdSchema.optional(),
+});
+
+export type MissionFollowUpInput = z.infer<typeof missionFollowUpInputSchema>;
+
+export const addMissionPinInputSchema = z.object({
+  text: z.string().trim().min(1).max(4000),
+  locked: z.boolean().optional(),
+});
+
+export type AddMissionPinInput = z.infer<typeof addMissionPinInputSchema>;
+
+export const updateMissionPinInputSchema = z.object({
+  locked: z.boolean(),
+});
+
+export type UpdateMissionPinInput = z.infer<typeof updateMissionPinInputSchema>;
 
 export const projectBindingSchema = z.object({
   ...projectFrontmatterSchema.shape,
@@ -108,6 +140,34 @@ export interface MissionCreatedResponse {
 
 export const missionCreatedResponseSchema = z.object({
   mission: missionRecordSchema,
+});
+
+export const missionBriefResponseSchema = z.object({
+  brief: missionBriefRecordSchema.nullable(),
+});
+
+export const missionTurnsResponseSchema = z.object({
+  turns: z.array(missionTurnRecordSchema),
+});
+
+export const missionPinsResponseSchema = z.object({
+  pins: z.array(missionPinRecordSchema),
+});
+
+export const missionPinResponseSchema = z.object({
+  pin: missionPinRecordSchema,
+});
+
+export const missionHandoffPacketsResponseSchema = z.object({
+  handoffPackets: z.array(handoffPacketRecordSchema),
+});
+
+export const missionContextSnapshotsResponseSchema = z.object({
+  snapshots: z.array(contextSnapshotRecordSchema),
+});
+
+export const missionContextSnapshotResponseSchema = z.object({
+  snapshot: contextSnapshotRecordSchema,
 });
 
 export interface ApiErrorBody {

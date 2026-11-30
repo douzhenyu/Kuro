@@ -9,8 +9,18 @@ import {
 } from "@kuro/core";
 import { canonicalPath } from "./paths.ts";
 import type {
+  ContextSnapshotRecord,
+  ContextSnapshotScope,
+  HandoffPacketRecord,
+  HandoffReason,
   HarnessId,
   InterruptedRecoverySummary,
+  MissionBriefRecord,
+  MissionPinRecord,
+  MissionResumeMode,
+  MissionTurnRecord,
+  MissionTurnRole,
+  ThreadBrief,
   MissionDetail,
   MissionEvent,
   MissionEventType,
@@ -55,6 +65,79 @@ interface WorkerRunRow {
   started_at: string;
   finished_at: string | null;
   failure_reason: string | null;
+}
+
+interface MissionBriefRow {
+  mission_id: string;
+  goal: string;
+  settled_decisions: string;
+  workspace_state: string;
+  updated_at: string;
+}
+
+interface MissionPinRow {
+  id: string;
+  mission_id: string;
+  text: string;
+  origin: string;
+  locked: number;
+  source_turn_id: string | null;
+  created_at: string;
+}
+
+interface MissionTurnRow {
+  id: string;
+  mission_id: string;
+  turn_index: number;
+  role: string;
+  harness_id: string | null;
+  content: string;
+  native_session_id: string | null;
+  resume_mode: string | null;
+  handoff_packet_id: string | null;
+  context_snapshot_id: string | null;
+  created_at: string;
+}
+
+interface HarnessSessionRow {
+  mission_id: string;
+  harness_id: string;
+  session_id: string;
+  updated_at: string;
+}
+
+interface HandoffPacketRow {
+  id: string;
+  mission_id: string;
+  from_harness: string;
+  to_harness: string;
+  reason: string;
+  brief: string;
+  pins: string;
+  included_habit_ids: string;
+  included_skill_ids: string;
+  recent_turn_ids: string;
+  recent_turns_included: number;
+  total_tokens: number;
+  prompt: string;
+  created_at: string;
+}
+
+interface ContextSnapshotRow {
+  id: string;
+  mission_id: string;
+  scope: string;
+  turn_id: string | null;
+  worker_run_id: string | null;
+  home_commit: string | null;
+  included_rule_ids: string;
+  excluded_rule_ids: string;
+  skill_versions: string;
+  token_estimate: number;
+  content_hash: string;
+  static_prefix_hash: string;
+  prompt: string;
+  created_at: string;
 }
 
 interface EventRow {
@@ -114,6 +197,65 @@ export interface AppendEventInput {
   payload?: Record<string, unknown>;
 }
 
+export interface AppendMissionTurnInput {
+  id: string;
+  missionId: string;
+  role: MissionTurnRole;
+  content: string;
+  harnessId?: HarnessId | null;
+  nativeSessionId?: string | null;
+  resumeMode?: MissionResumeMode | null;
+  handoffPacketId?: string | null;
+  contextSnapshotId?: string | null;
+}
+
+export interface UpsertMissionBriefInput {
+  missionId: string;
+  goal: string;
+  settledDecisions: string[];
+  workspaceState: ThreadBrief["workspaceState"];
+}
+
+export interface AddMissionPinInput {
+  id: string;
+  missionId: string;
+  text: string;
+  origin: "auto" | "manual";
+  locked?: boolean;
+  sourceTurnId?: string | null;
+}
+
+export interface CreateHandoffPacketInput {
+  id: string;
+  missionId: string;
+  fromHarness: HarnessId;
+  toHarness: HarnessId;
+  reason: HandoffReason;
+  brief: ThreadBrief;
+  pins: MissionPinRecord[];
+  includedHabitIds: string[];
+  includedSkillIds: string[];
+  recentTurnIds: string[];
+  totalTokens: number;
+  prompt: string;
+}
+
+export interface CreateContextSnapshotInput {
+  id: string;
+  missionId: string;
+  scope: ContextSnapshotScope;
+  turnId: string | null;
+  workerRunId: string | null;
+  homeCommit: string | null;
+  includedRuleIds: string[];
+  excludedRuleIds: string[];
+  skillVersions: Record<string, string>;
+  tokenEstimate: number;
+  contentHash: string;
+  staticPrefixHash: string;
+  prompt: string;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS missions (
   id TEXT PRIMARY KEY,
@@ -160,10 +302,102 @@ CREATE TABLE IF NOT EXISTS mission_events (
   UNIQUE (mission_id, sequence)
 );
 
+CREATE TABLE IF NOT EXISTS mission_briefs (
+  mission_id TEXT PRIMARY KEY REFERENCES missions(id),
+  goal TEXT NOT NULL,
+  settled_decisions TEXT NOT NULL,
+  workspace_state TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mission_pins (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  text TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  locked INTEGER NOT NULL DEFAULT 0,
+  source_turn_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mission_turns (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  turn_index INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  harness_id TEXT,
+  content TEXT NOT NULL,
+  native_session_id TEXT,
+  resume_mode TEXT,
+  handoff_packet_id TEXT,
+  context_snapshot_id TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (mission_id, turn_index)
+);
+
+CREATE TABLE IF NOT EXISTS harness_sessions (
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  harness_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (mission_id, harness_id)
+);
+
+CREATE TABLE IF NOT EXISTS handoff_packets (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  from_harness TEXT NOT NULL,
+  to_harness TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  brief TEXT NOT NULL,
+  pins TEXT NOT NULL,
+  included_habit_ids TEXT NOT NULL,
+  included_skill_ids TEXT NOT NULL,
+  recent_turn_ids TEXT NOT NULL,
+  recent_turns_included INTEGER NOT NULL,
+  total_tokens INTEGER NOT NULL,
+  prompt TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS context_snapshots (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  scope TEXT NOT NULL,
+  turn_id TEXT,
+  worker_run_id TEXT,
+  home_commit TEXT,
+  included_rule_ids TEXT NOT NULL,
+  excluded_rule_ids TEXT NOT NULL,
+  skill_versions TEXT NOT NULL,
+  token_estimate INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  static_prefix_hash TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Context Snapshots are provenance: an audit trail must never be rewritten.
+CREATE TRIGGER IF NOT EXISTS context_snapshots_immutable_update
+BEFORE UPDATE ON context_snapshots
+BEGIN
+  SELECT RAISE(ABORT, 'Context Snapshots are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS context_snapshots_immutable_delete
+BEFORE DELETE ON context_snapshots
+BEGIN
+  SELECT RAISE(ABORT, 'Context Snapshots are immutable');
+END;
+
 CREATE INDEX IF NOT EXISTS idx_missions_project ON missions(project_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission ON tasks(mission_id);
 CREATE INDEX IF NOT EXISTS idx_worker_runs_mission ON worker_runs(mission_id);
 CREATE INDEX IF NOT EXISTS idx_mission_events_mission ON mission_events(mission_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_mission_pins_mission ON mission_pins(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mission_turns_mission ON mission_turns(mission_id, turn_index);
+CREATE INDEX IF NOT EXISTS idx_handoff_packets_mission ON handoff_packets(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_context_snapshots_mission ON context_snapshots(mission_id, created_at);
 `;
 
 const SQLITE_BUSY_ERRCODE = 5;
@@ -553,6 +787,267 @@ export class RuntimeStore {
     return { missions, tasks, workerRuns };
   }
 
+  appendMissionTurn(input: AppendMissionTurnInput): MissionTurnRecord {
+    const createdAt = this.timestamp();
+    const next = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(turn_index), 0) + 1 AS turn_index FROM mission_turns WHERE mission_id = ?",
+      )
+      .get(input.missionId) as { turn_index: number };
+    this.db
+      .prepare(
+        `INSERT INTO mission_turns
+          (id, mission_id, turn_index, role, harness_id, content,
+           native_session_id, resume_mode, handoff_packet_id,
+           context_snapshot_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        next.turn_index,
+        input.role,
+        input.harnessId ?? null,
+        input.content,
+        input.nativeSessionId ?? null,
+        input.resumeMode ?? null,
+        input.handoffPacketId ?? null,
+        input.contextSnapshotId ?? null,
+        createdAt,
+      );
+    return this.getMissionTurn(input.id) as MissionTurnRecord;
+  }
+
+  getMissionTurn(turnId: string): MissionTurnRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM mission_turns WHERE id = ?")
+      .get(turnId) as MissionTurnRow | undefined;
+    return row ? toTurn(row) : null;
+  }
+
+  listMissionTurns(missionId: string): MissionTurnRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM mission_turns WHERE mission_id = ? ORDER BY turn_index",
+      )
+      .all(missionId) as unknown as MissionTurnRow[];
+    return rows.map(toTurn);
+  }
+
+  upsertMissionBrief(input: UpsertMissionBriefInput): MissionBriefRecord {
+    const updatedAt = this.timestamp();
+    this.db
+      .prepare(
+        `INSERT INTO mission_briefs
+          (mission_id, goal, settled_decisions, workspace_state, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(mission_id) DO UPDATE SET
+           goal = excluded.goal,
+           settled_decisions = excluded.settled_decisions,
+           workspace_state = excluded.workspace_state,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.missionId,
+        input.goal,
+        JSON.stringify(input.settledDecisions),
+        JSON.stringify(input.workspaceState),
+        updatedAt,
+      );
+    return this.getMissionBrief(input.missionId) as MissionBriefRecord;
+  }
+
+  getMissionBrief(missionId: string): MissionBriefRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM mission_briefs WHERE mission_id = ?")
+      .get(missionId) as MissionBriefRow | undefined;
+    return row ? toBrief(row) : null;
+  }
+
+  addMissionPin(input: AddMissionPinInput): MissionPinRecord {
+    this.db
+      .prepare(
+        `INSERT INTO mission_pins
+          (id, mission_id, text, origin, locked, source_turn_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.text,
+        input.origin,
+        input.locked ? 1 : 0,
+        input.sourceTurnId ?? null,
+        this.timestamp(),
+      );
+    return this.getMissionPin(input.missionId, input.id) as MissionPinRecord;
+  }
+
+  getMissionPin(missionId: string, pinId: string): MissionPinRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM mission_pins WHERE mission_id = ? AND id = ?")
+      .get(missionId, pinId) as MissionPinRow | undefined;
+    return row ? toPin(row) : null;
+  }
+
+  listMissionPins(missionId: string): MissionPinRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM mission_pins WHERE mission_id = ? ORDER BY created_at, rowid",
+      )
+      .all(missionId) as unknown as MissionPinRow[];
+    return rows.map(toPin);
+  }
+
+  setMissionPinLocked(
+    missionId: string,
+    pinId: string,
+    locked: boolean,
+  ): MissionPinRecord | null {
+    const result = this.db
+      .prepare(
+        "UPDATE mission_pins SET locked = ? WHERE mission_id = ? AND id = ?",
+      )
+      .run(locked ? 1 : 0, missionId, pinId);
+    return result.changes > 0 ? this.getMissionPin(missionId, pinId) : null;
+  }
+
+  removeMissionPin(missionId: string, pinId: string): boolean {
+    const result = this.db
+      .prepare("DELETE FROM mission_pins WHERE mission_id = ? AND id = ?")
+      .run(missionId, pinId);
+    return result.changes > 0;
+  }
+
+  upsertHarnessSession(input: {
+    missionId: string;
+    harnessId: HarnessId;
+    sessionId: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO harness_sessions (mission_id, harness_id, session_id, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(mission_id, harness_id) DO UPDATE SET
+           session_id = excluded.session_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(input.missionId, input.harnessId, input.sessionId, this.timestamp());
+  }
+
+  getHarnessSession(missionId: string, harnessId: HarnessId): string | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM harness_sessions WHERE mission_id = ? AND harness_id = ?",
+      )
+      .get(missionId, harnessId) as HarnessSessionRow | undefined;
+    return row?.session_id ?? null;
+  }
+
+  deleteHarnessSession(missionId: string, harnessId: HarnessId): void {
+    this.db
+      .prepare(
+        "DELETE FROM harness_sessions WHERE mission_id = ? AND harness_id = ?",
+      )
+      .run(missionId, harnessId);
+  }
+
+  createHandoffPacket(input: CreateHandoffPacketInput): HandoffPacketRecord {
+    this.db
+      .prepare(
+        `INSERT INTO handoff_packets
+          (id, mission_id, from_harness, to_harness, reason, brief, pins,
+           included_habit_ids, included_skill_ids, recent_turn_ids,
+           recent_turns_included, total_tokens, prompt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.fromHarness,
+        input.toHarness,
+        input.reason,
+        JSON.stringify(input.brief),
+        JSON.stringify(input.pins),
+        JSON.stringify(input.includedHabitIds),
+        JSON.stringify(input.includedSkillIds),
+        JSON.stringify(input.recentTurnIds),
+        input.recentTurnIds.length,
+        input.totalTokens,
+        input.prompt,
+        this.timestamp(),
+      );
+    return this.getHandoffPacket(input.missionId, input.id) as HandoffPacketRecord;
+  }
+
+  getHandoffPacket(
+    missionId: string,
+    packetId: string,
+  ): HandoffPacketRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM handoff_packets WHERE mission_id = ? AND id = ?")
+      .get(missionId, packetId) as HandoffPacketRow | undefined;
+    return row ? toHandoff(row) : null;
+  }
+
+  listHandoffPackets(missionId: string): HandoffPacketRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM handoff_packets WHERE mission_id = ? ORDER BY created_at, rowid",
+      )
+      .all(missionId) as unknown as HandoffPacketRow[];
+    return rows.map(toHandoff);
+  }
+
+  createContextSnapshot(
+    input: CreateContextSnapshotInput,
+  ): ContextSnapshotRecord {
+    this.db
+      .prepare(
+        `INSERT INTO context_snapshots
+          (id, mission_id, scope, turn_id, worker_run_id, home_commit,
+           included_rule_ids, excluded_rule_ids, skill_versions,
+           token_estimate, content_hash, static_prefix_hash, prompt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.scope,
+        input.turnId,
+        input.workerRunId,
+        input.homeCommit,
+        JSON.stringify(input.includedRuleIds),
+        JSON.stringify(input.excludedRuleIds),
+        JSON.stringify(input.skillVersions),
+        input.tokenEstimate,
+        input.contentHash,
+        input.staticPrefixHash,
+        input.prompt,
+        this.timestamp(),
+      );
+    return this.getContextSnapshot(input.missionId, input.id) as ContextSnapshotRecord;
+  }
+
+  getContextSnapshot(
+    missionId: string,
+    snapshotId: string,
+  ): ContextSnapshotRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM context_snapshots WHERE mission_id = ? AND id = ?")
+      .get(missionId, snapshotId) as ContextSnapshotRow | undefined;
+    return row ? toSnapshot(row) : null;
+  }
+
+  listContextSnapshots(missionId: string): ContextSnapshotRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM context_snapshots WHERE mission_id = ? ORDER BY created_at, rowid",
+      )
+      .all(missionId) as unknown as ContextSnapshotRow[];
+    return rows.map(toSnapshot);
+  }
+
   close(): void {
     this.db.close();
   }
@@ -609,6 +1104,82 @@ function toWorkerRun(row: WorkerRunRow): WorkerRunRecord {
     startedAt: row.started_at,
     finishedAt: row.finished_at,
     failureReason: row.failure_reason,
+  };
+}
+
+function toBrief(row: MissionBriefRow): MissionBriefRecord {
+  return {
+    missionId: row.mission_id,
+    goal: row.goal,
+    settledDecisions: JSON.parse(row.settled_decisions) as string[],
+    workspaceState: JSON.parse(row.workspace_state) as ThreadBrief["workspaceState"],
+    updatedAt: row.updated_at,
+  };
+}
+
+function toPin(row: MissionPinRow): MissionPinRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    text: row.text,
+    origin: row.origin as "auto" | "manual",
+    locked: row.locked === 1,
+    sourceTurnId: row.source_turn_id,
+    createdAt: row.created_at,
+  };
+}
+
+function toTurn(row: MissionTurnRow): MissionTurnRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    turnIndex: row.turn_index,
+    role: row.role as MissionTurnRole,
+    harnessId: row.harness_id as HarnessId | null,
+    content: row.content,
+    nativeSessionId: row.native_session_id,
+    resumeMode: row.resume_mode as MissionResumeMode | null,
+    handoffPacketId: row.handoff_packet_id,
+    contextSnapshotId: row.context_snapshot_id,
+    createdAt: row.created_at,
+  };
+}
+
+function toHandoff(row: HandoffPacketRow): HandoffPacketRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    fromHarness: row.from_harness as HarnessId,
+    toHarness: row.to_harness as HarnessId,
+    reason: row.reason as HandoffReason,
+    brief: JSON.parse(row.brief) as ThreadBrief,
+    pins: JSON.parse(row.pins) as MissionPinRecord[],
+    includedHabitIds: JSON.parse(row.included_habit_ids) as string[],
+    includedSkillIds: JSON.parse(row.included_skill_ids) as string[],
+    recentTurnIds: JSON.parse(row.recent_turn_ids) as string[],
+    recentTurnsIncluded: row.recent_turns_included,
+    totalTokens: row.total_tokens,
+    prompt: row.prompt,
+    createdAt: row.created_at,
+  };
+}
+
+function toSnapshot(row: ContextSnapshotRow): ContextSnapshotRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    scope: row.scope as ContextSnapshotScope,
+    turnId: row.turn_id,
+    workerRunId: row.worker_run_id,
+    homeCommit: row.home_commit,
+    includedRuleIds: JSON.parse(row.included_rule_ids) as string[],
+    excludedRuleIds: JSON.parse(row.excluded_rule_ids) as string[],
+    skillVersions: JSON.parse(row.skill_versions) as Record<string, string>,
+    tokenEstimate: row.token_estimate,
+    contentHash: row.content_hash,
+    staticPrefixHash: row.static_prefix_hash,
+    prompt: row.prompt,
+    createdAt: row.created_at,
   };
 }
 
