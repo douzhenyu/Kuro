@@ -13,6 +13,7 @@ import {
   type MissionEventType,
   type MissionPlanRecord,
   type MissionRecord,
+  type MissionState,
   type ProjectBinding,
   type SquadDefinition,
   type StartMissionInput,
@@ -21,6 +22,7 @@ import {
   type WorkerRunRecord,
 } from "@kuro/core";
 import type { CommanderSessionAuth } from "./commander/auth.ts";
+import type { MissionDeliveryService } from "./commander/delivery.ts";
 import { commanderMcpUrl } from "./commander/mcp.ts";
 import type { WorkerDispatchService } from "./commander/dispatch.ts";
 import type { WorktreeManager } from "./commander/worktree.ts";
@@ -126,7 +128,14 @@ export class MissionRunner {
   private readonly idFactory: () => string;
   private readonly now: () => Date;
   private readonly executions = new Map<string, Promise<void>>();
+  /**
+   * Plan decisions that arrived while the timed-out Leader turn was still
+   * unwinding. The unwinding turn stands down and the queued resume owns the
+   * Mission the moment that execution settles, so no human decision is lost.
+   */
+  private readonly queuedPlanResumes = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
+  private delivery: MissionDeliveryService | null = null;
   private shuttingDown = false;
 
   constructor(options: MissionRunnerOptions) {
@@ -144,11 +153,21 @@ export class MissionRunner {
   }
 
   /**
+   * Binds the delivery boundary. It is constructed after the runner because it
+   * needs the Continuity runner, so the runner reads it back lazily: opening the
+   * acceptance boundary must be able to integrate on the Leader's behalf.
+   */
+  attachDelivery(delivery: MissionDeliveryService): void {
+    this.delivery = delivery;
+  }
+
+  /**
    * Closes admission for good. Called before the drain so no `start()` that is
    * still awaiting the Home Repo can register a Worker Run after shutdown began.
    */
   beginShutdown(): void {
     this.shuttingDown = true;
+    this.queuedPlanResumes.clear();
     this.dispatch?.beginShutdown();
   }
 
@@ -179,10 +198,21 @@ export class MissionRunner {
     const execution = this.execute(mission, project, agent).catch(() => {
       // execute() records every failure; this guard prevents unhandled rejections.
     });
-    this.executions.set(mission.id, execution);
-    void execution.finally(() => this.executions.delete(mission.id));
+    this.trackExecution(mission.id, execution);
 
     return mission;
+  }
+
+  /**
+   * Registers one in-flight Leader execution and, once it settles, immediately
+   * starts a plan resume that arrived while it was still unwinding.
+   */
+  private trackExecution(missionId: string, execution: Promise<void>): void {
+    this.executions.set(missionId, execution);
+    void execution.finally(() => {
+      this.executions.delete(missionId);
+      this.resumeIfQueued(missionId);
+    });
   }
 
   async settledAll(): Promise<void> {
@@ -585,6 +615,10 @@ export class MissionRunner {
 
     const current = this.store.getMission(mission.id);
     if (!current) return;
+    // A plan decision that arrived while this (timed-out) Leader turn was still
+    // unwinding owns the Mission now: stand down instead of failing it as a
+    // planning dead end or completing it ahead of the queued resumed turn.
+    if (this.queuedPlanResumes.has(mission.id)) return;
     // A Leader that ended while the human is deciding on its plan, or while a
     // delivery is already at the acceptance boundary, must not close it.
     if (
@@ -620,7 +654,7 @@ export class MissionRunner {
     // boundary instead of closing itself. A plain Mission keeps its original
     // direct completion.
     if (current.state === "verifying" || this.hasDeliveryArtifacts(mission.id)) {
-      this.enterAcceptance(mission.id);
+      await this.enterAcceptance(mission.id);
       return;
     }
 
@@ -640,8 +674,14 @@ export class MissionRunner {
     );
   }
 
-  /** Moves a finished delivery to the human acceptance boundary. */
-  private enterAcceptance(missionId: string): void {
+  /**
+   * Moves a finished delivery to the human acceptance boundary. A Mission that
+   * produced ChangeSets only waits for the human with a `merged` integration that
+   * covers them, so the Daemon integrates on the Leader's behalf when it did not
+   * (a failure is recorded as Friction, never hidden).
+   */
+  private async enterAcceptance(missionId: string): Promise<void> {
+    await this.delivery?.ensureIntegratedForAcceptance(missionId);
     this.commitTerminal(missionId, (append) => {
       const current = this.store.getMission(missionId);
       if (!current) return;
@@ -657,28 +697,67 @@ export class MissionRunner {
   }
 
   /**
-   * Re-enters the Leader Session for a plan the user approved after the
-   * `plan_submit` call had already timed out. Without this, approving a durable
-   * plan would leave the Mission `executing` with no one driving it.
+   * Resumes a Leader Session for a durable plan decision that arrived after the
+   * blocking `plan_submit` call had already timed out. Without this, approving,
+   * rejecting, or editing a durable plan would leave the Mission with no one
+   * driving it.
+   *
+   * Returns true when the resume is underway: immediately, or as soon as the
+   * timed-out Leader turn — which may still be unwinding — settles.
    */
-  startApprovedPlan(missionId: string): boolean {
-    if (this.executions.has(missionId)) return false;
+  resumePlanDecision(missionId: string): boolean {
+    if (this.shuttingDown) return false;
     const mission = this.store.getMission(missionId);
-    if (!mission || mission.state !== "executing") return false;
-    const execution = this.executeApprovedPlan(missionId).catch((error: unknown) =>
-      this.fail(missionId, error),
-    );
-    this.executions.set(missionId, execution);
-    void execution.finally(() => this.executions.delete(missionId));
+    if (!mission) return false;
+    // An approved plan resumes in `executing`; a rejected or edited plan resumes
+    // in `planning`, where the Leader must revise and resubmit via plan_submit.
+    if (mission.state !== "executing" && mission.state !== "planning") {
+      return false;
+    }
+    if (this.executions.has(missionId)) {
+      this.queuedPlanResumes.add(missionId);
+      return true;
+    }
+    this.launchPlanResume(missionId);
     return true;
   }
 
-  private async executeApprovedPlan(missionId: string): Promise<void> {
-    this.assertAdmitting();
-    const mission = this.store.getMission(missionId);
-    if (!mission || mission.state !== "executing" || mission.mode !== "squad") {
+  private launchPlanResume(missionId: string): void {
+    if (this.shuttingDown) {
+      this.queuedPlanResumes.delete(missionId);
       return;
     }
+    if (this.executions.has(missionId)) {
+      this.queuedPlanResumes.add(missionId);
+      return;
+    }
+    this.queuedPlanResumes.delete(missionId);
+    const execution = this.executePlanDecisionResume(missionId).catch(
+      (error: unknown) => this.fail(missionId, error),
+    );
+    this.trackExecution(missionId, execution);
+  }
+
+  /** Starts a queued plan resume once the turn it was waiting on has settled. */
+  private resumeIfQueued(missionId: string): void {
+    if (!this.queuedPlanResumes.has(missionId)) return;
+    const mission = this.store.getMission(missionId);
+    if (
+      !mission ||
+      (mission.state !== "executing" && mission.state !== "planning")
+    ) {
+      this.queuedPlanResumes.delete(missionId);
+      return;
+    }
+    this.launchPlanResume(missionId);
+  }
+
+  private async executePlanDecisionResume(missionId: string): Promise<void> {
+    this.assertAdmitting();
+    const mission = this.store.getMission(missionId);
+    if (!mission) return;
+    if (mission.state !== "executing" && mission.state !== "planning") return;
+    if (mission.mode !== "squad") return;
     const project = await this.homeRepo.requireProject(mission.projectId);
     const squad =
       (await this.homeRepo.findSquad(mission.squadId)) ??
@@ -694,10 +773,11 @@ export class MissionRunner {
     if (!leader) throw new UnknownAgentError(mission.leaderAgentId);
 
     const plan = this.store.latestMissionPlan(missionId);
-    const userMessage =
-      plan?.state === "approved"
-        ? approvedPlanMessage(plan)
-        : mission.objective;
+    const userMessage = planDecisionMessage(
+      mission.state,
+      plan,
+      mission.objective,
+    );
     const controller = new AbortController();
     this.controllers.set(missionId, controller);
     try {
@@ -897,15 +977,77 @@ export class MissionRunner {
   }
 }
 
+/** The user turn that re-enters the Leader for one durable plan decision. */
+function planDecisionMessage(
+  state: MissionState,
+  plan: MissionPlanRecord | null,
+  objective: string,
+): string {
+  if (state === "executing") {
+    return plan === null ? objective : approvedPlanMessage(plan);
+  }
+  if (plan === null) {
+    return [
+      "The user rejected the pending dispatch plan.",
+      "",
+      "Revise your plan and submit it again with plan_submit before dispatching any work.",
+    ].join("\n");
+  }
+  // A rejected plan stays `rejected`; an edit replaces its content and marks it
+  // `superseded`, so the stored plan state names the decision.
+  if (plan.state === "approved") return approvedPlanMessage(plan);
+  return plan.state === "superseded"
+    ? editedPlanMessage(plan)
+    : rejectedPlanMessage(plan);
+}
+
 /** The user turn that re-enters the Leader after a durable plan approval. */
 function approvedPlanMessage(plan: MissionPlanRecord): string {
-  const lines = [
+  return [
     "The user approved the following dispatch plan. Execute it now.",
     "",
     plan.summary,
     "",
     "Approved dispatches:",
-  ];
+    ...dispatchLines(plan),
+  ].join("\n");
+}
+
+/** The user turn that asks the Leader to revise a rejected plan. */
+function rejectedPlanMessage(plan: MissionPlanRecord): string {
+  return [
+    "The user rejected the following dispatch plan.",
+    "",
+    plan.summary,
+    "",
+    plan.decisionNote === null
+      ? "No reason was given."
+      : `Reason: ${plan.decisionNote}`,
+    "",
+    "Rejected dispatches:",
+    ...dispatchLines(plan),
+    "",
+    "Revise the plan and submit it again with plan_submit before dispatching any work.",
+  ].join("\n");
+}
+
+/** The user turn that asks the Leader to review and resubmit an edited plan. */
+function editedPlanMessage(plan: MissionPlanRecord): string {
+  return [
+    "The user edited the following dispatch plan instead of approving it.",
+    "",
+    plan.summary,
+    "",
+    "Edited dispatches:",
+    ...dispatchLines(plan),
+    "",
+    "Review the edited plan and submit it again with plan_submit before dispatching any work.",
+  ].join("\n");
+}
+
+/** One line per planned dispatch, with its write scope when it has one. */
+function dispatchLines(plan: MissionPlanRecord): string[] {
+  const lines: string[] = [];
   for (const dispatch of plan.dispatches) {
     lines.push(
       `- ${dispatch.agentId} (${dispatch.estimatedCostTier}): ${dispatch.objective}`,
@@ -914,5 +1056,5 @@ function approvedPlanMessage(plan: MissionPlanRecord): string {
       lines.push(`  Write scope: ${dispatch.writeScope.join(", ")}`);
     }
   }
-  return lines.join("\n");
+  return lines;
 }

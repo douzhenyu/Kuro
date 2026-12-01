@@ -4,6 +4,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { InvalidMissionTransitionError } from "@kuro/core";
 import type {
   ChangeSetRecord,
   CrossMissionFileOverlap,
@@ -16,6 +17,7 @@ import type {
   ProjectBinding,
 } from "@kuro/core";
 import { createDaemon } from "../src/daemon.ts";
+import { createHttpApp } from "../src/http.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
 import {
   getJson,
@@ -614,12 +616,37 @@ test("a rejected read-only review triggers bounded rework attempts and structure
   const kinds = detail.friction.map((friction) => friction.kind);
   assert.equal(kinds.filter((kind) => kind === "review_rejected").length, 3);
   assert.ok(kinds.includes("rework_budget_exhausted"));
+  assert.match(
+    detail.friction.find((friction) => friction.kind === "rework_budget_exhausted")
+      ?.message ?? "",
+    /after 3 rejection\(s\)/,
+    "the exhausting rejection is counted in the budget message",
+  );
   assert.equal(detail.reviews.length, 3);
   assert.deepEqual(
     detail.reviews.map((review) => review.verdict),
     ["rejected", "rejected", "rejected"],
   );
   assert.equal(detail.mission.state, "awaiting_acceptance");
+
+  // Handing the decision to the user must be actionable: the exhausted Mission
+  // reaches acceptance with a real merged integration of the latest ChangeSets,
+  // never with `integration: null` (which no handoff could ever accept).
+  assert.ok(detail.integration, "budget exhaustion must still integrate");
+  assert.equal(detail.integration?.state, "merged");
+  assert.deepEqual(detail.integration?.mergedChangeSetIds, [
+    detail.changeSets.at(-1)?.id,
+  ]);
+  const acceptance = await getJson<MissionAcceptanceView>(
+    `${url}/api/missions/${mission.id}/acceptance`,
+  );
+  assert.deepEqual(acceptance.body.availableActions, [
+    "merge",
+    "keep_branch",
+    "pr_handoff",
+    "polish",
+  ]);
+  assert.deepEqual(acceptance.body.blockedReasons, []);
 });
 
 test("integration merges only the latest ChangeSet of a reworked Task", async (t) => {
@@ -752,6 +779,14 @@ test("multiple ChangeSets integrate cleanly, and a clean primary checkout accept
   assert.ok(integration.worktreePath);
   assert.ok(await exists(integration.worktreePath ?? ""));
 
+  // The per-Worker-Run delivery branches exist while the Mission is reviewable...
+  const workerBranches = detail.changeSets.map((changeSet) => changeSet.branch);
+  assert.equal(workerBranches.length, 2);
+  const branchesBefore = await gitBranches(businessRepo);
+  for (const branch of workerBranches) {
+    assert.ok(branchesBefore.includes(branch), `missing worker branch ${branch}`);
+  }
+
   const acceptance = await getJson<MissionAcceptanceView>(
     `${url}/api/missions/${mission.id}/acceptance`,
   );
@@ -794,6 +829,14 @@ test("multiple ChangeSets integrate cleanly, and a clean primary checkout accept
 
   assert.equal(await exists(integration.worktreePath ?? ""), false);
   assert.ok(!(await gitBranches(businessRepo)).includes(integration.branch));
+  // ...and a completed Mission leaves no per-Worker-Run delivery branches behind.
+  const branchesAfter = await gitBranches(businessRepo);
+  for (const branch of [...workerBranches, integration.branch]) {
+    assert.ok(
+      !branchesAfter.includes(branch),
+      `accepted Mission must not keep delivery branch ${branch}`,
+    );
+  }
   assert.equal(
     await readFile(path.join(businessRepo, "test.txt"), "utf8"),
     "verified\n",
@@ -1085,7 +1128,7 @@ test("a PR handoff keeps the integration branch when the primary checkout is dir
   });
 
   const mission = await startMission(url, project.id, "Hand off a pull request");
-  await waitForMission(url, mission.id, "awaiting_acceptance");
+  const detail = await waitForMission(url, mission.id, "awaiting_acceptance");
   await writeFile(path.join(businessRepo, "wip.txt"), "wip\n", "utf8");
 
   const handoff = await postJson<{
@@ -1113,5 +1156,796 @@ test("a PR handoff keeps the integration branch when the primary checkout is dir
     (await gitBranches(businessRepo)).includes(handoff.body.acceptance.branch),
     "the PR head branch must survive the handoff",
   );
+  // Only the integration branch survives a handoff: the per-Worker-Run delivery
+  // branches are deleted once the delivery is accepted.
+  const branchesAfter = await gitBranches(businessRepo);
+  for (const branch of detail.changeSets.map((changeSet) => changeSet.branch)) {
+    assert.ok(
+      !branchesAfter.includes(branch),
+      `accepted Mission must not keep delivery branch ${branch}`,
+    );
+  }
   assert.equal(await readFile(path.join(businessRepo, "wip.txt"), "utf8"), "wip\n");
+});
+
+// ---------------------------------------------------------------------------
+// Durable plan decisions: reject, edit, and the unwinding-turn race (N5).
+// ---------------------------------------------------------------------------
+
+/** A promise a test resolves by hand, so a Leader turn can be held open. */
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+const BROAD_PLAN = {
+  summary: "Split the change between the coder and the researcher",
+  dispatches: [
+    {
+      agentId: "coder",
+      objective: "Implement the change",
+      writeScope: ["src.ts"],
+      estimatedCostTier: "low",
+    },
+  ],
+};
+
+test("a rejected plan resumes the Leader in planning so it can resubmit and complete", async (t) => {
+  let leaderCalls = 0;
+  const observed: { decisions: string[]; resumedObjective: string } = {
+    decisions: [],
+    resumedObjective: "",
+  };
+  const { url, project } = await setup(t, {
+    planApprovalTimeoutMs: 1000,
+    leader: leaderScript(async (tools, request) => {
+      leaderCalls += 1;
+      if (leaderCalls === 1) {
+        const first = (await tools.call("plan_submit", BROAD_PLAN)) as {
+          decision: string;
+        };
+        observed.decisions.push(first.decision);
+        return;
+      }
+      observed.resumedObjective = request.objective;
+      const second = (await tools.call("plan_submit", {
+        summary: "Narrow the change to src.ts only",
+        dispatches: BROAD_PLAN.dispatches,
+      })) as { decision: string };
+      observed.decisions.push(second.decision);
+      if (second.decision !== "approved") return;
+      await dispatchAndWait(tools, {
+        objective: "Implement the change",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      });
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Deliver after a durable rejection");
+  await waitFor(
+    async () => (observed.decisions[0] === "pending" ? true : null),
+    { label: "plan_submit to time out as pending", timeoutMs: 10_000 },
+  );
+  // The first Leader turn finishes before the rejection arrives, so no live
+  // `plan_submit` call is waiting: only the Daemon can resume the Leader.
+  await waitFor(
+    async () => {
+      const response = await getJson<MissionDetail>(
+        `${url}/api/missions/${mission.id}`,
+      );
+      return response.body.mission.state === "awaiting_approval" ? true : null;
+    },
+    { label: "the first Leader turn to finish" },
+  );
+
+  const rejected = await postJson<{
+    mission: MissionRecord;
+    decided: boolean;
+    resumed: boolean;
+  }>(`${url}/api/missions/${mission.id}/plan/reject`, {
+    reason: "Too broad, narrow it to src.ts",
+  });
+  assert.equal(rejected.status, 200);
+  assert.equal(rejected.body.mission.state, "planning");
+  assert.equal(rejected.body.decided, false);
+  assert.equal(rejected.body.resumed, true);
+
+  // The resumed Leader must go back through the same approval gate.
+  await waitForPendingPlan(url, mission.id, 2);
+  const approved = await postJson<{
+    mission: MissionRecord;
+    decided: boolean;
+    resumed: boolean;
+  }>(`${url}/api/missions/${mission.id}/plan/approve`, {
+    note: "Now it is narrow enough",
+  });
+  assert.equal(approved.status, 200);
+  assert.equal(approved.body.decided, true);
+  assert.equal(approved.body.resumed, false);
+
+  const detail = await waitForMission(url, mission.id, "completed");
+  assert.equal(leaderCalls, 2, "a rejection must re-enter the Leader Session");
+  assert.deepEqual(observed.decisions, ["pending", "approved"]);
+  assert.match(observed.resumedObjective, /rejected the following dispatch plan/);
+  assert.match(observed.resumedObjective, /Too broad, narrow it to src\.ts/);
+  assert.equal(detail.changeSets.length, 1);
+  assert.equal(detail.mission.failureReason, null);
+});
+
+test("an edited plan resumes the Leader with the user's dispatches so it can resubmit and complete", async (t) => {
+  let leaderCalls = 0;
+  const observed: { decisions: string[]; resumedObjective: string } = {
+    decisions: [],
+    resumedObjective: "",
+  };
+  const { url, project } = await setup(t, {
+    planApprovalTimeoutMs: 1000,
+    leader: leaderScript(async (tools, request) => {
+      leaderCalls += 1;
+      if (leaderCalls === 1) {
+        const first = (await tools.call("plan_submit", BROAD_PLAN)) as {
+          decision: string;
+        };
+        observed.decisions.push(first.decision);
+        return;
+      }
+      observed.resumedObjective = request.objective;
+      // Resubmit exactly what the user edited the plan to, then execute it.
+      const second = (await tools.call("plan_submit", {
+        summary: "Narrow the change to src.ts only",
+        dispatches: [
+          {
+            agentId: "coder",
+            objective: "Only touch src.ts",
+            writeScope: ["src.ts"],
+            estimatedCostTier: "low",
+          },
+        ],
+      })) as { decision: string };
+      observed.decisions.push(second.decision);
+      if (second.decision !== "approved") return;
+      await dispatchAndWait(tools, {
+        objective: "Only touch src.ts",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      });
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Deliver after a durable edit");
+  await waitFor(
+    async () => (observed.decisions[0] === "pending" ? true : null),
+    { label: "plan_submit to time out as pending", timeoutMs: 10_000 },
+  );
+  await waitFor(
+    async () => {
+      const response = await getJson<MissionDetail>(
+        `${url}/api/missions/${mission.id}`,
+      );
+      return response.body.mission.state === "awaiting_approval" ? true : null;
+    },
+    { label: "the first Leader turn to finish" },
+  );
+
+  const edited = await putJson<{
+    mission: MissionRecord;
+    plan: MissionPlanRecord;
+    decided: boolean;
+    resumed: boolean;
+  }>(`${url}/api/missions/${mission.id}/plan`, {
+    summary: "Narrow the change to src.ts only",
+    dispatches: [
+      {
+        agentId: "coder",
+        objective: "Only touch src.ts",
+        writeScope: ["src.ts"],
+        estimatedCostTier: "low",
+      },
+    ],
+  });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.body.mission.state, "planning");
+  assert.equal(edited.body.decided, false);
+  assert.equal(edited.body.resumed, true);
+
+  await waitForPendingPlan(url, mission.id, 2);
+  const approved = await postJson<{ decided: boolean; resumed: boolean }>(
+    `${url}/api/missions/${mission.id}/plan/approve`,
+    {},
+  );
+  assert.equal(approved.body.decided, true);
+  assert.equal(approved.body.resumed, false);
+
+  const detail = await waitForMission(url, mission.id, "completed");
+  assert.equal(leaderCalls, 2, "an edit must re-enter the Leader Session");
+  assert.match(observed.resumedObjective, /edited the following dispatch plan/);
+  assert.match(observed.resumedObjective, /Only touch src\.ts/);
+  assert.deepEqual(observed.decisions, ["pending", "approved"]);
+  assert.equal(detail.changeSets.length, 1);
+  assert.equal(detail.plans.length, 2);
+});
+
+test("a plan decision that lands while the timed-out Leader turn is still unwinding is not lost", async (t) => {
+  const gate = createDeferred();
+  let leaderCalls = 0;
+  const observed: { decision?: string; dispatches: number } = { dispatches: 0 };
+  const { url, project } = await setup(t, {
+    planApprovalTimeoutMs: 1000,
+    leader: leaderScript(async (tools, request) => {
+      leaderCalls += 1;
+      if (leaderCalls === 1) {
+        const result = (await tools.call("plan_submit", BROAD_PLAN)) as {
+          decision: string;
+        };
+        observed.decision = result.decision;
+        // Hold the turn open: the approval now lands while it is unwinding.
+        await gate.promise;
+        return;
+      }
+      assert.match(request.objective, /approved the following dispatch plan/);
+      await dispatchAndWait(tools, {
+        objective: "Implement the change",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      });
+      observed.dispatches += 1;
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Race a plan decision");
+  await waitFor(
+    async () => (observed.decision === "pending" ? true : null),
+    { label: "plan_submit to time out as pending", timeoutMs: 10_000 },
+  );
+
+  // The original Leader turn is still inside the Harness when the decision
+  // arrives, so the Daemon has to queue the resume instead of dropping it.
+  const approved = await postJson<{
+    mission: MissionRecord;
+    decided: boolean;
+    resumed: boolean;
+  }>(`${url}/api/missions/${mission.id}/plan/approve`, {});
+  assert.equal(approved.status, 200);
+  assert.equal(approved.body.decided, false);
+  assert.equal(approved.body.resumed, true);
+  assert.equal(approved.body.mission.state, "executing");
+  gate.resolve();
+
+  const detail = await waitForMission(url, mission.id, "completed");
+  assert.equal(leaderCalls, 2, "the queued decision must resume the Leader");
+  assert.equal(observed.dispatches, 1);
+  assert.equal(detail.changeSets.length, 1);
+  assert.equal(detail.mission.failureReason, null);
+  const types = detail.events.map((event) => event.type);
+  assert.ok(!types.includes("mission.failed"));
+  // The unwinding turn must neither fail the Mission nor complete it before the
+  // resumed turn actually ran the dispatched work.
+  const started = types.indexOf("worker_run.started");
+  const completed = types.indexOf("mission.completed");
+  assert.ok(started >= 0, "the resumed turn must dispatch a Worker Run");
+  assert.ok(
+    started < completed,
+    "the Mission must not complete before the resumed turn dispatched work",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Acceptance freshness (B2).
+// ---------------------------------------------------------------------------
+
+test("a rework ChangeSet makes the integration stale until mission_integrate is re-run", async (t) => {
+  let coderRuns = 0;
+  const observed: {
+    refused: string;
+    latestChangeSetId: string;
+    mergedChangeSetIds: string[];
+    content: string;
+  } = {
+    refused: "",
+    latestChangeSetId: "",
+    mergedChangeSetIds: [],
+    content: "",
+  };
+  const { url, project, businessRepo } = await setup(t, {
+    coder: async (request) => {
+      coderRuns += 1;
+      await writeFile(
+        path.join(request.projectPath, "src.ts"),
+        `export const answer = ${42 + coderRuns};\n`,
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      const first = await dispatchAndWait(tools, {
+        objective: "Implement the endpoint",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      });
+      await tools.call("mission_integrate");
+      const review = await dispatchAndWait(tools, {
+        objective: "Audit the implementation",
+        agentId: "code-reviewer",
+      });
+      const rejected = (await tools.call("mission_verify", {
+        verdict: "rejected",
+        summary: "The first attempt is incomplete",
+        findings: ["Handle the empty case"],
+        changeSetId: first.changeSet?.id,
+        reviewerWorkerRunId: review.workerRun.workerRunId,
+      })) as { reworkWorkerRunId: string | null };
+      assert.ok(rejected.reworkWorkerRunId);
+      await awaitWorkerTerminal(tools, rejected.reworkWorkerRunId);
+      const latest = (await tools.call("artifact_inspect", {
+        taskId: first.workerRun.taskId,
+      })) as { changeSet: ChangeSetRecord };
+      observed.latestChangeSetId = latest.changeSet.id;
+
+      // The recorded integration predates the rework: completing now would
+      // accept a delivery that silently omits the latest ChangeSet.
+      observed.refused = await tools.callExpectError("mission_complete", {
+        summary: "Ready for acceptance",
+      });
+
+      const integrated = (await tools.call("mission_integrate")) as {
+        merged: boolean;
+        integration: MissionIntegrationRecord;
+      };
+      assert.equal(integrated.merged, true);
+      observed.mergedChangeSetIds = integrated.integration.mergedChangeSetIds;
+      const worktreePath = integrated.integration.worktreePath;
+      observed.content = worktreePath
+        ? await readFile(path.join(worktreePath, "src.ts"), "utf8")
+        : "";
+      await tools.call("mission_verify", {
+        verdict: "approved",
+        summary: "The rework is complete",
+        integrated: true,
+      });
+      await tools.call("mission_complete", {});
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Deliver a reworked change");
+  const detail = await waitForMission(url, mission.id, "awaiting_acceptance");
+
+  assert.match(observed.refused, /stale/);
+  assert.match(observed.refused, /mission_integrate/);
+  assert.deepEqual(observed.mergedChangeSetIds, [observed.latestChangeSetId]);
+  assert.match(observed.content, /answer = 44/);
+  assert.deepEqual(detail.integration?.mergedChangeSetIds, [
+    detail.changeSets.at(-1)?.id,
+  ]);
+
+  // The re-integrated delivery accepts the reworked file, not the first attempt.
+  const merged = await postJson<{ mission: MissionRecord }>(
+    `${url}/api/missions/${mission.id}/acceptance/merge`,
+    {},
+  );
+  assert.equal(merged.status, 200);
+  assert.equal(merged.body.mission.state, "completed");
+  assert.match(
+    await readFile(path.join(businessRepo, "src.ts"), "utf8"),
+    /answer = 44/,
+  );
+});
+
+test("acceptance refuses a stale integration and offers only polish", async (t) => {
+  const { url, project, daemon } = await setup(t, {
+    leader: leaderScript(async (tools) => {
+      await dispatchAndWait(tools, {
+        objective: "Write src.ts",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      });
+      await tools.call("mission_integrate");
+      await tools.call("mission_verify", {
+        verdict: "approved",
+        summary: "Reviewed",
+        integrated: true,
+      });
+      await tools.call("mission_complete", {});
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Deliver then land a late ChangeSet");
+  const detail = await waitForMission(url, mission.id, "awaiting_acceptance");
+  const integration = detail.integration;
+  assert.ok(integration);
+  assert.equal(integration.state, "merged");
+
+  // A ChangeSet that lands after acceptance (an out-of-band rework row) makes the
+  // recorded integration stale: accepting it would silently drop that work.
+  const lateTask = daemon.store.createTask({
+    id: "late-task",
+    missionId: mission.id,
+    objective: "Late rework",
+  });
+  const lateRun = daemon.store.createWorkerRun({
+    id: "late-worker-run",
+    missionId: mission.id,
+    taskId: lateTask.id,
+    agentId: "coder",
+    harnessId: "codex",
+  });
+  daemon.store.updateWorkerRunState(lateRun.id, "completed");
+  daemon.store.createChangeSet({
+    id: "late-changeset",
+    missionId: mission.id,
+    taskId: lateTask.id,
+    workerRunId: lateRun.id,
+    baseCommit: integration.baseCommit,
+    headCommit: integration.headCommit,
+    branch: `kuro/${mission.id}/late-worker-run`,
+    changedFiles: ["late.ts"],
+    diffStat: { filesChanged: 1, insertions: 1, deletions: 0 },
+    patch: "",
+  });
+
+  const view = await getJson<MissionAcceptanceView>(
+    `${url}/api/missions/${mission.id}/acceptance`,
+  );
+  assert.deepEqual(view.body.availableActions, ["polish"]);
+  assert.ok(
+    view.body.blockedReasons.some((reason) => reason.includes("stale")),
+    "the boundary must explain that the integration is stale",
+  );
+
+  for (const action of ["merge", "keep-branch", "pr-handoff"]) {
+    const refused = await postJson<{ error: { code: string; message: string } }>(
+      `${url}/api/missions/${mission.id}/acceptance/${action}`,
+      {},
+    );
+    assert.equal(refused.status, 409, `acceptance/${action} must be refused`);
+    assert.equal(refused.body.error.code, "integration_unavailable");
+    assert.match(refused.body.error.message, /stale/);
+  }
+
+  // `mission_integrate` is refused at the acceptance boundary, which is exactly
+  // why the Daemon never opens it with a stale integration in the first place.
+  const integrate = await postJson<{ error: { code: string } }>(
+    `${url}/api/missions/${mission.id}/integrate`,
+    {},
+  );
+  assert.equal(integrate.status, 409);
+  assert.equal(integrate.body.error.code, "invalid_mission_state");
+});
+
+test("polish that produces a ChangeSet re-integrates before returning to acceptance", async (t) => {
+  let leaderCalls = 0;
+  const { url, project, businessRepo, daemon } = await setup(t, {
+    coder: async (request) => {
+      if (request.objective.includes("polish")) {
+        await writeFile(
+          path.join(request.projectPath, "polish.txt"),
+          "polished\n",
+          "utf8",
+        );
+        return;
+      }
+      await writeFile(
+        path.join(request.projectPath, "src.ts"),
+        "export const answer = 47;\n",
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      leaderCalls += 1;
+      if (leaderCalls === 1) {
+        await dispatchAndWait(tools, {
+          objective: "Write src.ts",
+          writeScope: ["src.ts"],
+          agentId: "coder",
+        });
+        await tools.call("mission_integrate");
+        await tools.call("mission_verify", {
+          verdict: "approved",
+          summary: "Reviewed",
+          integrated: true,
+        });
+        await tools.call("mission_complete", {});
+        return;
+      }
+      // The polish turn never integrates: the Daemon must do it before it hands
+      // the Mission back to the human.
+      await dispatchAndWait(tools, {
+        objective: "Apply the polish request",
+        writeScope: ["polish.txt"],
+        agentId: "coder",
+      });
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Deliver and polish");
+  const first = await waitForMission(url, mission.id, "awaiting_acceptance");
+  assert.ok(!(first.integration?.changedFiles ?? []).includes("polish.txt"));
+  // Wait for the first Leader turn to settle before asking for a polish turn, so
+  // the polish dispatch is not refused by the tail of the turn that just ended.
+  await daemon.runner.settledAll();
+
+  const polish = await postJson<{ polishStarted: boolean }>(
+    `${url}/api/missions/${mission.id}/acceptance/polish`,
+    { message: "Please add polish.txt" },
+  );
+  assert.equal(polish.status, 202);
+  assert.equal(polish.body.polishStarted, true);
+
+  const polished = await waitFor(
+    async () => {
+      const response = await getJson<MissionDetail>(
+        `${url}/api/missions/${mission.id}`,
+      );
+      const integration = response.body.integration;
+      return response.body.mission.state === "awaiting_acceptance" &&
+        integration?.state === "merged" &&
+        integration.changedFiles.includes("polish.txt")
+        ? response.body
+        : null;
+    },
+    { label: "the polished ChangeSet to be integrated automatically", timeoutMs: 20_000 },
+  );
+  assert.equal(polished.integration?.mergedChangeSetIds.length, 2);
+
+  const view = await getJson<MissionAcceptanceView>(
+    `${url}/api/missions/${mission.id}/acceptance`,
+  );
+  assert.deepEqual(view.body.availableActions, [
+    "merge",
+    "keep_branch",
+    "pr_handoff",
+    "polish",
+  ]);
+
+  const merged = await postJson<{ mission: MissionRecord }>(
+    `${url}/api/missions/${mission.id}/acceptance/merge`,
+    {},
+  );
+  assert.equal(merged.status, 200);
+  assert.equal(merged.body.mission.state, "completed");
+  assert.equal(
+    await readFile(path.join(businessRepo, "polish.txt"), "utf8"),
+    "polished\n",
+    "accepting must include the polished work",
+  );
+  assert.match(
+    await readFile(path.join(businessRepo, "src.ts"), "utf8"),
+    /answer = 47/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// State-machine and plan-edit hygiene (N7, N10).
+// ---------------------------------------------------------------------------
+
+test("a Mission left in verifying cannot complete without a delivery", async (t) => {
+  const { daemon, project } = await setup(t);
+  const mission = daemon.store.createMission({
+    id: "mission-verifying-without-delivery",
+    projectId: project.id,
+    objective: "Prove the zero-ChangeSet guard",
+    mode: "squad",
+    squadId: project.squad,
+    leaderAgentId: project.leader,
+  });
+  daemon.store.updateMissionState(mission.id, "planning");
+  daemon.store.updateMissionState(mission.id, "executing");
+  daemon.store.updateMissionState(mission.id, "verifying");
+
+  await assert.rejects(
+    daemon.delivery.complete(mission.id),
+    /mission_complete without a ChangeSet requires executing/,
+  );
+  assert.equal(daemon.store.getMission(mission.id)?.state, "verifying");
+});
+
+test("an illegal Mission transition is reported as 409 Conflict", async (t) => {
+  const { daemon, project } = await setup(t);
+  const mission = daemon.store.createMission({
+    id: "mission-illegal-transition",
+    projectId: project.id,
+    objective: "Prove the HTTP mapping",
+    mode: "squad",
+    squadId: project.squad,
+    leaderAgentId: project.leader,
+  });
+  daemon.store.updateMissionState(mission.id, "planning");
+  daemon.store.updateMissionState(mission.id, "executing");
+
+  // The store is the only place an illegal transition can originate; the API must
+  // report it as a caller conflict rather than falling through to a 500.
+  const delivery = Object.create(daemon.delivery) as typeof daemon.delivery;
+  delivery.complete = async () => {
+    throw new InvalidMissionTransitionError("executing", "completed");
+  };
+  const app = createHttpApp({
+    homeRepo: daemon.homeRepo,
+    store: daemon.store,
+    runner: daemon.runner,
+    continuity: daemon.continuity,
+    plans: daemon.plans,
+    delivery,
+    commander: daemon.commander,
+    descriptors: daemon.descriptors,
+    bus: daemon.bus,
+    stateDbPath: daemon.paths.stateDbPath,
+  });
+  const response = await app.request(
+    `http://127.0.0.1/api/missions/${mission.id}/complete`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", host: "127.0.0.1" },
+      body: "{}",
+    },
+  );
+  assert.equal(response.status, 409);
+  const body = (await response.json()) as { error: { code: string } };
+  assert.equal(body.error.code, "invalid_mission_transition");
+});
+
+test("plan.edit validates the edited dispatches against the bound Squad", async (t) => {
+  const { url, project } = await setup(t, {
+    planApprovalTimeoutMs: 1000,
+    leader: leaderScript(async (tools) => {
+      await tools.call("plan_submit", BROAD_PLAN);
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Edit a durable plan");
+  await waitForPendingPlan(url, mission.id, 1);
+
+  const unknownAgent = await putJson<{ error: { code: string } }>(
+    `${url}/api/missions/${mission.id}/plan`,
+    {
+      summary: "Name an Agent that does not exist",
+      dispatches: [
+        {
+          agentId: "intruder",
+          objective: "Do something else",
+          writeScope: [],
+          estimatedCostTier: "low",
+        },
+      ],
+    },
+  );
+  assert.equal(unknownAgent.status, 400);
+  assert.equal(unknownAgent.body.error.code, "invalid_plan");
+
+  const leader = await putJson<{ error: { code: string } }>(
+    `${url}/api/missions/${mission.id}/plan`,
+    {
+      summary: "Name the Leader as a worker",
+      dispatches: [
+        {
+          agentId: project.leader,
+          objective: "Do it yourself",
+          writeScope: [],
+          estimatedCostTier: "low",
+        },
+      ],
+    },
+  );
+  assert.equal(leader.status, 400);
+  assert.equal(leader.body.error.code, "invalid_plan");
+
+  // The refused edits persisted nothing; the pending plan is still revision 1.
+  const plans = await getJson<{ plan: MissionPlanRecord | null }>(
+    `${url}/api/missions/${mission.id}/plans`,
+  );
+  assert.equal(plans.body.plan?.revision, 1);
+  assert.equal(plans.body.plan?.summary, BROAD_PLAN.summary);
+
+  // Release the waiting plan_submit so the Leader turn can end.
+  const approved = await postJson<{ decided: boolean }>(
+    `${url}/api/missions/${mission.id}/plan/approve`,
+    {},
+  );
+  assert.equal(approved.body.decided, true);
+  await waitForMission(url, mission.id, "completed");
+});
+
+test("a retried acceptance succeeds when the merge already landed and the branch is gone", async (t) => {
+  const { url, project, businessRepo, daemon } = await setup(t, {
+    leader: leaderScript(async (tools) => {
+      await dispatchAndWait(tools, {
+        objective: "Write src.ts",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      });
+      await tools.call("mission_integrate");
+      await tools.call("mission_verify", {
+        verdict: "approved",
+        summary: "Reviewed",
+        integrated: true,
+      });
+      await tools.call("mission_complete", {});
+    }),
+  });
+
+  const mission = await startMission(url, project.id, "Retry an acceptance after a crash");
+  const detail = await waitForMission(url, mission.id, "awaiting_acceptance");
+  const integration = detail.integration;
+  assert.ok(integration);
+  assert.equal(integration.state, "merged");
+
+  // Simulate a crashed acceptance: the merge already landed in the primary and
+  // the integration branch was cleaned up before the acceptance was recorded.
+  await runGit(businessRepo, ["merge", "--ff-only", integration.branch]);
+  await daemon.worktrees.releaseIntegration({
+    repoPath: businessRepo,
+    missionId: mission.id,
+    deleteBranch: true,
+  });
+  assert.ok(!(await gitBranches(businessRepo)).includes(integration.branch));
+
+  const merged = await postJson<{
+    mission: MissionRecord;
+    acceptance: { strategy: string; commit: string | null };
+    cleanup: { worktreeRemoved: boolean; branchDeleted: boolean };
+  }>(`${url}/api/missions/${mission.id}/acceptance/merge`, {});
+  assert.equal(merged.status, 200);
+  assert.equal(merged.body.mission.state, "completed");
+  assert.equal(merged.body.acceptance.strategy, "merge");
+  assert.equal(
+    merged.body.acceptance.commit,
+    await runGit(businessRepo, ["rev-parse", "HEAD"]),
+  );
+  assert.deepEqual(merged.body.cleanup, {
+    worktreeRemoved: true,
+    branchDeleted: true,
+  });
+  assert.match(
+    await readFile(path.join(businessRepo, "src.ts"), "utf8"),
+    /answer = 43/,
+  );
+});
+
+test("two Missions of one Project can accept their merges concurrently", async (t) => {
+  const { url, project, businessRepo } = await setup(t, {
+    coder: async (request) => {
+      const file = request.objective.includes("b.ts") ? "b.ts" : "a.ts";
+      await writeFile(path.join(request.projectPath, file), `${file}\n`, "utf8");
+    },
+    leader: leaderScript(async (tools, request) => {
+      const file = request.objective.includes("b.ts") ? "b.ts" : "a.ts";
+      await dispatchAndWait(tools, {
+        objective: `Write ${file}`,
+        writeScope: [file],
+        agentId: "coder",
+      });
+      await tools.call("mission_integrate");
+      await tools.call("mission_verify", {
+        verdict: "approved",
+        summary: "Reviewed",
+        integrated: true,
+      });
+      await tools.call("mission_complete", {});
+    }),
+  });
+
+  const first = await startMission(url, project.id, "Deliver a.ts");
+  const second = await startMission(url, project.id, "Deliver b.ts");
+  await waitForMission(url, first.id, "awaiting_acceptance");
+  await waitForMission(url, second.id, "awaiting_acceptance");
+
+  // Merges in one repository are serialized by the Daemon, so neither handoff
+  // can race `.git/index.lock` or abort the other's in-progress merge.
+  const [left, right] = await Promise.all([
+    postJson<{ mission: MissionRecord }>(
+      `${url}/api/missions/${first.id}/acceptance/merge`,
+      {},
+    ),
+    postJson<{ mission: MissionRecord }>(
+      `${url}/api/missions/${second.id}/acceptance/merge`,
+      {},
+    ),
+  ]);
+  assert.equal(left.status, 200, JSON.stringify(left.body));
+  assert.equal(right.status, 200, JSON.stringify(right.body));
+  assert.equal(left.body.mission.state, "completed");
+  assert.equal(right.body.mission.state, "completed");
+  assert.equal(await readFile(path.join(businessRepo, "a.ts"), "utf8"), "a.ts\n");
+  assert.equal(await readFile(path.join(businessRepo, "b.ts"), "utf8"), "b.ts\n");
 });

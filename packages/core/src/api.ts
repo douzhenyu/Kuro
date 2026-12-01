@@ -6,7 +6,6 @@ import {
   missionAcceptanceRecordSchema,
   missionDetailSchema,
   missionIntegrationRecordSchema,
-  missionPlanRecordSchema,
   missionRecordSchema,
   missionReviewRecordSchema,
   workerRunRecordSchema,
@@ -18,7 +17,6 @@ import {
   missionIntegrateResultSchema,
   missionVerifyResultSchema,
   planSubmitInputSchema,
-  planSubmitResultSchema,
 } from "./commander.ts";
 import {
   contextSnapshotRecordSchema,
@@ -464,18 +462,6 @@ export type RejectMissionPlanInput = z.infer<
 export const editMissionPlanInputSchema = planSubmitInputSchema;
 
 export type EditMissionPlanInput = z.infer<typeof editMissionPlanInputSchema>;
-
-export interface MissionPlanResponse {
-  plan: z.infer<typeof missionPlanRecordSchema> | null;
-  plans: z.infer<typeof missionPlanRecordSchema>[];
-}
-
-export const missionPlanResponseSchema = z.object({
-  plan: missionPlanRecordSchema.nullable(),
-  plans: z.array(missionPlanRecordSchema),
-});
-
-export const missionPlanDecisionResponseSchema = planSubmitResultSchema;
 
 export const missionReviewsResponseSchema = z.object({
   reviews: z.array(missionReviewRecordSchema),

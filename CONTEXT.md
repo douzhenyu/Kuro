@@ -56,6 +56,10 @@ _Avoid_: Prompt outline, auto-approved todo list
 The isolated Mission branch (`kuro/<mission-id>/integration`) into which every current ChangeSet is merged for Reviewer audit and human acceptance.
 _Avoid_: Main branch, shared staging folder
 
+**Reviewer**:
+A read-only Agent that audits the integrated delivery (or one ChangeSet) before acceptance, whose rejection starts a Daemon-bounded rework Worker Run for the affected Task.
+_Avoid_: Writable editor, second implementer
+
 **Acceptance Boundary**:
 The Mission state in which the user opens the integration worktree, merges it into a clean primary branch, keeps it as a branch or PR handoff when the checkout is dirty, or requests another polish turn.
 _Avoid_: Auto-merge, blind completion

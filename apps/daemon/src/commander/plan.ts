@@ -34,7 +34,6 @@ interface PlanDecisionOutcome {
 }
 
 interface PlanWaiter {
-  planId: string;
   resolve: (decision: PlanDecisionOutcome) => void;
 }
 
@@ -143,7 +142,7 @@ export class MissionPlanService {
       return plan;
     });
 
-    const decision = await this.wait(missionId, plan.id);
+    const decision = await this.wait(missionId);
     return {
       missionId,
       missionState: this.requireMission(missionId).state,
@@ -207,17 +206,20 @@ export class MissionPlanService {
   /**
    * Replaces the pending plan with the user's revision and returns the Mission
    * to `planning`, where the Leader may submit the revision for approval again.
+   * The revision is validated exactly like a submitted plan, so an edit can never
+   * persist a dispatch that `worker_dispatch` would refuse.
    */
-  edit(
+  async edit(
     missionId: string,
     input: { summary: string; dispatches: MissionPlanDispatch[] },
-  ): PlanTransitionResult {
-    this.requireAwaitingPlan(missionId);
+  ): Promise<PlanTransitionResult> {
+    const mission = this.requireAwaitingPlan(missionId);
     const plan = this.requirePendingPlan(missionId);
+    const dispatches = await this.validateDispatches(mission, input.dispatches);
     const revised = commitMissionEvents(this.store, this.bus, missionId, (append) => {
       const revised = this.store.reviseMissionPlan(missionId, plan.id, {
         summary: input.summary,
-        dispatches: input.dispatches,
+        dispatches,
         note: "edited by the user",
       });
       this.store.updateMissionState(missionId, "planning");
@@ -240,22 +242,13 @@ export class MissionPlanService {
     };
   }
 
-  /** The pending plan for the approval boundary, if the Mission is waiting. */
-  pending(missionId: string): MissionPlanRecord | null {
-    return this.store.latestMissionPlan(missionId);
-  }
-
-  private wait(
-    missionId: string,
-    planId: string,
-  ): Promise<PlanDecisionOutcome> {
+  private wait(missionId: string): Promise<PlanDecisionOutcome> {
     return new Promise<PlanDecisionOutcome>((resolve) => {
       const timer = setTimeout(() => {
         this.resolveWaiter(missionId, { kind: "pending", note: null });
       }, this.approvalTimeoutMs);
       timer.unref?.();
       this.waiters.set(missionId, {
-        planId,
         resolve: (decision) => {
           clearTimeout(timer);
           resolve(decision);

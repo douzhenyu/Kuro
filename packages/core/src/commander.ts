@@ -6,9 +6,12 @@ import {
   type AgentPermissionMode,
 } from "./harness.ts";
 import {
+  acceptanceActionSchema,
   changeSetRecordSchema,
   costTierSchema,
+  crossMissionFileOverlapSchema,
   frictionRecordSchema,
+  integrationStateSchema,
   missionAcceptanceRecordSchema,
   missionIntegrationConflictSchema,
   missionIntegrationRecordSchema,
@@ -373,18 +376,14 @@ export const missionAcceptanceViewSchema = z.object({
   missionState: missionStateSchema,
   integrationBranch: z.string().min(1).nullable(),
   integrationWorktreePath: z.string().min(1).nullable(),
-  integrationState: z.enum(["merged", "conflict"]).nullable(),
+  integrationState: integrationStateSchema.nullable(),
   conflicts: z.array(missionIntegrationConflictSchema),
-  crossMissionOverlaps: z.array(
-    z.object({ missionId: z.string().min(1), path: z.string().min(1) }),
-  ),
+  crossMissionOverlaps: z.array(crossMissionFileOverlapSchema),
   changedFiles: z.array(z.string()),
   primaryBranch: z.string().min(1).nullable(),
   primaryDirty: z.boolean(),
   primaryModifiedFiles: z.array(z.string()),
-  availableActions: z.array(
-    z.enum(["merge", "keep_branch", "pr_handoff", "polish"]),
-  ),
+  availableActions: z.array(acceptanceActionSchema),
   blockedReasons: z.array(z.string()),
 });
 

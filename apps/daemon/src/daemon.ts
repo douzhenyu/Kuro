@@ -506,6 +506,9 @@ export async function createDaemon(
       delivery,
       auth: commanderAuth,
     });
+    // The delivery boundary is constructed after the runner (it depends on the
+    // Continuity runner), so the runner reads it back through this binding.
+    runner.attachDelivery(delivery);
 
     daemon = new KuroDaemon({
       paths,

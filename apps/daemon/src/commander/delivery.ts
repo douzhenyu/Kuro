@@ -93,6 +93,12 @@ export class MissionDeliveryService {
   private readonly verifying = new Set<string>();
   /** One acceptance handoff at a time, so a doubled call cannot merge twice. */
   private readonly accepting = new Set<string>();
+  /**
+   * One merge into a Project's primary checkout at a time, across Missions. Two
+   * `git merge` runs in the same repository would race `.git/index.lock` and each
+   * other's `merge --abort`, so merges are serialized per repository path.
+   */
+  private readonly mergeQueues = new Map<string, Promise<void>>();
 
   constructor(options: MissionDeliveryServiceOptions) {
     this.store = options.store;
@@ -110,6 +116,56 @@ export class MissionDeliveryService {
   // ---------------------------------------------------------------------------
   // Integration
   // ---------------------------------------------------------------------------
+
+  /**
+   * True when the recorded integration covers exactly the Mission's current
+   * delivery: the latest ChangeSet of every Task. A rework attempt or a polish
+   * turn produced after integration makes it stale, and a stale integration is
+   * never merged, accepted, or offered for handoff.
+   */
+  isIntegrationCurrent(
+    missionId: string,
+    integration: MissionIntegrationRecord | null,
+  ): boolean {
+    if (integration === null || integration.state !== "merged") return false;
+    const current = latestChangeSetPerTask(
+      this.store.listChangeSets(missionId),
+    ).map((changeSet) => changeSet.id);
+    const merged = integration.mergedChangeSetIds;
+    if (current.length !== merged.length) return false;
+    const mergedIds = new Set(merged);
+    return current.every((changeSetId) => mergedIds.has(changeSetId));
+  }
+
+  /**
+   * Opens the acceptance boundary honestly: a Mission that produced ChangeSets
+   * only waits for the human with a `merged` integration that covers them. The
+   * Daemon therefore integrates on the Leader's behalf when it did not, and
+   * reports a failed attempt as Friction instead of hiding it.
+   */
+  async ensureIntegratedForAcceptance(missionId: string): Promise<void> {
+    const mission = this.store.getMission(missionId);
+    if (!mission) return;
+    if (mission.state !== "executing" && mission.state !== "verifying") return;
+    if (this.store.listChangeSets(missionId).length === 0) return;
+    if (
+      this.isIntegrationCurrent(
+        missionId,
+        this.store.getMissionIntegration(missionId),
+      )
+    ) {
+      return;
+    }
+    try {
+      await this.integrate(missionId);
+    } catch (error) {
+      this.recordFrictionEvent(
+        missionId,
+        "acceptance_blocked",
+        `Automatic integration before acceptance failed: ${describeError(error)}`,
+      );
+    }
+  }
 
   /**
    * Merges every ChangeSet of the Mission into `kuro/<mission-id>/integration`.
@@ -470,6 +526,16 @@ export class MissionDeliveryService {
       input.verdict === "rejected" &&
       priorRejections >= this.maxReworkAttempts;
 
+    // The human acceptance boundary is only honest with a merged integration that
+    // covers the current ChangeSets. Budget exhaustion hands the decision to the
+    // user, so the Daemon integrates BEFORE the transition instead of parking the
+    // Mission at `awaiting_acceptance` with no integration at all (or a stale
+    // one) and no way to merge, keep the branch, or hand off a PR. A failed
+    // attempt is recorded as Friction by the shared helper.
+    if (budgetExhausted) {
+      await this.ensureIntegratedForAcceptance(missionId);
+    }
+
     const review = commitMissionEvents(this.store, this.bus, missionId, (append) => {
       const current = this.requireMission(missionId);
       if (current.state !== "executing" && current.state !== "verifying") {
@@ -521,7 +587,7 @@ export class MissionDeliveryService {
           this.recordFriction(
             missionId,
             "rework_budget_exhausted",
-            `Rework budget exhausted after ${priorRejections} rejection(s); leaving the decision to the user`,
+            `Rework budget exhausted after ${priorRejections + 1} rejection(s); leaving the decision to the user`,
             append,
           );
         } else {
@@ -661,9 +727,19 @@ export class MissionDeliveryService {
     const changeSets = this.store.listChangeSets(missionId);
     if (changeSets.length === 0) {
       // A Mission that produced no ChangeSet has no delivery to accept; it is
-      // complete as soon as the Leader declares it.
+      // complete as soon as the Leader declares it. Completing such a Mission out
+      // of `verifying` would skip the acceptance boundary entirely, so only
+      // `executing` may close without a delivery.
       commitMissionEvents(this.store, this.bus, missionId, (append) => {
         const current = this.requireMission(missionId);
+        if (current.state !== "executing") {
+          throw new MissionStateError(
+            missionId,
+            current.state,
+            "mission_complete without a ChangeSet",
+            ["executing"],
+          );
+        }
         const completed = this.store.updateMissionState(missionId, "completed", {
           completedAt: this.now().toISOString(),
         });
@@ -679,13 +755,12 @@ export class MissionDeliveryService {
         acceptance: await this.acceptance(missionId),
       };
     }
-    const integration = this.store.getMissionIntegration(missionId);
-    if (!integration || integration.state !== "merged") {
-      throw new IntegrationUnavailableError(
-        missionId,
-        "run mission_integrate and resolve any conflict first",
-      );
-    }
+    // A stale integration (a ChangeSet produced after the last integration) must
+    // never reach the human boundary: preferring it would silently drop work.
+    this.assertIntegrationCurrent(
+      missionId,
+      "run mission_integrate and resolve any conflict first",
+    );
     commitMissionEvents(this.store, this.bus, missionId, (append) => {
       const current = this.requireMission(missionId);
       this.store.updateMissionState(missionId, "awaiting_acceptance");
@@ -705,13 +780,34 @@ export class MissionDeliveryService {
   async acceptance(missionId: string): Promise<MissionAcceptanceView> {
     const mission = this.requireMission(missionId);
     const project = await this.homeRepo.requireProject(mission.projectId);
-    const primary = await readPrimaryStateAsync(project.path);
+    const primary = await readPrimaryState(project.path);
     return this.buildAcceptanceView(
       missionId,
       mission.state,
       this.store.getMissionIntegration(missionId),
       primary,
     );
+  }
+
+  /**
+   * Refuses an integration that does not cover the Mission's current delivery.
+   * Returns the authoritative record so the caller cannot read a stale one twice.
+   */
+  private assertIntegrationCurrent(
+    missionId: string,
+    missingDetail: string,
+  ): MissionIntegrationRecord {
+    const integration = this.store.getMissionIntegration(missionId);
+    if (integration === null || integration.state !== "merged") {
+      throw new IntegrationUnavailableError(missionId, missingDetail);
+    }
+    if (!this.isIntegrationCurrent(missionId, integration)) {
+      throw new IntegrationUnavailableError(
+        missionId,
+        "integration is stale; run mission_integrate to include the latest ChangeSets",
+      );
+    }
+    return integration;
   }
 
   private buildAcceptanceView(
@@ -721,27 +817,35 @@ export class MissionDeliveryService {
     primary: PrimaryState | null,
   ): MissionAcceptanceView {
     const hasMergedIntegration = integration?.state === "merged";
+    // An integration that predates the latest ChangeSet is not a delivery: the
+    // human must not be offered a merge, branch, or PR that silently omits work.
+    const integrationCurrent =
+      hasMergedIntegration && this.isIntegrationCurrent(missionId, integration);
     const awaiting = missionState === "awaiting_acceptance";
     const availableActions: AcceptanceAction[] = [];
     const blockedReasons: string[] = [];
     if (awaiting) {
-      if (hasMergedIntegration) {
-        if (primary === null) {
-          blockedReasons.push("The Project checkout could not be inspected");
-        } else if (primary.dirty) {
-          blockedReasons.push(
-            "The primary checkout has uncommitted changes; keep the branch or hand off a PR",
-          );
-        } else if (primary.branch === null) {
-          blockedReasons.push("The primary checkout is detached");
-        } else {
-          availableActions.push("merge");
-        }
-        availableActions.push("keep_branch", "pr_handoff");
-      } else {
+      if (!hasMergedIntegration) {
         blockedReasons.push(
           "No merged integration exists; run mission_integrate first",
         );
+      } else if (!integrationCurrent) {
+        blockedReasons.push(
+          "The integration is stale relative to the latest ChangeSets; run mission_integrate again to include them",
+        );
+      } else if (primary === null) {
+        blockedReasons.push("The Project checkout could not be inspected");
+      } else if (primary.dirty) {
+        blockedReasons.push(
+          "The primary checkout has uncommitted changes; keep the branch or hand off a PR",
+        );
+      } else if (primary.branch === null) {
+        blockedReasons.push("The primary checkout is detached");
+      } else {
+        availableActions.push("merge");
+      }
+      if (integrationCurrent) {
+        availableActions.push("keep_branch", "pr_handoff");
       }
       availableActions.push("polish");
     } else {
@@ -799,54 +903,46 @@ export class MissionDeliveryService {
     input: { message?: string; note?: string; title?: string; body?: string },
   ): Promise<MissionAcceptanceResult> {
     const mission = this.requireMission(missionId);
-    const integration = this.store.getMissionIntegration(missionId);
-    if (!integration || integration.state !== "merged") {
-      throw new IntegrationUnavailableError(
-        missionId,
-        "no merged integration is available to accept",
-      );
-    }
+    const integration = this.assertIntegrationCurrent(
+      missionId,
+      "no merged integration is available to accept",
+    );
     const project = await this.homeRepo.requireProject(mission.projectId);
-    const primary = await readPrimaryStateAsync(project.path);
+    const primary = await readPrimaryState(project.path);
     let commit: string | null = null;
     let pullRequest: PullRequestHandoff | null = null;
-    let branchDeleted = false;
 
     if (strategy === "merge") {
-      if (primary.branch === null) {
-        throw new PrimaryMergeConflictError(
-          project.path,
-          "the primary checkout is detached",
-        );
-      }
-      if (primary.dirty) {
-        throw new PrimaryCheckoutDirtyError(project.path, primary.modifiedFiles);
-      }
-      await this.mergeIntoPrimary(project, integration, input.message);
-      commit = await gitHead(project.path);
-      await this.worktrees.releaseIntegration({
-        repoPath: project.path,
-        missionId,
-        deleteBranch: true,
+      commit = await this.withProjectMergeLock(project.path, async () => {
+        // The decision is re-validated INSIDE the lock: another Mission may have
+        // merged into this checkout (or dirtied it) while this one waited.
+        const locked = await readPrimaryState(project.path);
+        if (locked.branch === null) {
+          throw new PrimaryMergeConflictError(
+            project.path,
+            "the primary checkout is detached",
+          );
+        }
+        if (locked.dirty) {
+          throw new PrimaryCheckoutDirtyError(project.path, locked.modifiedFiles);
+        }
+        await this.mergeIntoPrimary(project, integration, input.message);
+        return gitHead(project.path);
       });
-      branchDeleted = true;
-    } else {
-      await this.worktrees.releaseIntegration({
-        repoPath: project.path,
-        missionId,
-        deleteBranch: false,
-      });
-      if (strategy === "pr_handoff") {
-        pullRequest = buildPullRequestHandoff(
-          integration,
-          primary.branch ?? "main",
-          input.title,
-          input.body,
-          mission.objective,
-        );
-      }
+    } else if (strategy === "pr_handoff") {
+      pullRequest = buildPullRequestHandoff(
+        integration,
+        primary.branch ?? "main",
+        input.title,
+        input.body,
+        mission.objective,
+      );
     }
 
+    // The acceptance becomes durable BEFORE any branch is deleted. A crash between
+    // `git merge` and this transaction therefore leaves the integration branch in
+    // place, and a retry recognizes the already-landed merge (see
+    // `mergeIntoPrimary`) instead of failing on a missing branch.
     const acceptance = commitMissionEvents(this.store, this.bus, missionId, (append) => {
       const current = this.requireMission(missionId);
       const acceptance = this.store.recordMissionAcceptance({
@@ -879,12 +975,94 @@ export class MissionDeliveryService {
       return acceptance;
     });
 
+    const cleanup = await this.releaseDeliveredBranches(
+      project,
+      missionId,
+      strategy === "merge",
+    );
+
     return {
       mission: this.requireMission(missionId),
       acceptance,
       pullRequest,
-      cleanup: { worktreeRemoved: true, branchDeleted },
+      cleanup,
     };
+  }
+
+  /**
+   * Serializes a primary-checkout merge per repository, so two Missions of the
+   * same Project can never race `.git/index.lock` or run `merge --abort` against
+   * each other's in-progress merge.
+   */
+  private withProjectMergeLock<T>(
+    repoPath: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.mergeQueues.get(repoPath) ?? Promise.resolve();
+    const result = previous.then(() => undefined, () => undefined).then(run);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.mergeQueues.set(repoPath, tail);
+    void tail.then(() => {
+      if (this.mergeQueues.get(repoPath) === tail) {
+        this.mergeQueues.delete(repoPath);
+      }
+    });
+    return result;
+  }
+
+  /**
+   * Removes the disposable integration checkout, the merged branch (a `merge`
+   * handoff), and every per-Worker-Run delivery branch. It runs only after the
+   * acceptance is durable, and a cleanup failure is reported instead of failing
+   * an acceptance that already happened — the user's accept is never undone by
+   * a stale Git ref.
+   */
+  private async releaseDeliveredBranches(
+    project: ProjectBinding,
+    missionId: string,
+    deleteIntegrationBranch: boolean,
+  ): Promise<{ worktreeRemoved: boolean; branchDeleted: boolean }> {
+    let worktreeRemoved = true;
+    try {
+      await this.worktrees.releaseIntegration({
+        repoPath: project.path,
+        missionId,
+        deleteBranch: deleteIntegrationBranch,
+      });
+    } catch (error) {
+      worktreeRemoved = false;
+      console.error(
+        `Mission ${missionId} acceptance cleanup failed: ${describeError(error)}`,
+      );
+    }
+    // A completed Mission must not leave permanent delivery branches in the
+    // user's business repository. The ChangeSet rows keep every commit and diff
+    // auditable; only the retained integration branch survives a non-merge
+    // handoff.
+    for (const branch of this.deliveredWorkerBranches(missionId)) {
+      await git(project.path, ["branch", "-D", branch]).catch(() => {
+        // Already gone, or still checked out; the acceptance is unaffected.
+      });
+    }
+    return {
+      worktreeRemoved,
+      branchDeleted: deleteIntegrationBranch && worktreeRemoved,
+    };
+  }
+
+  /** The branches of the Worker Runs whose ChangeSets the Mission delivered. */
+  private deliveredWorkerBranches(missionId: string): string[] {
+    const branches = new Set<string>();
+    for (const workerRun of this.store.listWorkerRuns(missionId)) {
+      if (workerRun.branch !== null) branches.add(workerRun.branch);
+    }
+    for (const changeSet of this.store.listChangeSets(missionId)) {
+      branches.add(changeSet.branch);
+    }
+    return [...branches].sort();
   }
 
   private async mergeIntoPrimary(
@@ -893,6 +1071,19 @@ export class MissionDeliveryService {
     message?: string,
   ): Promise<void> {
     const repoPath = project.path;
+    // A retried acceptance must not merge twice. When the recorded integration
+    // head is already an ancestor of the primary HEAD the merge has landed —
+    // even when a crashed cleanup already deleted the branch ref.
+    const alreadyMerged = await git(repoPath, [
+      "merge-base",
+      "--is-ancestor",
+      integration.headCommit,
+      "HEAD",
+    ])
+      .then(() => true)
+      .catch(() => false);
+    if (alreadyMerged) return;
+
     const branchRef = `refs/heads/${integration.branch}`;
     try {
       await git(repoPath, ["rev-parse", "--verify", branchRef]);
@@ -988,10 +1179,32 @@ export class MissionDeliveryService {
     };
   }
 
-  /** Returns a polished Mission to the human acceptance boundary. */
-  private finishPolish(missionId: string, error?: unknown): void {
+  /**
+   * Returns a polished Mission to the human acceptance boundary. A polish turn
+   * that produced a new ChangeSet without integrating it is integrated here, so
+   * the boundary always offers the polished work and never the stale delivery it
+   * replaced.
+   */
+  private async finishPolish(missionId: string, error?: unknown): Promise<void> {
     const mission = this.store.getMission(missionId);
     if (!mission || mission.state !== "executing") return;
+    let failure: unknown = error;
+    if (error === undefined) {
+      const changeSets = latestChangeSetPerTask(
+        this.store.listChangeSets(missionId),
+      );
+      const integration = this.store.getMissionIntegration(missionId);
+      if (
+        changeSets.length > 0 &&
+        !this.isIntegrationCurrent(missionId, integration)
+      ) {
+        try {
+          await this.integrate(missionId);
+        } catch (caught) {
+          failure = caught;
+        }
+      }
+    }
     try {
       commitMissionEvents(this.store, this.bus, missionId, (append) => {
         this.store.updateMissionState(missionId, "awaiting_acceptance");
@@ -999,22 +1212,18 @@ export class MissionDeliveryService {
           from: "executing",
           to: "awaiting_acceptance",
         });
-        if (error !== undefined) {
+        if (failure !== undefined) {
           this.recordFriction(
             missionId,
             "acceptance_blocked",
-            `Polish request failed: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            `Polish request failed: ${describeError(failure)}`,
             append,
           );
         }
       });
     } catch (caught) {
       console.error(
-        `Mission ${missionId} could not return to acceptance after polish: ${
-          caught instanceof Error ? caught.message : String(caught)
-        }`,
+        `Mission ${missionId} could not return to acceptance after polish: ${describeError(caught)}`,
       );
     }
   }
@@ -1073,6 +1282,23 @@ export class MissionDeliveryService {
       kind: friction.kind,
       message: friction.message,
     });
+  }
+
+  /** Records Friction on its own, for a step that is not already transactional. */
+  private recordFrictionEvent(
+    missionId: string,
+    kind: Parameters<RuntimeStore["addFriction"]>[0]["kind"],
+    message: string,
+  ): void {
+    try {
+      commitMissionEvents(this.store, this.bus, missionId, (append) => {
+        this.recordFriction(missionId, kind, message, append);
+      });
+    } catch (caught) {
+      console.error(
+        `Mission ${missionId} could not record Friction: ${describeError(caught)}`,
+      );
+    }
   }
 
   /**
@@ -1221,7 +1447,7 @@ interface PrimaryState {
  * The primary checkout's branch and whether it holds uncommitted work. Used to
  * refuse a merge that would clobber the developer's own unsaved changes.
  */
-async function readPrimaryStateAsync(repoPath: string): Promise<PrimaryState> {
+async function readPrimaryState(repoPath: string): Promise<PrimaryState> {
   let branch: string | null = null;
   try {
     branch = await git(repoPath, ["symbolic-ref", "--short", "HEAD"]);
@@ -1237,4 +1463,9 @@ async function readPrimaryStateAsync(repoPath: string): Promise<PrimaryState> {
     ...new Set(parseGitPorcelainZ(status).map((entry) => entry.path)),
   ].sort();
   return { branch, dirty: modifiedFiles.length > 0, modifiedFiles };
+}
+
+/** A human-readable message for an unknown thrown value. */
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

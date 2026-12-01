@@ -9,6 +9,7 @@ import {
   approveMissionPlanInputSchema,
   duplicateAgentInputSchema,
   editMissionPlanInputSchema,
+  InvalidMissionTransitionError,
   keepMissionBranchInputSchema,
   mergeMissionInputSchema,
   missionCompleteInputSchema,
@@ -231,6 +232,11 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof MissionStateError) {
       return jsonError(c, 409, "invalid_mission_state", error.message);
+    }
+    // A state machine rejection raised by the store (never by a route) is still
+    // the caller's conflict, not an internal error.
+    if (error instanceof InvalidMissionTransitionError) {
+      return jsonError(c, 409, "invalid_mission_transition", error.message);
     }
     if (error instanceof MissionBusyError) {
       return jsonError(c, 409, "mission_busy", error.message);
@@ -707,7 +713,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       // waiting Leader, so the Daemon resumes the Leader Session itself.
       const resumed = result.decided
         ? false
-        : deps.runner.startApprovedPlan(missionId);
+        : deps.runner.resumePlanDecision(missionId);
       return c.json({
         mission: result.mission,
         plan: result.plan,
@@ -722,10 +728,16 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       const parsed = await readJsonOrDefault(c, rejectMissionPlanInputSchema, {});
       if (!parsed.ok) return parsed.response;
       const result = deps.plans.reject(missionId, parsed.data.reason);
+      // A rejection that arrives after plan_submit timed out still has to reach
+      // the Leader, which must revise and resubmit through plan_submit.
+      const resumed = result.decided
+        ? false
+        : deps.runner.resumePlanDecision(missionId);
       return c.json({
         mission: result.mission,
         plan: result.plan,
         decided: result.decided,
+        resumed,
       });
     }),
   );
@@ -734,11 +746,17 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     withMission(c, async (missionId) => {
       const parsed = await readJson(c, editMissionPlanInputSchema);
       if (!parsed.ok) return parsed.response;
-      const result = deps.plans.edit(missionId, parsed.data);
+      const result = await deps.plans.edit(missionId, parsed.data);
+      // An edit that arrives after plan_submit timed out still has to reach the
+      // Leader, which reviews the revision and resubmits it.
+      const resumed = result.decided
+        ? false
+        : deps.runner.resumePlanDecision(missionId);
       return c.json({
         mission: result.mission,
         plan: result.plan,
         decided: result.decided,
+        resumed,
       });
     });
   app.put("/api/missions/:missionId/plan", editPlan);
