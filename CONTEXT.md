@@ -48,6 +48,18 @@ _Avoid_: Task, agent instance
 A verifiable, commit-bounded code delivery produced by a Worker Run and integrated into a Mission's reviewable diff before human acceptance.
 _Avoid_: Dirty folder, raw diff
 
+**Dispatch Plan**:
+A Leader's concise proposal for complex multi-Agent work naming assigned Agents, write scopes, and estimated cost tiers, which the user must approve, reject, or edit before any Worker Run starts.
+_Avoid_: Prompt outline, auto-approved todo list
+
+**Integration Branch**:
+The isolated Mission branch (`kuro/<mission-id>/integration`) into which every current ChangeSet is merged for Reviewer audit and human acceptance.
+_Avoid_: Main branch, shared staging folder
+
+**Acceptance Boundary**:
+The Mission state in which the user opens the integration worktree, merges it into a clean primary branch, keeps it as a branch or PR handoff when the checkout is dirty, or requests another polish turn.
+_Avoid_: Auto-merge, blind completion
+
 **Mission Brief**:
 A continuously maintained structured snapshot of a Mission's goal, settled decisions, and workspace state, owned independently of any Harness.
 _Avoid_: Chat summary, memory dump

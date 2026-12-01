@@ -661,3 +661,123 @@ test("a Worker Run's Context Snapshot link is write-once and Mission-scoped", ()
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("waiting Mission states survive recovery while in-flight execution is interrupted", () => {
+  const store = createStore();
+  try {
+    const now = new Date().toISOString();
+    // Three Missions in the three waiting states the delivery lifecycle adds.
+    const states = ["awaiting_approval", "verifying", "awaiting_acceptance"] as const;
+    for (const [index, expected] of states.entries()) {
+      const missionId = `mission-${index}`;
+      store.createMission({
+        id: missionId,
+        projectId: "project-1",
+        objective: "Wait durably",
+        mode: "squad",
+        squadId: "squad-1",
+        leaderAgentId: "solo-engineer",
+      });
+      store.updateMissionState(missionId, "planning");
+      if (expected === "awaiting_approval") {
+        store.updateMissionState(missionId, "awaiting_approval");
+      } else {
+        store.updateMissionState(missionId, "executing");
+        if (expected === "verifying") {
+          store.updateMissionState(missionId, "verifying");
+        } else {
+          store.updateMissionState(missionId, "awaiting_acceptance");
+        }
+      }
+    }
+    const runningId = "mission-running";
+    store.createMission({
+      id: runningId,
+      projectId: "project-1",
+      objective: "Actually running",
+      mode: "solo",
+      squadId: "squad-1",
+      leaderAgentId: "solo-engineer",
+    });
+    store.updateMissionState(runningId, "planning");
+    store.updateMissionState(runningId, "executing");
+
+    const plan = store.createMissionPlan({
+      id: "plan-1",
+      missionId: "mission-0",
+      revision: 1,
+      summary: "Plan",
+      dispatches: [
+        {
+          agentId: "coder",
+          objective: "Implement",
+          writeScope: ["src.ts"],
+          estimatedCostTier: "low",
+        },
+      ],
+    });
+    assert.equal(plan.state, "pending");
+    assert.equal(store.latestMissionPlan("mission-0")?.dispatches.length, 1);
+    assert.equal(
+      store.decideMissionPlan("mission-0", plan.id, { state: "approved" }).state,
+      "approved",
+    );
+
+    const review = store.createMissionReview({
+      id: "review-1",
+      missionId: "mission-1",
+      changeSetId: null,
+      integrated: true,
+      verdict: "rejected",
+      summary: "Missing coverage",
+      findings: ["Add a test"],
+      reviewerWorkerRunId: null,
+      reworkTaskId: null,
+    });
+    assert.equal(store.countMissionRejections("mission-1"), 1);
+    assert.equal(store.listMissionReviews("mission-1")[0]?.id, review.id);
+
+    const integration = store.recordMissionIntegration({
+      id: "integration-1",
+      missionId: "mission-2",
+      branch: "kuro/mission-2/integration",
+      baseCommit: "a".repeat(40),
+      headCommit: "b".repeat(40),
+      state: "merged",
+      mergedChangeSetIds: ["change-1"],
+      changedFiles: ["src.ts"],
+      conflicts: [],
+      crossMissionOverlaps: [],
+      worktreePath: "/tmp/worktree",
+    });
+    assert.equal(store.getMissionIntegration("mission-2")?.id, integration.id);
+
+    const acceptance = store.recordMissionAcceptance({
+      id: "acceptance-1",
+      missionId: "mission-2",
+      strategy: "merge",
+      branch: integration.branch,
+      primaryBranch: "main",
+      commit: now,
+      note: null,
+    });
+    assert.equal(store.getMissionAcceptance("mission-2")?.strategy, "merge");
+    assert.equal(acceptance.commit, now);
+
+    // Recovery only touches in-flight execution, never a human decision.
+    const recovery = store.markInflightAsInterrupted("daemon_restart");
+    assert.equal(recovery.missions, 1);
+    assert.equal(store.getMission(runningId)?.state, "interrupted");
+    assert.equal(store.getMission("mission-0")?.state, "awaiting_approval");
+    assert.equal(store.getMission("mission-1")?.state, "verifying");
+    assert.equal(store.getMission("mission-2")?.state, "awaiting_acceptance");
+
+    const detail = store.getMissionDetail("mission-2");
+    assert.equal(detail?.integration?.state, "merged");
+    assert.equal(detail?.acceptance?.strategy, "merge");
+    assert.deepEqual(detail?.plans, []);
+    assert.deepEqual(detail?.reviews, []);
+  } finally {
+    store.close();
+  }
+});

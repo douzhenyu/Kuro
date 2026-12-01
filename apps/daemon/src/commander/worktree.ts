@@ -247,6 +247,87 @@ export class WorktreeManager {
     return `kuro/${refComponent(missionId)}/${refComponent(workerRunId)}`;
   }
 
+  /** The Mission's one integration branch (`kuro/<mission-id>/integration`). */
+  integrationBranchFor(missionId: string): string {
+    return `kuro/${refComponent(missionId)}/integration`;
+  }
+
+  /** The reviewable integration checkout, kept until human acceptance. */
+  integrationWorktreePathFor(missionId: string): string {
+    return path.join(this.missionRoot(missionId), "integration");
+  }
+
+  /**
+   * Creates (or recreates) the Mission integration branch and its checkout from
+   * `baseCommit`. Any previous integration branch is deleted first, so a retry
+   * after rework can never inherit a half-merged tree.
+   */
+  async provisionIntegration(input: {
+    repoPath: string;
+    missionId: string;
+    baseCommit: string;
+  }): Promise<{
+    repoPath: string;
+    worktreePath: string;
+    branch: string;
+    baseCommit: string;
+  }> {
+    const repoRoot = await this.assertRepositoryIdentity(input.repoPath);
+    const worktreePath = this.integrationWorktreePathFor(input.missionId);
+    const branch = this.integrationBranchFor(input.missionId);
+    this.assertSafeRoot([repoRoot]);
+    await this.assertProvisionableWorktreePath(worktreePath, repoRoot);
+    await this.ensureManagedRoot();
+
+    await mkdir(path.dirname(worktreePath), { recursive: true });
+    await this.removeCheckoutPath(repoRoot, worktreePath);
+    await this.deleteBranchIfPresent(repoRoot, branch);
+
+    try {
+      await git(repoRoot, [
+        "-c",
+        SUPPRESS_REPOSITORY_HOOKS,
+        "worktree",
+        "add",
+        "--force",
+        "-b",
+        branch,
+        worktreePath,
+        input.baseCommit,
+      ]);
+    } catch (error) {
+      await this.removeCheckoutPath(repoRoot, worktreePath);
+      await this.deleteBranchIfPresent(repoRoot, branch);
+      throw error;
+    }
+
+    return {
+      repoPath: repoRoot,
+      worktreePath,
+      branch,
+      baseCommit: input.baseCommit,
+    };
+  }
+
+  /**
+   * Removes a Mission's integration checkout, and optionally its branch. A
+   * conflict abort always deletes the branch (nothing reviewable was produced);
+   * a kept delivery keeps the branch but drops the disposable checkout.
+   */
+  async releaseIntegration(input: {
+    repoPath: string;
+    missionId: string;
+    deleteBranch: boolean;
+  }): Promise<void> {
+    const repoRoot = await this.assertRepositoryIdentity(input.repoPath);
+    const worktreePath = this.integrationWorktreePathFor(input.missionId);
+    const branch = this.integrationBranchFor(input.missionId);
+    await this.removeCheckoutPath(repoRoot, worktreePath);
+    if (input.deleteBranch) {
+      await this.deleteBranchIfPresent(repoRoot, branch);
+    }
+  }
+
   /**
    * Refuses a root that is, contains, or lives inside any knowledge repository.
    * A worktree root inside a Project could be committed or wiped by Git; one
@@ -814,6 +895,12 @@ export class WorktreeManager {
   async sweep(input: {
     projectPaths: readonly string[];
     abandoned?: readonly AbandonedWorktree[];
+    /**
+     * Missions whose integration checkout must survive the boot sweep: a
+     * delivery waiting at the human acceptance boundary is live state, not an
+     * abandoned run, even though its Leader Session already exited.
+     */
+    preserveMissionIds?: readonly string[];
   }): Promise<void> {
     // Defense in depth: a root that overlaps a knowledge repository is never
     // swept, whatever the caller believes about it.
@@ -848,7 +935,13 @@ export class WorktreeManager {
       await this.deleteBranchIfPresent(repoRoot, abandoned.branch);
     }
 
-    await this.sweepAbandoned();
+    await this.sweepAbandoned(
+      new Set(
+        (input.preserveMissionIds ?? []).map((missionId) =>
+          path.basename(this.missionRoot(missionId)),
+        ),
+      ),
+    );
   }
 
   /**
@@ -861,10 +954,12 @@ export class WorktreeManager {
    * `git worktree prune` would also drop a developer's temporarily offline
    * worktrees, which are none of Kuro's business.
    */
-  async sweepAbandoned(): Promise<void> {
+  async sweepAbandoned(preserve: ReadonlySet<string> = new Set()): Promise<void> {
     const entries = await readdir(this.root, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.name === WORKTREES_ROOT_MARKER) continue;
+      // A Mission at the acceptance boundary keeps its integration checkout.
+      if (preserve.has(entry.name)) continue;
       const target = path.join(this.root, entry.name);
       // A symlinked ancestor could otherwise redirect this recursive delete
       // outside the verified root.

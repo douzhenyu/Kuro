@@ -8,7 +8,9 @@ import type {
 } from "@kuro/core";
 import { ContinuityRunner } from "./continuityRunner.ts";
 import { CommanderSessionAuth } from "./commander/auth.ts";
+import { MissionDeliveryService } from "./commander/delivery.ts";
 import { CommanderMcpEndpoint } from "./commander/mcp.ts";
+import { MissionPlanService } from "./commander/plan.ts";
 import { WorkerDispatchService } from "./commander/dispatch.ts";
 import {
   WorktreeManager,
@@ -63,6 +65,10 @@ export interface CreateDaemonOptions {
   defaultWorkerTimeoutMs?: number;
   /** Wall-clock bound for a Project's worktree setup hook. */
   worktreeSetupTimeoutMs?: number;
+  /** Wall-clock bound on plan_submit waiting for a human decision. */
+  planApprovalTimeoutMs?: number;
+  /** Daemon-enforced cap on automatic Reviewer rework attempts. */
+  maxReworkAttempts?: number;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -86,6 +92,8 @@ export class KuroDaemon {
   readonly continuity: ContinuityRunner;
   readonly dispatch: WorkerDispatchService;
   readonly worktrees: WorktreeManager;
+  readonly plans: MissionPlanService;
+  readonly delivery: MissionDeliveryService;
   readonly commander: CommanderMcpEndpoint;
   readonly bus: MissionEventBus;
   readonly app: Hono;
@@ -110,6 +118,8 @@ export class KuroDaemon {
     continuity: ContinuityRunner;
     dispatch: WorkerDispatchService;
     worktrees: WorktreeManager;
+    plans: MissionPlanService;
+    delivery: MissionDeliveryService;
     commander: CommanderMcpEndpoint;
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
@@ -124,6 +134,8 @@ export class KuroDaemon {
     this.continuity = params.continuity;
     this.dispatch = params.dispatch;
     this.worktrees = params.worktrees;
+    this.plans = params.plans;
+    this.delivery = params.delivery;
     this.commander = params.commander;
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
@@ -133,6 +145,8 @@ export class KuroDaemon {
       store: this.store,
       runner: this.runner,
       continuity: this.continuity,
+      plans: this.plans,
+      delivery: this.delivery,
       commander: this.commander,
       descriptors: this.descriptors,
       bus: this.bus,
@@ -246,6 +260,9 @@ export class KuroDaemon {
     this.server = null;
     if (server) await closeServer(server);
 
+    // A Leader blocked on plan approval must be released before the drain, or
+    // shutdown waits for a human decision that will never arrive.
+    this.plans.abortAll();
     this.runner.abortAll();
     await this.runner.settledAll();
     // Worker Runs outlive a failed Leader turn only until they are aborted; drain
@@ -407,9 +424,18 @@ export async function createDaemon(
         branch: workerRun.branch,
       });
     }
+    // An integrated delivery waiting for human acceptance is live state: its
+    // integration checkout must survive the boot sweep, not be reclaimed as an
+    // abandoned Worker Run checkout.
+    const preserveMissionIds = store
+      .listMissions()
+      .filter((mission) => mission.state === "awaiting_acceptance")
+      .filter((mission) => store.getMissionIntegration(mission.id)?.state === "merged")
+      .map((mission) => mission.id);
     await worktrees.sweep({
       projectPaths: [...projectPaths.values()],
       abandoned,
+      preserveMissionIds,
     });
 
     const dispatch = new WorkerDispatchService({
@@ -451,9 +477,33 @@ export async function createDaemon(
       idFactory: options.idFactory,
       now: options.now,
     });
+    const plans = new MissionPlanService({
+      store,
+      homeRepo,
+      bus,
+      idFactory: options.idFactory,
+      ...(options.planApprovalTimeoutMs !== undefined
+        ? { approvalTimeoutMs: options.planApprovalTimeoutMs }
+        : {}),
+    });
+    const delivery = new MissionDeliveryService({
+      store,
+      homeRepo,
+      bus,
+      worktrees,
+      dispatch,
+      continuity,
+      idFactory: options.idFactory,
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.maxReworkAttempts !== undefined
+        ? { maxReworkAttempts: options.maxReworkAttempts }
+        : {}),
+    });
     const commander = new CommanderMcpEndpoint({
       store,
       dispatch,
+      plans,
+      delivery,
       auth: commanderAuth,
     });
 
@@ -467,6 +517,8 @@ export async function createDaemon(
       continuity,
       dispatch,
       worktrees,
+      plans,
+      delivery,
       commander,
       adapters,
       descriptors,

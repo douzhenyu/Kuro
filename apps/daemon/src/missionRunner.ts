@@ -4,12 +4,14 @@ import {
   isInflightMissionState,
   isInflightTaskState,
   isInflightWorkerRunState,
+  isTerminalMissionState,
   type AgentDefinition,
   type HarnessAdapter,
   type HarnessRunRequest,
   type MissionDetail,
   type MissionEvent,
   type MissionEventType,
+  type MissionPlanRecord,
   type MissionRecord,
   type ProjectBinding,
   type SquadDefinition,
@@ -239,6 +241,7 @@ export class MissionRunner {
               squad,
               controller.signal,
               workspacePath,
+              { userMessage: created.objective, transition: true },
             ),
         );
         return;
@@ -427,6 +430,7 @@ export class MissionRunner {
     squad: SquadDefinition,
     signal: AbortSignal,
     workspacePath: string,
+    entry: { userMessage: string; transition: boolean },
   ): Promise<void> {
     if (!this.dispatch) {
       throw new MissionExecutionError(
@@ -452,24 +456,28 @@ export class MissionRunner {
       );
     }
 
-    this.transition(mission.id, "planning");
-    this.transition(mission.id, "executing");
+    // A fresh Leader Session transitions planning -> executing; a resumed
+    // approved plan already sits in `executing` and only appends its turn.
+    if (entry.transition) {
+      this.transition(mission.id, "planning");
+      this.transition(mission.id, "executing");
+    }
 
     const userTurn = this.store.appendMissionTurn({
       id: this.idFactory(),
       missionId: mission.id,
       role: "user",
-      content: mission.objective,
+      content: entry.userMessage,
       harnessId: leader.harness,
       resumeMode: "fresh",
     });
-    this.context.extractPins(mission, mission.objective, userTurn.id);
+    this.context.extractPins(mission, entry.userMessage, userTurn.id);
 
     const prepared = await this.context.prepare({
       mission,
       project,
       agent: leader,
-      objective: mission.objective,
+      objective: entry.userMessage,
       scope: "leader_turn",
       turnId: userTurn.id,
       workerRunId: null,
@@ -503,7 +511,7 @@ export class MissionRunner {
         agentRole: leader.role,
         agentInstructions: leader.instructions,
         harnessId: leader.harness,
-        objective: mission.objective,
+        objective: entry.userMessage,
         contextPrompt: prepared.compiled.prompt,
         // The Leader decides and dispatches; it never writes the business
         // repository directly, so its own session stays read-only.
@@ -575,6 +583,26 @@ export class MissionRunner {
     // not complete the Mission under a still-running Worker Run.
     await this.dispatch.settled(mission.id);
 
+    const current = this.store.getMission(mission.id);
+    if (!current) return;
+    // A Leader that ended while the human is deciding on its plan, or while a
+    // delivery is already at the acceptance boundary, must not close it.
+    if (
+      current.state === "awaiting_approval" ||
+      current.state === "awaiting_acceptance"
+    ) {
+      return;
+    }
+    if (isTerminalMissionState(current.state)) return;
+    // A Leader that ended while the Mission was still planning (for example
+    // after the user rejected its dispatch plan) did no work and cannot leave
+    // the Mission waiting forever.
+    if (current.state === "planning") {
+      throw new MissionExecutionError(
+        "the Leader ended before an approved dispatch plan could be executed",
+      );
+    }
+
     const failedTask = this.store
       .listTasks(mission.id)
       .find((task) => task.state === "failed");
@@ -587,7 +615,111 @@ export class MissionRunner {
       );
     }
 
+    // Any Mission that produced a delivery a human must accept (an integration
+    // attempt, or a reviewed ChangeSet delivery) ends at the acceptance
+    // boundary instead of closing itself. A plain Mission keeps its original
+    // direct completion.
+    if (current.state === "verifying" || this.hasDeliveryArtifacts(mission.id)) {
+      this.enterAcceptance(mission.id);
+      return;
+    }
+
     this.complete(mission.id, outcome.summary);
+  }
+
+  /**
+   * True when the Mission produced something a human must accept: an integrated
+   * (or conflicted) integration attempt, or a reviewed ChangeSet delivery. A
+   * plain Mission that never integrated keeps its original direct completion.
+   */
+  private hasDeliveryArtifacts(missionId: string): boolean {
+    if (this.store.getMissionIntegration(missionId) !== null) return true;
+    return (
+      this.store.listMissionReviews(missionId).length > 0 &&
+      this.store.listChangeSets(missionId).length > 0
+    );
+  }
+
+  /** Moves a finished delivery to the human acceptance boundary. */
+  private enterAcceptance(missionId: string): void {
+    this.commitTerminal(missionId, (append) => {
+      const current = this.store.getMission(missionId);
+      if (!current) return;
+      if (current.state !== "executing" && current.state !== "verifying") {
+        return;
+      }
+      this.store.updateMissionState(missionId, "awaiting_acceptance");
+      append("mission.state_changed", {
+        from: current.state,
+        to: "awaiting_acceptance",
+      });
+    });
+  }
+
+  /**
+   * Re-enters the Leader Session for a plan the user approved after the
+   * `plan_submit` call had already timed out. Without this, approving a durable
+   * plan would leave the Mission `executing` with no one driving it.
+   */
+  startApprovedPlan(missionId: string): boolean {
+    if (this.executions.has(missionId)) return false;
+    const mission = this.store.getMission(missionId);
+    if (!mission || mission.state !== "executing") return false;
+    const execution = this.executeApprovedPlan(missionId).catch((error: unknown) =>
+      this.fail(missionId, error),
+    );
+    this.executions.set(missionId, execution);
+    void execution.finally(() => this.executions.delete(missionId));
+    return true;
+  }
+
+  private async executeApprovedPlan(missionId: string): Promise<void> {
+    this.assertAdmitting();
+    const mission = this.store.getMission(missionId);
+    if (!mission || mission.state !== "executing" || mission.mode !== "squad") {
+      return;
+    }
+    const project = await this.homeRepo.requireProject(mission.projectId);
+    const squad =
+      (await this.homeRepo.findSquad(mission.squadId)) ??
+      (project.mode === "squad" ? await this.homeRepo.findSquad(project.squad) : null);
+    if (!squad) {
+      throw new MissionExecutionError(
+        `Project ${project.id} is bound to unknown Squad ${mission.squadId}`,
+      );
+    }
+    const leader =
+      (await this.homeRepo.findAgent(mission.leaderAgentId)) ??
+      (await this.homeRepo.findAgent(project.leader));
+    if (!leader) throw new UnknownAgentError(mission.leaderAgentId);
+
+    const plan = this.store.latestMissionPlan(missionId);
+    const userMessage =
+      plan?.state === "approved"
+        ? approvedPlanMessage(plan)
+        : mission.objective;
+    const controller = new AbortController();
+    this.controllers.set(missionId, controller);
+    try {
+      await this.runWithReadOnlyWorkspace(
+        mission,
+        project,
+        leader,
+        `leader-turn-${this.idFactory()}`,
+        (workspacePath) =>
+          this.executeSquad(
+            mission,
+            project,
+            leader,
+            squad,
+            controller.signal,
+            workspacePath,
+            { userMessage, transition: false },
+          ),
+      );
+    } finally {
+      this.controllers.delete(missionId);
+    }
   }
 
   private async consume(
@@ -763,4 +895,24 @@ export class MissionRunner {
     const event = this.store.appendEvent({ missionId, type, payload });
     this.bus.publish(event);
   }
+}
+
+/** The user turn that re-enters the Leader after a durable plan approval. */
+function approvedPlanMessage(plan: MissionPlanRecord): string {
+  const lines = [
+    "The user approved the following dispatch plan. Execute it now.",
+    "",
+    plan.summary,
+    "",
+    "Approved dispatches:",
+  ];
+  for (const dispatch of plan.dispatches) {
+    lines.push(
+      `- ${dispatch.agentId} (${dispatch.estimatedCostTier}): ${dispatch.objective}`,
+    );
+    if (dispatch.writeScope.length > 0) {
+      lines.push(`  Write scope: ${dispatch.writeScope.join(", ")}`);
+    }
+  }
+  return lines.join("\n");
 }

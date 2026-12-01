@@ -13,7 +13,10 @@ import {
 export const MISSION_STATES = [
   "created",
   "planning",
+  "awaiting_approval",
   "executing",
+  "verifying",
+  "awaiting_acceptance",
   "completed",
   "failed",
   "interrupted",
@@ -51,8 +54,26 @@ export const workerRunStateSchema = z.enum(WORKER_RUN_STATES);
 
 const MISSION_TRANSITIONS: Record<MissionState, readonly MissionState[]> = {
   created: ["planning", "failed", "interrupted"],
-  planning: ["executing", "failed", "interrupted"],
-  executing: ["completed", "failed", "interrupted"],
+  planning: ["awaiting_approval", "executing", "failed", "interrupted"],
+  // A proposed dispatch plan waits for the user. Approving starts execution;
+  // rejecting or editing goes back to planning with a settled decision.
+  awaiting_approval: ["planning", "executing", "failed", "interrupted"],
+  // `verifying` is the read-only Reviewer audit and bounded rework loop.
+  // A Mission with no integrated delivery still closes directly (Solo/legacy),
+  // while an integrated one must pass through the human acceptance boundary.
+  executing: [
+    "awaiting_approval",
+    "verifying",
+    "awaiting_acceptance",
+    "completed",
+    "failed",
+    "interrupted",
+  ],
+  // Matching a rejected review goes back to executing for a rework attempt.
+  verifying: ["executing", "awaiting_acceptance", "failed", "interrupted"],
+  // Only the human acceptance boundary may close an integrated delivery; a
+  // follow-up polish request re-enters execution inside the same Mission.
+  awaiting_acceptance: ["executing", "completed", "failed", "interrupted"],
   completed: [],
   failed: [],
   interrupted: [],
@@ -107,7 +128,10 @@ const MISSION_EVENT_FOR_TERMINAL_STATE: Record<
 > = {
   created: null,
   planning: null,
+  awaiting_approval: null,
   executing: null,
+  verifying: null,
+  awaiting_acceptance: null,
   completed: "mission.completed",
   failed: "mission.failed",
   interrupted: "mission.interrupted",
@@ -292,6 +316,10 @@ export const FRICTION_KINDS = [
   "worker_interrupted",
   "worktree_setup_failed",
   "write_scope_violation",
+  "review_rejected",
+  "rework_budget_exhausted",
+  "integration_conflict",
+  "acceptance_blocked",
 ] as const;
 
 export type FrictionKind = (typeof FRICTION_KINDS)[number];
@@ -317,12 +345,248 @@ export const frictionRecordSchema = z.object({
   createdAt: z.string().min(1),
 });
 
+/**
+ * The estimated cost tier a Leader attaches to one planned dispatch. It is a
+ * coarse, human-reviewable signal, never a budget the Daemon can be talked out
+ * of by a Harness.
+ */
+export const COST_TIERS = ["low", "medium", "high"] as const;
+
+export type CostTier = (typeof COST_TIERS)[number];
+
+export const costTierSchema = z.enum(COST_TIERS);
+
+/** One planned Worker dispatch inside a multi-Agent plan proposal. */
+export interface MissionPlanDispatch {
+  agentId: string;
+  objective: string;
+  writeScope: string[];
+  estimatedCostTier: CostTier;
+}
+
+export const missionPlanDispatchSchema = z.object({
+  agentId: z.string().min(1),
+  objective: z.string().min(1),
+  writeScope: z.array(z.string()).default([]),
+  estimatedCostTier: costTierSchema,
+});
+
+export const PLAN_STATES = [
+  "pending",
+  "approved",
+  "rejected",
+  "superseded",
+] as const;
+
+export type PlanState = (typeof PLAN_STATES)[number];
+
+export const planStateSchema = z.enum(PLAN_STATES);
+
+/**
+ * A Leader's concise dispatch plan for complex multi-Agent work. The Mission
+ * waits in `awaiting_approval` until the user approves, rejects, or edits it.
+ */
+export interface MissionPlanRecord {
+  id: string;
+  missionId: string;
+  /** 1-based revision; an approved/rejected plan is never rewritten in place. */
+  revision: number;
+  summary: string;
+  dispatches: MissionPlanDispatch[];
+  state: PlanState;
+  decisionNote: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export const missionPlanRecordSchema = z.object({
+  id: z.string().min(1),
+  missionId: z.string().min(1),
+  revision: z.number().int().positive(),
+  summary: z.string(),
+  dispatches: z.array(missionPlanDispatchSchema),
+  state: planStateSchema,
+  decisionNote: z.string().nullable(),
+  createdAt: z.string().min(1),
+  decidedAt: z.string().min(1).nullable(),
+});
+
+export const REVIEW_VERDICTS = ["approved", "rejected"] as const;
+
+export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+
+export const reviewVerdictSchema = z.enum(REVIEW_VERDICTS);
+
+/** Structured evidence of one read-only Reviewer audit. */
+export interface MissionReviewRecord {
+  id: string;
+  missionId: string;
+  /** The single ChangeSet audited, or `null` for the integrated delivery. */
+  changeSetId: string | null;
+  integrated: boolean;
+  verdict: ReviewVerdict;
+  summary: string;
+  findings: string[];
+  /** The read-only Worker Run that produced this audit, when recorded. */
+  reviewerWorkerRunId: string | null;
+  /** The Task a rejection asks to rework, when known. */
+  reworkTaskId: string | null;
+  createdAt: string;
+}
+
+export const missionReviewRecordSchema = z.object({
+  id: z.string().min(1),
+  missionId: z.string().min(1),
+  changeSetId: z.string().min(1).nullable(),
+  integrated: z.boolean(),
+  verdict: reviewVerdictSchema,
+  summary: z.string(),
+  findings: z.array(z.string()),
+  reviewerWorkerRunId: z.string().min(1).nullable(),
+  reworkTaskId: z.string().min(1).nullable(),
+  createdAt: z.string().min(1),
+});
+
+export const INTEGRATION_STATES = ["merged", "conflict"] as const;
+
+export type IntegrationState = (typeof INTEGRATION_STATES)[number];
+
+export const integrationStateSchema = z.enum(INTEGRATION_STATES);
+
+export const INTEGRATION_CONFLICT_KINDS = [
+  "file_overlap",
+  "git_conflict",
+] as const;
+
+export type IntegrationConflictKind =
+  (typeof INTEGRATION_CONFLICT_KINDS)[number];
+
+export const integrationConflictKindSchema = z.enum(INTEGRATION_CONFLICT_KINDS);
+
+/** One reason a multi-ChangeSet integration was refused or aborted. */
+export interface MissionIntegrationConflict {
+  kind: IntegrationConflictKind;
+  /** The offending file, or `null` for a whole-merge failure. */
+  path: string | null;
+  /** The ChangeSets involved, in integration order. */
+  changeSetIds: string[];
+  detail: string;
+}
+
+export const missionIntegrationConflictSchema = z.object({
+  kind: integrationConflictKindSchema,
+  path: z.string().nullable(),
+  changeSetIds: z.array(z.string()),
+  detail: z.string(),
+});
+
+/** A warning that a concurrent Mission in the same Project touches a file. */
+export interface CrossMissionFileOverlap {
+  missionId: string;
+  path: string;
+}
+
+export const crossMissionFileOverlapSchema = z.object({
+  missionId: z.string().min(1),
+  path: z.string().min(1),
+});
+
+/**
+ * The authoritative record of one `mission_integrate` attempt. A conflict row
+ * proves the Daemon aborted the merge and left no integration branch behind.
+ */
+export interface MissionIntegrationRecord {
+  id: string;
+  missionId: string;
+  branch: string;
+  baseCommit: string;
+  headCommit: string;
+  state: IntegrationState;
+  mergedChangeSetIds: string[];
+  changedFiles: string[];
+  conflicts: MissionIntegrationConflict[];
+  crossMissionOverlaps: CrossMissionFileOverlap[];
+  /** Kept until acceptance so the user can open it externally. */
+  worktreePath: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const missionIntegrationRecordSchema = z.object({
+  id: z.string().min(1),
+  missionId: z.string().min(1),
+  branch: z.string().min(1),
+  baseCommit: z.string().min(1),
+  headCommit: z.string().min(1),
+  state: integrationStateSchema,
+  mergedChangeSetIds: z.array(z.string()),
+  changedFiles: z.array(z.string()),
+  conflicts: z.array(missionIntegrationConflictSchema),
+  crossMissionOverlaps: z.array(crossMissionFileOverlapSchema),
+  worktreePath: z.string().min(1).nullable(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+
+export const ACCEPTANCE_STRATEGIES = [
+  "merge",
+  "keep_branch",
+  "pr_handoff",
+] as const;
+
+export type AcceptanceStrategy = (typeof ACCEPTANCE_STRATEGIES)[number];
+
+export const acceptanceStrategySchema = z.enum(ACCEPTANCE_STRATEGIES);
+
+/** How the human finally accepted an integrated delivery. */
+export interface MissionAcceptanceRecord {
+  id: string;
+  missionId: string;
+  strategy: AcceptanceStrategy;
+  branch: string;
+  primaryBranch: string | null;
+  commit: string | null;
+  note: string | null;
+  createdAt: string;
+}
+
+export const missionAcceptanceRecordSchema = z.object({
+  id: z.string().min(1),
+  missionId: z.string().min(1),
+  strategy: acceptanceStrategySchema,
+  branch: z.string().min(1),
+  primaryBranch: z.string().min(1).nullable(),
+  commit: z.string().min(1).nullable(),
+  note: z.string().nullable(),
+  createdAt: z.string().min(1),
+});
+
+/** The user-facing actions the acceptance boundary currently offers. */
+export const ACCEPTANCE_ACTIONS = [
+  "merge",
+  "keep_branch",
+  "pr_handoff",
+  "polish",
+] as const;
+
+export type AcceptanceAction = (typeof ACCEPTANCE_ACTIONS)[number];
+
+export const acceptanceActionSchema = z.enum(ACCEPTANCE_ACTIONS);
+
 export const MISSION_EVENT_TYPES = [
   "mission.created",
   "mission.state_changed",
   "mission.completed",
   "mission.failed",
   "mission.interrupted",
+  "mission.plan_submitted",
+  "mission.plan_approved",
+  "mission.plan_rejected",
+  "mission.plan_edited",
+  "mission.review_recorded",
+  "mission.integrated",
+  "mission.accepted",
+  "mission.follow_up_requested",
   "task.created",
   "task.state_changed",
   "worker_run.started",
@@ -367,6 +631,10 @@ export interface MissionDetail {
   changeSets: ChangeSetRecord[];
   friction: FrictionRecord[];
   events: MissionEvent[];
+  plans: MissionPlanRecord[];
+  reviews: MissionReviewRecord[];
+  integration: MissionIntegrationRecord | null;
+  acceptance: MissionAcceptanceRecord | null;
 }
 
 export const missionDetailSchema = z.object({
@@ -376,6 +644,10 @@ export const missionDetailSchema = z.object({
   changeSets: z.array(changeSetRecordSchema).default([]),
   friction: z.array(frictionRecordSchema).default([]),
   events: z.array(missionEventSchema),
+  plans: z.array(missionPlanRecordSchema).default([]),
+  reviews: z.array(missionReviewRecordSchema).default([]),
+  integration: missionIntegrationRecordSchema.nullable().default(null),
+  acceptance: missionAcceptanceRecordSchema.nullable().default(null),
 });
 
 export interface InterruptedRecoverySummary {

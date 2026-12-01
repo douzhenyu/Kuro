@@ -7,12 +7,29 @@ import {
 } from "./harness.ts";
 import {
   changeSetRecordSchema,
+  costTierSchema,
   frictionRecordSchema,
+  missionAcceptanceRecordSchema,
+  missionIntegrationConflictSchema,
+  missionIntegrationRecordSchema,
+  missionPlanRecordSchema,
+  missionRecordSchema,
+  missionReviewRecordSchema,
   missionStateSchema,
   taskStateSchema,
   workerRunStateSchema,
+  type AcceptanceAction,
   type ChangeSetRecord,
+  type MissionAcceptanceRecord,
+  type CrossMissionFileOverlap,
   type FrictionRecord,
+  type IntegrationState,
+  type MissionIntegrationConflict,
+  type MissionIntegrationRecord,
+  type MissionPlanRecord,
+  type MissionRecord,
+  type MissionReviewRecord,
+  type MissionState,
   type TaskState,
   type WorkerRunState,
 } from "./mission.ts";
@@ -28,10 +45,14 @@ export const COMMANDER_MCP_SERVER_NAME = "kuro-commander";
 
 export const COMMANDER_TOOL_NAMES = [
   "squad_list",
+  "plan_submit",
   "worker_dispatch",
   "worker_status",
   "worker_cancel",
   "artifact_inspect",
+  "mission_verify",
+  "mission_integrate",
+  "mission_complete",
 ] as const;
 
 export type CommanderToolName = (typeof COMMANDER_TOOL_NAMES)[number];
@@ -191,4 +212,226 @@ export const workerStatusResultSchema = z.object({
   workerRun: workerRunViewSchema,
   changeSet: changeSetRecordSchema.nullable(),
   friction: z.array(frictionRecordSchema),
+});
+
+/**
+ * One dispatch the Leader proposes for user approval. The Daemon validates the
+ * named Agent against the Squad and the Project binding before the plan can be
+ * stored, so a plan can never name an Agent that dispatch would later refuse.
+ */
+export const missionPlanDispatchInputSchema = z.object({
+  agentId: z.string().trim().min(1),
+  objective: z.string().trim().min(1).max(4000),
+  writeScope: z.array(z.string().trim().min(1).max(500)).max(50).default([]),
+  estimatedCostTier: costTierSchema.default("medium"),
+});
+
+export type MissionPlanDispatchInput = z.infer<
+  typeof missionPlanDispatchInputSchema
+>;
+
+export const planSubmitInputSchema = z.object({
+  summary: z.string().trim().min(1).max(4000),
+  /** A multi-Agent plan proposes at least one dispatch. */
+  dispatches: z.array(missionPlanDispatchInputSchema).min(1).max(20),
+});
+
+export type PlanSubmitInput = z.infer<typeof planSubmitInputSchema>;
+
+/** How a submitted plan was settled before `plan_submit` returned. */
+export const PLAN_DECISIONS = [
+  "approved",
+  "rejected",
+  "edited",
+  "pending",
+] as const;
+
+export type PlanDecision = (typeof PLAN_DECISIONS)[number];
+
+export const planDecisionSchema = z.enum(PLAN_DECISIONS);
+
+export interface PlanSubmitResult {
+  missionId: string;
+  missionState: MissionState;
+  decision: PlanDecision;
+  /** The plan as stored; an edited decision carries the user's revision. */
+  plan: MissionPlanRecord;
+  note: string | null;
+}
+
+export const planSubmitResultSchema = z.object({
+  missionId: z.string().min(1),
+  missionState: missionStateSchema,
+  decision: planDecisionSchema,
+  plan: missionPlanRecordSchema,
+  note: z.string().nullable(),
+});
+
+export const missionIntegrateInputSchema = z.object({
+  /** Optional human-readable note stored on the integration attempt. */
+  note: z.string().trim().min(1).max(2000).optional(),
+});
+
+export type MissionIntegrateInput = z.infer<
+  typeof missionIntegrateInputSchema
+>;
+
+export interface MissionIntegrateResult {
+  missionId: string;
+  missionState: MissionState;
+  /** False when the Daemon refused or aborted the merge. */
+  merged: boolean;
+  integration: MissionIntegrationRecord;
+  /** Non-fatal cross-Mission file overlap advisories. */
+  warnings: string[];
+}
+
+export const missionIntegrateResultSchema = z.object({
+  missionId: z.string().min(1),
+  missionState: missionStateSchema,
+  merged: z.boolean(),
+  integration: missionIntegrationRecordSchema,
+  warnings: z.array(z.string()),
+});
+
+export const missionVerifyInputSchema = z
+  .object({
+    verdict: z.enum(["approved", "rejected"]),
+    summary: z.string().trim().min(1).max(4000),
+    findings: z.array(z.string().trim().min(1).max(1000)).max(50).default([]),
+    /** Audit one ChangeSet; omit for the integrated delivery. */
+    changeSetId: z.string().trim().min(1).optional(),
+    /** Explicitly name the integrated delivery as the audit target. */
+    integrated: z.boolean().default(false),
+    /** The Task a rejection must rework (defaults to the audited Task). */
+    reworkTaskId: z.string().trim().min(1).optional(),
+    /** The read-only Worker Run that produced the audit evidence. */
+    reviewerWorkerRunId: z.string().trim().min(1).optional(),
+  })
+  .refine((input) => !(input.changeSetId !== undefined && input.integrated), {
+    message:
+      "mission_verify audits either one ChangeSet or the integrated delivery, not both",
+    path: ["integrated"],
+  });
+
+export type MissionVerifyInput = z.infer<typeof missionVerifyInputSchema>;
+
+export interface MissionVerifyResult {
+  missionId: string;
+  missionState: MissionState;
+  review: MissionReviewRecord;
+  /** True when the Daemon admitted an automatic rework attempt. */
+  reworkAllowed: boolean;
+  reworkWorkerRunId: string | null;
+  /** Rejections recorded so far, including this one. */
+  reworkAttempts: number;
+  maxReworkAttempts: number;
+  budgetExhausted: boolean;
+}
+
+export const missionVerifyResultSchema = z.object({
+  missionId: z.string().min(1),
+  missionState: missionStateSchema,
+  review: missionReviewRecordSchema,
+  reworkAllowed: z.boolean(),
+  reworkWorkerRunId: z.string().min(1).nullable(),
+  reworkAttempts: z.number().int().nonnegative(),
+  maxReworkAttempts: z.number().int().nonnegative(),
+  budgetExhausted: z.boolean(),
+});
+
+export const missionCompleteInputSchema = z.object({
+  summary: z.string().trim().min(1).max(4000).optional(),
+  note: z.string().trim().min(1).max(2000).optional(),
+});
+
+export type MissionCompleteInput = z.infer<typeof missionCompleteInputSchema>;
+
+/**
+ * The user-facing state of the final acceptance boundary: what the integrated
+ * delivery contains, whether the primary checkout can accept a clean merge, and
+ * which handoff actions are currently honest to offer.
+ */
+export interface MissionAcceptanceView {
+  missionId: string;
+  missionState: MissionState;
+  integrationBranch: string | null;
+  integrationWorktreePath: string | null;
+  integrationState: IntegrationState | null;
+  conflicts: MissionIntegrationConflict[];
+  crossMissionOverlaps: CrossMissionFileOverlap[];
+  changedFiles: string[];
+  primaryBranch: string | null;
+  primaryDirty: boolean;
+  primaryModifiedFiles: string[];
+  availableActions: AcceptanceAction[];
+  blockedReasons: string[];
+}
+
+export const missionAcceptanceViewSchema = z.object({
+  missionId: z.string().min(1),
+  missionState: missionStateSchema,
+  integrationBranch: z.string().min(1).nullable(),
+  integrationWorktreePath: z.string().min(1).nullable(),
+  integrationState: z.enum(["merged", "conflict"]).nullable(),
+  conflicts: z.array(missionIntegrationConflictSchema),
+  crossMissionOverlaps: z.array(
+    z.object({ missionId: z.string().min(1), path: z.string().min(1) }),
+  ),
+  changedFiles: z.array(z.string()),
+  primaryBranch: z.string().min(1).nullable(),
+  primaryDirty: z.boolean(),
+  primaryModifiedFiles: z.array(z.string()),
+  availableActions: z.array(
+    z.enum(["merge", "keep_branch", "pr_handoff", "polish"]),
+  ),
+  blockedReasons: z.array(z.string()),
+});
+
+export interface MissionCompleteResult {
+  missionId: string;
+  missionState: MissionState;
+  acceptance: MissionAcceptanceView;
+}
+
+export const missionCompleteResultSchema = z.object({
+  missionId: z.string().min(1),
+  missionState: missionStateSchema,
+  acceptance: missionAcceptanceViewSchema,
+});
+
+/** What a pull-request handoff prepares when the primary checkout is dirty. */
+export interface PullRequestHandoff {
+  headBranch: string;
+  baseBranch: string;
+  title: string;
+  body: string;
+  /** True when no remote was pushed; the user opens the PR themselves. */
+  manual: boolean;
+}
+
+export const pullRequestHandoffSchema = z.object({
+  headBranch: z.string().min(1),
+  baseBranch: z.string().min(1),
+  title: z.string().min(1),
+  body: z.string(),
+  manual: z.boolean(),
+});
+
+export interface MissionAcceptanceResult {
+  mission: MissionRecord;
+  acceptance: MissionAcceptanceRecord;
+  /** Set only for a PR handoff strategy. */
+  pullRequest: PullRequestHandoff | null;
+  cleanup: { worktreeRemoved: boolean; branchDeleted: boolean };
+}
+
+export const missionAcceptanceResultSchema = z.object({
+  mission: missionRecordSchema,
+  acceptance: missionAcceptanceRecordSchema,
+  pullRequest: pullRequestHandoffSchema.nullable(),
+  cleanup: z.object({
+    worktreeRemoved: z.boolean(),
+    branchDeleted: z.boolean(),
+  }),
 });
