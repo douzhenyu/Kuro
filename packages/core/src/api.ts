@@ -516,6 +516,14 @@ export const missionAcceptanceRecordResponseSchema = z.object({
   acceptance: missionAcceptanceRecordSchema,
 });
 
+/** The exact Integration HEAD a human reviewed; a stale value is refused. */
+const expectedHeadCommitSchema = z
+  .string()
+  .trim()
+  .regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/, {
+    message: "expectedHeadCommit must be a full lowercase Git commit SHA",
+  });
+
 export const mergeMissionInputSchema = z.object({
   /** Merge commit message; a default is generated when omitted. */
   message: z.string().trim().min(1).max(2000).optional(),
@@ -524,19 +532,14 @@ export const mergeMissionInputSchema = z.object({
    * value, so a re-integration or an external commit can never be merged
    * unreviewed.
    */
-  expectedHeadCommit: z
-    .string()
-    .trim()
-    .regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/, {
-      message: "expectedHeadCommit must be a full lowercase Git commit SHA",
-    })
-    .optional(),
+  expectedHeadCommit: expectedHeadCommitSchema.optional(),
 });
 
 export type MergeMissionInput = z.infer<typeof mergeMissionInputSchema>;
 
 export const keepMissionBranchInputSchema = z.object({
   note: z.string().trim().min(1).max(2000).optional(),
+  expectedHeadCommit: expectedHeadCommitSchema.optional(),
 });
 
 export type KeepMissionBranchInput = z.infer<
@@ -546,6 +549,7 @@ export type KeepMissionBranchInput = z.infer<
 export const prHandoffInputSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   body: z.string().trim().max(10_000).optional(),
+  expectedHeadCommit: expectedHeadCommitSchema.optional(),
 });
 
 export type PrHandoffInput = z.infer<typeof prHandoffInputSchema>;

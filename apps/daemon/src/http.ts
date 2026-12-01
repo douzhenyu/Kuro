@@ -1051,6 +1051,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       return c.json(
         await deps.delivery.accept(missionId, "keep_branch", {
           ...(parsed.data.note ? { note: parsed.data.note } : {}),
+          ...(parsed.data.expectedHeadCommit
+            ? { expectedHeadCommit: parsed.data.expectedHeadCommit }
+            : {}),
         }),
       );
     }),
@@ -1064,6 +1067,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         await deps.delivery.accept(missionId, "pr_handoff", {
           ...(parsed.data.title ? { title: parsed.data.title } : {}),
           ...(parsed.data.body ? { body: parsed.data.body } : {}),
+          ...(parsed.data.expectedHeadCommit
+            ? { expectedHeadCommit: parsed.data.expectedHeadCommit }
+            : {}),
         }),
       );
     }),
@@ -1092,6 +1098,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     return streamSSE(c, async (stream) => {
       let closed = false;
       let replaying = true;
+      let unsubscribed = false;
       let buffered: MissionEvent[] = [];
       const seen = new Set<number>();
 
@@ -1124,9 +1131,15 @@ export function createHttpApp(deps: HttpDependencies): Hono {
           .catch(() => finish());
       });
 
+      const unsubscribeOnce = (): void => {
+        if (unsubscribed) return;
+        unsubscribed = true;
+        unsubscribe();
+      };
+
       stream.onAbort(() => {
         closed = true;
-        unsubscribe();
+        unsubscribeOnce();
         finish();
       });
 
@@ -1167,6 +1180,12 @@ export function createHttpApp(deps: HttpDependencies): Hono {
           finish();
         }
         await finished;
+        // Stop accepting live events first, then drain everything already queued
+        // so the end marker can never overtake a live Mission event.
+        unsubscribeOnce();
+        await liveChain.catch(() => {
+          // A failed write means the client is gone; the marker below is skipped.
+        });
         // A clean close is explicit: the client can distinguish "the Mission
         // settled" from "the transport dropped and must be resumed".
         if (!closed) {
@@ -1183,7 +1202,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         // Client disconnected mid-stream; persistence already captured the events.
       } finally {
         closed = true;
-        unsubscribe();
+        unsubscribeOnce();
       }
     });
   });

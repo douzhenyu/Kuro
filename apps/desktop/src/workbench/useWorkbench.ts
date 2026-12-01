@@ -38,6 +38,7 @@ const EMPTY_STATE: WorkbenchState = {
   brief: null,
   acceptance: null,
   integrationDiff: null,
+  integrationDiffError: null,
   pending: null,
   notice: null,
   newProjectOpen: false,
@@ -53,6 +54,7 @@ const MISSION_SCOPED_RESET = {
   brief: null,
   acceptance: null,
   integrationDiff: null,
+  integrationDiffError: null,
 } as const;
 
 /** How often project-level overlap advisories refresh while siblings are active. */
@@ -65,24 +67,25 @@ function acceptanceRequest(
   strategy: "merge" | "keep_branch" | "pr_handoff",
   integration: MissionIntegrationRecord | null,
 ): [label: string, request: () => Promise<MissionAcceptanceResult>] {
+  const pinned =
+    integration !== null
+      ? { expectedHeadCommit: integration.headCommit }
+      : {};
   if (strategy === "merge") {
     return [
       "正在合并 Integration Branch",
-      () =>
-        api.mergeMission(
-          missionId,
-          integration !== null
-            ? { expectedHeadCommit: integration.headCommit }
-            : {},
-        ),
+      () => api.mergeMission(missionId, pinned),
     ];
   }
   if (strategy === "keep_branch") {
-    return ["正在保留分支", () => api.keepMissionBranch(missionId)];
+    return [
+      "正在保留分支",
+      () => api.keepMissionBranch(missionId, pinned),
+    ];
   }
   return [
     "正在准备 PR 交接",
-    () => api.handoffMissionPullRequest(missionId),
+    () => api.handoffMissionPullRequest(missionId, pinned),
   ];
 }
 
@@ -208,18 +211,26 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
           .getMissionAcceptance(missionId, controller.signal)
           .catch(() => null);
         if (!isCurrent()) return;
-        const integrationDiff =
-          acceptance !== null && acceptance.integrationState === "merged"
-            ? await api
-                .getMissionIntegrationDiff(missionId, controller.signal)
-                .catch(() => null)
-            : null;
+        let integrationDiff = null;
+        let integrationDiffError: string | null = null;
+        if (acceptance !== null && acceptance.integrationState === "merged") {
+          try {
+            integrationDiff = await api.getMissionIntegrationDiff(
+              missionId,
+              controller.signal,
+            );
+          } catch (error) {
+            if (!isCurrent()) return;
+            integrationDiffError = describeWorkbenchError(error);
+          }
+        }
         if (!isCurrent()) return;
         setState((current) => ({
           ...current,
           mission: detail,
           acceptance,
           integrationDiff,
+          integrationDiffError,
           loadedMissionId: missionId,
           error: null,
         }));
@@ -272,6 +283,13 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
         onSignificantEvent: (missionId) => scheduleMissionRefresh(missionId),
         onError: (message) =>
           setState((current) => ({ ...current, error: message })),
+        onRecovered: () =>
+          setState((current) =>
+            current.error !== null &&
+            current.error.startsWith("Mission 事件流")
+              ? { ...current, error: null }
+              : current,
+          ),
       }),
     [api, scheduleMissionRefresh],
   );
@@ -741,15 +759,22 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
         if (!isDisplayedMission(missionId)) return;
         const integration = stateRef.current.mission?.integration ?? null;
         const diff = stateRef.current.integrationDiff;
-        if (strategy === "merge") {
-          if (integration === null || integration.state !== "merged") return;
-          if (diff !== null && diff.headCommit !== integration.headCommit) {
-            notify(
-              "error",
-              "整合 Diff 已与当前 Integration HEAD 不一致，请重新集成并审阅后再合并。",
-            );
-            return;
-          }
+        const diffError = stateRef.current.integrationDiffError;
+        if (integration === null || integration.state !== "merged") return;
+        // Acceptance is only offered against a diff the human has actually
+        // loaded AND that matches the recorded Integration HEAD.
+        if (
+          diff === null ||
+          diffError !== null ||
+          diff.headCommit !== integration.headCommit
+        ) {
+          notify(
+            "error",
+            diffError !== null
+              ? `整合 Diff 加载失败，无法验收：${diffError}`
+              : "尚未加载与当前 Integration HEAD 匹配的整合 Diff，无法验收。",
+          );
+          return;
         }
         const [label, request] = acceptanceRequest(
           api,

@@ -1931,8 +1931,11 @@ test("Issue #8 / Round 2 Fix 5: real SSE clean EOF after a Solo follow-up ends w
   // A settled Mission's stream closes explicitly as terminal, with no error.
   const closes: string[] = [];
   const errors: unknown[] = [];
+  let firstLastSequence = 0;
   api.streamMissionEvents(mission.id, {
-    onEvent: () => {},
+    onEvent: (event) => {
+      if (event.sequence > firstLastSequence) firstLastSequence = event.sequence;
+    },
     onError: (error) => errors.push(error),
     onClose: (reason) => closes.push(reason),
   });
@@ -1950,7 +1953,11 @@ test("Issue #8 / Round 2 Fix 5: real SSE clean EOF after a Solo follow-up ends w
   const followCloses: string[] = [];
   const followErrors: unknown[] = [];
   let sawDelta = false;
+  let sawTerminalEvent = false;
   api.streamMissionEvents(mission.id, {
+    // Resume AFTER the first turn's terminal event so this stream cannot pass by
+    // replaying that historical terminal event.
+    after: firstLastSequence,
     onEvent: (event) => {
       if (
         event.type === "harness.output" &&
@@ -1958,6 +1965,7 @@ test("Issue #8 / Round 2 Fix 5: real SSE clean EOF after a Solo follow-up ends w
       ) {
         sawDelta = true;
       }
+      if (event.type === "mission.completed") sawTerminalEvent = true;
     },
     onError: (error) => followErrors.push(error),
     onClose: (reason) => followCloses.push(reason),
@@ -1969,8 +1977,14 @@ test("Issue #8 / Round 2 Fix 5: real SSE clean EOF after a Solo follow-up ends w
     "the follow-up stream to close",
   );
   assert.equal(sawDelta, true);
+  assert.equal(
+    sawTerminalEvent,
+    false,
+    "the follow-up stream starts after the first turn's terminal event",
+  );
   assert.deepEqual(followCloses, ["terminal"]);
   assert.equal(followErrors.length, 0);
+  assert.ok(firstLastSequence > 0);
 });
 
 test("Issue #8 / Round 2 Fix 5: a real transport drop reconnects from the last sequence over HTTP", async (t) => {
@@ -1991,21 +2005,19 @@ test("Issue #8 / Round 2 Fix 5: a real transport drop reconnects from the last s
   });
   daemon.store.updateMissionState(mission.id, "planning");
   daemon.store.updateMissionState(mission.id, "executing");
-  const before = daemon.store.appendEvent({
-    missionId: mission.id,
-    type: "harness.output",
-    payload: {
-      leaderSession: true,
-      turnId: "turn-drop",
-      text: "BEFORE THE DROP\n",
-    },
-  });
-  assert.ok(before.sequence > 0);
 
   // A real loopback proxy that kills the FIRST SSE connection after one chunk.
   const upstream = new URL(api.baseUrl);
   let dropped = false;
+  const sseRequests: { url: string; afterDrop: boolean }[] = [];
   const proxy = createServer((incoming, response) => {
+    const isEvents = (incoming.url ?? "").includes("/events");
+    if (isEvents) {
+      sseRequests.push({
+        url: incoming.url ?? "",
+        afterDrop: dropped,
+      });
+    }
     const upstreamRequest = httpRequest(
       {
         host: upstream.hostname,
@@ -2019,14 +2031,17 @@ test("Issue #8 / Round 2 Fix 5: a real transport drop reconnects from the last s
           upstreamResponse.statusCode ?? 502,
           upstreamResponse.headers,
         );
-        if (!dropped) {
-          dropped = true;
+        if (isEvents && !dropped) {
           upstreamResponse.once("data", (chunk: Buffer) => {
-            response.write(chunk);
-            setTimeout(() => {
-              response.destroy();
-              upstreamResponse.destroy();
-            }, 20);
+            // Flush the first frame, give the client a moment to parse it, then
+            // tear the transport down and only THEN report the drop.
+            response.write(chunk, () => {
+              setTimeout(() => {
+                response.destroy();
+                upstreamResponse.destroy();
+                dropped = true;
+              }, 300);
+            });
           });
           return;
         }
@@ -2054,11 +2069,28 @@ test("Issue #8 / Round 2 Fix 5: a real transport drop reconnects from the last s
   );
   await click(query(view.container, '[data-mission-id="mission-drop"]'));
   await waitForDom(
+    () => sseRequests.length > 0,
+    "the SSE connection to open",
+  );
+  // Let the Daemon's subscription attach before publishing the live frame.
+  await flush(150);
+  // The first frame is a LIVE event published after mount, so its appearance in
+  // the DOM proves the client actually received it over SSE before the drop.
+  const before = daemon.store.appendEvent({
+    missionId: mission.id,
+    type: "harness.output",
+    payload: {
+      leaderSession: true,
+      turnId: "turn-drop",
+      text: "BEFORE THE DROP\n",
+    },
+  });
+  daemon.bus.publish(before);
+  await waitForDom(
     () =>
       (query(view.container, '[data-testid="mission-stream"]')?.textContent ?? "")
-        .includes("BEFORE THE DROP") ||
-      (query(view.container, '[data-testid="mission-loading"]') !== null),
-    "the initial replay",
+        .includes("BEFORE THE DROP"),
+    "the live event before the drop",
   );
   await waitForDom(() => dropped, "the proxy to drop the first connection");
 
@@ -2084,6 +2116,18 @@ test("Issue #8 / Round 2 Fix 5: a real transport drop reconnects from the last s
     view.container.textContent ?? "",
     /Mission 事件流已断开|Mission 事件流中断/,
     "a recovered drop leaves no error banner",
+  );
+  const resumed = sseRequests.filter((request) => request.afterDrop);
+  assert.ok(resumed.length > 0, "the client reconnected after the drop");
+  const resumedAfter = resumed.map((request) => {
+    const after = new URL(`http://localhost${request.url}`).searchParams.get(
+      "after",
+    );
+    return after;
+  });
+  assert.ok(
+    resumedAfter.includes(String(before.sequence)),
+    `the reconnect resumed after the last received sequence (${before.sequence}), got ${resumedAfter.join(",")}`,
   );
 });
 
@@ -2306,7 +2350,7 @@ test("Issue #8 / Round 2 Fix 3: the UI refuses a merge whose Integration branch 
   );
   await click(query(view.container, '[data-testid="acceptance-merge"]'));
   await waitForDom(
-    () => text(view.container).includes("refuse to merge commits"),
+    () => /refuse to (merge|accept) commits/.test(text(view.container)),
     "the pinned-merge refusal",
   );
   const detail = await read(() => api.getMission(missionId));
@@ -2314,5 +2358,127 @@ test("Issue #8 / Round 2 Fix 3: the UI refuses a merge whose Integration branch 
     detail.mission.state,
     "awaiting_acceptance",
     "a refused merge never accepts the Mission",
+  );
+});
+
+test("Issue #8 / Round 3 Fix 2: acceptance actions stay disabled when the reviewed diff cannot load", async (t) => {
+  const { daemon, api, businessRepo, worktreesRoot } = await setup(t);
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Diff Guard Project",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+  const missionId = "mission-diff-guard";
+  await seedIntegratedMission(
+    daemon,
+    businessRepo,
+    worktreesRoot,
+    project.body.id,
+    missionId,
+    "Diff guard acceptance",
+  );
+
+  const failingApi = {
+    ...api,
+    async getMissionIntegrationDiff() {
+      throw new KuroApiError(
+        409,
+        "integration_unavailable",
+        "the integration worktree is unreadable",
+      );
+    },
+  } as KuroApiClient;
+
+  const view = await mount(createElement(WorkbenchScreen, { api: failingApi }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await click(query(view.container, `[data-mission-id="${missionId}"]`));
+  await waitForDom(
+    () => query(view.container, '[data-testid="acceptance-panel"]') !== null,
+    "the Acceptance Boundary",
+  );
+  await waitForDom(
+    () => text(view.container).includes("整合 Diff 加载失败"),
+    "the acceptance block reason",
+  );
+  for (const testId of [
+    "acceptance-merge",
+    "acceptance-keep-branch",
+    "acceptance-pr",
+  ]) {
+    assert.equal(
+      (query(view.container, `[data-testid="${testId}"]`) as HTMLButtonElement)
+        .disabled,
+      true,
+      `${testId} is disabled without a reviewed diff`,
+    );
+  }
+  assert.equal(
+    (await read(() => api.getMission(missionId))).mission.state,
+    "awaiting_acceptance",
+  );
+});
+
+test("Issue #8 / Round 3 Fix 5: unmounting a background modal keeps focus in the topmost modal", async (t) => {
+  const { createElement: h, Fragment, useState } = await import("react");
+  const { ControlTokenPrompt } = await import(
+    "../src/workbench/ControlTokenPrompt.tsx"
+  );
+  let hideBackground: (() => void) | null = null;
+  function StackHarness() {
+    const [showBackground, setShowBackground] = useState(true);
+    hideBackground = () => setShowBackground(false);
+    return h(
+      Fragment,
+      null,
+      showBackground
+        ? h(ControlTokenPrompt, {
+            pending: false,
+            onSubmit: async () => {},
+            onClose: () => {},
+          })
+        : null,
+      h(ControlTokenPrompt, {
+        pending: false,
+        onSubmit: async () => {},
+        onClose: () => {},
+      }),
+    );
+  }
+  const view = await mount(h(StackHarness));
+  t.after(() => view.unmount());
+
+  const dialogs = [
+    ...view.container.querySelectorAll<HTMLElement>(
+      '[data-testid="control-token-prompt"]',
+    ),
+  ];
+  assert.equal(dialogs.length, 2);
+  const top = dialogs[1]!;
+  const topInput = top.querySelector<HTMLInputElement>(
+    'input[aria-label="Control Token"]',
+  )!;
+  await act(async () => {
+    topInput.focus();
+  });
+  assert.ok(topInput === document.activeElement);
+
+  assert.ok(hideBackground !== null);
+  await act(async () => {
+    hideBackground!();
+  });
+  assert.equal(
+    view.container.querySelectorAll('[data-testid="control-token-prompt"]')
+      .length,
+    1,
+    "the background modal unmounted",
+  );
+  assert.ok(
+    top.contains(document.activeElement),
+    "focus stays inside the topmost modal instead of jumping to a background trigger",
   );
 });

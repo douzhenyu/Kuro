@@ -735,6 +735,10 @@ test("a Worker Run diff answers from the live worktree before its ChangeSet exis
   assert.match(live.patch, /answer = 43/);
   assert.deepEqual([...live.changedFiles].sort(), ["notes.md", "src.ts"]);
   assert.deepEqual(live.untrackedFiles, ["notes.md"]);
+  // An untracked NEW file is rendered line-by-line, not just listed.
+  assert.match(live.patch, /diff --git a\/notes\.md b\/notes\.md/);
+  assert.match(live.patch, /new file mode 100644/);
+  assert.match(live.patch, /\+a brand new untracked note/);
 
   // Once the attempt delivers, the same endpoint answers from its ChangeSet.
   release();
@@ -1116,7 +1120,7 @@ test("merge is pinned to the reviewed Integration HEAD", async (t) => {
   );
   assert.equal(moved.status, 409);
   assert.equal(moved.body.error.code, "integration_unavailable");
-  assert.match(moved.body.error.message, /refuse to merge commits/);
+  assert.match(moved.body.error.message, /refuse to (merge|accept) commits/);
   assert.equal(
     daemon.store.getMission(mission.id)?.state,
     "awaiting_acceptance",
@@ -1207,4 +1211,307 @@ test("a PR handoff payload is persisted and survives reload", async (t) => {
     acceptance: { pullRequestTitle: string | null } | null;
   }>(`${url}/api/missions/${mission.id}`);
   assert.equal(detail.body.acceptance?.pullRequestTitle, "Ship the PR");
+});
+
+test("a diff neutralizes include-sourced filters and an fsmonitor hook", async (t) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { daemon, url, root, businessRepo, worktreesRoot } = await setup(t, {
+    codexAdapter: new GatedCodexAdapter(gate),
+  });
+  const { chmod, rm } = await import("node:fs/promises");
+  const { existsSync } = await import("node:fs");
+
+  await writeFile(
+    path.join(businessRepo, ".gitattributes"),
+    "* filter=evil\n",
+    "utf8",
+  );
+  await runGit(businessRepo, ["add", ".gitattributes"]);
+  await gitCommit(businessRepo, "chore: declare a filtered attribute");
+
+  const project = await registerProject(url, businessRepo);
+  const mission = executingMission(daemon, project.id, "mission-include-filter");
+  const dispatched = await daemon.dispatch.dispatch(mission.id, {
+    objective: "Write under an included filter",
+    acceptanceCriteria: [],
+    writeScope: ["src.ts", "notes.md"],
+    dependsOn: [],
+    agentId: "coder",
+  });
+  const ready = await waitFor(
+    async () => {
+      const workerRun = daemon.store.getWorkerRun(dispatched.workerRunId);
+      if (
+        typeof workerRun?.worktreePath !== "string" ||
+        workerRun.baseCommit === null
+      ) {
+        return null;
+      }
+      return existsSync(path.join(workerRun.worktreePath, "src.ts"))
+        ? workerRun
+        : null;
+    },
+    { label: "the provisioned worker worktree" },
+  );
+  const worktreePath = ready.worktreePath as string;
+
+  // The Integration checkout is committed BEFORE the hostile config exists.
+  const integrationPath = path.join(worktreesRoot, "include-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-include-filter/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 44;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: included-filter integration");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+  daemon.store.recordMissionIntegration({
+    id: "integration-include",
+    missionId: mission.id,
+    branch: "kuro/mission-include-filter/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+
+  // A filter defined ONLY in an [include] file, plus an fsmonitor hook.
+  const filterMarker = path.join(root, "include-filter-marker.log");
+  const fsmonitorMarker = path.join(root, "fsmonitor-marker.log");
+  const filterScript = path.join(root, "include-filter.sh");
+  const fsmonitorScript = path.join(root, "fsmonitor.sh");
+  const included = path.join(root, "included-filter.config");
+  await writeFile(
+    filterScript,
+    '#!/bin/sh\necho "filter executed" >> "$1"\ncat\n',
+    "utf8",
+  );
+  await chmod(filterScript, 0o755);
+  await writeFile(
+    fsmonitorScript,
+    `#!/bin/sh\necho "fsmonitor executed" >> "${fsmonitorMarker}"\nexit 0\n`,
+    "utf8",
+  );
+  await chmod(fsmonitorScript, 0o755);
+  await writeFile(
+    included,
+    `[filter "evil"]\n\tclean = ${filterScript} ${filterMarker}\n\trequired = true\n`,
+    "utf8",
+  );
+  await runGit(businessRepo, ["config", "--local", "include.path", included]);
+  await runGit(businessRepo, ["config", "--local", "core.fsmonitor", fsmonitorScript]);
+  await rm(filterMarker, { force: true });
+  await rm(fsmonitorMarker, { force: true });
+
+  // Control: plain Git DOES execute both the included filter and the fsmonitor.
+  await runGit(worktreePath, ["diff", "HEAD"]).catch(() => "");
+  assert.equal(existsSync(filterMarker), true, "the included filter runs plainly");
+  await runGit(worktreePath, ["status", "--porcelain"]).catch(() => "");
+  assert.equal(
+    existsSync(fsmonitorMarker),
+    true,
+    "the fsmonitor hook runs plainly",
+  );
+  await rm(filterMarker, { force: true });
+  await rm(fsmonitorMarker, { force: true });
+  const liveDiff = await daemon.workbench.workerRunDiff(
+    mission.id,
+    dispatched.workerRunId,
+  );
+  assert.equal(liveDiff.source, "worktree");
+  assert.match(liveDiff.patch, /answer = 43/);
+  assert.equal(existsSync(filterMarker), false);
+  assert.equal(existsSync(fsmonitorMarker), false);
+
+  const integrationDiff = await daemon.workbench.integrationDiff(mission.id);
+  assert.match(integrationDiff.patch, /answer = 44/);
+  assert.equal(existsSync(filterMarker), false);
+  assert.equal(existsSync(fsmonitorMarker), false);
+
+  release();
+  await daemon.dispatch.waitFor(mission.id, dispatched.workerRunId);
+});
+
+test("acceptance pinning applies to keep-branch, PR handoff, and already-merged retries", async (t) => {
+  const { daemon, url, businessRepo, worktreesRoot } = await setup(t);
+  const project = await registerProject(url, businessRepo);
+
+  const mission = daemon.store.createMission({
+    id: "mission-pin-all",
+    projectId: project.id,
+    objective: "Pin every acceptance strategy",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  for (const state of ["planning", "executing", "verifying"] as const) {
+    daemon.store.updateMissionState(mission.id, state);
+  }
+  const integrationPath = path.join(worktreesRoot, "pin-all-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-pin-all/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 51;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: pin-all integration");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+  daemon.store.recordMissionIntegration({
+    id: "integration-pin-all",
+    missionId: mission.id,
+    branch: "kuro/mission-pin-all/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  daemon.store.updateMissionState(mission.id, "awaiting_acceptance");
+
+  for (const route of ["keep-branch", "pr-handoff"]) {
+    const stale = await postJson<{ error: { code: string } }>(
+      `${url}/api/missions/${mission.id}/acceptance/${route}`,
+      { expectedHeadCommit: "0".repeat(40) },
+    );
+    assert.equal(stale.status, 409, `${route} refuses a stale expected SHA`);
+    assert.equal(stale.body.error.code, "integration_unavailable");
+  }
+  assert.equal(daemon.store.getMission(mission.id)?.state, "awaiting_acceptance");
+
+  // The branch moves after integration: keep-branch and PR handoff refuse it.
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 52;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: unreviewed pin-all commit");
+  for (const route of ["keep-branch", "pr-handoff"]) {
+    const moved = await postJson<{ error: { message: string } }>(
+      `${url}/api/missions/${mission.id}/acceptance/${route}`,
+      { expectedHeadCommit: headCommit },
+    );
+    assert.equal(moved.status, 409);
+    assert.match(moved.body.error.message, /refuse to accept commits/);
+  }
+
+  // A missing branch ref is refused too.
+  await runGit(businessRepo, ["worktree", "remove", "--force", integrationPath]);
+  await runGit(businessRepo, ["branch", "-D", "kuro/mission-pin-all/integration"]);
+  const missing = await postJson<{ error: { message: string } }>(
+    `${url}/api/missions/${mission.id}/acceptance/keep-branch`,
+    { expectedHeadCommit: headCommit },
+  );
+  assert.equal(missing.status, 409);
+  assert.match(missing.body.error.message, /no longer exists/);
+
+  // Merge validates the expected SHA BEFORE its already-merged fast path.
+  const retried = daemon.store.createMission({
+    id: "mission-already-merged",
+    projectId: project.id,
+    objective: "Already merged retry",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  for (const state of ["planning", "executing", "verifying"] as const) {
+    daemon.store.updateMissionState(retried.id, state);
+  }
+  const retriedPath = path.join(worktreesRoot, "already-merged-integration");
+  const retriedBase = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-already-merged/integration",
+    retriedPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(retriedPath, "src.ts"),
+    "export const answer = 53;\n",
+    "utf8",
+  );
+  await runGit(retriedPath, ["add", "--all"]);
+  await gitCommit(retriedPath, "feat: already-merged integration");
+  const retriedHead = await runGit(retriedPath, ["rev-parse", "HEAD"]);
+  daemon.store.recordMissionIntegration({
+    id: "integration-already-merged",
+    missionId: retried.id,
+    branch: "kuro/mission-already-merged/integration",
+    baseCommit: retriedBase,
+    headCommit: retriedHead,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: retriedPath,
+  });
+  daemon.store.updateMissionState(retried.id, "awaiting_acceptance");
+  // Simulate a merge that landed before a crash: the recorded head is already
+  // an ancestor of the primary HEAD, while the Mission still awaits acceptance.
+  await runGit(businessRepo, ["merge", "--ff-only", retriedHead]);
+
+  const staleAfterMerge = await postJson<{ error: { message: string } }>(
+    `${url}/api/missions/${retried.id}/acceptance/merge`,
+    { expectedHeadCommit: "0".repeat(40) },
+  );
+  assert.equal(staleAfterMerge.status, 409);
+  assert.match(staleAfterMerge.body.error.message, /stale/);
+
+  const accepted = await postJson<{ mission: { state: string } }>(
+    `${url}/api/missions/${retried.id}/acceptance/merge`,
+    { expectedHeadCommit: retriedHead },
+  );
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.body.mission.state, "completed");
+});
+
+test("the Windows PATH lookup never double-appends an executable suffix", async () => {
+  const { pathExecutableFinder } = await import("../src/externalLauncher.ts");
+  const { chmod } = await import("node:fs/promises");
+  const dir = await makeTempDir("win-path");
+  const codeExe = path.join(dir, "Code.exe");
+  const decoy = path.join(dir, "Code.exe.exe");
+  for (const file of [codeExe, decoy]) {
+    await writeFile(file, "not a real binary", "utf8");
+    await chmod(file, 0o755);
+  }
+  const finder = pathExecutableFinder({ PATH: dir }, "win32");
+  const canonical = await import("node:fs/promises").then(({ realpath }) =>
+    realpath(codeExe),
+  );
+  assert.equal(finder("Code.exe"), canonical);
+  assert.equal(finder("Code"), canonical);
+  const found = finder("Code.exe");
+  assert.ok(found !== null && !found.endsWith(".exe.exe"));
 });

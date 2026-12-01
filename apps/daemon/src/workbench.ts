@@ -1,4 +1,6 @@
-import { stat } from "node:fs/promises";
+import { devNull } from "node:os";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import path from "node:path";
 import type {
   MissionIntegrationDiff,
   MissionIntegrationRecord,
@@ -207,10 +209,21 @@ export class WorkbenchService {
     ).then(splitNul);
     const untrackedFiles = await git(
       directory,
-      ["ls-files", "--others", "--exclude-standard", "-z"],
+      [...configArgs, "ls-files", "--others", "--exclude-standard", "-z"],
       { trim: false },
     ).then(splitNul);
     const headCommit = await gitHead(directory);
+    // Untracked files are not part of `git diff`; render safe text ones directly
+    // (never via Git) so a newly created file is reviewable before it is staged.
+    const untrackedPatch = await untrackedFilePatches(directory, untrackedFiles);
+    const combinedPatch =
+      untrackedPatch.length === 0
+        ? patch
+        : patch.length === 0
+          ? untrackedPatch
+          : patch.endsWith("\n")
+            ? `${patch}${untrackedPatch}`
+            : `${patch}\n${untrackedPatch}`;
     return {
       missionId,
       workerRunId,
@@ -219,7 +232,7 @@ export class WorkbenchService {
       headCommit,
       changedFiles: [...new Set([...changedFiles, ...untrackedFiles])].sort(),
       untrackedFiles,
-      patch,
+      patch: combinedPatch,
     };
   }
 
@@ -284,43 +297,100 @@ export class WorkbenchService {
 }
 
 /**
- * Neutralizes every repository-local content filter before a read-only diff.
- * `--no-textconv`/`--no-ext-diff` do NOT disable `.gitattributes` clean/process
- * filters, which are configured commands Git would execute while comparing the
- * worktree; a target repository must never get code execution out of a review.
+ * Neutralizes every EFFECTIVE content filter and worktree accelerator before a
+ * read-only diff. `--no-textconv`/`--no-ext-diff` do NOT disable `.gitattributes`
+ * clean/process filters or an fsmonitor hook, which are configured commands Git
+ * would execute while comparing a worktree. The query uses `--includes` (system
+ * and global config are already neutralized by `gitEnvironment`) so
+ * `[include]`/`[includeIf]` files cannot smuggle a filter in, and any
+ * `git config` failure other than "no matches" fails CLOSED.
  */
 async function safeDiffConfigArgs(directory: string): Promise<string[]> {
+  const keys = await git(
+    directory,
+    [
+      "config",
+      "--includes",
+      "--name-only",
+      "--get-regexp",
+      "^filter\\..*\\.(clean|process|smudge|required)$",
+    ],
+    // Exit 1 means "no matching keys"; any other failure is fatal.
+    { allowedExitCodes: [1] },
+  );
+  const filters = new Set<string>();
+  for (const line of keys.split("\n")) {
+    const match = /^filter\.(.+)\.(clean|process|smudge|required)$/.exec(
+      line.trim(),
+    );
+    if (match !== null) filters.add(match[1]!);
+  }
   const args = [
     "-c",
-    // Git hooks are never part of a diff, but pin the device path defensively.
-    `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    `core.hooksPath=${devNull}`,
     "-c",
     "diff.external=",
   ];
-  // Read both the common repository config and a per-worktree config (only
-  // present when the repository enabled `extensions.worktreeConfig`).
-  const configs = await Promise.all([
-    git(directory, ["config", "--local", "--list"]).catch(() => ""),
-    git(directory, ["config", "--worktree", "--list"]).catch(() => ""),
-  ]);
-  const filters = new Map<string, Set<string>>();
-  for (const line of configs.join("\n").split("\n")) {
-    const key = line.split("=", 1)[0]?.trim() ?? "";
-    const match = /^filter\.(.+)\.(clean|process|smudge|required)$/.exec(key);
-    if (match === null) continue;
-    const name = match[1]!;
-    const attribute = match[2]!;
-    const attributes = filters.get(name) ?? new Set<string>();
-    attributes.add(attribute);
-    filters.set(name, attributes);
-  }
-  for (const name of [...filters.keys()].sort()) {
+  for (const name of [...filters].sort()) {
     for (const attribute of ["clean", "process", "smudge"]) {
       args.push("-c", `filter.${name}.${attribute}=`);
     }
     args.push("-c", `filter.${name}.required=false`);
   }
   return args;
+}
+
+/** Upper bounds for inlining untracked files into the review diff. */
+const MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
+const MAX_UNTRACKED_TOTAL_LINES = 20_000;
+
+/**
+ * Builds standard `new file` unified-diff blocks for untracked files by reading
+ * them directly in Node. Symlinks (and any path escaping the worktree), binary
+ * files, oversized files, and paths with diff-hostile characters are skipped;
+ * they still appear in `untrackedFiles` so the UI can list them honestly.
+ */
+async function untrackedFilePatches(
+  directory: string,
+  files: readonly string[],
+): Promise<string> {
+  const blocks: string[] = [];
+  let remainingLines = MAX_UNTRACKED_TOTAL_LINES;
+  for (const file of files) {
+    if (remainingLines <= 0) break;
+    if (file.length === 0 || /[\s"\\]/.test(file)) continue;
+    const absolute = path.resolve(directory, file);
+    if (!isPathInside(absolute, directory)) continue;
+    const info = await lstat(absolute).catch(() => null);
+    if (info === null || !info.isFile()) continue;
+    if (info.size > MAX_UNTRACKED_FILE_BYTES) continue;
+    const real = await realpath(absolute).catch(() => null);
+    if (real === null || !isPathInside(real, directory)) continue;
+    const buffer = await readFile(real).catch(() => null);
+    if (buffer === null) continue;
+    if (buffer.subarray(0, 8000).includes(0)) continue;
+    const lines = buffer.toString("utf8").split("\n");
+    if (lines[lines.length - 1] === "") lines.pop();
+    const shown = lines.slice(0, Math.max(0, remainingLines));
+    if (shown.length === 0) continue;
+    remainingLines -= shown.length;
+    blocks.push(
+      [
+        `diff --git a/${file} b/${file}`,
+        "new file mode 100644",
+        "--- /dev/null",
+        `+++ b/${file}`,
+        `@@ -0,0 +1,${shown.length} @@`,
+        ...shown.map((line) => `+${line}`),
+        "",
+      ].join("\n"),
+    );
+  }
+  return blocks.join("");
 }
 
 function splitNul(output: string): string[] {

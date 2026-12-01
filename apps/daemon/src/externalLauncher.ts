@@ -372,11 +372,19 @@ export function pathExecutableFinder(
   const pathValue = env.PATH ?? env.Path ?? "";
   const directories = pathValue.split(delimiter).filter((entry) => entry !== "");
   // .cmd/.bat are only runnable through a shell, which the launcher never uses.
-  const suffixes = isWindows ? [".exe", ".com"] : [""];
   return (name) => {
     if (name.includes("/") || name.includes("\\")) {
       return canonicalExecutable(name, platform);
     }
+    const lower = name.toLowerCase();
+    const hasWindowsSuffix =
+      lower.endsWith(".exe") || lower.endsWith(".com");
+    // Never double-append: `Code.exe` is checked as-is, not as `Code.exe.exe`.
+    const suffixes = isWindows
+      ? hasWindowsSuffix
+        ? [""]
+        : [".exe", ".com"]
+      : [""];
     for (const directory of directories) {
       for (const suffix of suffixes) {
         const candidate = path.resolve(directory, `${name}${suffix}`);

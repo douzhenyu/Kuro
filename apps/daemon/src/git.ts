@@ -77,6 +77,12 @@ export interface GitOptions {
   trim?: boolean;
   /** Aborts the Git subprocess immediately when the Worker Run cancels or times out. */
   signal?: AbortSignal;
+  /**
+   * Exit codes that are a normal answer rather than a failure. `git config
+   * --get-regexp` exits 1 when nothing matches; callers must be able to read
+   * that as "no matches" instead of treating it as a Git error.
+   */
+  allowedExitCodes?: readonly number[];
 }
 
 export async function git(
@@ -94,6 +100,11 @@ export async function git(
     });
     return options.trim === false ? stdout : stdout.trim();
   } catch (error) {
+    const exitCode = readExitCode(error);
+    if (exitCode !== null && options.allowedExitCodes?.includes(exitCode)) {
+      const stdout = readStdout(error);
+      return options.trim === false ? stdout : stdout.trim();
+    }
     const stderr = readStderr(error);
     throw new GitCommandError(args, cwd, stderr, error);
   }
@@ -823,6 +834,26 @@ export async function gitWorkspaceState(
       statusSummary: "unavailable",
     };
   }
+}
+
+function readExitCode(error: unknown): number | null {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "number" ? code : null;
+  }
+  return null;
+}
+
+function readStdout(error: unknown): string {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "stdout" in error &&
+    typeof error.stdout === "string"
+  ) {
+    return error.stdout;
+  }
+  return "";
 }
 
 function readStderr(error: unknown): string {

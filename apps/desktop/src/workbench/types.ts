@@ -60,6 +60,8 @@ export interface WorkbenchState {
   brief: MissionBriefRecord | null;
   acceptance: MissionAcceptanceView | null;
   integrationDiff: MissionIntegrationDiff | null;
+  /** Why the integrated diff could not be loaded, if it failed. */
+  integrationDiffError: string | null;
   /** A short label of the action currently awaiting the Daemon. */
   pending: string | null;
   notice: WorkbenchNotice | null;

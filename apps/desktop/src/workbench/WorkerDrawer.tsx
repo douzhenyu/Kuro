@@ -263,7 +263,7 @@ export function WorkerDrawer({
                 {diff.untrackedFiles.length > 0 && (
                   <div className="rounded-lg border border-[#F6E3C4] bg-[#FDF7EC] px-2.5 py-1.5">
                     <p className="text-[10.5px] font-medium text-[#B45309]">
-                      未跟踪的新文件（尚未进入 diff）
+                      未跟踪的新文件（二进制或超大文件仅在此列出）
                     </p>
                     <ul className="mt-0.5 space-y-0.5">
                       {diff.untrackedFiles.map((file) => (

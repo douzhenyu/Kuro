@@ -72,6 +72,17 @@ export function WorkbenchView({
   const displayedMissionId = missionReady ? state.mission!.mission.id : null;
   const plan = pendingPlan(state.mission);
   const permissions = pendingPermissionRequests(state.mission);
+  const integrationHead = state.mission?.integration?.headCommit ?? null;
+  const acceptanceBlockedReason =
+    state.integrationDiffError !== null
+      ? `整合 Diff 加载失败：${state.integrationDiffError}`
+      : state.integrationDiff === null
+        ? "尚未加载整合 Diff，无法验收。"
+        : integrationHead === null
+          ? "Integration HEAD 未知，无法验收。"
+          : state.integrationDiff.headCommit !== integrationHead
+            ? "整合 Diff 与当前 Integration HEAD 不一致，请重新集成并审阅。"
+            : null;
 
   useEffect(() => {
     const element = streamRef.current;
@@ -303,12 +314,7 @@ export function WorkbenchView({
                     acceptance={state.acceptance}
                     diff={state.integrationDiff}
                     reviews={state.mission.reviews}
-                    mergeMismatch={
-                      state.mission.integration !== null &&
-                      state.integrationDiff !== null &&
-                      state.integrationDiff.headCommit !==
-                        state.mission.integration.headCommit
-                    }
+                    acceptanceBlockedReason={acceptanceBlockedReason}
                     pending={state.pending !== null}
                     onAccept={(strategy) =>
                       void actions.accept(displayedMissionId!, strategy)

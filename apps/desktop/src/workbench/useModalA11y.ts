@@ -79,7 +79,9 @@ export function useModalA11y(onClose: () => void) {
       document.removeEventListener("keydown", onKeyDown, true);
       const index = modalStack.indexOf(id);
       if (index !== -1) modalStack.splice(index, 1);
-      previous?.focus();
+      // Only restore focus when the LAST modal closes: a background modal's
+      // cleanup must never steal focus from the modal still on top.
+      if (modalStack.length === 0) previous?.focus();
     };
   }, []);
 

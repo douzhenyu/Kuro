@@ -1,7 +1,6 @@
 import type { MissionEvent } from "@kuro/core";
 import { isTerminalMissionState } from "@kuro/core";
 import type { KuroApiClient } from "../lib/api";
-import { describeWorkbenchError } from "./errors";
 import {
   isSignificantEvent,
   reconnectDelay,
@@ -25,7 +24,10 @@ export interface MissionEventStreamOptions {
   isTurnInFlight(): boolean;
   onEvent(event: MissionEvent): void;
   onSignificantEvent(missionId: string): void;
+  /** Called only when reconnection is exhausted (a real, unrecovered error). */
   onError(message: string): void;
+  /** Called when a stream that had failed starts delivering events again. */
+  onRecovered?(): void;
 }
 
 interface StreamHandle {
@@ -33,6 +35,7 @@ interface StreamHandle {
   lastSequence: number;
   closed: boolean;
   terminal: boolean;
+  hadError: boolean;
   close: () => void;
 }
 
@@ -92,6 +95,7 @@ export function createMissionEventStream(
       lastSequence: after,
       closed: false,
       terminal: false,
+      hadError: false,
       close: () => {},
     };
     handle = entry;
@@ -108,13 +112,19 @@ export function createMissionEventStream(
         if (event.sequence > entry.lastSequence) {
           entry.lastSequence = event.sequence;
         }
+        if (entry.hadError) {
+          entry.hadError = false;
+          options.onRecovered?.();
+        }
         options.onEvent(event);
         if (isSignificantEvent(event)) options.onSignificantEvent(missionId);
       },
-      onError: (error) => {
+      onError: () => {
         if (!isCurrent()) return;
+        // A drop is retried silently; only an exhausted retry budget surfaces an
+        // error banner, so a recovered stream leaves the Workbench calm.
         entry.closed = true;
-        options.onError(`Mission 事件流中断：${describeWorkbenchError(error)}`);
+        entry.hadError = true;
         scheduleReconnect(missionId);
       },
       onClose: (reason) => {

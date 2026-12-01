@@ -935,6 +935,19 @@ export class MissionDeliveryService {
       "no merged integration is available to accept",
     );
     const project = await this.homeRepo.requireProject(mission.projectId);
+    // EVERY acceptance strategy is pinned to the reviewed Integration HEAD: the
+    // branch must still exist at that commit, and a supplied expected SHA must
+    // match it. This runs before any strategy (and before `mergeIntoPrimary`'s
+    // already-merged fast path), so a human can never accept work they have not
+    // seen.
+    await this.assertAcceptancePinned(
+      project,
+      integration,
+      input.expectedHeadCommit,
+      // A merge retry whose merge already landed is idempotent success even if
+      // the integration branch was cleaned up afterwards.
+      strategy === "merge",
+    );
     const primary = await readPrimaryState(project.path);
     let commit: string | null = null;
     let pullRequest: PullRequestHandoff | null = null;
@@ -1099,6 +1112,58 @@ export class MissionDeliveryService {
     return [...branches].sort();
   }
 
+  /** Fails closed when the reviewed Integration HEAD is stale or the branch moved. */
+  private async assertAcceptancePinned(
+    project: ProjectBinding,
+    integration: MissionIntegrationRecord,
+    expectedHeadCommit: string | undefined,
+    allowAlreadyMerged: boolean,
+  ): Promise<void> {
+    if (
+      expectedHeadCommit !== undefined &&
+      expectedHeadCommit !== integration.headCommit
+    ) {
+      throw new IntegrationUnavailableError(
+        integration.missionId,
+        `the reviewed integration commit ${expectedHeadCommit} is stale; the current integrated HEAD is ${integration.headCommit}. Re-run mission_integrate and review it again.`,
+      );
+    }
+    const branchRef = `refs/heads/${integration.branch}`;
+    const branchHead = await git(project.path, [
+      "rev-parse",
+      "--verify",
+      `${branchRef}^{commit}`,
+    ]).catch(() => null);
+    if (
+      (branchHead === null || branchHead !== integration.headCommit) &&
+      allowAlreadyMerged &&
+      (await git(project.path, [
+        "merge-base",
+        "--is-ancestor",
+        integration.headCommit,
+        "HEAD",
+      ])
+        .then(() => true)
+        .catch(() => false))
+    ) {
+      // The reviewed commit is already in the primary branch; a missing/moved
+      // integration ref is post-merge cleanup, not an unreviewed delivery.
+      return;
+    }
+    if (branchHead === null) {
+      throw new IntegrationUnavailableError(
+        integration.missionId,
+        `integration branch ${integration.branch} no longer exists; nothing auditable can be accepted.`,
+      );
+    }
+    if (branchHead !== integration.headCommit) {
+      throw new IntegrationUnavailableError(
+        integration.missionId,
+        `integration branch ${integration.branch} is at ${branchHead}, but the reviewed integration HEAD is ${integration.headCommit}; refuse to accept commits the human has not reviewed.`,
+      );
+    }
+  }
+
   private async mergeIntoPrimary(
     project: ProjectBinding,
     integration: MissionIntegrationRecord,
@@ -1106,6 +1171,17 @@ export class MissionDeliveryService {
     expectedHeadCommit?: string,
   ): Promise<void> {
     const repoPath = project.path;
+    // A stale review target is refused EVEN when the merge already landed: a
+    // caller that names a different commit must never be told it succeeded.
+    if (
+      expectedHeadCommit !== undefined &&
+      expectedHeadCommit !== integration.headCommit
+    ) {
+      throw new IntegrationUnavailableError(
+        integration.missionId,
+        `the reviewed integration commit ${expectedHeadCommit} is stale; the current integrated HEAD is ${integration.headCommit}. Re-run mission_integrate and review it again.`,
+      );
+    }
     // A retried acceptance must not merge twice. When the recorded integration
     // head is already an ancestor of the primary HEAD the merge has landed —
     // even when a crashed cleanup already deleted the branch ref.
@@ -1119,18 +1195,6 @@ export class MissionDeliveryService {
       .catch(() => false);
     if (alreadyMerged) return;
 
-    // The human reviewed ONE commit. Refuse a stale review target and refuse a
-    // branch that moved away from the integrated HEAD (an external commit, or a
-    // re-integration the human has not seen yet).
-    if (
-      expectedHeadCommit !== undefined &&
-      expectedHeadCommit !== integration.headCommit
-    ) {
-      throw new IntegrationUnavailableError(
-        integration.missionId,
-        `the reviewed integration commit ${expectedHeadCommit} is stale; the current integrated HEAD is ${integration.headCommit}. Re-run mission_integrate and review it again.`,
-      );
-    }
     const branchRef = `refs/heads/${integration.branch}`;
     const branchHead = await git(repoPath, [
       "rev-parse",

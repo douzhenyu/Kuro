@@ -31,7 +31,7 @@ export function AcceptancePanel({
   acceptance,
   diff,
   reviews,
-  mergeMismatch,
+  acceptanceBlockedReason,
   pending,
   onAccept,
   onPolish,
@@ -40,8 +40,8 @@ export function AcceptancePanel({
   acceptance: MissionAcceptanceView;
   diff: MissionIntegrationDiff | null;
   reviews: readonly MissionReviewRecord[];
-  /** True when the rendered diff no longer matches the recorded Integration HEAD. */
-  mergeMismatch: boolean;
+  /** Why acceptance is not yet safe (diff missing/mismatched/failed). */
+  acceptanceBlockedReason: string | null;
   pending: boolean;
   onAccept: (strategy: "merge" | "keep_branch" | "pr_handoff") => void;
   onPolish: (message: string) => void;
@@ -253,6 +253,14 @@ export function AcceptancePanel({
           </div>
         )}
 
+        {acceptanceBlockedReason !== null &&
+          acceptance.acceptance === null && (
+            <p className="text-[11px] text-[#B45309]">
+              {acceptanceBlockedReason} 在加载到匹配的整合 Diff 前，合并 / 保留分支 / PR
+              交接都会被禁用。
+            </p>
+          )}
+
         {acceptance.blockedReasons.length > 0 && (
           <ul className="space-y-0.5 rounded-lg border border-[#F0F0ED] bg-[#FAFAF9] px-2.5 py-2">
             {acceptance.blockedReasons.map((reason) => (
@@ -266,7 +274,9 @@ export function AcceptancePanel({
         <div className="flex flex-wrap items-center gap-2">
           <PrimaryButton
             testId="acceptance-merge"
-            disabled={!can("merge") || pending || mergeMismatch}
+            disabled={
+              !can("merge") || pending || acceptanceBlockedReason !== null
+            }
             onClick={() => onAccept("merge")}
           >
             <GitMerge className="h-3.5 w-3.5" />
@@ -274,7 +284,11 @@ export function AcceptancePanel({
           </PrimaryButton>
           <SecondaryButton
             testId="acceptance-keep-branch"
-            disabled={!can("keep_branch") || pending}
+            disabled={
+              !can("keep_branch") ||
+              pending ||
+              acceptanceBlockedReason !== null
+            }
             onClick={() => onAccept("keep_branch")}
           >
             <GitBranch className="h-3.5 w-3.5" />
@@ -282,7 +296,11 @@ export function AcceptancePanel({
           </SecondaryButton>
           <SecondaryButton
             testId="acceptance-pr"
-            disabled={!can("pr_handoff") || pending}
+            disabled={
+              !can("pr_handoff") ||
+              pending ||
+              acceptanceBlockedReason !== null
+            }
             onClick={() => onAccept("pr_handoff")}
           >
             <ExternalLink className="h-3.5 w-3.5" />
