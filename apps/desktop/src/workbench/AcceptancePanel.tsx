@@ -8,7 +8,6 @@ import {
   Wand2,
 } from "lucide-react";
 import type {
-  MissionAcceptanceResult,
   MissionAcceptanceView,
   MissionIntegrationDiff,
   MissionReviewRecord,
@@ -32,7 +31,7 @@ export function AcceptancePanel({
   acceptance,
   diff,
   reviews,
-  lastAcceptance,
+  mergeMismatch,
   pending,
   onAccept,
   onPolish,
@@ -41,7 +40,8 @@ export function AcceptancePanel({
   acceptance: MissionAcceptanceView;
   diff: MissionIntegrationDiff | null;
   reviews: readonly MissionReviewRecord[];
-  lastAcceptance: MissionAcceptanceResult | null;
+  /** True when the rendered diff no longer matches the recorded Integration HEAD. */
+  mergeMismatch: boolean;
   pending: boolean;
   onAccept: (strategy: "merge" | "keep_branch" | "pr_handoff") => void;
   onPolish: (message: string) => void;
@@ -212,40 +212,40 @@ export function AcceptancePanel({
           )}
         </div>
 
-        {lastAcceptance !== null && (
+        {acceptance.acceptance !== null && (
           <div
             data-testid="acceptance-result"
             className="rounded-lg border border-[#CDEBDF] bg-[#F1FAF6] px-2.5 py-2"
           >
             <p className="text-[11px] font-medium text-[#047857]">
               验收完成 ·{" "}
-              {STRATEGY_LABELS[lastAcceptance.acceptance.strategy] ??
-                lastAcceptance.acceptance.strategy}
+              {STRATEGY_LABELS[acceptance.acceptance.strategy] ??
+                acceptance.acceptance.strategy}
             </p>
             <p className="text-[10.5px] text-[#3A3A3D]">
-              分支 {lastAcceptance.acceptance.branch}
-              {lastAcceptance.acceptance.primaryBranch !== null
-                ? ` → ${lastAcceptance.acceptance.primaryBranch}`
+              分支 {acceptance.acceptance.branch}
+              {acceptance.acceptance.primaryBranch !== null
+                ? ` → ${acceptance.acceptance.primaryBranch}`
                 : ""}
-              {lastAcceptance.acceptance.commit !== null
-                ? ` · ${lastAcceptance.acceptance.commit.slice(0, 8)}`
+              {acceptance.acceptance.commit !== null
+                ? ` · ${acceptance.acceptance.commit.slice(0, 8)}`
                 : ""}
             </p>
-            {lastAcceptance.pullRequest !== null && (
+            {acceptance.pullRequest !== null && (
               <div className="mt-1 space-y-0.5 border-t border-[#CDEBDF] pt-1">
                 <p className="text-[11px] font-medium text-[#1D1D1F]">
-                  PR：{lastAcceptance.pullRequest.title}
+                  PR：{acceptance.pullRequest.title}
                 </p>
                 <p className="text-[10.5px] text-[#515155]">
-                  {lastAcceptance.pullRequest.headBranch} →{" "}
-                  {lastAcceptance.pullRequest.baseBranch}
-                  {lastAcceptance.pullRequest.manual
+                  {acceptance.pullRequest.headBranch} →{" "}
+                  {acceptance.pullRequest.baseBranch}
+                  {acceptance.pullRequest.manual
                     ? " · 无远端推送，请在托管平台手动创建"
                     : ""}
                 </p>
-                {lastAcceptance.pullRequest.body.length > 0 && (
+                {acceptance.pullRequest.body.length > 0 && (
                   <pre className="max-h-40 overflow-y-auto rounded bg-white/70 p-2 font-mono text-[10px] whitespace-pre-wrap text-[#3A3A3D]">
-                    {lastAcceptance.pullRequest.body}
+                    {acceptance.pullRequest.body}
                   </pre>
                 )}
               </div>
@@ -266,7 +266,7 @@ export function AcceptancePanel({
         <div className="flex flex-wrap items-center gap-2">
           <PrimaryButton
             testId="acceptance-merge"
-            disabled={!can("merge") || pending}
+            disabled={!can("merge") || pending || mergeMismatch}
             onClick={() => onAccept("merge")}
           >
             <GitMerge className="h-3.5 w-3.5" />

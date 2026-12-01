@@ -47,4 +47,15 @@ export default defineConfig({
       },
     },
   },
+  // `vite preview` must speak to the local Daemon out of the box. Reuse the
+  // SAME port and a plain pass-through proxy so the Daemon's allowed origins do
+  // not need widening. Like the dev proxy, it adds no auth header of any kind.
+  preview: {
+    port: 1420,
+    strictPort: true,
+    proxy: {
+      "/api": { target: "http://127.0.0.1:4317", changeOrigin: false },
+      "/health": { target: "http://127.0.0.1:4317", changeOrigin: false },
+    },
+  },
 });

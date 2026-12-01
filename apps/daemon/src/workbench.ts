@@ -119,9 +119,11 @@ export class WorkbenchService {
    */
   async integrationDiff(missionId: string): Promise<MissionIntegrationDiff> {
     const { integration, directory } = await this.integrationWorktree(missionId);
+    const configArgs = await safeDiffConfigArgs(directory);
     const patch = await git(
       directory,
       [
+        ...configArgs,
         "diff",
         ...SAFE_DIFF_FLAGS,
         integration.baseCommit,
@@ -192,12 +194,15 @@ export class WorkbenchService {
     // `git diff <base>` compares the base commit against the working tree, so a
     // running attempt's uncommitted edits are visible without touching its index.
     const base = workerRun.baseCommit;
-    const patch = await git(directory, ["diff", ...SAFE_DIFF_FLAGS, base], {
-      trim: false,
-    });
+    const configArgs = await safeDiffConfigArgs(directory);
+    const patch = await git(
+      directory,
+      [...configArgs, "diff", ...SAFE_DIFF_FLAGS, base],
+      { trim: false },
+    );
     const changedFiles = await git(
       directory,
-      ["diff", ...SAFE_DIFF_FLAGS, "--name-only", "-z", base],
+      [...configArgs, "diff", ...SAFE_DIFF_FLAGS, "--name-only", "-z", base],
       { trim: false },
     ).then(splitNul);
     const untrackedFiles = await git(
@@ -276,6 +281,46 @@ export class WorkbenchService {
     }
     return { integration, directory };
   }
+}
+
+/**
+ * Neutralizes every repository-local content filter before a read-only diff.
+ * `--no-textconv`/`--no-ext-diff` do NOT disable `.gitattributes` clean/process
+ * filters, which are configured commands Git would execute while comparing the
+ * worktree; a target repository must never get code execution out of a review.
+ */
+async function safeDiffConfigArgs(directory: string): Promise<string[]> {
+  const args = [
+    "-c",
+    // Git hooks are never part of a diff, but pin the device path defensively.
+    `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+    "-c",
+    "diff.external=",
+  ];
+  // Read both the common repository config and a per-worktree config (only
+  // present when the repository enabled `extensions.worktreeConfig`).
+  const configs = await Promise.all([
+    git(directory, ["config", "--local", "--list"]).catch(() => ""),
+    git(directory, ["config", "--worktree", "--list"]).catch(() => ""),
+  ]);
+  const filters = new Map<string, Set<string>>();
+  for (const line of configs.join("\n").split("\n")) {
+    const key = line.split("=", 1)[0]?.trim() ?? "";
+    const match = /^filter\.(.+)\.(clean|process|smudge|required)$/.exec(key);
+    if (match === null) continue;
+    const name = match[1]!;
+    const attribute = match[2]!;
+    const attributes = filters.get(name) ?? new Set<string>();
+    attributes.add(attribute);
+    filters.set(name, attributes);
+  }
+  for (const name of [...filters.keys()].sort()) {
+    for (const attribute of ["clean", "process", "smudge"]) {
+      args.push("-c", `filter.${name}.${attribute}=`);
+    }
+    args.push("-c", `filter.${name}.required=false`);
+  }
+  return args;
 }
 
 function splitNul(output: string): string[] {

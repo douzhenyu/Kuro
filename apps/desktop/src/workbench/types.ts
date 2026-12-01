@@ -3,7 +3,6 @@ import type {
   ChangeSetRecord,
   ContextSnapshotRecord,
   HarnessDescriptor,
-  MissionAcceptanceResult,
   MissionAcceptanceView,
   MissionBriefRecord,
   MissionDetail,
@@ -68,8 +67,6 @@ export interface WorkbenchState {
   newProjectOpen: boolean;
   /** True when a human-control call returned 401 and needs an in-session token. */
   controlTokenRequired: boolean;
-  /** The Daemon's last acceptance result, including a PR handoff payload. */
-  lastAcceptance: MissionAcceptanceResult | null;
 }
 
 /** A Worker Run plus the Task and Agent context the drawer needs. */

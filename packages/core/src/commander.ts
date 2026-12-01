@@ -429,6 +429,14 @@ export const missionCompleteInputSchema = z.object({
 
 export type MissionCompleteInput = z.infer<typeof missionCompleteInputSchema>;
 
+export const pullRequestHandoffSchema = z.object({
+  headBranch: z.string().min(1),
+  baseBranch: z.string().min(1),
+  title: z.string().min(1),
+  body: z.string(),
+  manual: z.boolean(),
+});
+
 /**
  * The user-facing state of the final acceptance boundary: what the integrated
  * delivery contains, whether the primary checkout can accept a clean merge, and
@@ -448,6 +456,10 @@ export interface MissionAcceptanceView {
   primaryModifiedFiles: string[];
   availableActions: AcceptanceAction[];
   blockedReasons: string[];
+  /** The persisted acceptance, so a reloaded Mission still shows how it closed. */
+  acceptance: MissionAcceptanceRecord | null;
+  /** The persisted PR handoff payload, when the Mission closed that way. */
+  pullRequest: PullRequestHandoff | null;
 }
 
 export const missionAcceptanceViewSchema = z.object({
@@ -464,6 +476,8 @@ export const missionAcceptanceViewSchema = z.object({
   primaryModifiedFiles: z.array(z.string()),
   availableActions: z.array(acceptanceActionSchema),
   blockedReasons: z.array(z.string()),
+  acceptance: missionAcceptanceRecordSchema.nullable().default(null),
+  pullRequest: pullRequestHandoffSchema.nullable().default(null),
 });
 
 export interface MissionCompleteResult {
@@ -510,14 +524,6 @@ export interface PullRequestHandoff {
   /** True when no remote was pushed; the user opens the PR themselves. */
   manual: boolean;
 }
-
-export const pullRequestHandoffSchema = z.object({
-  headBranch: z.string().min(1),
-  baseBranch: z.string().min(1),
-  title: z.string().min(1),
-  body: z.string(),
-  manual: z.boolean(),
-});
 
 export interface MissionAcceptanceResult {
   mission: MissionRecord;

@@ -1,4 +1,9 @@
-import { accessSync, constants as fsConstants } from "node:fs";
+import {
+  accessSync,
+  constants as fsConstants,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import { spawn as nodeSpawn } from "node:child_process";
 
@@ -44,7 +49,16 @@ export class ExternalLaunchError extends Error {
 export interface ExternalCommandContext {
   platform: NodeJS.Platform;
   env: Record<string, string | undefined>;
-  /** Resolves an executable on PATH (or an absolute path); null when absent. */
+  /**
+   * The Daemon's own working directory. An explicitly configured RELATIVE
+   * command path is resolved against this — never against the untrusted
+   * worktree the command will be launched from.
+   */
+  cwd: string;
+  /**
+   * Resolves an executable on PATH. It MUST return an absolute canonical path
+   * (or null); a still-relative result is refused rather than spawned.
+   */
   findExecutable(name: string): string | null;
 }
 
@@ -75,7 +89,11 @@ const LINUX_TERMINALS: readonly LinuxTerminal[] = [
  * Quotes group a path with spaces, but NOTHING is expanded or executed by a
  * shell: `$(...)`, backticks, globs, and pipes stay literal characters.
  */
-export function splitCommandLine(value: string): string[] {
+export function splitCommandLine(
+  value: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const windows = platform === "win32";
   const tokens: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
@@ -87,7 +105,8 @@ export function splitCommandLine(value: string): string[] {
         quote = null;
         continue;
       }
-      if (character === "\\" && quote === '"' && index + 1 < value.length) {
+      // Windows paths keep their backslashes literally: only `"` groups.
+      if (!windows && quote === '"' && character === "\\" && index + 1 < value.length) {
         index += 1;
         current += value[index]!;
         continue;
@@ -95,12 +114,13 @@ export function splitCommandLine(value: string): string[] {
       current += character;
       continue;
     }
-    if (character === '"' || character === "'") {
+    // Windows command lines only use `"` for grouping; `'` is a literal char.
+    if (character === '"' || (!windows && character === "'")) {
       quote = character;
       started = true;
       continue;
     }
-    if (character === "\\" && index + 1 < value.length) {
+    if (!windows && character === "\\" && index + 1 < value.length) {
       index += 1;
       current += value[index]!;
       started = true;
@@ -136,17 +156,102 @@ export function externalCommand(
     : terminalCommand(directory, context);
 }
 
-/** Resolves a configured command name, trying the Windows .exe spelling too. */
+function isExplicitPath(name: string, platform: NodeJS.Platform): boolean {
+  return platform === "win32"
+    ? /^[a-zA-Z]:[\\/]|^\\\\|^[\\/]/.test(name) || /[\\/]/.test(name)
+    : name.includes("/");
+}
+
+function isWindowsExecutableName(candidate: string): boolean {
+  const extension = path.extname(candidate).toLowerCase();
+  return extension === ".exe" || extension === ".com";
+}
+
+/**
+ * Verifies one concrete file and returns its canonical absolute path. A relative
+ * result is never acceptable: the launcher must spawn a path whose identity was
+ * checked under the Daemon's trusted cwd, not inside the worktree it opens.
+ */
+function canonicalExecutable(
+  candidate: string,
+  platform: NodeJS.Platform,
+): string | null {
+  try {
+    if (!statSync(candidate).isFile()) return null;
+    if (platform === "win32") {
+      // Node's spawn with `shell: false` refuses .cmd/.bat shims (EINVAL).
+      if (!isWindowsExecutableName(candidate)) return null;
+    } else {
+      accessSync(candidate, fsConstants.X_OK);
+    }
+    const real = realpathSync(candidate);
+    return path.isAbsolute(real) ? real : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves an executable name to a verified canonical ABSOLUTE path. A plain
+ * name goes through PATH; an explicit relative path is resolved against the
+ * Daemon's cwd (never the worktree), and `.cmd`/`.bat` shims are refused on
+ * Windows because they require a shell.
+ */
 function resolveConfigured(
   name: string,
   context: ExternalCommandContext,
-): string | null {
-  const direct = context.findExecutable(name);
-  if (direct !== null) return direct;
-  if (context.platform === "win32" && !name.toLowerCase().endsWith(".exe")) {
-    return context.findExecutable(`${name}.exe`);
+): string {
+  const trimmed = name.trim();
+  if (trimmed.length === 0) {
+    throw new ExternalLaunchError(name, "An empty executable name cannot be launched.");
   }
-  return null;
+  if (!isExplicitPath(trimmed, context.platform)) {
+    const found = context.findExecutable(trimmed);
+    if (found !== null) return verifyResolved(trimmed, found, context);
+  }
+
+  const absolute = path.resolve(context.cwd, trimmed);
+  const canonical = canonicalExecutable(absolute, context.platform);
+  if (canonical === null) {
+    throw new ExternalLaunchError(trimmed, explainNotLaunchable(absolute, context.platform));
+  }
+  return canonical;
+}
+
+/** Verifies a path-lookup result is a canonical absolute executable. */
+function verifyResolved(
+  requested: string,
+  found: string,
+  context: ExternalCommandContext,
+): string {
+  if (!path.isAbsolute(found)) {
+    throw new ExternalLaunchError(
+      requested,
+      `The executable lookup for "${requested}" returned the relative path "${found}". A launchable command must be an absolute path.`,
+    );
+  }
+  const canonical = canonicalExecutable(found, context.platform);
+  if (canonical === null) {
+    throw new ExternalLaunchError(
+      requested,
+      explainNotLaunchable(found, context.platform),
+    );
+  }
+  return canonical;
+}
+
+function explainNotLaunchable(
+  candidate: string,
+  platform: NodeJS.Platform,
+): string {
+  const extension = path.extname(candidate).toLowerCase();
+  if (platform === "win32" && (extension === ".cmd" || extension === ".bat")) {
+    return `${candidate} is a .cmd/.bat shim and cannot be spawned without a shell. Configure a directly executable .exe (for example the application's Code.exe) or KURO_EDITOR_APP.`;
+  }
+  if (platform === "win32") {
+    return `${candidate} is not a directly executable Windows binary (.exe/.com).`;
+  }
+  return `${candidate} is not an executable file.`;
 }
 
 function editorCommand(
@@ -157,14 +262,8 @@ function editorCommand(
   for (const variable of ["KURO_EDITOR", "VISUAL", "EDITOR"]) {
     const configured = context.env[variable]?.trim();
     if (!configured) continue;
-    const argv = splitCommandLine(configured);
+    const argv = splitCommandLine(configured, context.platform);
     const executable = resolveConfigured(argv[0] ?? "", context);
-    if (executable === null) {
-      throw new ExternalLaunchError(
-        argv[0] ?? configured,
-        `${variable} names ${argv[0] ?? configured}, which is not executable on PATH. Set ${variable} to an installed editor command.`,
-      );
-    }
     return { command: executable, args: [...argv.slice(1), directory] };
   }
 
@@ -172,21 +271,27 @@ function editorCommand(
   if (context.platform === "darwin") {
     const app = context.env.KURO_EDITOR_APP?.trim();
     if (app) {
-      const open = context.findExecutable("open");
-      if (open === null) {
+      const found = context.findExecutable("open");
+      if (found === null) {
         throw new ExternalLaunchError(
           "open",
           "Cannot open the Integration worktree: the macOS `open` command was not found.",
         );
       }
-      return { command: open, args: ["-a", app, directory] };
+      return {
+        command: verifyResolved("open", found, context),
+        args: ["-a", app, directory],
+      };
     }
   }
 
   for (const candidate of EDITOR_CANDIDATES) {
-    const executable = context.findExecutable(candidate);
-    if (executable !== null) {
-      return { command: executable, args: [directory] };
+    const found = context.findExecutable(candidate);
+    if (found !== null) {
+      return {
+        command: verifyResolved(candidate, found, context),
+        args: [directory],
+      };
     }
   }
 
@@ -202,14 +307,8 @@ function terminalCommand(
 ): ExternalCommand {
   const configured = context.env.KURO_TERMINAL?.trim();
   if (configured) {
-    const argv = splitCommandLine(configured);
+    const argv = splitCommandLine(configured, context.platform);
     const executable = resolveConfigured(argv[0] ?? "", context);
-    if (executable === null) {
-      throw new ExternalLaunchError(
-        argv[0] ?? configured,
-        `KURO_TERMINAL names ${argv[0] ?? configured}, which is not executable on PATH.`,
-      );
-    }
     const basename = path.basename(executable).toLowerCase();
     const args =
       basename === "wt" || basename === "wt.exe"
@@ -219,31 +318,41 @@ function terminalCommand(
   }
 
   if (context.platform === "darwin") {
-    const open = context.findExecutable("open");
-    if (open === null) {
+    const found = context.findExecutable("open");
+    if (found === null) {
       throw new ExternalLaunchError(
         "open",
         "Cannot open a terminal: the macOS `open` command was not found.",
       );
     }
-    return { command: open, args: ["-a", "Terminal", directory] };
+    return {
+      command: verifyResolved("open", found, context),
+      args: ["-a", "Terminal", directory],
+    };
   }
 
   if (context.platform === "win32") {
-    const wt = context.findExecutable("wt.exe") ?? context.findExecutable("wt");
-    if (wt === null) {
+    const found =
+      context.findExecutable("wt.exe") ?? context.findExecutable("wt");
+    if (found === null) {
       throw new ExternalLaunchError(
         "wt.exe",
         "Windows Terminal (wt.exe) was not found. Set KURO_TERMINAL to a terminal command that accepts the directory as its final argument.",
       );
     }
-    return { command: wt, args: ["-d", directory] };
+    return {
+      command: verifyResolved("wt.exe", found, context),
+      args: ["-d", directory],
+    };
   }
 
   for (const terminal of LINUX_TERMINALS) {
-    const executable = context.findExecutable(terminal.binary);
-    if (executable !== null) {
-      return { command: executable, args: terminal.args(directory) };
+    const found = context.findExecutable(terminal.binary);
+    if (found !== null) {
+      return {
+        command: verifyResolved(terminal.binary, found, context),
+        args: terminal.args(directory),
+      };
     }
   }
 
@@ -262,28 +371,21 @@ export function pathExecutableFinder(
   const delimiter = isWindows ? ";" : ":";
   const pathValue = env.PATH ?? env.Path ?? "";
   const directories = pathValue.split(delimiter).filter((entry) => entry !== "");
-  const suffixes = isWindows ? [".exe", ".cmd", ".bat", ""] : [""];
+  // .cmd/.bat are only runnable through a shell, which the launcher never uses.
+  const suffixes = isWindows ? [".exe", ".com"] : [""];
   return (name) => {
     if (name.includes("/") || name.includes("\\")) {
-      return isExecutable(name) ? name : null;
+      return canonicalExecutable(name, platform);
     }
     for (const directory of directories) {
       for (const suffix of suffixes) {
-        const candidate = path.join(directory, `${name}${suffix}`);
-        if (isExecutable(candidate)) return candidate;
+        const candidate = path.resolve(directory, `${name}${suffix}`);
+        const canonical = canonicalExecutable(candidate, platform);
+        if (canonical !== null) return canonical;
       }
     }
     return null;
   };
-}
-
-function isExecutable(candidate: string): boolean {
-  try {
-    accessSync(candidate, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -296,12 +398,15 @@ export function createExternalLauncher(
     spawn?: SpawnFunction;
     platform?: NodeJS.Platform;
     env?: Record<string, string | undefined>;
+    /** The Daemon's trusted working directory (never the opened worktree). */
+    cwd?: string;
     findExecutable?: (name: string) => string | null;
   } = {},
 ): ExternalLauncher {
   const spawn = options.spawn ?? (nodeSpawn as unknown as SpawnFunction);
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
   const findExecutable =
     options.findExecutable ?? pathExecutableFinder(env, platform);
   return {
@@ -309,8 +414,15 @@ export function createExternalLauncher(
       const { command, args } = externalCommand(target, directory, {
         platform,
         env,
+        cwd,
         findExecutable,
       });
+      if (!path.isAbsolute(command)) {
+        throw new ExternalLaunchError(
+          command,
+          `Refusing to spawn the non-absolute executable path "${command}".`,
+        );
+      }
       await new Promise<void>((resolve, reject) => {
         const child = spawn(command, args, {
           detached: true,

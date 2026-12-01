@@ -4,6 +4,13 @@ const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
+ * A LIFO stack of mounted modals. Only the topmost modal may react to Escape or
+ * trap Tab, so two simultaneously mounted dialogs never fight over the keyboard
+ * or close each other.
+ */
+const modalStack: symbol[] = [];
+
+/**
  * Modal focus management for a dialog that is mounted while open: focus moves
  * into the dialog, Tab/Shift+Tab stay inside it, Escape closes it, and focus
  * returns to the element that opened it. A dialog must never leave a keyboard
@@ -11,8 +18,15 @@ const FOCUSABLE =
  */
 export function useModalA11y(onClose: () => void) {
   const ref = useRef<HTMLDivElement>(null);
+  const idRef = useRef<symbol>(Symbol("kuro-modal"));
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
+    const id = idRef.current;
+    modalStack.push(id);
+    const isTopmost = (): boolean =>
+      modalStack[modalStack.length - 1] === id;
     const dialog = ref.current;
     if (dialog === null) return;
     const previous =
@@ -33,9 +47,10 @@ export function useModalA11y(onClose: () => void) {
     first.focus();
 
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (!isTopmost()) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -62,9 +77,11 @@ export function useModalA11y(onClose: () => void) {
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
+      const index = modalStack.indexOf(id);
+      if (index !== -1) modalStack.splice(index, 1);
       previous?.focus();
     };
-  }, [onClose]);
+  }, []);
 
   return ref;
 }

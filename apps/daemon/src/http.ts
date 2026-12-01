@@ -1036,6 +1036,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       return c.json(
         await deps.delivery.accept(missionId, "merge", {
           ...(parsed.data.message ? { message: parsed.data.message } : {}),
+          ...(parsed.data.expectedHeadCommit
+            ? { expectedHeadCommit: parsed.data.expectedHeadCommit }
+            : {}),
         }),
       );
     }),
@@ -1164,6 +1167,18 @@ export function createHttpApp(deps: HttpDependencies): Hono {
           finish();
         }
         await finished;
+        // A clean close is explicit: the client can distinguish "the Mission
+        // settled" from "the transport dropped and must be resumed".
+        if (!closed) {
+          try {
+            await stream.writeSSE({
+              event: "mission-stream-end",
+              data: JSON.stringify({ reason: "terminal" }),
+            });
+          } catch {
+            // The client disconnected between finish() and this marker.
+          }
+        }
       } catch {
         // Client disconnected mid-stream; persistence already captured the events.
       } finally {

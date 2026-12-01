@@ -594,6 +594,9 @@ export interface MissionAcceptanceRecord {
   primaryBranch: string | null;
   commit: string | null;
   note: string | null;
+  /** The PR handoff title/body the human was shown, so a reopen still shows it. */
+  pullRequestTitle: string | null;
+  pullRequestBody: string | null;
   createdAt: string;
 }
 
@@ -605,6 +608,8 @@ export const missionAcceptanceRecordSchema = z.object({
   primaryBranch: z.string().min(1).nullable(),
   commit: z.string().min(1).nullable(),
   note: z.string().nullable(),
+  pullRequestTitle: z.string().nullable().default(null),
+  pullRequestBody: z.string().nullable().default(null),
   createdAt: z.string().min(1),
 });
 

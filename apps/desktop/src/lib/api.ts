@@ -612,10 +612,15 @@ export function createKuroApiClient(
           const decoder = new TextDecoder();
           const frames = createSseDecoder();
           let terminal = false;
+          let cleanEnd = false;
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
             for (const frame of frames.push(decoder.decode(value, { stream: true }))) {
+              if (frame.event === "mission-stream-end") {
+                cleanEnd = true;
+                continue;
+              }
               if (frame.event !== "mission-event" || frame.data.length === 0) {
                 continue;
               }
@@ -625,7 +630,9 @@ export function createKuroApiClient(
               handlers.onEvent(parsed);
             }
           }
-          if (!closed) handlers.onClose?.(terminal ? "terminal" : "ended");
+          if (!closed) {
+            handlers.onClose?.(terminal || cleanEnd ? "terminal" : "ended");
+          }
         } catch (error) {
           if (!closed) {
             if (controller.signal.aborted) handlers.onClose?.("closed");

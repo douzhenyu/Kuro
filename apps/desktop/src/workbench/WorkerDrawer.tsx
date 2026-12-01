@@ -98,7 +98,11 @@ export function WorkerDrawer({
           detail.mission.id,
           workerRunId,
         );
-        if (!cancelled) setDiff(record);
+        if (!cancelled) {
+          setDiff(record);
+          // A successful poll always clears a previous transient error.
+          setDiffError(null);
+        }
       } catch (error) {
         if (!cancelled) {
           setDiffError(error instanceof Error ? error.message : String(error));

@@ -166,6 +166,8 @@ interface MissionAcceptanceRow {
   primary_branch: string | null;
   merge_commit: string | null;
   note: string | null;
+  pull_request_title: string | null;
+  pull_request_body: string | null;
   created_at: string;
 }
 
@@ -411,6 +413,9 @@ export interface RecordMissionAcceptanceInput {
   primaryBranch: string | null;
   commit: string | null;
   note: string | null;
+  /** The PR handoff payload shown to the human, persisted for later reopens. */
+  pullRequestTitle?: string | null;
+  pullRequestBody?: string | null;
 }
 
 export interface CreateHumanInterventionInput {
@@ -762,6 +767,8 @@ CREATE TABLE IF NOT EXISTS mission_acceptances (
   primary_branch TEXT,
   merge_commit TEXT,
   note TEXT,
+  pull_request_title TEXT,
+  pull_request_body TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -853,6 +860,8 @@ const COLUMN_MIGRATIONS: readonly {
   { table: "worker_runs", column: "preserved_worktree", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "human_interventions", column: "source", definition: "TEXT NOT NULL DEFAULT 'user'" },
   { table: "human_interventions", column: "leader_sync_delivered", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "mission_acceptances", column: "pull_request_title", definition: "TEXT" },
+  { table: "mission_acceptances", column: "pull_request_body", definition: "TEXT" },
 ];
 
 function migrateColumns(db: DatabaseSync): void {
@@ -1571,8 +1580,9 @@ export class RuntimeStore {
     this.db
       .prepare(
         `INSERT INTO mission_acceptances
-          (id, mission_id, strategy, branch, primary_branch, merge_commit, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          (id, mission_id, strategy, branch, primary_branch, merge_commit, note,
+           pull_request_title, pull_request_body, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (mission_id) DO UPDATE SET
            id = excluded.id,
            strategy = excluded.strategy,
@@ -1580,6 +1590,8 @@ export class RuntimeStore {
            primary_branch = excluded.primary_branch,
            merge_commit = excluded.merge_commit,
            note = excluded.note,
+           pull_request_title = excluded.pull_request_title,
+           pull_request_body = excluded.pull_request_body,
            created_at = excluded.created_at`,
       )
       .run(
@@ -1590,6 +1602,8 @@ export class RuntimeStore {
         input.primaryBranch,
         input.commit,
         input.note,
+        input.pullRequestTitle ?? null,
+        input.pullRequestBody ?? null,
         this.timestamp(),
       );
     return this.getMissionAcceptance(input.missionId) as MissionAcceptanceRecord;
@@ -2525,6 +2539,8 @@ function toAcceptance(row: MissionAcceptanceRow): MissionAcceptanceRecord {
     primaryBranch: row.primary_branch,
     commit: row.merge_commit,
     note: row.note,
+    pullRequestTitle: row.pull_request_title,
+    pullRequestBody: row.pull_request_body,
     createdAt: row.created_at,
   };
 }

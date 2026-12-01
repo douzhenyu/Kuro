@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { MissionEvent, ProjectBinding } from "@kuro/core";
-import { isTerminalMissionState } from "@kuro/core";
+import type {
+  MissionAcceptanceResult,
+  MissionIntegrationRecord,
+  ProjectBinding,
+} from "@kuro/core";
 import { KuroApiError, type KuroApiClient } from "../lib/api";
 import { describeWorkbenchError } from "./errors";
-import {
-  isSignificantEvent,
-  reconnectDelay,
-  STREAM_MAX_RECONNECT_ATTEMPTS,
-} from "./missionStream";
+import { createMissionEventStream } from "./missionEventStream";
+import { useProjectPolling } from "./useProjectPolling";
 import type {
   WorkbenchActions,
   WorkbenchController,
@@ -42,7 +42,6 @@ const EMPTY_STATE: WorkbenchState = {
   notice: null,
   newProjectOpen: false,
   controlTokenRequired: false,
-  lastAcceptance: null,
 };
 
 const MISSION_SCOPED_RESET = {
@@ -54,25 +53,38 @@ const MISSION_SCOPED_RESET = {
   brief: null,
   acceptance: null,
   integrationDiff: null,
-  lastAcceptance: null,
 } as const;
-
-interface StreamHandle {
-  missionId: string;
-  lastSequence: number;
-  closed: boolean;
-  terminal: boolean;
-  close: () => void;
-}
-
-interface StreamControl {
-  open(missionId: string, after: number): void;
-  ensure(missionId: string): void;
-  close(): void;
-}
 
 /** How often project-level overlap advisories refresh while siblings are active. */
 const OVERLAP_POLL_MS = 4_000;
+
+/** The Daemon call and label for one acceptance strategy. */
+function acceptanceRequest(
+  api: KuroApiClient,
+  missionId: string,
+  strategy: "merge" | "keep_branch" | "pr_handoff",
+  integration: MissionIntegrationRecord | null,
+): [label: string, request: () => Promise<MissionAcceptanceResult>] {
+  if (strategy === "merge") {
+    return [
+      "正在合并 Integration Branch",
+      () =>
+        api.mergeMission(
+          missionId,
+          integration !== null
+            ? { expectedHeadCommit: integration.headCommit }
+            : {},
+        ),
+    ];
+  }
+  if (strategy === "keep_branch") {
+    return ["正在保留分支", () => api.keepMissionBranch(missionId)];
+  }
+  return [
+    "正在准备 PR 交接",
+    () => api.handoffMissionPullRequest(missionId),
+  ];
+}
 
 /**
  * The Workbench's only stateful module: it loads live Daemon assets, keeps the
@@ -93,6 +105,12 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
   const mountedRef = useRef(true);
   const activeMissionIdRef = useRef<string | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
+  /**
+   * Increments whenever what the Workbench displays could change identity.
+   * An asynchronous 401 from a previous selection must never open an unlock
+   * prompt (or retry an action) for a Mission the human has since left.
+   */
+  const selectionEpochRef = useRef(0);
   const missionEpochRef = useRef(0);
   const missionAbortRef = useRef<AbortController | null>(null);
   const overlapsEpochRef = useRef(0);
@@ -100,27 +118,19 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
   const refreshTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const noticeIdRef = useRef(0);
-  const lastSequenceRef = useRef(0);
-  const reconnectAttemptsRef = useRef(0);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const streamEpochRef = useRef(0);
-  const streamRef = useRef<StreamHandle | null>(null);
   const turnInFlightRef = useRef(false);
   const retryRef = useRef<{
     label: string;
     work: () => Promise<void>;
+    missionId: string | null;
+    selectionEpoch: number;
   } | null>(null);
-  const streamControlRef = useRef<StreamControl>({
-    open() {},
-    ensure() {},
-    close() {},
-  });
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      streamControlRef.current.close();
+      streamController.close();
       missionAbortRef.current?.abort();
       overlapsAbortRef.current?.abort();
       if (refreshTimerRef.current !== null) {
@@ -242,128 +252,41 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
   );
 
   // ---------------------------------------------------------------------------
-  // Mission event stream: live deltas, bounded reconnect, explicit epochs.
+  // Mission event stream: live deltas, bounded reconnect, clean-close handling.
   // ---------------------------------------------------------------------------
-  useEffect(() => {
-    const closeTimer = (): void => {
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-    };
-
-    const closeStream = (): void => {
-      streamEpochRef.current += 1;
-      streamRef.current?.close();
-      streamRef.current = null;
-      closeTimer();
-    };
-
-    const openStream = (missionId: string, after: number): void => {
-      if (activeMissionIdRef.current !== missionId) return;
-      streamRef.current?.close();
-      streamRef.current = null;
-      closeTimer();
-      const epoch = ++streamEpochRef.current;
-      const handle: StreamHandle = {
-        missionId,
-        lastSequence: after,
-        closed: false,
-        terminal: false,
-        close: () => {},
-      };
-      streamRef.current = handle;
-      lastSequenceRef.current = after;
-      const isCurrent = (): boolean =>
-        streamEpochRef.current === epoch &&
-        streamRef.current === handle &&
-        activeMissionIdRef.current === missionId;
-
-      const scheduleReconnect = (): void => {
-        if (!isCurrent() || activeMissionIdRef.current !== missionId) return;
-        const attempt = reconnectAttemptsRef.current;
-        if (attempt >= STREAM_MAX_RECONNECT_ATTEMPTS) {
-          setState((current) => ({
-            ...current,
-            error: "Mission 事件流已断开，请手动刷新重试。",
-          }));
-          return;
-        }
-        reconnectAttemptsRef.current = attempt + 1;
-        closeTimer();
-        reconnectTimerRef.current = window.setTimeout(() => {
-          reconnectTimerRef.current = null;
-          openStream(missionId, lastSequenceRef.current);
-        }, reconnectDelay(attempt));
-      };
-
-      handle.close = api.streamMissionEvents(missionId, {
-        after,
-        onEvent: (event: MissionEvent) => {
-          if (!isCurrent()) return;
-          reconnectAttemptsRef.current = 0;
-          if (event.sequence > lastSequenceRef.current) {
-            lastSequenceRef.current = event.sequence;
-            handle.lastSequence = event.sequence;
-          }
+  const streamController = useMemo(
+    () =>
+      createMissionEventStream({
+        api,
+        isMissionActive: (missionId) =>
+          activeMissionIdRef.current === missionId,
+        isTurnInFlight: () => turnInFlightRef.current,
+        onEvent: (event) => {
           setState((current) => {
             if (current.liveEvents.some((known) => known.id === event.id)) {
               return current;
             }
             return { ...current, liveEvents: [...current.liveEvents, event] };
           });
-          if (isSignificantEvent(event)) scheduleMissionRefresh(missionId);
         },
-        onError: (error) => {
-          if (!isCurrent()) return;
-          handle.closed = true;
-          setState((current) => ({
-            ...current,
-            error: `Mission 事件流中断：${describeWorkbenchError(error)}`,
-          }));
-          scheduleReconnect();
-        },
-        onClose: (reason) => {
-          if (!isCurrent()) return;
-          handle.closed = true;
-          if (reason === "terminal") {
-            handle.terminal = true;
-            // A follow-up turn on a finished Mission re-opens the stream; a
-            // normal terminal close must not reconnect forever.
-            if (turnInFlightRef.current) scheduleReconnect();
-            return;
-          }
-          scheduleReconnect();
-        },
-      });
-    };
-
-    const ensure = (missionId: string): void => {
-      if (activeMissionIdRef.current !== missionId) return;
-      const current = streamRef.current;
-      if (current?.missionId === missionId && !current.closed) return;
-      reconnectAttemptsRef.current = 0;
-      openStream(missionId, lastSequenceRef.current);
-    };
-
-    streamControlRef.current = { open: openStream, ensure, close: closeStream };
-    return () => {
-      closeStream();
-      streamControlRef.current = { open() {}, ensure() {}, close() {} };
-    };
-  }, [api, scheduleMissionRefresh]);
+        onSignificantEvent: (missionId) => scheduleMissionRefresh(missionId),
+        onError: (message) =>
+          setState((current) => ({ ...current, error: message })),
+      }),
+    [api, scheduleMissionRefresh],
+  );
 
   // A selected Mission owns exactly one live stream for its whole lifetime.
   useEffect(() => {
     const missionId = state.selectedMissionId;
-    streamControlRef.current.close();
-    lastSequenceRef.current = 0;
-    reconnectAttemptsRef.current = 0;
+    streamController.close();
     if (missionId === null) return;
     void loadMission(missionId);
-    streamControlRef.current.open(missionId, 0);
-    return () => streamControlRef.current.close();
-  }, [state.selectedMissionId, loadMission]);
+    streamController.open(missionId, 0);
+    return () => streamController.close();
+  }, [state.selectedMissionId, loadMission, streamController]);
+
+  useEffect(() => () => streamController.close(), [streamController]);
 
   const refresh = useCallback(async () => {
     try {
@@ -415,7 +338,7 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
       await loadOverlaps(projectId);
       if (missionId !== null) {
         await loadMission(missionId, { silent: true });
-        streamControlRef.current.ensure(missionId);
+        streamController.ensure(missionId);
       }
     } catch (error) {
       if (!mountedRef.current) return;
@@ -425,31 +348,53 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
         error: describeWorkbenchError(error),
       }));
     }
-  }, [api, loadMission, loadOverlaps]);
+  }, [api, loadMission, loadOverlaps, streamController]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  // Project-level overlap advisories must stay fresh when a SIBLING Mission in
-  // the same Project moves, so poll them while concurrent Missions are active.
-  useEffect(() => {
-    const projectId = state.selectedProjectId;
-    if (projectId === null) return;
-    const activeMissions = state.assets.missions.filter(
-      (mission) =>
-        mission.projectId === projectId && !isTerminalMissionState(mission.state),
-    );
-    if (activeMissions.length < 2) return;
-    const timer = window.setInterval(() => {
+  // A Project's Mission list and overlap advisories must stay fresh even when a
+  // concurrent Mission is created from another tab/CLI, so poll both while a
+  // Project is open instead of trusting the mount-time cache.
+  const pollProject = useCallback(
+    async (projectId: string) => {
       if (activeProjectIdRef.current !== projectId) return;
-      void loadOverlaps(projectId);
-    }, OVERLAP_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [state.selectedProjectId, state.assets.missions, loadOverlaps]);
+      const missions = await api
+        .listMissions(projectId)
+        .catch(() => null);
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== projectId ||
+        missions === null
+      ) {
+        return;
+      }
+      setState((current) => {
+        const others = current.assets.missions.filter(
+          (mission) => mission.projectId !== projectId,
+        );
+        return {
+          ...current,
+          assets: {
+            ...current.assets,
+            missions: [...missions, ...others].sort((left, right) =>
+              right.updatedAt.localeCompare(left.updatedAt),
+            ),
+          },
+        };
+      });
+      await loadOverlaps(projectId);
+    },
+    [api, loadOverlaps],
+  );
+
+  useProjectPolling(state.selectedProjectId, pollProject, OVERLAP_POLL_MS);
 
   const run = useCallback(
     async (label: string, work: () => Promise<void>) => {
+      const missionId = activeMissionIdRef.current;
+      const selectionEpoch = selectionEpochRef.current;
       setState((current) => ({ ...current, pending: label, error: null }));
       try {
         await work();
@@ -461,7 +406,16 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
         // A control call without a session token asks the human to unlock it
         // in memory; the failed action is retried once the token is present.
         if (error instanceof KuroApiError && error.code === "unauthorized") {
-          retryRef.current = { label, work };
+          // A LATE 401 for a Mission the human already left is ignored: it must
+          // neither open the unlock prompt nor ever retry that action.
+          if (
+            activeMissionIdRef.current !== missionId ||
+            selectionEpochRef.current !== selectionEpoch
+          ) {
+            setState((current) => ({ ...current, pending: null }));
+            return;
+          }
+          retryRef.current = { label, work, missionId, selectionEpoch };
           setState((current) => ({
             ...current,
             pending: null,
@@ -498,9 +452,10 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
         setState((current) => ({ ...current, newProjectOpen: false }));
       },
       async selectProject(projectId) {
+        selectionEpochRef.current += 1;
         activeProjectIdRef.current = projectId;
         activeMissionIdRef.current = null;
-        streamControlRef.current.close();
+        streamController.close();
         missionAbortRef.current?.abort();
         if (refreshTimerRef.current !== null) {
           window.clearTimeout(refreshTimerRef.current);
@@ -519,15 +474,14 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
       },
       async selectMission(missionId) {
         if (activeMissionIdRef.current === missionId) return;
+        selectionEpochRef.current += 1;
         activeMissionIdRef.current = missionId;
-        streamControlRef.current.close();
+        streamController.close();
         missionAbortRef.current?.abort();
         if (refreshTimerRef.current !== null) {
           window.clearTimeout(refreshTimerRef.current);
           refreshTimerRef.current = null;
         }
-        lastSequenceRef.current = 0;
-        reconnectAttemptsRef.current = 0;
         retryRef.current = null;
         setState((current) => ({
           ...current,
@@ -539,13 +493,22 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
       },
       async unlockControlToken(token) {
         api.setControlToken(token);
+        const retry = retryRef.current;
+        retryRef.current = null;
         setState((current) => ({
           ...current,
           controlTokenRequired: false,
         }));
-        const retry = retryRef.current;
-        retryRef.current = null;
-        if (retry !== null) await run(retry.label, retry.work);
+        if (retry === null) return;
+        // The stored action belongs to the selection that produced the 401. If
+        // the human moved on, keep the token but never replay it elsewhere.
+        if (
+          activeMissionIdRef.current !== retry.missionId ||
+          selectionEpochRef.current !== retry.selectionEpoch
+        ) {
+          return;
+        }
+        await run(retry.label, retry.work);
       },
       dismissControlTokenPrompt() {
         retryRef.current = null;
@@ -572,6 +535,7 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
           });
           await refresh();
           if (project !== null) {
+            selectionEpochRef.current += 1;
             activeProjectIdRef.current = project.id;
             activeMissionIdRef.current = null;
             setState((current) => ({
@@ -608,6 +572,7 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
         await run("正在启动 Mission", async () => {
           const mission = await api.startMission({ projectId, objective });
           await refresh();
+          selectionEpochRef.current += 1;
           activeProjectIdRef.current = projectId;
           activeMissionIdRef.current = mission.id;
           setState((current) => ({
@@ -620,23 +585,23 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
       },
       async approvePlan(missionId, note) {
         if (!isDisplayedMission(missionId)) return;
-        streamControlRef.current.ensure(missionId);
+        streamController.ensure(missionId);
         await run("正在批准 Dispatch Plan", async () => {
           await api.approveMissionPlan(missionId, note ? { note } : {});
           if (activeMissionIdRef.current !== missionId) return;
           await loadMission(missionId, { silent: true });
-          streamControlRef.current.ensure(missionId);
+          streamController.ensure(missionId);
           notify("success", "Dispatch Plan 已批准，Worker Run 即将开始");
         });
       },
       async rejectPlan(missionId, reason) {
         if (!isDisplayedMission(missionId)) return;
-        streamControlRef.current.ensure(missionId);
+        streamController.ensure(missionId);
         await run("正在拒绝 Dispatch Plan", async () => {
           await api.rejectMissionPlan(missionId, reason ? { reason } : {});
           if (activeMissionIdRef.current !== missionId) return;
           await loadMission(missionId, { silent: true });
-          streamControlRef.current.ensure(missionId);
+          streamController.ensure(missionId);
           notify("info", "已拒绝 Dispatch Plan，Leader 将重新规划");
         });
       },
@@ -743,7 +708,7 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
         // Attach the stream BEFORE the turn starts so its deltas arrive live,
         // including on a Mission whose previous stream had already closed.
         turnInFlightRef.current = true;
-        streamControlRef.current.ensure(missionId);
+        streamController.ensure(missionId);
         await run("正在发送后续指令", async () => {
           try {
             await api.followUpMission(missionId, { message });
@@ -752,14 +717,14 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
           }
           if (activeMissionIdRef.current !== missionId) return;
           await loadMission(missionId, { silent: true });
-          streamControlRef.current.ensure(missionId);
+          streamController.ensure(missionId);
           notify("success", "后续指令已送达 Leader Session");
         });
       },
       async polish(missionId, message) {
         if (!isDisplayedMission(missionId)) return;
         turnInFlightRef.current = true;
-        streamControlRef.current.ensure(missionId);
+        streamController.ensure(missionId);
         await run("正在请求继续打磨", async () => {
           try {
             await api.polishMission(missionId, { message });
@@ -768,27 +733,33 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
           }
           if (activeMissionIdRef.current !== missionId) return;
           await loadMission(missionId, { silent: true });
-          streamControlRef.current.ensure(missionId);
+          streamController.ensure(missionId);
           notify("success", "已请求在 Mission 内继续打磨");
         });
       },
       async accept(missionId, strategy) {
         if (!isDisplayedMission(missionId)) return;
-        const label =
-          strategy === "merge"
-            ? "正在合并 Integration Branch"
-            : strategy === "keep_branch"
-              ? "正在保留分支"
-              : "正在准备 PR 交接";
+        const integration = stateRef.current.mission?.integration ?? null;
+        const diff = stateRef.current.integrationDiff;
+        if (strategy === "merge") {
+          if (integration === null || integration.state !== "merged") return;
+          if (diff !== null && diff.headCommit !== integration.headCommit) {
+            notify(
+              "error",
+              "整合 Diff 已与当前 Integration HEAD 不一致，请重新集成并审阅后再合并。",
+            );
+            return;
+          }
+        }
+        const [label, request] = acceptanceRequest(
+          api,
+          missionId,
+          strategy,
+          integration,
+        );
         await run(label, async () => {
-          const result =
-            strategy === "merge"
-              ? await api.mergeMission(missionId)
-              : strategy === "keep_branch"
-                ? await api.keepMissionBranch(missionId)
-                : await api.handoffMissionPullRequest(missionId);
+          const result = await request();
           if (activeMissionIdRef.current !== missionId) return;
-          setState((current) => ({ ...current, lastAcceptance: result }));
           await refresh();
           if (activeMissionIdRef.current !== missionId) return;
           await loadMission(missionId, { silent: true });

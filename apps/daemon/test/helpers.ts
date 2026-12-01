@@ -265,8 +265,18 @@ export async function readMissionSse(
       while (boundary >= 0) {
         const frame = buffer.slice(0, boundary);
         buffer = buffer.slice(boundary + 2);
-        const data = frame
-          .split("\n")
+        const lines = frame.split("\n");
+        const eventName = lines
+          .find((line) => line.startsWith("event:"))
+          ?.slice("event:".length)
+          .trim();
+        // The Daemon also emits a non-Mission `mission-stream-end` marker on a
+        // clean close; only real Mission events belong in this list.
+        if (eventName !== undefined && eventName !== "mission-event") {
+          boundary = buffer.indexOf("\n\n");
+          continue;
+        }
+        const data = lines
           .filter((line) => line.startsWith("data:"))
           .map((line) => line.slice("data:".length).trimStart())
           .join("\n");

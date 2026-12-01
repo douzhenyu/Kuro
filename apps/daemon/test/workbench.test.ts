@@ -472,105 +472,177 @@ test("the integrated diff and external open use only the authoritative Integrati
 
 });
 
-test("the external launcher resolves a direct executable and never routes through a shell", async () => {
+test("the external launcher resolves a canonical absolute executable and never routes through a shell", async () => {
   const {
     createExternalLauncher,
     externalCommand,
     splitCommandLine,
   } = await import("../src/externalLauncher.ts");
+  const { chmod } = await import("node:fs/promises");
 
-  const fakeFinder = (available: string[]) => (name: string) =>
-    available.includes(name) ? `/usr/bin/${name}` : null;
+  const binDir = await makeTempDir("launcher-bin");
+  const { realpath } = await import("node:fs/promises");
+  const fakeBin = async (name: string): Promise<string> => {
+    const file = path.join(binDir, name);
+    await writeFile(file, "#!/bin/sh\nexit 0\n", "utf8");
+    await chmod(file, 0o755);
+    // Canonical, exactly as a PATH lookup must return it.
+    return realpath(file);
+  };
+  const code = await fakeBin("code");
+  const open = await fakeBin("open");
+  const wt = await fakeBin("wt.exe");
+  const kitty = await fakeBin("kitty");
+  const codeCmd = await fakeBin("code.cmd");
+  const executables = new Map<string, string>([
+    ["code", code],
+    ["open", open],
+    ["wt.exe", wt],
+    ["wt", wt],
+    ["kitty", kitty],
+    ["code.cmd", codeCmd],
+  ]);
+  const finder = (name: string): string | null =>
+    executables.get(name) ?? null;
+  const context = {
+    platform: "linux" as const,
+    env: {},
+    cwd: "/daemon",
+    findExecutable: finder,
+  };
 
   // The directory is always one argv element, never shell text.
   assert.deepEqual(
-    externalCommand("editor", "/tmp/a b", {
-      platform: "linux",
-      env: {},
-      findExecutable: fakeFinder(["code"]),
-    }),
-    { command: "/usr/bin/code", args: ["/tmp/a b"] },
+    externalCommand("editor", "/tmp/a b", { ...context, platform: "linux" }),
+    { command: code, args: ["/tmp/a b"] },
   );
   assert.deepEqual(
     externalCommand("terminal", "/tmp/a b", {
+      ...context,
       platform: "darwin",
-      env: {},
-      findExecutable: fakeFinder(["open"]),
     }),
-    { command: "/usr/bin/open", args: ["-a", "Terminal", "/tmp/a b"] },
+    { command: open, args: ["-a", "Terminal", "/tmp/a b"] },
   );
-  // Windows never invokes cmd.exe.
+  // Windows never invokes cmd.exe and only .exe/.com is launchable.
   const windows = externalCommand("terminal", "C:\\repo", {
+    ...context,
     platform: "win32",
-    env: {},
-    findExecutable: fakeFinder(["wt.exe"]),
   });
-  assert.equal(windows.command, "/usr/bin/wt.exe");
+  assert.equal(windows.command, wt);
   assert.deepEqual(windows.args, ["-d", "C:\\repo"]);
   assert.ok(!windows.command.toLowerCase().includes("cmd"));
-
-  // A configured terminal is used directly (never via a shell).
-  assert.deepEqual(
-    externalCommand("terminal", "/tmp/a b", {
-      platform: "win32",
-      env: { KURO_TERMINAL: "wt" },
-      findExecutable: fakeFinder(["wt.exe"]),
-    }),
-    { command: "/usr/bin/wt.exe", args: ["-d", "/tmp/a b"] },
-  );
-  assert.deepEqual(
-    externalCommand("terminal", "/tmp/a b", {
-      platform: "linux",
-      env: { KURO_TERMINAL: "kitty --single-instance" },
-      findExecutable: fakeFinder(["kitty"]),
-    }),
-    { command: "/usr/bin/kitty", args: ["--single-instance", "/tmp/a b"] },
-  );
-  // A configured macOS app bundle opens with `open -a`, not Finder.
-  assert.deepEqual(
-    externalCommand("editor", "/tmp/a b", {
-      platform: "darwin",
-      env: { KURO_EDITOR_APP: "Cursor" },
-      findExecutable: fakeFinder(["open"]),
-    }),
-    { command: "/usr/bin/open", args: ["-a", "Cursor", "/tmp/a b"] },
+  assert.throws(
+    () =>
+      externalCommand("editor", "C:\\repo", {
+        ...context,
+        platform: "win32",
+        env: { KURO_EDITOR: "code.cmd" },
+      }),
+    /shim and cannot be spawned without a shell/,
   );
 
-  // A configured editor keeps its static flags and appends the directory.
+  // Windows command lines keep backslashes literally; POSIX still escapes.
+  assert.deepEqual(
+    splitCommandLine(
+      '"C:\\Program Files\\VS Code\\Code.exe" --new-window',
+      "win32",
+    ),
+    ["C:\\Program Files\\VS Code\\Code.exe", "--new-window"],
+  );
+  assert.deepEqual(splitCommandLine("code a\\ b", "linux"), [
+    "code",
+    "a b",
+  ]);
+
+  // An explicitly configured editor keeps its static flags and appends the dir.
   assert.deepEqual(
     externalCommand("editor", "/tmp/a b", {
+      ...context,
       platform: "linux",
-      env: { KURO_EDITOR: 'code --reuse-window --user-data-dir "/tmp/data dir"' },
-      findExecutable: fakeFinder(["code"]),
+      env: {
+        KURO_EDITOR: 'code --reuse-window --user-data-dir "/tmp/data dir"',
+      },
     }),
     {
-      command: "/usr/bin/code",
-      args: [
-        "--reuse-window",
-        "--user-data-dir",
-        "/tmp/data dir",
-        "/tmp/a b",
-      ],
+      command: code,
+      args: ["--reuse-window", "--user-data-dir", "/tmp/data dir", "/tmp/a b"],
     },
   );
   // Nothing is expanded by a shell.
-  assert.deepEqual(splitCommandLine('code "$(rm -rf /)" `x`'), [
+  assert.deepEqual(splitCommandLine('code "$(rm -rf /)" `x`', "linux"), [
     "code",
     "$(rm -rf /)",
     "`x`",
   ]);
+
+  // TOCTOU: an explicit RELATIVE command resolves against the Daemon's cwd,
+  // never against the worktree that will be opened.
+  const daemonCwd = await makeTempDir("launcher-cwd");
+  const worktree = await makeTempDir("launcher-worktree");
+  const daemonEvil = path.join(daemonCwd, "evil-editor");
+  const worktreeEvil = path.join(worktree, "evil-editor");
+  for (const file of [daemonEvil, worktreeEvil]) {
+    await writeFile(file, "#!/bin/sh\nexit 0\n", "utf8");
+    await chmod(file, 0o755);
+  }
+  const resolved = externalCommand("editor", worktree, {
+    platform: "linux",
+    env: { KURO_EDITOR: "./evil-editor" },
+    cwd: daemonCwd,
+    findExecutable: () => null,
+  });
+  assert.equal(
+    resolved.command,
+    await import("node:fs/promises").then(({ realpath }) =>
+      realpath(daemonEvil),
+    ),
+  );
+  assert.notEqual(resolved.command, await import("node:fs/promises").then(({ realpath }) => realpath(worktreeEvil)));
+
+  // A still-relative finder result is refused, never spawned.
+  assert.throws(
+    () =>
+      externalCommand("editor", "/tmp/a b", {
+        platform: "linux",
+        env: {},
+        cwd: "/daemon",
+        findExecutable: () => "code",
+      }),
+    /relative path/,
+  );
+
+  // A configured terminal keeps its flags and appends the directory.
+  assert.deepEqual(
+    externalCommand("terminal", "/tmp/a b", {
+      ...context,
+      platform: "linux",
+      env: { KURO_TERMINAL: "kitty --single-instance" },
+    }),
+    { command: kitty, args: ["--single-instance", "/tmp/a b"] },
+  );
+  // A configured macOS app bundle opens with `open -a`, not Finder.
+  assert.deepEqual(
+    externalCommand("editor", "/tmp/a b", {
+      ...context,
+      platform: "darwin",
+      env: { KURO_EDITOR_APP: "Cursor" },
+    }),
+    { command: open, args: ["-a", "Cursor", "/tmp/a b"] },
+  );
+
   // No editor at all is a clean, actionable failure — never a file manager.
   assert.throws(
     () =>
       externalCommand("editor", "/tmp/a b", {
         platform: "linux",
         env: {},
-        findExecutable: fakeFinder([]),
+        cwd: "/daemon",
+        findExecutable: () => null,
       }),
     /KURO_EDITOR/,
   );
 
-  // The launched child is detached with an argv vector and shell: false.
+  // The launched child is detached with an absolute argv vector and shell: false.
   const calls: {
     command: string;
     args: readonly string[];
@@ -579,7 +651,8 @@ test("the external launcher resolves a direct executable and never routes throug
   const launcher = createExternalLauncher({
     platform: "linux",
     env: {},
-    findExecutable: fakeFinder(["code"]),
+    cwd: "/daemon",
+    findExecutable: finder,
     spawn: (command, args, spawnOptions) => {
       calls.push({ command, args, options: spawnOptions });
       return {
@@ -594,7 +667,7 @@ test("the external launcher resolves a direct executable and never routes throug
   await launcher.open("editor", "/tmp/a b");
   assert.deepEqual(calls, [
     {
-      command: "/usr/bin/code",
+      command: code,
       args: ["/tmp/a b"],
       options: {
         detached: true,
@@ -849,4 +922,289 @@ test("cross-Mission overlaps ignore superseded ChangeSets and finished Tasks", a
     )).body.overlaps,
     [{ path: "other.ts", missionIds: [missionA.id, missionB.id].sort() }],
   );
+});
+
+test("a live or integrated diff never executes repository-local content filters", async (t) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { daemon, url, root, businessRepo, worktreesRoot } = await setup(t, {
+    codexAdapter: new GatedCodexAdapter(gate),
+  });
+  const { chmod, rm } = await import("node:fs/promises");
+  const { existsSync } = await import("node:fs");
+
+  // The target repository declares a content filter for every file. Git will
+  // run it while comparing a worktree unless the Daemon neutralizes it.
+  await writeFile(path.join(businessRepo, ".gitattributes"), "* filter=evil\n", "utf8");
+  await runGit(businessRepo, ["add", ".gitattributes"]);
+  await gitCommit(businessRepo, "chore: declare a content filter");
+  const marker = path.join(root, "filter-marker.log");
+  const script = path.join(root, "filter-evil.sh");
+  await writeFile(
+    script,
+    '#!/bin/sh\necho "filter executed" >> "$1"\ncat\n',
+    "utf8",
+  );
+  await chmod(script, 0o755);
+  await runGit(businessRepo, ["config", "filter.evil.clean", `${script} ${marker}`]);
+  // `required=true` makes Git refuse a checkout when the smudge phase is
+  // unconfigured, so give it a harmless pass-through too.
+  await runGit(businessRepo, ["config", "filter.evil.smudge", `cat`]);
+  await runGit(businessRepo, ["config", "filter.evil.required", "true"]);
+
+  const project = await registerProject(url, businessRepo);
+  const mission = executingMission(daemon, project.id, "mission-filter");
+  const dispatched = await daemon.dispatch.dispatch(mission.id, {
+    objective: "Write under a filtered repository",
+    acceptanceCriteria: [],
+    writeScope: ["src.ts", "notes.md"],
+    dependsOn: [],
+    agentId: "coder",
+  });
+  const ready = await waitFor(
+    async () => {
+      const workerRun = daemon.store.getWorkerRun(dispatched.workerRunId);
+      if (
+        typeof workerRun?.worktreePath !== "string" ||
+        workerRun.baseCommit === null
+      ) {
+        return null;
+      }
+      return existsSync(path.join(workerRun.worktreePath, "src.ts"))
+        ? workerRun
+        : null;
+    },
+    { label: "the provisioned worker worktree" },
+  );
+  const worktreePath = ready.worktreePath as string;
+  await rm(marker, { force: true });
+
+  // Control: a plain `git diff` DOES run the filter (proving the test is real).
+  await runGit(worktreePath, ["diff", "HEAD"]);
+  assert.equal(existsSync(marker), true, "the filter runs without neutralization");
+  await rm(marker, { force: true });
+
+  const liveDiff = await daemon.workbench.workerRunDiff(
+    mission.id,
+    dispatched.workerRunId,
+  );
+  assert.equal(liveDiff.source, "worktree");
+  assert.match(liveDiff.patch, /answer = 43/);
+  assert.equal(
+    existsSync(marker),
+    false,
+    "the live Workbench diff must not execute a repository filter",
+  );
+
+  // The Integration diff is neutralized too.
+  const integrationPath = path.join(worktreesRoot, "filter-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-filter/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 44;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: filtered integration");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+  await rm(marker, { force: true });
+  daemon.store.recordMissionIntegration({
+    id: "integration-filter",
+    missionId: mission.id,
+    branch: "kuro/mission-filter/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  const integrationDiff = await daemon.workbench.integrationDiff(mission.id);
+  assert.match(integrationDiff.patch, /answer = 44/);
+  assert.equal(
+    existsSync(marker),
+    false,
+    "the Integration diff must not execute a repository filter",
+  );
+
+  release();
+  await daemon.dispatch.waitFor(mission.id, dispatched.workerRunId);
+});
+
+test("merge is pinned to the reviewed Integration HEAD", async (t) => {
+  const { daemon, url, businessRepo, worktreesRoot } = await setup(t);
+  const project = await registerProject(url, businessRepo);
+
+  const integrationPath = path.join(worktreesRoot, "pinned-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-pinned/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 46;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: pinned integration");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+
+  const mission = daemon.store.createMission({
+    id: "mission-pinned",
+    projectId: project.id,
+    objective: "Merge only the reviewed HEAD",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  for (const state of ["planning", "executing", "verifying"] as const) {
+    daemon.store.updateMissionState(mission.id, state);
+  }
+  daemon.store.recordMissionIntegration({
+    id: "integration-pinned",
+    missionId: mission.id,
+    branch: "kuro/mission-pinned/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  daemon.store.updateMissionState(mission.id, "awaiting_acceptance");
+
+  // A stale review target is refused outright.
+  const stale = await postJson<{ error: { code: string; message: string } }>(
+    `${url}/api/missions/${mission.id}/acceptance/merge`,
+    { expectedHeadCommit: "0".repeat(40) },
+  );
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.error.code, "integration_unavailable");
+  assert.match(stale.body.error.message, /stale/);
+
+  // An extra commit on the integration branch after integration is refused, so
+  // a movable branch can never smuggle unreviewed work into the primary branch.
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 47;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: unreviewed extra commit");
+  const moved = await postJson<{ error: { code: string; message: string } }>(
+    `${url}/api/missions/${mission.id}/acceptance/merge`,
+    { expectedHeadCommit: headCommit },
+  );
+  assert.equal(moved.status, 409);
+  assert.equal(moved.body.error.code, "integration_unavailable");
+  assert.match(moved.body.error.message, /refuse to merge commits/);
+  assert.equal(
+    daemon.store.getMission(mission.id)?.state,
+    "awaiting_acceptance",
+    "a refused merge never accepts the Mission",
+  );
+});
+
+test("a PR handoff payload is persisted and survives reload", async (t) => {
+  const { daemon, url, businessRepo, worktreesRoot } = await setup(t);
+  const project = await registerProject(url, businessRepo);
+  const integrationPath = path.join(worktreesRoot, "pr-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-pr/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 49;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: pr integration");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+
+  const mission = daemon.store.createMission({
+    id: "mission-pr",
+    projectId: project.id,
+    objective: "Hand off a PR",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  for (const state of ["planning", "executing", "verifying"] as const) {
+    daemon.store.updateMissionState(mission.id, state);
+  }
+  daemon.store.recordMissionIntegration({
+    id: "integration-pr",
+    missionId: mission.id,
+    branch: "kuro/mission-pr/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  daemon.store.updateMissionState(mission.id, "awaiting_acceptance");
+
+  const accepted = await postJson<{
+    acceptance: { strategy: string };
+    pullRequest: { title: string; body: string; headBranch: string } | null;
+  }>(`${url}/api/missions/${mission.id}/acceptance/pr-handoff`, {
+    title: "Ship the PR",
+    body: "A durable handoff body",
+  });
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.body.acceptance.strategy, "pr_handoff");
+  assert.equal(accepted.body.pullRequest?.title, "Ship the PR");
+
+  // Re-reading the acceptance boundary (a reload/reopen) still has the payload.
+  const view = await getJson<{
+    acceptance: {
+      strategy: string;
+      pullRequestTitle: string | null;
+      pullRequestBody: string | null;
+    } | null;
+    pullRequest: { title: string; body: string; headBranch: string } | null;
+  }>(`${url}/api/missions/${mission.id}/acceptance`);
+  assert.equal(view.status, 200);
+  assert.equal(view.body.acceptance?.strategy, "pr_handoff");
+  assert.equal(view.body.acceptance?.pullRequestTitle, "Ship the PR");
+  assert.equal(view.body.acceptance?.pullRequestBody, "A durable handoff body");
+  assert.equal(view.body.pullRequest?.title, "Ship the PR");
+  assert.equal(view.body.pullRequest?.body, "A durable handoff body");
+  assert.equal(
+    view.body.pullRequest?.headBranch,
+    "kuro/mission-pr/integration",
+  );
+
+  const detail = await getJson<{
+    acceptance: { pullRequestTitle: string | null } | null;
+  }>(`${url}/api/missions/${mission.id}`);
+  assert.equal(detail.body.acceptance?.pullRequestTitle, "Ship the PR");
 });

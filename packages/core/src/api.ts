@@ -519,6 +519,18 @@ export const missionAcceptanceRecordResponseSchema = z.object({
 export const mergeMissionInputSchema = z.object({
   /** Merge commit message; a default is generated when omitted. */
   message: z.string().trim().min(1).max(2000).optional(),
+  /**
+   * The exact Integration HEAD the human reviewed. The Daemon refuses a stale
+   * value, so a re-integration or an external commit can never be merged
+   * unreviewed.
+   */
+  expectedHeadCommit: z
+    .string()
+    .trim()
+    .regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/, {
+      message: "expectedHeadCommit must be a full lowercase Git commit SHA",
+    })
+    .optional(),
 });
 
 export type MergeMissionInput = z.infer<typeof mergeMissionInputSchema>;

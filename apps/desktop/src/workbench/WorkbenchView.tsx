@@ -292,18 +292,23 @@ export function WorkbenchView({
               {state.acceptance !== null &&
                 // A finished Mission keeps its acceptance RESULT visible, while
                 // an unfinished one only shows the boundary once integrated.
-                (state.lastAcceptance !== null ||
+                (state.acceptance.acceptance !== null ||
                   !["completed", "failed", "interrupted"].includes(
                     state.mission.mission.state,
                   )) &&
                 (state.acceptance.integrationState !== null ||
                   state.acceptance.missionState === "awaiting_acceptance" ||
-                  state.lastAcceptance !== null) && (
+                  state.acceptance.acceptance !== null) && (
                   <AcceptancePanel
                     acceptance={state.acceptance}
                     diff={state.integrationDiff}
                     reviews={state.mission.reviews}
-                    lastAcceptance={state.lastAcceptance}
+                    mergeMismatch={
+                      state.mission.integration !== null &&
+                      state.integrationDiff !== null &&
+                      state.integrationDiff.headCommit !==
+                        state.mission.integration.headCommit
+                    }
                     pending={state.pending !== null}
                     onAccept={(strategy) =>
                       void actions.accept(displayedMissionId!, strategy)

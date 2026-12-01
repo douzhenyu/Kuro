@@ -7,6 +7,7 @@ import {
   type AcceptanceStrategy,
   type ChangeSetRecord,
   type CrossMissionFileOverlap,
+  type MissionAcceptanceRecord,
   type MissionAcceptanceResult,
   type MissionAcceptanceView,
   type MissionCompleteInput,
@@ -787,6 +788,7 @@ export class MissionDeliveryService {
       mission.state,
       this.store.getMissionIntegration(missionId),
       primary,
+      this.store.getMissionAcceptance(missionId),
     );
   }
 
@@ -816,6 +818,7 @@ export class MissionDeliveryService {
     missionState: MissionState,
     integration: MissionIntegrationRecord | null,
     primary: PrimaryState | null,
+    acceptance: MissionAcceptanceRecord | null,
   ): MissionAcceptanceView {
     const hasMergedIntegration = integration?.state === "merged";
     // An integration that predates the latest ChangeSet is not a delivery: the
@@ -867,6 +870,17 @@ export class MissionDeliveryService {
       primaryModifiedFiles: primary?.modifiedFiles ?? [],
       availableActions,
       blockedReasons,
+      acceptance,
+      pullRequest:
+        acceptance !== null && acceptance.pullRequestTitle !== null
+          ? {
+              headBranch: acceptance.branch,
+              baseBranch: acceptance.primaryBranch ?? "main",
+              title: acceptance.pullRequestTitle,
+              body: acceptance.pullRequestBody ?? "",
+              manual: true,
+            }
+          : null,
     };
   }
 
@@ -879,7 +893,13 @@ export class MissionDeliveryService {
   async accept(
     missionId: string,
     strategy: AcceptanceStrategy,
-    input: { message?: string; note?: string; title?: string; body?: string } = {},
+    input: {
+      message?: string;
+      note?: string;
+      title?: string;
+      body?: string;
+      expectedHeadCommit?: string;
+    } = {},
   ): Promise<MissionAcceptanceResult> {
     const mission = this.requireMission(missionId);
     if (mission.state !== "awaiting_acceptance") {
@@ -901,7 +921,13 @@ export class MissionDeliveryService {
   private async finishAcceptance(
     missionId: string,
     strategy: AcceptanceStrategy,
-    input: { message?: string; note?: string; title?: string; body?: string },
+    input: {
+      message?: string;
+      note?: string;
+      title?: string;
+      body?: string;
+      expectedHeadCommit?: string;
+    },
   ): Promise<MissionAcceptanceResult> {
     const mission = this.requireMission(missionId);
     const integration = this.assertIntegrationCurrent(
@@ -927,7 +953,12 @@ export class MissionDeliveryService {
         if (locked.dirty) {
           throw new PrimaryCheckoutDirtyError(project.path, locked.modifiedFiles);
         }
-        await this.mergeIntoPrimary(project, integration, input.message);
+        await this.mergeIntoPrimary(
+          project,
+          integration,
+          input.message,
+          input.expectedHeadCommit,
+        );
         return gitHead(project.path);
       });
     } else if (strategy === "pr_handoff") {
@@ -954,6 +985,8 @@ export class MissionDeliveryService {
         primaryBranch: primary.branch,
         commit,
         note: input.note ?? null,
+        pullRequestTitle: pullRequest?.title ?? null,
+        pullRequestBody: pullRequest?.body ?? null,
       });
       // The disposable integration checkout is gone; the branch (if kept) is
       // still named by the acceptance record.
@@ -1070,6 +1103,7 @@ export class MissionDeliveryService {
     project: ProjectBinding,
     integration: MissionIntegrationRecord,
     message?: string,
+    expectedHeadCommit?: string,
   ): Promise<void> {
     const repoPath = project.path;
     // A retried acceptance must not merge twice. When the recorded integration
@@ -1085,13 +1119,34 @@ export class MissionDeliveryService {
       .catch(() => false);
     if (alreadyMerged) return;
 
+    // The human reviewed ONE commit. Refuse a stale review target and refuse a
+    // branch that moved away from the integrated HEAD (an external commit, or a
+    // re-integration the human has not seen yet).
+    if (
+      expectedHeadCommit !== undefined &&
+      expectedHeadCommit !== integration.headCommit
+    ) {
+      throw new IntegrationUnavailableError(
+        integration.missionId,
+        `the reviewed integration commit ${expectedHeadCommit} is stale; the current integrated HEAD is ${integration.headCommit}. Re-run mission_integrate and review it again.`,
+      );
+    }
     const branchRef = `refs/heads/${integration.branch}`;
-    try {
-      await git(repoPath, ["rev-parse", "--verify", branchRef]);
-    } catch {
+    const branchHead = await git(repoPath, [
+      "rev-parse",
+      "--verify",
+      `${branchRef}^{commit}`,
+    ]).catch(() => null);
+    if (branchHead === null) {
       throw new IntegrationUnavailableError(
         integration.missionId,
         `integration branch ${integration.branch} no longer exists`,
+      );
+    }
+    if (branchHead !== integration.headCommit) {
+      throw new IntegrationUnavailableError(
+        integration.missionId,
+        `integration branch ${integration.branch} is at ${branchHead}, but the reviewed integration HEAD is ${integration.headCommit}; refuse to merge commits the human has not reviewed.`,
       );
     }
     const mergeMessage =
@@ -1100,7 +1155,7 @@ export class MissionDeliveryService {
       "merge-base",
       "--is-ancestor",
       "HEAD",
-      integration.branch,
+      integration.headCommit,
     ])
       .then(() => true)
       .catch(() => false);
@@ -1111,7 +1166,7 @@ export class MissionDeliveryService {
           DISABLED_HOOKS,
           "merge",
           "--ff-only",
-          integration.branch,
+          integration.headCommit,
         ]);
         return;
       }
@@ -1123,7 +1178,7 @@ export class MissionDeliveryService {
         "--no-edit",
         "-m",
         mergeMessage,
-        integration.branch,
+        integration.headCommit,
       ]);
     } catch (error) {
       await git(repoPath, ["merge", "--abort"]).catch(() => {
