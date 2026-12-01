@@ -1835,14 +1835,22 @@ test("Issue #8 / Round 2 Fix 4: a late 401 from Mission A never opens an unlock 
     releaseAuth = resolve;
   });
   let openCalls = 0;
-  const slowApi = {
-    ...api,
-    async openMissionExternally() {
-      openCalls += 1;
-      await authGate;
-      throw new KuroApiError(401, "unauthorized", "unauthorized");
+  // A delegation wrapper (not a mutated client): every method still reaches the
+  // real Daemon over HTTP; only the external-open call is delayed to simulate a
+  // late 401 arriving after the human switched Missions.
+  const slowApi = new Proxy(api, {
+    get(target, property, receiver) {
+      if (property === "openMissionExternally") {
+        return async () => {
+          openCalls += 1;
+          await authGate;
+          throw new KuroApiError(401, "unauthorized", "unauthorized");
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
     },
-  } as KuroApiClient;
+  }) as KuroApiClient;
 
   const view = await mount(createElement(WorkbenchScreen, { api: slowApi }));
   t.after(() => view.unmount());
@@ -2585,7 +2593,7 @@ test("Issue #8 / Round 5 Fix 3: acceptMission refuses an incomplete integrated d
     headCommit: head,
     state: "merged" as const,
     mergedChangeSetIds: [],
-    changedFiles: ["src.ts"],
+    changedFiles: ["src.ts", "other.ts"],
     conflicts: [],
     crossMissionOverlaps: [],
     worktreePath: "/tmp/incomplete-worktree",
@@ -2668,8 +2676,16 @@ test("Issue #8 / Round 5 Fix 3: acceptMission refuses an incomplete integrated d
         baseCommit: integration.baseCommit,
         headCommit: head,
         changedFiles: integration.changedFiles,
-        // Header-only: a truncated/incomplete patch.
-        patch: "diff --git a/src.ts b/src.ts\n",
+        // A valid block for src.ts only: other.ts is expected but missing.
+        patch: [
+          "diff --git a/src.ts b/src.ts",
+          "--- a/src.ts",
+          "+++ b/src.ts",
+          "@@ -1 +1 @@",
+          "-a",
+          "+b",
+          "",
+        ].join("\n"),
       };
     },
     async getProjectFileOverlaps() {
@@ -2702,9 +2718,21 @@ test("Issue #8 / Round 5 Fix 3: acceptMission refuses an incomplete integrated d
     "the Acceptance Boundary",
   );
   await waitForDom(
-    () => text(view.container).includes("解析失败，无法完整审阅，验收已禁用"),
+    () => text(view.container).includes("无法完整审阅，验收已禁用"),
     "the incomplete-diff block reason",
   );
+  for (const testId of [
+    "acceptance-merge",
+    "acceptance-keep-branch",
+    "acceptance-pr",
+  ]) {
+    assert.equal(
+      (query(view.container, `[data-testid="${testId}"]`) as HTMLButtonElement)
+        .disabled,
+      true,
+      `${testId} is disabled for an incomplete diff`,
+    );
+  }
   assert.ok(controller !== null);
   await act(async () => {
     await controller!.actions.accept(mission.id, "merge");
@@ -2714,6 +2742,7 @@ test("Issue #8 / Round 5 Fix 3: acceptMission refuses an incomplete integrated d
     text(view.container),
     /整合 Diff 无法完整审阅，已拒绝验收/,
   );
+  assert.match(text(view.container), /缺少预期文件 other\.ts/);
 });
 
 test("Issue #8 / Round 5 Fix 5: a detached root trigger falls back safely when the last modal closes", async (t) => {

@@ -359,14 +359,6 @@ export function WorkbenchView({
         </>
       )}
 
-      {state.controlTokenRequired && (
-        <ControlTokenPrompt
-          pending={state.pending !== null}
-          onSubmit={(token) => actions.unlockControlToken(token)}
-          onClose={actions.dismissControlTokenPrompt}
-        />
-      )}
-
       {state.newProjectOpen && (
         <NewProjectDialog
           agents={state.assets.agents}
@@ -375,6 +367,14 @@ export function WorkbenchView({
           error={state.notice?.tone === "error" ? state.notice.text : null}
           onClose={actions.closeNewProject}
           onSubmit={actions.registerProject}
+        />
+      )}
+
+      {state.controlTokenRequired && (
+        <ControlTokenPrompt
+          pending={state.pending !== null}
+          onSubmit={(token) => actions.unlockControlToken(token)}
+          onClose={actions.dismissControlTokenPrompt}
         />
       )}
 

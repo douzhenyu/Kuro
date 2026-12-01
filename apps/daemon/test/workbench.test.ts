@@ -1866,3 +1866,28 @@ test("branch cleanup never runs a reference-transaction hook and reports a moved
   assert.equal(existsSync(worktreePath2), false);
   void worktreesRoot;
 });
+
+test("untracked reads verify the opened inode after a parent/file swap", async () => {
+  const { untrackedFilePatches } = await import("../src/untrackedDiff.ts");
+  const { rename } = await import("node:fs/promises");
+  const root = await makeTempDir("untracked-identity");
+  const file = path.join(root, "a.md");
+  await writeFile(file, "ORIGINAL\n", "utf8");
+  const swapped = await untrackedFilePatches(root, ["a.md"], {
+    beforeRead: async () => {
+      // Replace the file with a different inode after open/fstat.
+      const temp = path.join(root, "a.tmp");
+      await writeFile(temp, "SWAPPED\n", "utf8");
+      await rename(temp, file);
+    },
+  });
+  assert.equal(
+    swapped,
+    "",
+    "the post-open identity check must read zero bytes from a swapped path",
+  );
+  // A stable path still renders normally.
+  const stable = await untrackedFilePatches(root, ["a.md"]);
+  assert.match(stable, /\+SWAPPED/);
+});
+

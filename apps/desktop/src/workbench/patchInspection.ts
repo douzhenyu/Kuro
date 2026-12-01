@@ -34,6 +34,21 @@ function diffBlocks(patch: string): string[] {
   return blocks.map((lines) => lines.join("\n"));
 }
 
+/** Declared counts from the hunk header itself (`@@ -a,b +c,d @@`). */
+function declaredHunkCounts(content: string): {
+  oldLines: number;
+  newLines: number;
+} | null {
+  const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(
+    content.trim(),
+  );
+  if (match === null) return null;
+  return {
+    oldLines: match[2] === undefined ? 1 : Number(match[2]),
+    newLines: match[4] === undefined ? 1 : Number(match[4]),
+  };
+}
+
 function hunkCounts(hunk: FileData["hunks"][number]): {
   oldLines: number;
   newLines: number;
@@ -124,13 +139,43 @@ export function inspectPatch(
       }
     }
     for (const hunk of file.hunks) {
-      const counts = hunkCounts(hunk);
-      if (counts.oldLines !== hunk.oldLines || counts.newLines !== hunk.newLines) {
+      // `gitdiff-parser` coerces an explicit `,0` to 1, so the declared counts
+      // must be read from the hunk header text, not from the parsed object.
+      const declared = declaredHunkCounts(hunk.content);
+      if (declared === null) {
         return {
           ok: false,
-          error: `hunk 行数与声明不符（声明 ${hunk.oldLines}/${hunk.newLines}，实际 ${counts.oldLines}/${counts.newLines}）。`,
+          error: `hunk 头无法识别：${hunk.content.split("\n")[0] ?? ""}`,
         };
       }
+      const counts = hunkCounts(hunk);
+      if (
+        counts.oldLines !== declared.oldLines ||
+        counts.newLines !== declared.newLines
+      ) {
+        return {
+          ok: false,
+          error: `hunk 行数与声明不符（声明 ${declared.oldLines}/${declared.newLines}，实际 ${counts.oldLines}/${counts.newLines}）。`,
+        };
+      }
+    }
+  }
+  if (expectedFiles !== undefined && expectedFiles.length > 0) {
+    const covered = new Set<string>();
+    for (const file of files) {
+      if (file.oldPath !== "" && file.oldPath !== "/dev/null") {
+        covered.add(file.oldPath);
+      }
+      if (file.newPath !== "" && file.newPath !== "/dev/null") {
+        covered.add(file.newPath);
+      }
+    }
+    const missing = expectedFiles.find((path) => !covered.has(path));
+    if (missing !== undefined) {
+      return {
+        ok: false,
+        error: `diff 缺少预期文件 ${missing}（交付不完整）。`,
+      };
     }
   }
   return { ok: true, files };

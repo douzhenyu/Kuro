@@ -329,21 +329,22 @@ export class WorktreeManager {
     const worktreePath = this.integrationWorktreePathFor(input.missionId);
     const branch = this.integrationBranchFor(input.missionId);
     await this.removeCheckoutPath(repoRoot, worktreePath);
+    const worktreeRemoved = !(await this.pathExists(worktreePath));
     if (!input.deleteBranch) {
-      return { worktreeRemoved: true, branchDeleted: false };
+      return { worktreeRemoved, branchDeleted: false };
     }
     if (input.expectedHeadCommit !== undefined) {
       // A moved branch is preserved (never force-deleted); the checkout removal
-      // still succeeded, so callers can report both facts accurately.
+      // result is reported independently.
       const deleted = await this.deleteBranchPinned(
         repoRoot,
         branch,
         input.expectedHeadCommit,
       );
-      return { worktreeRemoved: true, branchDeleted: deleted };
+      return { worktreeRemoved, branchDeleted: deleted };
     }
-    await this.deleteBranchIfPresent(repoRoot, branch);
-    return { worktreeRemoved: true, branchDeleted: true };
+    const deleted = await this.deleteBranchIfPresent(repoRoot, branch);
+    return { worktreeRemoved, branchDeleted: deleted };
   }
 
   /**
@@ -1197,7 +1198,7 @@ export class WorktreeManager {
   private async deleteBranchIfPresent(
     repoPath: string,
     branch: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     await git(repoPath, [
       "-c",
       `core.hooksPath=${devNull}`,
@@ -1207,6 +1208,15 @@ export class WorktreeManager {
     ]).catch(() => {
       // The branch did not exist (first attempt) or is already gone.
     });
+    // Honest result: the ref may still exist (checked out elsewhere, or the
+    // deletion was refused), in which case branchDeleted is false.
+    return git(repoPath, [
+      "rev-parse",
+      "--verify",
+      `refs/heads/${branch}^{commit}`,
+    ])
+      .then(() => false)
+      .catch(() => true);
   }
 
   /**
@@ -1241,6 +1251,14 @@ export class WorktreeManager {
       void error;
       return false;
     }
+  }
+
+  /** True when the path still has any filesystem entry (including a symlink). */
+  private async pathExists(target: string): Promise<boolean> {
+    return lstat(target).then(
+      () => true,
+      () => false,
+    );
   }
 
   /**

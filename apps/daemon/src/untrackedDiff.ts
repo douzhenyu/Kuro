@@ -45,17 +45,25 @@ async function resolveSafeFile(
   return real;
 }
 
+/** Test seam: runs after open/fstat and before the post-open identity re-check. */
+export interface UntrackedDiffOptions {
+  beforeRead?: () => Promise<void> | void;
+}
+
 /**
  * Builds standard `new file` unified-diff blocks for untracked files by reading
  * them directly in Node. Every read is FD-bound: the path is walked without
  * symlinks, opened with `O_NOFOLLOW | O_NONBLOCK`, type/size are checked on the
- * open handle, and only that handle is read. Symlinks (even swapped in after a
- * check), FIFOs, binary files, per-file/line/byte-capped files, and
+ * open handle, the opened inode is re-verified against a fresh symlink-free
+ * path walk, and only that handle is read. This closes the parent-directory
+ * swap TOCTOU window: if the path now names a different inode (or an outside
+ * symlink), zero bytes are read. FIFOs, binary files, capped files, and
  * diff-hostile paths are skipped; they still appear in `untrackedFiles`.
  */
 export async function untrackedFilePatches(
   root: string,
   files: readonly string[],
+  options: UntrackedDiffOptions = {},
 ): Promise<string> {
   const blocks: string[] = [];
   let remainingLines = MAX_UNTRACKED_TOTAL_LINES;
@@ -75,6 +83,20 @@ export async function untrackedFilePatches(
       if (info === null || !info.isFile() || info.size === 0) continue;
       const limit = Math.min(MAX_UNTRACKED_FILE_BYTES, remainingBytes);
       if (info.size > limit) continue;
+      // Re-walk the path and compare the opened FD's inode with the current
+      // path's inode BEFORE reading: a parent directory swapped to a symlink (or
+      // the file replaced) is detected here with zero bytes read.
+      await options.beforeRead?.();
+      const afterSafe = await resolveSafeFile(root, file);
+      const afterInfo =
+        afterSafe === null ? null : await lstat(afterSafe).catch(() => null);
+      if (
+        afterInfo === null ||
+        afterInfo.dev !== info.dev ||
+        afterInfo.ino !== info.ino
+      ) {
+        continue;
+      }
       const chunks: Buffer[] = [];
       let total = 0;
       // Read exactly the size observed on this FD: no over-read past the budget.

@@ -36,7 +36,7 @@ export function ControlTokenPrompt({
         if (!open) onClose();
       }}
     >
-      <Dialog.Overlay className="fixed inset-0 z-50 bg-[#1D1D1F]/20" />
+      <Dialog.Overlay className="fixed inset-0 z-[60] bg-[#1D1D1F]/20" />
       <Dialog.Content
         ref={dialogRef}
         aria-modal="true"
@@ -44,7 +44,7 @@ export function ControlTokenPrompt({
         data-testid="control-token-prompt"
         onOpenAutoFocus={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => event.preventDefault()}
-        className="fixed top-1/2 left-1/2 z-50 w-full max-w-[440px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-2xl border border-[#ECECE9] bg-white shadow-2xl"
+        className="fixed top-1/2 left-1/2 z-[60] w-full max-w-[440px] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-2xl border border-[#ECECE9] bg-white shadow-2xl"
       >
         <header className="flex items-center justify-between border-b border-[#F0F0ED] px-4 py-3">
           <div className="flex items-center gap-2">
