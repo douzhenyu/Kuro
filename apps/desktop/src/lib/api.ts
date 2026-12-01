@@ -1,20 +1,55 @@
-/// <reference types="vite/client" />
+import { createParser } from "eventsource-parser";
+import { isTerminalMissionEventType, missionEventSchema } from "@kuro/core";
 import type {
   AgentDefinition,
   AgentInput,
+  ApproveMissionPlanInput,
+  ChangeSetRecord,
+  ContextSnapshotRecord,
   DuplicateAgentInput,
+  EditMissionPlanInput,
   HabitDocument,
   HarnessDescriptor,
   HomeReposSnapshot,
+  HumanInterventionRecord,
+  KeepMissionBranchInput,
+  MergeMissionInput,
+  MissionAcceptanceResult,
+  MissionAcceptanceView,
+  MissionBriefRecord,
+  MissionDetail,
+  MissionEvent,
+  MissionFollowUpInput,
+  MissionIntegrationDiff,
+  MissionPlansResponse,
+  MissionPlanTransitionResponse,
+  MissionPolishInput,
+  MissionRecord,
+  MissionTokenUsage,
+  MissionTurnRecord,
+  MissionTurnResult,
+  OpenExternalResult,
+  OpenExternalTarget,
+  PermissionDecisionInput,
+  PermissionRequestRecord,
+  PrHandoffInput,
   ProjectBinding,
+  ProjectFileOverlap,
   ProjectNoteDocument,
+  RejectMissionPlanInput,
   SkillDocument,
   SquadDefinition,
   SquadInput,
+  StartMissionInput,
   UpdateAgentInput,
   UpdateProjectBindingInput,
   UpdateSquadInput,
+  WorkerMessageResult,
+  WorkerRunControlInput,
+  WorkerRunDiff,
+  WorkerRunControlResult,
 } from "@kuro/core";
+import type { RegisterProjectInput } from "@kuro/core";
 
 /**
  * The only bridge between the Desktop UI and the local Daemon (ADR-0002).
@@ -25,12 +60,20 @@ import type {
 
 export const DEFAULT_DAEMON_URL = "http://127.0.0.1:4317";
 
-/** Vite dev overrides this, and tests point it at a live ephemeral Daemon. */
+/**
+ * Vite dev overrides this, and tests point it at a live ephemeral Daemon.
+ *
+ * In the dev shell the UI talks to the Daemon through the Vite pass-through
+ * proxy (same origin). The proxy never reads or injects the human control token:
+ * the client either receives it from a host bridge or the user unlocks it in
+ * memory for the session (see `setControlToken`).
+ */
 export function resolveDaemonBaseUrl(): string {
   const configured = import.meta.env?.VITE_KURO_DAEMON_URL;
-  return configured && configured.trim().length > 0
-    ? configured.trim().replace(/\/+$/, "")
-    : DEFAULT_DAEMON_URL;
+  if (configured && configured.trim().length > 0) {
+    return configured.trim().replace(/\/+$/, "");
+  }
+  return import.meta.env?.DEV === true ? "" : DEFAULT_DAEMON_URL;
 }
 
 export interface KuroApiErrorIssue {
@@ -63,8 +106,28 @@ export interface SkillListResponse {
   externalSkillCount: number;
 }
 
+export interface MissionEventStreamHandlers {
+  /** Replays events after this sequence; 0 asks for the whole Mission. */
+  after?: number;
+  onEvent: (event: MissionEvent) => void;
+  onError?: (error: unknown) => void;
+  /**
+   * `terminal` means the Daemon closed the stream after a terminal Mission
+   * event (the Mission itself finished), not that the connection dropped.
+   */
+  onClose?: (reason: "terminal" | "ended" | "closed") => void;
+}
+
 export interface KuroApiClient {
   readonly baseUrl: string;
+  /**
+   * True when this client currently holds a human control token in memory. The
+   * token is never persisted, logged, or placed in a URL; a host bridge or the
+   * user's in-session unlock sets it.
+   */
+  readonly hasControlToken: boolean;
+  /** Sets (or clears) the in-memory human control token for this client. */
+  setControlToken(token: string | null): void;
   getHealth(): Promise<{
     status: "ok";
     homeRepoPath: string;
@@ -103,10 +166,132 @@ export interface KuroApiClient {
     projectId: string,
     input: UpdateProjectBindingInput,
   ): Promise<ProjectBinding>;
+
+  // -------------------------------------------------------------------------
+  // Projects and Missions (the live Workbench)
+  // -------------------------------------------------------------------------
+  listProjects(): Promise<ProjectBinding[]>;
+  registerProject(input: RegisterProjectInput): Promise<ProjectBinding>;
+  listMissions(projectId?: string): Promise<MissionRecord[]>;
+  startMission(input: StartMissionInput): Promise<MissionRecord>;
+  getMission(missionId: string, signal?: AbortSignal): Promise<MissionDetail>;
+  listMissionTurns(missionId: string): Promise<MissionTurnRecord[]>;
+  getMissionBrief(
+    missionId: string,
+    signal?: AbortSignal,
+  ): Promise<MissionBriefRecord | null>;
+  listContextSnapshots(
+    missionId: string,
+    signal?: AbortSignal,
+  ): Promise<ContextSnapshotRecord[]>;
+  getMissionTokenUsage(
+    missionId: string,
+    signal?: AbortSignal,
+  ): Promise<MissionTokenUsage>;
+  getProjectFileOverlaps(
+    projectId: string,
+    signal?: AbortSignal,
+  ): Promise<{ projectId: string; overlaps: ProjectFileOverlap[] }>;
+  followUpMission(
+    missionId: string,
+    input: MissionFollowUpInput,
+  ): Promise<MissionTurnResult>;
+  streamMissionEvents(
+    missionId: string,
+    handlers: MissionEventStreamHandlers,
+  ): () => void;
+
+  // -------------------------------------------------------------------------
+  // Dispatch Plan approval and Permission Gates
+  // -------------------------------------------------------------------------
+  getMissionPlans(missionId: string): Promise<MissionPlansResponse>;
+  approveMissionPlan(
+    missionId: string,
+    input?: ApproveMissionPlanInput,
+  ): Promise<MissionPlanTransitionResponse>;
+  rejectMissionPlan(
+    missionId: string,
+    input?: RejectMissionPlanInput,
+  ): Promise<MissionPlanTransitionResponse>;
+  editMissionPlan(
+    missionId: string,
+    input: EditMissionPlanInput,
+  ): Promise<MissionPlanTransitionResponse>;
+  listPermissionRequests(
+    missionId: string,
+  ): Promise<PermissionRequestRecord[]>;
+  decidePermission(
+    missionId: string,
+    requestId: string,
+    input: PermissionDecisionInput,
+  ): Promise<PermissionRequestRecord>;
+  listInterventions(missionId: string): Promise<HumanInterventionRecord[]>;
+
+  // -------------------------------------------------------------------------
+  // Worker Run control
+  // -------------------------------------------------------------------------
+  interjectWorkerRun(
+    missionId: string,
+    workerRunId: string,
+    message: string,
+  ): Promise<WorkerMessageResult>;
+  controlWorkerRun(
+    missionId: string,
+    workerRunId: string,
+    input: WorkerRunControlInput,
+  ): Promise<WorkerRunControlResult>;
+  getWorkerRunChangeSet(
+    missionId: string,
+    workerRunId: string,
+    signal?: AbortSignal,
+  ): Promise<ChangeSetRecord | null>;
+  /** The reviewable diff of one attempt: ChangeSet, or the live worktree. */
+  getWorkerRunDiff(
+    missionId: string,
+    workerRunId: string,
+    signal?: AbortSignal,
+  ): Promise<WorkerRunDiff>;
+
+  // -------------------------------------------------------------------------
+  // Acceptance Boundary
+  // -------------------------------------------------------------------------
+  getMissionAcceptance(
+    missionId: string,
+    signal?: AbortSignal,
+  ): Promise<MissionAcceptanceView>;
+  getMissionIntegrationDiff(
+    missionId: string,
+    signal?: AbortSignal,
+  ): Promise<MissionIntegrationDiff>;
+  mergeMission(
+    missionId: string,
+    input?: MergeMissionInput,
+  ): Promise<MissionAcceptanceResult>;
+  keepMissionBranch(
+    missionId: string,
+    input?: KeepMissionBranchInput,
+  ): Promise<MissionAcceptanceResult>;
+  handoffMissionPullRequest(
+    missionId: string,
+    input?: PrHandoffInput,
+  ): Promise<MissionAcceptanceResult>;
+  polishMission(
+    missionId: string,
+    input: MissionPolishInput,
+  ): Promise<MissionTurnResult>;
+  openMissionExternally(
+    missionId: string,
+    target: OpenExternalTarget,
+  ): Promise<OpenExternalResult>;
 }
 
 export interface CreateKuroApiClientOptions {
   baseUrl?: string;
+  /**
+   * An in-memory human control token (ADR-0012), a getter for a host-provided
+   * one, or omitted until the user unlocks control in the session.
+   */
+  controlToken?: string | (() => string | null);
   fetchImpl?: typeof fetch;
 }
 
@@ -136,17 +321,40 @@ export function createKuroApiClient(
     "",
   );
   const fetchImpl = options.fetchImpl ?? fetch;
+  // The token lives in this closure only: no storage, no URL, no logging.
+  let controlToken: string | null = null;
+  const readControlToken = (): string | null => {
+    if (typeof options.controlToken === "function") {
+      const value = options.controlToken();
+      return value !== null && value.trim().length > 0 ? value.trim() : null;
+    }
+    return controlToken;
+  };
+  if (typeof options.controlToken === "string") {
+    controlToken = options.controlToken.trim() || null;
+  }
 
   async function request<T>(
     path: string,
     init: RequestInit = {},
+    requestOptions: { control?: boolean; signal?: AbortSignal } = {},
   ): Promise<T> {
+    const headers: Record<string, string> = {
+      ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+      ...(init.headers as Record<string, string> | undefined),
+    };
+    // The human control token is only attached to the endpoints that require it,
+    // so a read-only call never carries authority it does not need.
+    if (requestOptions.control === true) {
+      const token = readControlToken();
+      if (token !== null) headers.authorization = `Bearer ${token}`;
+    }
     const response = await fetchImpl(`${baseUrl}${path}`, {
       ...init,
-      headers: {
-        ...(init.body === undefined ? {} : { "content-type": "application/json" }),
-        ...(init.headers as Record<string, string> | undefined),
-      },
+      headers,
+      ...(requestOptions.signal !== undefined
+        ? { signal: requestOptions.signal }
+        : {}),
     });
     const text = await response.text();
     let body: unknown = null;
@@ -175,8 +383,18 @@ export function createKuroApiClient(
     return body as T;
   }
 
+  const missionPath = (missionId: string) =>
+    `/api/missions/${encodeURIComponent(missionId)}`;
+
   return {
     baseUrl,
+    get hasControlToken() {
+      return readControlToken() !== null;
+    },
+    setControlToken(token) {
+      controlToken =
+        token !== null && token.trim().length > 0 ? token.trim() : null;
+    },
     async getHealth() {
       return request("/health");
     },
@@ -293,5 +511,295 @@ export function createKuroApiClient(
         { method: "PATCH", body: JSON.stringify(input) },
       );
     },
+
+    // -----------------------------------------------------------------------
+    // Projects and Missions
+    // -----------------------------------------------------------------------
+    async listProjects() {
+      const body = await request<{ projects: ProjectBinding[] }>(
+        "/api/projects",
+      );
+      return body.projects;
+    },
+    async registerProject(input) {
+      return request<ProjectBinding>("/api/projects", {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    async listMissions(projectId) {
+      const query =
+        projectId === undefined
+          ? ""
+          : `?projectId=${encodeURIComponent(projectId)}`;
+      const body = await request<{ missions: MissionRecord[] }>(
+        `/api/missions${query}`,
+      );
+      return body.missions;
+    },
+    async startMission(input) {
+      const body = await request<{ mission: MissionRecord }>("/api/missions", {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+      return body.mission;
+    },
+    async getMission(missionId, signal) {
+      return request<MissionDetail>(missionPath(missionId), {}, { signal });
+    },
+    async listMissionTurns(missionId) {
+      const body = await request<{ turns: MissionTurnRecord[] }>(
+        `${missionPath(missionId)}/turns`,
+      );
+      return body.turns;
+    },
+    async getMissionBrief(missionId, signal) {
+      const body = await request<{ brief: MissionBriefRecord | null }>(
+        `${missionPath(missionId)}/brief`,
+        {},
+        { signal },
+      );
+      return body.brief;
+    },
+    async listContextSnapshots(missionId, signal) {
+      const body = await request<{ snapshots: ContextSnapshotRecord[] }>(
+        `${missionPath(missionId)}/context-snapshots`,
+        {},
+        { signal },
+      );
+      return body.snapshots;
+    },
+    async getMissionTokenUsage(missionId, signal) {
+      return request<MissionTokenUsage>(
+        `${missionPath(missionId)}/token-usage`,
+        {},
+        { signal },
+      );
+    },
+    async getProjectFileOverlaps(projectId, signal) {
+      return request<{ projectId: string; overlaps: ProjectFileOverlap[] }>(
+        `/api/projects/${encodeURIComponent(projectId)}/file-overlaps`,
+        {},
+        { signal },
+      );
+    },
+    async followUpMission(missionId, input) {
+      return request<MissionTurnResult>(`${missionPath(missionId)}/turns`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    streamMissionEvents(missionId, handlers) {
+      const controller = new AbortController();
+      let closed = false;
+      const after = handlers.after ?? 0;
+      void (async () => {
+        try {
+          const response = await fetchImpl(
+            `${baseUrl}${missionPath(missionId)}/events?after=${after}`,
+            {
+              headers: { accept: "text/event-stream" },
+              signal: controller.signal,
+            },
+          );
+          if (!response.ok || response.body === null) {
+            throw new KuroApiError(
+              response.status,
+              "stream_failed",
+              `Mission event stream failed with ${response.status}`,
+            );
+          }
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let terminal = false;
+          let cleanEnd = false;
+          // ADR-0010: a maintained SSE parser instead of hand-rolled framing.
+          const parser = createParser({
+            onEvent: (message) => {
+              if (message.event === "mission-stream-end") {
+                cleanEnd = true;
+                return;
+              }
+              if (
+                message.event !== "mission-event" ||
+                message.data.length === 0
+              ) {
+                return;
+              }
+              const parsed = parseMissionEventFrame(message.data);
+              if (parsed === null) return;
+              if (isTerminalMissionEventType(parsed.type)) terminal = true;
+              handlers.onEvent(parsed);
+            },
+          });
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            parser.feed(decoder.decode(value, { stream: true }));
+          }
+          // Flush any trailing multibyte character from the decoder.
+          parser.feed(decoder.decode());
+          if (!closed) {
+            handlers.onClose?.(terminal || cleanEnd ? "terminal" : "ended");
+          }
+        } catch (error) {
+          if (!closed) {
+            if (controller.signal.aborted) handlers.onClose?.("closed");
+            else handlers.onError?.(error);
+          }
+        }
+      })();
+      return () => {
+        closed = true;
+        controller.abort();
+      };
+    },
+
+    // -----------------------------------------------------------------------
+    // Plan approval and Permission Gates
+    // -----------------------------------------------------------------------
+    async getMissionPlans(missionId) {
+      return request<MissionPlansResponse>(`${missionPath(missionId)}/plans`);
+    },
+    async approveMissionPlan(missionId, input = {}) {
+      return request<MissionPlanTransitionResponse>(
+        `${missionPath(missionId)}/plan/approve`,
+        { method: "POST", body: JSON.stringify(input) },
+      );
+    },
+    async rejectMissionPlan(missionId, input = {}) {
+      return request<MissionPlanTransitionResponse>(
+        `${missionPath(missionId)}/plan/reject`,
+        { method: "POST", body: JSON.stringify(input) },
+      );
+    },
+    async editMissionPlan(missionId, input) {
+      return request<MissionPlanTransitionResponse>(
+        `${missionPath(missionId)}/plan`,
+        { method: "PUT", body: JSON.stringify(input) },
+      );
+    },
+    async listPermissionRequests(missionId) {
+      const body = await request<{ requests: PermissionRequestRecord[] }>(
+        `${missionPath(missionId)}/permission-requests`,
+      );
+      return body.requests;
+    },
+    async decidePermission(missionId, requestId, input) {
+      const body = await request<{ request: PermissionRequestRecord }>(
+        `${missionPath(missionId)}/permission-requests/${encodeURIComponent(requestId)}/decision`,
+        { method: "POST", body: JSON.stringify(input) },
+        { control: true },
+      );
+      return body.request;
+    },
+    async listInterventions(missionId) {
+      const body = await request<{ interventions: HumanInterventionRecord[] }>(
+        `${missionPath(missionId)}/interventions`,
+      );
+      return body.interventions;
+    },
+
+    // -----------------------------------------------------------------------
+    // Worker Run control
+    // -----------------------------------------------------------------------
+    async interjectWorkerRun(missionId, workerRunId, message) {
+      return request<WorkerMessageResult>(
+        `${missionPath(missionId)}/worker-runs/${encodeURIComponent(workerRunId)}/message`,
+        {
+          method: "POST",
+          body: JSON.stringify({ workerRunId, message }),
+        },
+        { control: true },
+      );
+    },
+    async controlWorkerRun(missionId, workerRunId, input) {
+      return request<WorkerRunControlResult>(
+        `${missionPath(missionId)}/worker-runs/${encodeURIComponent(workerRunId)}/control`,
+        { method: "POST", body: JSON.stringify(input) },
+        { control: true },
+      );
+    },
+    async getWorkerRunChangeSet(missionId, workerRunId, signal) {
+      const body = await request<{ changeSet: ChangeSetRecord }>(
+        `${missionPath(missionId)}/worker-runs/${encodeURIComponent(workerRunId)}/changeset`,
+        {},
+        { signal },
+      ).catch((error: unknown) => {
+        if (error instanceof KuroApiError && error.code === "changeset_not_found") {
+          return null;
+        }
+        throw error;
+      });
+      return body === null ? null : body.changeSet;
+    },
+    async getWorkerRunDiff(missionId, workerRunId, signal) {
+      return request<WorkerRunDiff>(
+        `${missionPath(missionId)}/worker-runs/${encodeURIComponent(workerRunId)}/diff`,
+        {},
+        { signal },
+      );
+    },
+
+    // -----------------------------------------------------------------------
+    // Acceptance Boundary
+    // -----------------------------------------------------------------------
+    async getMissionAcceptance(missionId, signal) {
+      return request<MissionAcceptanceView>(
+        `${missionPath(missionId)}/acceptance`,
+        {},
+        { signal },
+      );
+    },
+    async getMissionIntegrationDiff(missionId, signal) {
+      return request<MissionIntegrationDiff>(
+        `${missionPath(missionId)}/integration/diff`,
+        {},
+        { signal },
+      );
+    },
+    async mergeMission(missionId, input = {}) {
+      return request<MissionAcceptanceResult>(
+        `${missionPath(missionId)}/acceptance/merge`,
+        { method: "POST", body: JSON.stringify(input) },
+      );
+    },
+    async keepMissionBranch(missionId, input = {}) {
+      return request<MissionAcceptanceResult>(
+        `${missionPath(missionId)}/acceptance/keep-branch`,
+        { method: "POST", body: JSON.stringify(input) },
+      );
+    },
+    async handoffMissionPullRequest(missionId, input = {}) {
+      return request<MissionAcceptanceResult>(
+        `${missionPath(missionId)}/acceptance/pr-handoff`,
+        { method: "POST", body: JSON.stringify(input) },
+      );
+    },
+    async polishMission(missionId, input) {
+      return request<MissionTurnResult>(
+        `${missionPath(missionId)}/acceptance/polish`,
+        { method: "POST", body: JSON.stringify(input) },
+      );
+    },
+    async openMissionExternally(missionId, target) {
+      return request<OpenExternalResult>(
+        `${missionPath(missionId)}/open`,
+        { method: "POST", body: JSON.stringify({ target }) },
+        { control: true },
+      );
+    },
   };
+}
+
+/** Parses one `mission-event` frame, ignoring a frame the Daemon never wrote. */
+function parseMissionEventFrame(data: string): MissionEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  const result = missionEventSchema.safeParse(parsed);
+  return result.success ? result.data : null;
 }

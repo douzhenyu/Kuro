@@ -122,6 +122,11 @@ export class ContinuityRunner {
     this.idFactory = options.idFactory ?? (() => randomUUID());
   }
 
+  /** True while a follow-up Leader turn for this Mission is executing. */
+  isTurnInFlight(missionId: string): boolean {
+    return this.active.has(missionId);
+  }
+
   async followUp(
     missionId: string,
     input: MissionFollowUpInput,

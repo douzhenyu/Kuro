@@ -43,6 +43,11 @@ import {
   RuntimeStoreIsolationError,
 } from "./paths.ts";
 import { DaemonAlreadyRunningError, RuntimeStore } from "./store.ts";
+import {
+  defaultExternalLauncher,
+  type ExternalLauncher,
+} from "./externalLauncher.ts";
+import { WorkbenchService } from "./workbench.ts";
 
 export { DaemonAlreadyRunningError, RuntimeStoreIsolationError };
 
@@ -84,6 +89,12 @@ export interface CreateDaemonOptions {
   controlToken?: string;
   /** Where the control token is published (default beside the runtime store). */
   controlTokenPath?: string;
+  /**
+   * The seam through which the Acceptance Boundary opens an Integration
+   * worktree in an editor or terminal. Tests inject a recording launcher so a
+   * test run never pops a real GUI application.
+   */
+  externalLauncher?: ExternalLauncher;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -113,6 +124,7 @@ export class KuroDaemon {
   readonly commanderAuth: CommanderSessionAuth;
   readonly permissions: PermissionGateService;
   readonly interventions: WorkerInterventionService;
+  readonly workbench: WorkbenchService;
   readonly leaderChannels: LeaderInterjectionChannels;
   readonly bus: MissionEventBus;
   readonly app: Hono;
@@ -148,6 +160,7 @@ export class KuroDaemon {
     commanderAuth: CommanderSessionAuth;
     permissions: PermissionGateService;
     interventions: WorkerInterventionService;
+    workbench: WorkbenchService;
     leaderChannels: LeaderInterjectionChannels;
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
@@ -169,6 +182,7 @@ export class KuroDaemon {
     this.commanderAuth = params.commanderAuth;
     this.permissions = params.permissions;
     this.interventions = params.interventions;
+    this.workbench = params.workbench;
     this.leaderChannels = params.leaderChannels;
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
@@ -184,6 +198,7 @@ export class KuroDaemon {
       commander: this.commander,
       permissions: this.permissions,
       interventions: this.interventions,
+      workbench: this.workbench,
       descriptors: this.descriptors,
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
@@ -609,6 +624,11 @@ export async function createDaemon(
       leaderChannels,
       idFactory: options.idFactory,
     });
+    const workbench = new WorkbenchService({
+      store,
+      worktreesRoot,
+      launcher: options.externalLauncher ?? defaultExternalLauncher,
+    });
     const plans = new MissionPlanService({
       store,
       homeRepo,
@@ -659,6 +679,7 @@ export async function createDaemon(
       commanderAuth,
       permissions,
       interventions,
+      workbench,
       leaderChannels,
       adapters,
       descriptors,

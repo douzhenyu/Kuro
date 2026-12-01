@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
+  access,
   lstat,
   mkdir,
   readFile,
@@ -18,6 +20,7 @@ import {
   gitCommitStaged,
   gitEnvironment,
   gitHead,
+  gitProbe,
   gitTopLevel,
   parseGitPorcelainZ,
   type GitOptions,
@@ -98,6 +101,24 @@ export interface WorktreeArtifact {
 }
 
 /** An isolated checkout the Daemon prepared for one writable Worker Run. */
+/** Canonical diff rendering for ChangeSets, independent of repo config. */
+const CANONICAL_DIFF_ARGS = [
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "diff.srcPrefix=a/",
+  "-c",
+  "diff.dstPrefix=b/",
+  "-c",
+  "diff.suppressBlankEmpty=false",
+  "-c",
+  "diff.relative=false",
+] as const;
+
 export interface WorktreeProvision {
   /** The Project repository the checkout belongs to. */
   repoPath: string;
@@ -318,14 +339,33 @@ export class WorktreeManager {
     repoPath: string;
     missionId: string;
     deleteBranch: boolean;
-  }): Promise<void> {
+    /**
+     * When set, the branch is deleted with an atomic compare-and-delete pinned to
+     * this commit. A branch that moved concurrently is preserved (never force
+     * deleted), so post-acceptance cleanup can never discard unmerged work.
+     */
+    expectedHeadCommit?: string;
+  }): Promise<{ worktreeRemoved: boolean; branchDeleted: boolean }> {
     const repoRoot = await this.assertRepositoryIdentity(input.repoPath);
     const worktreePath = this.integrationWorktreePathFor(input.missionId);
     const branch = this.integrationBranchFor(input.missionId);
     await this.removeCheckoutPath(repoRoot, worktreePath);
-    if (input.deleteBranch) {
-      await this.deleteBranchIfPresent(repoRoot, branch);
+    const worktreeRemoved = !(await pathExists(worktreePath));
+    if (!input.deleteBranch) {
+      return { worktreeRemoved, branchDeleted: false };
     }
+    if (input.expectedHeadCommit !== undefined) {
+      // A moved branch is preserved (never force-deleted); the checkout removal
+      // result is reported independently.
+      const deleted = await this.deleteBranchPinned(
+        repoRoot,
+        branch,
+        input.expectedHeadCommit,
+      );
+      return { worktreeRemoved, branchDeleted: deleted };
+    }
+    const deleted = await this.deleteBranchIfPresent(repoRoot, branch);
+    return { worktreeRemoved, branchDeleted: deleted };
   }
 
   /**
@@ -732,6 +772,7 @@ export class WorktreeManager {
     const patch = await git(
       provision.worktreePath,
       [
+        ...CANONICAL_DIFF_ARGS,
         "diff",
         "--no-textconv",
         "--no-ext-diff",
@@ -1179,10 +1220,49 @@ export class WorktreeManager {
   private async deleteBranchIfPresent(
     repoPath: string,
     branch: string,
-  ): Promise<void> {
-    await git(repoPath, ["branch", "-D", branch]).catch(() => {
-      // The branch did not exist (first attempt) or is already gone.
-    });
+  ): Promise<boolean> {
+    const deletion = await gitProbe(repoPath, [
+      "-c",
+      `core.hooksPath=${devNull}`,
+      "branch",
+      "-D",
+      branch,
+    ]).catch(() => null);
+    // A successful deletion needs no existence guesswork.
+    if (deletion !== null && deletion.code === 0) return true;
+    // Honest result: only a clean absence probe is success. A still-present
+    // ref, permission error, or repository failure is false.
+    return branchIsAbsent(repoPath, branch);
+  }
+
+  /**
+   * Deletes exactly `expectedHeadCommit`, atomically. If the ref moved (or was
+   * already deleted) the compare-and-delete fails; a moved branch is re-checked
+   * and preserved, never force-deleted.
+   */
+  private async deleteBranchPinned(
+    repoPath: string,
+    branch: string,
+    expectedHeadCommit: string,
+  ): Promise<boolean> {
+    try {
+      await git(repoPath, [
+        "-c",
+        `core.hooksPath=${devNull}`,
+        "update-ref",
+        "-d",
+        `refs/heads/${branch}`,
+        expectedHeadCommit,
+      ]);
+      return true;
+    } catch (error) {
+      const absent = await branchIsAbsent(repoPath, branch);
+      // Already deleted: the desired end state holds. A moved branch is kept,
+      // and the caller reports branchDeleted: false.
+      if (absent) return true;
+      void error;
+      return false;
+    }
   }
 
   /**
@@ -1449,4 +1529,108 @@ async function worktreeGitDirectory(gitFile: string): Promise<string | null> {
   const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
   if (!match?.[1]) return null;
   return path.resolve(path.dirname(gitFile), match[1]);
+}
+
+/**
+ * True when the path has any filesystem entry. Only a genuinely absent path
+ * (ENOENT/ENOTDIR) is false; a permission or I/O failure returns true so the
+ * caller never falsely reports a worktree as removed.
+ */
+export async function pathExists(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return !(code === "ENOENT" || code === "ENOTDIR");
+  }
+}
+
+/**
+ * Resolves the common Git directory (`.git` for a normal repository, the common
+ * dir for a linked worktree). Returns null when Git cannot answer.
+ */
+async function gitCommonDirectory(repoPath: string): Promise<string | null> {
+  const common = await git(repoPath, [
+    "rev-parse",
+    "--git-common-dir",
+  ]).catch(() => null);
+  if (common === null || common.trim() === "") return null;
+  return canonicalPath(
+    path.isAbsolute(common) ? common : path.join(repoPath, common),
+  );
+}
+
+/**
+ * Walks every segment of `refs/heads/<branch>`. Only a clean ENOENT means the
+ * ref path is absent; an unreadable parent directory (EACCES/EPERM) or any
+ * other I/O error fails closed. A loose ref file found while `for-each-ref`
+ * reported nothing is also treated as an inconsistent, non-absent state.
+ */
+async function refPathIsAbsent(
+  commonDir: string,
+  branch: string,
+): Promise<boolean> {
+  let current = commonDir;
+  const segments = ["refs", "heads", ...branch.split("/")];
+  for (const [index, segment] of segments.entries()) {
+    current = path.join(current, segment);
+    const isLast = index === segments.length - 1;
+    let info;
+    try {
+      info = await lstat(current);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return true;
+      return false;
+    }
+    if (isLast) {
+      // The probe said the ref is absent, but a loose entry exists here.
+      return false;
+    }
+    if (!info.isDirectory()) return false;
+    try {
+      await access(current, fsConstants.R_OK | fsConstants.X_OK);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True only when `for-each-ref` answers cleanly with NO ref AND the ref path's
+ * parent directories plus packed-refs are all readable. `show-ref --quiet` exits
+ * 1 for both a missing ref and an unreadable/corrupt one, so it cannot
+ * distinguish absence from a permission failure.
+ */
+async function branchIsAbsent(
+  repoPath: string,
+  branch: string,
+): Promise<boolean> {
+  const result = await gitProbe(repoPath, [
+    "for-each-ref",
+    "--format=%(objectname)",
+    `refs/heads/${branch}`,
+  ]).catch(() => null);
+  if (result === null) return false;
+  if (
+    result.code !== 0 ||
+    result.stderr.trim() !== "" ||
+    result.stdout.trim() !== ""
+  ) {
+    return false;
+  }
+  const commonDir = await gitCommonDirectory(repoPath);
+  if (commonDir === null) return false;
+  if (!(await refPathIsAbsent(commonDir, branch))) return false;
+  const packedRefs = path.join(commonDir, "packed-refs");
+  if (await pathExists(packedRefs)) {
+    try {
+      await access(packedRefs, fsConstants.R_OK);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }

@@ -3,10 +3,7 @@ import type {
   Habit,
   HarnessId,
   HarnessInfo,
-  Project,
-  ProjectNote,
   Skill,
-  Thread,
 } from "@kuro/core";
 
 export const HARNESSES: Record<HarnessId, HarnessInfo> = {
@@ -59,25 +56,6 @@ export const HARNESSES: Record<HarnessId, HarnessInfo> = {
     tagline: "极简 4 工具内核与透明控制",
   },
 };
-
-export const HARNESS_ORDER: HarnessId[] = ["claude", "codex", "opencode", "pi"];
-
-export const INITIAL_PROJECTS: Project[] = [
-  {
-    id: "proj-kuro",
-    name: "Kuro",
-    path: "~/Agent/Kuro",
-    branch: "main",
-    tags: ["typescript", "react", "tauri"],
-  },
-  {
-    id: "proj-kuro-home",
-    name: "kuro-home",
-    path: "~/kuro-home",
-    branch: "main",
-    tags: ["markdown", "home-repo"],
-  },
-];
 
 export const PRUNED_TAILWIND_HABIT: Habit = {
   id: "hab-legacy-tailwind3",
@@ -230,164 +208,6 @@ export const INITIAL_SKILLS: Skill[] = [
     tokens: 120,
     enabled: true,
     hits7d: 8,
-  },
-];
-
-export const INITIAL_PROJECT_NOTES: ProjectNote[] = [
-  {
-    id: "note-kuro",
-    projectId: "proj-kuro",
-    filePath: "~/kuro-home/projects/kuro.md",
-    title: "Kuro 个人开发备忘",
-    updatedAt: "今天 18:20",
-    content: [
-      "# Kuro 个人项目笔记（仅存在 Home Repo，不提交到业务仓库）",
-      "",
-      "- 产品哲学（ADR-0005）：采用乐观静默自治（Autonomous-First RSI），不再用审批队列打扰用户。",
-      "- 三条硬防线：硬 Token 预算上限（自动精简淘汰旧规则）+ 回归监测自动 git revert + 随时一键撤销/锁定。",
-      "- Sprint 1 首批接通本机真实的 `claude` ↔ `codex` 对话流与 Git Worktree 隔离。",
-    ].join("\n"),
-  },
-];
-
-export const INITIAL_THREADS: Thread[] = [
-  {
-    id: "thr-1",
-    projectId: "proj-kuro",
-    title: "设计并验证跨 Harness 上下文交接协议",
-    activeHarness: "claude",
-    updatedAt: "刚刚",
-    turnCount: 6,
-    brief: {
-      goal: "为 Kuro 控制面设计 Handoff Packet 编译格式，让 Claude Code 切换到 Codex 时零重复交代上下文。",
-      settledDecisions: [
-        "采用纯控制面定位（ADR-0001），不重复造内置 LLM 执行循环",
-        "采用薄 Tauri 壳 + TypeScript 本地 Daemon（ADR-0002）",
-        "采用乐观自主 RSI：静默演进 + 硬预算天花板 + 自动回滚（ADR-0005）",
-      ],
-      workspaceState: {
-        branch: "main",
-        modifiedFiles: [
-          "CONTEXT.md",
-          "docs/adr/0005-optimistic-autonomous-rsi-with-budget-and-rollback.md",
-          "packages/core/src/domain.ts",
-        ],
-        statusSummary: "乐观自治领域模型就绪，准备在 Sprint 1 接通本机 claude 与 codex",
-      },
-    },
-    pins: [
-      {
-        id: "pin-1",
-        text: "不要修改业务仓库的 .git 状态或写入临时 AGENTS.md 污染工作区",
-        createdAt: "14:12",
-        origin: "auto",
-        sourceMessageId: "msg-1",
-      },
-      {
-        id: "pin-2",
-        text: "跨 Harness 切换时必须保留所有 Pinned Constraints，不能被截断",
-        createdAt: "14:18",
-        origin: "auto",
-        locked: true,
-        sourceMessageId: "msg-3",
-      },
-    ],
-    messages: [
-      {
-        id: "msg-1",
-        role: "user",
-        timestamp: "14:12",
-        content:
-          "帮我梳理一下 Kuro 的 Context Compiler 怎么把 ~/kuro-home 里的 Habits 注入给 Claude Code 和 Codex。注意不要修改业务仓库的 .git 状态或写入临时 AGENTS.md 污染工作区。",
-      },
-      {
-        id: "msg-2",
-        role: "assistant",
-        harness: "claude",
-        timestamp: "14:13",
-        thinkingSteps: [
-          "Kuro 自动路由 5 条相关 Habits 与 3 个 Skills（835 / 4,000 tok）",
-          "静默提取线程约束 #1：禁止污染目标仓库工作区",
-          "对比 Claude Code 与 Codex 的 ACP 上下文注入通道",
-        ],
-        tools: [
-          { id: "tc-1", tool: "read", label: "CONTEXT.md", status: "done", durationMs: 42 },
-          { id: "tc-2", tool: "read", label: "docs/adr/0003-isolated-home-repo.md", status: "done", durationMs: 38 },
-        ],
-        content:
-          "可以按**零文件污染**的三层策略来做：\n\n1. **ACP 系统上下文直注（首选）**：通过 ACP 会话初始化参数直接把编译后的 `Habits + Pins + Thread Brief` 传入，目标业务仓库磁盘零写入。\n2. **按需回退机制**：仅当某个旧 CLI 不支持 ACP 系统指令注入时，才通过临时环境变量或 `.git/info/exclude` 映射，并在会话结束时自动清理。\n3. **Provenance 溯源标记**：每一轮发送时给注入块带上 `habit_id` 清单，让后台自主 RSI 引擎能精准统计命中率并淘汰僵尸规则。",
-      },
-      {
-        id: "msg-3",
-        role: "user",
-        timestamp: "14:18",
-        content:
-          "好，这个方案很干净。再加一个硬要求：跨 Harness 切换时必须保留所有 Pinned Constraints，不能被截断。下一步我想切到 Codex 来写 `HandoffPacket` 的序列化测试。",
-      },
-      {
-        id: "msg-4",
-        role: "assistant",
-        harness: "claude",
-        timestamp: "14:19",
-        reanchoredPinsCount: 2,
-        thinkingSteps: [
-          "已静默锚定 2 条 Thread Pins（零截断优先级）",
-          "自动更新 Living Thread Brief 的 settledDecisions",
-        ],
-        tools: [
-          { id: "tc-3", tool: "edit", label: "packages/core/src/compiler.ts", status: "done", durationMs: 118 },
-        ],
-        content:
-          "已自动记住并在本线程置顶该约束：当上下文接近预算上限时，只裁剪较早的对话原文，绝不裁剪任何 Pin 或锁定 Habit。\n\n你现在可以直接把顶部的 **Claude** 切换到 **Codex**——Kuro 会在后台静默完成上下文交接，只在对话流里留一条极简分割线（想看细节随时可点开）。",
-      },
-    ],
-  },
-  {
-    id: "thr-2",
-    projectId: "proj-kuro",
-    title: "梳理 Tauri v2 Sidecar 进程守护方案",
-    activeHarness: "codex",
-    updatedAt: "昨天",
-    turnCount: 4,
-    brief: {
-      goal: "确保桌面端关闭或异常退出时，本地 TypeScript Daemon 与子 Harness 进程能优雅退出不留僵尸进程。",
-      settledDecisions: [
-        "Tauri 仅负责窗口、托盘和拉起本地 TS Daemon（ADR-0002）",
-        "前端与 Daemon 通过本地 WebSocket + JSON-RPC 通信",
-      ],
-      workspaceState: {
-        branch: "main",
-        modifiedFiles: ["docs/adr/0002-thin-tauri-shell-with-typescript-daemon.md"],
-        statusSummary: "已完成架构调研，等待 Sprint 1 接入真实 Daemon",
-      },
-    },
-    pins: [
-      {
-        id: "pin-201",
-        text: "Daemon 必须支持脱离 Tauri 单独 headless 启动，方便开发调试",
-        createdAt: "昨天 21:40",
-        origin: "auto",
-      },
-    ],
-    messages: [
-      {
-        id: "msg-201",
-        role: "user",
-        timestamp: "昨天 21:40",
-        content:
-          "怎么保证 Tauri 退出时本地 TS Daemon 不会变成孤儿进程？另外 Daemon 必须支持脱离 Tauri 单独 headless 启动，方便开发调试。",
-      },
-      {
-        id: "msg-202",
-        role: "assistant",
-        harness: "codex",
-        timestamp: "昨天 21:41",
-        thinkingSteps: ["检查 macOS 进程组信号回收与 stdin EOF 监听方案"],
-        tools: [{ id: "tc-201", tool: "search", label: "tauri-sidecar-lifecycle", status: "done", durationMs: 65 }],
-        content:
-          "最稳的做法是**双向心跳 + stdin EOF 退出**：\n- 由 Tauri 启动时传入 `--parent-pid` 并保持一条管道；一旦 Tauri 崩溃或退出，Daemon 监听到 stdin 关闭立即优雅回收所有子 Harness 进程。\n- 手动执行 `pnpm --filter @kuro/daemon dev` 时不传 `--parent-pid`，即自动以独立 headless 模式常驻运行。",
-      },
-    ],
   },
 ];
 

@@ -160,6 +160,12 @@ interface ActiveRun {
   deniedPermission: PermissionRequestRecord | null;
   /** True when a stop-and-resume interjection must preserve the working tree. */
   checkpointRequested: boolean;
+  /**
+   * True when the caller asked for a deliberate pause: the committed checkpoint
+   * checkout is KEPT on disk so the human can inspect it and so a Daemon restart
+   * still finds it.
+   */
+  keepCheckpointWorktree: boolean;
   /** The checkpoint commit produced after the Harness process exited. */
   checkpointCommit: string | null;
   /** A real Git failure while checkpointing, surfaced instead of swallowed. */
@@ -329,11 +335,13 @@ export class WorkerDispatchService {
     missionId: string,
     workerRunId: string,
     reason = "stopped before resuming its session",
+    options: { keepWorktree?: boolean } = {},
   ): Promise<string | null> {
     const workerRun = this.requireWorkerRun(missionId, workerRunId);
     const handle = this.active.get(workerRun.id);
     if (!handle) return null;
     handle.checkpointRequested = true;
+    handle.keepCheckpointWorktree = options.keepWorktree === true;
     this.terminate(handle, "cancelled", reason);
     await handle.promise.catch(() => {
       // The terminal row is authoritative; the checkpoint below still decides
@@ -850,6 +858,7 @@ export class WorkerDispatchService {
       interjections: new LiveInterjectionChannel(),
       deniedPermission: null,
       checkpointRequested: false,
+      keepCheckpointWorktree: false,
       checkpointCommit: null,
       checkpointError: null,
     };
@@ -1360,7 +1369,7 @@ export class WorkerDispatchService {
             error,
           );
         }
-        if (handle.checkpointError === null) {
+        if (handle.checkpointError === null && !handle.keepCheckpointWorktree) {
           try {
             await this.worktrees.release({
               repoPath: input.project.path,
@@ -1396,11 +1405,12 @@ export class WorkerDispatchService {
         }
       }
     }
-    // A failed checkpoint left the checkout (and branch) on disk on purpose. The
-    // flag commits with the terminal row, so boot recovery can never sweep the
-    // human's uncommitted work away after a restart.
+    // A failed checkpoint — or a deliberate pause — left the checkout (and
+    // branch) on disk on purpose. The flag commits with the terminal row, so boot
+    // recovery can never sweep preserved work away after a restart.
     const preservedWorktree =
-      handle?.checkpointRequested === true && handle.checkpointError !== null;
+      handle?.checkpointRequested === true &&
+      (handle.checkpointError !== null || handle.keepCheckpointWorktree);
 
     return this.commit(input.mission.id, (append) => {
       const failed = this.store.updateWorkerRunState(

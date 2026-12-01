@@ -7,4 +7,6 @@ export * from "./permission.ts";
 export * from "./workspace.ts";
 export * from "./mission.ts";
 export * from "./commander.ts";
+export * from "./usage.ts";
+export * from "./overlap.ts";
 export * from "./api.ts";

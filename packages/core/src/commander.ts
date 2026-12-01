@@ -249,6 +249,47 @@ export interface WorkerStatusResult {
   friction: FrictionRecord[];
 }
 
+/**
+ * Human control of one in-flight Worker Run. `pause` degrades to the Harness'
+ * declared `gracefulCancel` (stop at a checkpoint that preserves the attempt's
+ * work); `cancel` stops it outright. Both are Daemon decisions, never a
+ * Harness tool call.
+ */
+export const WORKER_RUN_CONTROL_ACTIONS = ["pause", "cancel"] as const;
+
+export type WorkerRunControlAction =
+  (typeof WORKER_RUN_CONTROL_ACTIONS)[number];
+
+export const workerRunControlActionSchema = z.enum(WORKER_RUN_CONTROL_ACTIONS);
+
+export const workerRunControlInputSchema = z.object({
+  action: workerRunControlActionSchema,
+  reason: z.string().trim().min(1).max(500).optional(),
+});
+
+export type WorkerRunControlInput = z.infer<
+  typeof workerRunControlInputSchema
+>;
+
+export interface WorkerRunControlResult {
+  action: WorkerRunControlAction;
+  workerRun: WorkerRunView;
+  /** True when this call — not a timeout or an earlier abort — stopped the run. */
+  applied: boolean;
+  /** The checkpoint commit a graceful pause preserved, when one was produced. */
+  checkpointCommit: string | null;
+  /** Whether the target Harness declares a graceful stop at all. */
+  graceful: boolean;
+}
+
+export const workerRunControlResultSchema = z.object({
+  action: workerRunControlActionSchema,
+  workerRun: workerRunViewSchema,
+  applied: z.boolean(),
+  checkpointCommit: z.string().min(1).nullable(),
+  graceful: z.boolean(),
+});
+
 export const workerStatusResultSchema = z.object({
   workerRun: workerRunViewSchema,
   changeSet: changeSetRecordSchema.nullable(),
@@ -388,6 +429,14 @@ export const missionCompleteInputSchema = z.object({
 
 export type MissionCompleteInput = z.infer<typeof missionCompleteInputSchema>;
 
+export const pullRequestHandoffSchema = z.object({
+  headBranch: z.string().min(1),
+  baseBranch: z.string().min(1),
+  title: z.string().min(1),
+  body: z.string(),
+  manual: z.boolean(),
+});
+
 /**
  * The user-facing state of the final acceptance boundary: what the integrated
  * delivery contains, whether the primary checkout can accept a clean merge, and
@@ -407,6 +456,10 @@ export interface MissionAcceptanceView {
   primaryModifiedFiles: string[];
   availableActions: AcceptanceAction[];
   blockedReasons: string[];
+  /** The persisted acceptance, so a reloaded Mission still shows how it closed. */
+  acceptance: MissionAcceptanceRecord | null;
+  /** The persisted PR handoff payload, when the Mission closed that way. */
+  pullRequest: PullRequestHandoff | null;
 }
 
 export const missionAcceptanceViewSchema = z.object({
@@ -423,6 +476,8 @@ export const missionAcceptanceViewSchema = z.object({
   primaryModifiedFiles: z.array(z.string()),
   availableActions: z.array(acceptanceActionSchema),
   blockedReasons: z.array(z.string()),
+  acceptance: missionAcceptanceRecordSchema.nullable().default(null),
+  pullRequest: pullRequestHandoffSchema.nullable().default(null),
 });
 
 export interface MissionCompleteResult {
@@ -437,6 +492,29 @@ export const missionCompleteResultSchema = z.object({
   acceptance: missionAcceptanceViewSchema,
 });
 
+/**
+ * The integrated diff of one Mission's Integration Branch, rendered by the
+ * Desktop acceptance surface. The Daemon produces it from Git so the UI never
+ * re-implements a diff.
+ */
+export interface MissionIntegrationDiff {
+  missionId: string;
+  integrationBranch: string;
+  baseCommit: string;
+  headCommit: string;
+  changedFiles: string[];
+  patch: string;
+}
+
+export const missionIntegrationDiffSchema = z.object({
+  missionId: z.string().min(1),
+  integrationBranch: z.string().min(1),
+  baseCommit: z.string().min(1),
+  headCommit: z.string().min(1),
+  changedFiles: z.array(z.string()),
+  patch: z.string(),
+});
+
 /** What a pull-request handoff prepares when the primary checkout is dirty. */
 export interface PullRequestHandoff {
   headBranch: string;
@@ -446,14 +524,6 @@ export interface PullRequestHandoff {
   /** True when no remote was pushed; the user opens the PR themselves. */
   manual: boolean;
 }
-
-export const pullRequestHandoffSchema = z.object({
-  headBranch: z.string().min(1),
-  baseBranch: z.string().min(1),
-  title: z.string().min(1),
-  body: z.string(),
-  manual: z.boolean(),
-});
 
 export interface MissionAcceptanceResult {
   mission: MissionRecord;

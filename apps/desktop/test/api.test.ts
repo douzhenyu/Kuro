@@ -264,3 +264,42 @@ test("Spec #5: the Desktop API client locks `.md`, `..md`, and `notes/arch.md` n
     /locked: true/,
   );
 });
+
+test("the API client only sends the human control token in memory and only on control calls", async () => {
+  const calls: { url: string; headers: Record<string, string> }[] = [];
+  const client = createKuroApiClient({
+    baseUrl: "http://fake-daemon",
+    fetchImpl: (async (url: string, init?: RequestInit) => {
+      calls.push({
+        url,
+        headers: (init?.headers ?? {}) as Record<string, string>,
+      });
+      return new Response(JSON.stringify({ request: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch,
+  });
+
+  assert.equal(client.hasControlToken, false);
+  await client.decidePermission("mission", "request", { decision: "allow" });
+  assert.equal(calls[0]?.headers.authorization, undefined);
+  // A read-only call never carries authority either.
+  await client.listProjects().catch(() => undefined);
+  assert.equal(calls[1]?.headers.authorization, undefined);
+
+  client.setControlToken("session-token");
+  assert.equal(client.hasControlToken, true);
+  await client.decidePermission("mission", "request", { decision: "deny" });
+  assert.equal(calls[2]?.headers.authorization, "Bearer session-token");
+
+  // A host-provided getter is honoured lazily, so a rotating value works.
+  let hostToken: string | null = "host-token";
+  const hostClient = createKuroApiClient({
+    baseUrl: "http://fake-daemon",
+    controlToken: () => hostToken,
+  });
+  assert.equal(hostClient.hasControlToken, true);
+  hostToken = null;
+  assert.equal(hostClient.hasControlToken, false);
+});

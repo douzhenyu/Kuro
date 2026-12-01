@@ -17,9 +17,11 @@ import {
   missionIntegrateInputSchema,
   missionPolishInputSchema,
   missionVerifyInputSchema,
+  openExternalInputSchema,
   permissionDecisionInputSchema,
   prHandoffInputSchema,
   workerMessageInputSchema,
+  workerRunControlInputSchema,
   rejectMissionPlanInputSchema,
   isTerminalMissionEventType,
   isTerminalMissionState,
@@ -78,6 +80,7 @@ import {
 } from "./commander/permissions.ts";
 import {
   WorkerRunNotInterruptibleError,
+  UnsupportedHarnessCapabilityError,
   type WorkerInterventionService,
 } from "./commander/intervention.ts";
 import {
@@ -104,6 +107,8 @@ import {
   UnsupportedSquadError,
 } from "./missionRunner.ts";
 import type { RuntimeStore } from "./store.ts";
+import { ExternalLaunchError } from "./externalLauncher.ts";
+import { ExternalPathUnsafeError, type WorkbenchService } from "./workbench.ts";
 
 export interface HttpDependencies {
   homeRepo: HomeRepo;
@@ -115,6 +120,8 @@ export interface HttpDependencies {
   commander: CommanderMcpEndpoint;
   permissions: PermissionGateService;
   interventions: WorkerInterventionService;
+  /** Workbench read models and safe external-open actions. */
+  workbench: WorkbenchService;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
@@ -287,6 +294,20 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof WorkerRunNotInterruptibleError) {
       return jsonError(c, 409, "worker_run_not_interruptible", error.message);
+    }
+    if (error instanceof UnsupportedHarnessCapabilityError) {
+      return jsonError(
+        c,
+        409,
+        "unsupported_harness_capability",
+        error.message,
+      );
+    }
+    if (error instanceof ExternalPathUnsafeError) {
+      return jsonError(c, 403, "unsafe_external_path", error.message);
+    }
+    if (error instanceof ExternalLaunchError) {
+      return jsonError(c, 500, "external_launch_failed", error.message);
     }
     if (error instanceof PermissionRequestNotFoundError) {
       return jsonError(c, 404, "permission_request_not_found", error.message);
@@ -597,6 +618,70 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     );
   });
 
+  app.get("/api/projects/:projectId/file-overlaps", async (c) => {
+    const projectId = c.req.param("projectId");
+    const project = await deps.homeRepo.findProject(projectId);
+    if (!project) {
+      return jsonError(
+        c,
+        404,
+        "project_not_found",
+        `Project not found: ${projectId}`,
+      );
+    }
+    return c.json({
+      projectId,
+      overlaps: deps.workbench.projectFileOverlaps(projectId),
+    });
+  });
+
+  app.get("/api/missions/:missionId/token-usage", (c) =>
+    withMission(c, (missionId) =>
+      c.json(deps.workbench.missionTokenUsage(missionId)),
+    ),
+  );
+
+  app.get("/api/missions/:missionId/integration/diff", (c) =>
+    withMission(c, async (missionId) =>
+      c.json(await deps.workbench.integrationDiff(missionId)),
+    ),
+  );
+
+  // The Acceptance Boundary may hand the Integration worktree to a local editor
+  // or terminal. The body names only the target: the path is the Daemon's own.
+  app.post("/api/missions/:missionId/open", (c) => {
+    const unauthorized = requireControl(c);
+    if (unauthorized !== null) return unauthorized;
+    return withMission(c, async (missionId) => {
+      const parsed = await readJson(c, openExternalInputSchema);
+      if (!parsed.ok) return parsed.response;
+      return c.json(
+        await deps.workbench.openExternal(missionId, parsed.data.target),
+      );
+    });
+  });
+
+  // Human pause/cancel of one in-flight Worker Run. Both are control actions:
+  // a Harness-held token can never stop another Agent's attempt.
+  app.post(
+    "/api/missions/:missionId/worker-runs/:workerRunId/control",
+    (c) => {
+      const unauthorized = requireControl(c);
+      if (unauthorized !== null) return unauthorized;
+      return withMission(c, async (missionId) => {
+        const parsed = await readJson(c, workerRunControlInputSchema);
+        if (!parsed.ok) return parsed.response;
+        return c.json(
+          await deps.interventions.control(
+            missionId,
+            c.req.param("workerRunId"),
+            parsed.data,
+          ),
+        );
+      });
+    },
+  );
+
   app.get("/api/missions/:missionId/worker-runs", (c) =>
     withMission(c, (missionId) =>
       c.json({ workerRuns: deps.store.listWorkerRuns(missionId) }),
@@ -620,6 +705,17 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       }
       return c.json({ changeSet });
     }),
+  );
+
+  app.get("/api/missions/:missionId/worker-runs/:workerRunId/diff", (c) =>
+    withMission(c, async (missionId) =>
+      c.json(
+        await deps.workbench.workerRunDiff(
+          missionId,
+          c.req.param("workerRunId"),
+        ),
+      ),
+    ),
   );
 
   app.get("/api/missions/:missionId/worker-runs/:workerRunId/changeset", (c) =>
@@ -940,6 +1036,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       return c.json(
         await deps.delivery.accept(missionId, "merge", {
           ...(parsed.data.message ? { message: parsed.data.message } : {}),
+          ...(parsed.data.expectedHeadCommit
+            ? { expectedHeadCommit: parsed.data.expectedHeadCommit }
+            : {}),
         }),
       );
     }),
@@ -952,6 +1051,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       return c.json(
         await deps.delivery.accept(missionId, "keep_branch", {
           ...(parsed.data.note ? { note: parsed.data.note } : {}),
+          ...(parsed.data.expectedHeadCommit
+            ? { expectedHeadCommit: parsed.data.expectedHeadCommit }
+            : {}),
         }),
       );
     }),
@@ -965,6 +1067,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         await deps.delivery.accept(missionId, "pr_handoff", {
           ...(parsed.data.title ? { title: parsed.data.title } : {}),
           ...(parsed.data.body ? { body: parsed.data.body } : {}),
+          ...(parsed.data.expectedHeadCommit
+            ? { expectedHeadCommit: parsed.data.expectedHeadCommit }
+            : {}),
         }),
       );
     }),
@@ -993,6 +1098,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     return streamSSE(c, async (stream) => {
       let closed = false;
       let replaying = true;
+      let unsubscribed = false;
       let buffered: MissionEvent[] = [];
       const seen = new Set<number>();
 
@@ -1025,9 +1131,15 @@ export function createHttpApp(deps: HttpDependencies): Hono {
           .catch(() => finish());
       });
 
+      const unsubscribeOnce = (): void => {
+        if (unsubscribed) return;
+        unsubscribed = true;
+        unsubscribe();
+      };
+
       stream.onAbort(() => {
         closed = true;
-        unsubscribe();
+        unsubscribeOnce();
         finish();
       });
 
@@ -1052,15 +1164,45 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         // Re-read authoritative state after replay; the earlier snapshot may
         // have become terminal while events were being delivered.
         const latest = deps.store.getMission(missionId);
+        if (
+          latest !== null &&
+          isTerminalMissionState(latest.state) &&
+          deps.continuity.isTurnInFlight(missionId)
+        ) {
+          // A follow-up turn on an already-terminal Mission still streams its
+          // Leader deltas. Keep the stream open until that turn settles instead
+          // of closing on the Mission's pre-existing terminal state.
+          while (!closed && deps.continuity.isTurnInFlight(missionId)) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+          }
+        }
         if (!latest || isTerminalMissionState(latest.state)) {
           finish();
         }
         await finished;
+        // Stop accepting live events first, then drain everything already queued
+        // so the end marker can never overtake a live Mission event.
+        unsubscribeOnce();
+        await liveChain.catch(() => {
+          // A failed write means the client is gone; the marker below is skipped.
+        });
+        // A clean close is explicit: the client can distinguish "the Mission
+        // settled" from "the transport dropped and must be resumed".
+        if (!closed) {
+          try {
+            await stream.writeSSE({
+              event: "mission-stream-end",
+              data: JSON.stringify({ reason: "terminal" }),
+            });
+          } catch {
+            // The client disconnected between finish() and this marker.
+          }
+        }
       } catch {
         // Client disconnected mid-stream; persistence already captured the events.
       } finally {
         closed = true;
-        unsubscribe();
+        unsubscribeOnce();
       }
     });
   });

@@ -77,6 +77,12 @@ export interface GitOptions {
   trim?: boolean;
   /** Aborts the Git subprocess immediately when the Worker Run cancels or times out. */
   signal?: AbortSignal;
+  /**
+   * Exit codes that are a normal answer rather than a failure. `git config
+   * --get-regexp` exits 1 when nothing matches; callers must be able to read
+   * that as "no matches" instead of treating it as a Git error.
+   */
+  allowedExitCodes?: readonly number[];
 }
 
 export async function git(
@@ -94,9 +100,79 @@ export async function git(
     });
     return options.trim === false ? stdout : stdout.trim();
   } catch (error) {
+    const exitCode = readExitCode(error);
+    if (exitCode !== null && options.allowedExitCodes?.includes(exitCode)) {
+      const stdout = readStdout(error);
+      return options.trim === false ? stdout : stdout.trim();
+    }
     const stderr = readStderr(error);
     throw new GitCommandError(args, cwd, stderr, error);
   }
+}
+
+/**
+ * Neutralizes every EFFECTIVE repository-configured helper before a read-only
+ * Git operation. `--no-textconv`/`--no-ext-diff` do NOT disable `.gitattributes`
+ * clean/process filters or an fsmonitor hook, which are configured commands Git
+ * would execute while comparing a worktree. The enumeration uses `--includes`
+ * (system/global config are already neutralized by `gitEnvironment`) so
+ * `[include]`/`[includeIf]` files cannot smuggle a filter in, and any
+ * `git config` failure other than "no matches" fails CLOSED.
+ */
+export async function safeReadConfigArgs(cwd: string): Promise<string[]> {
+  const keys = await git(
+    cwd,
+    [
+      "config",
+      "--includes",
+      "--name-only",
+      "--get-regexp",
+      "^filter\\..*\\.(clean|process|smudge|required)$",
+    ],
+    // Exit 1 means "no matching keys"; any other failure is fatal.
+    { allowedExitCodes: [1] },
+  );
+  const filters = new Set<string>();
+  for (const line of keys.split("\n")) {
+    const match = /^filter\.(.+)\.(clean|process|smudge|required)$/.exec(
+      line.trim(),
+    );
+    if (match !== null) filters.add(match[1]!);
+  }
+  const args = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    `core.hooksPath=${devNull}`,
+    "-c",
+    "diff.external=",
+    // Emit UTF-8 paths unquoted so review/coverage matching sees the real name.
+    "-c",
+    "core.quotePath=false",
+    // Never let a repository's diff config strip or alter the a/ b/ prefixes,
+    // blank-context whitespace, or relative-path rendering.
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.srcPrefix=a/",
+    "-c",
+    "diff.dstPrefix=b/",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "-c",
+    "diff.relative=false",
+  ];
+  for (const name of [...filters].sort()) {
+    for (const attribute of ["clean", "process", "smudge"]) {
+      args.push("-c", `filter.${name}.${attribute}=`);
+    }
+    args.push("-c", `filter.${name}.required=false`);
+  }
+  return args;
 }
 
 /**
@@ -126,6 +202,44 @@ const COMMIT_IDENTITY = [
  * it.
  */
 const DISABLED_HOOKS_PATH = `core.hooksPath=${devNull}`;
+
+export interface GitProbeResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Runs Git and returns its exit code plus both streams. Read-only existence
+ * probes use this instead of `git()` so a permission/ref-corruption warning on
+ * stderr is never mistaken for a genuinely empty result.
+ */
+export async function gitProbe(
+  cwd: string,
+  args: readonly string[],
+  options: GitOptions = {},
+): Promise<GitProbeResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync("git", [...args], {
+      cwd,
+      maxBuffer: 10 * 1024 * 1024,
+      env: gitEnvironment(),
+      signal: options.signal,
+      killSignal: "SIGKILL",
+    });
+    return { code: 0, stdout, stderr };
+  } catch (error) {
+    const exitCode = readExitCode(error);
+    if (exitCode === null) {
+      throw new GitCommandError(args, cwd, readStderr(error), error);
+    }
+    return {
+      code: exitCode,
+      stdout: readStdout(error),
+      stderr: readStderr(error),
+    };
+  }
+}
 
 export async function gitInit(cwd: string): Promise<void> {
   await git(cwd, ["init", "--initial-branch=main"]);
@@ -823,6 +937,26 @@ export async function gitWorkspaceState(
       statusSummary: "unavailable",
     };
   }
+}
+
+function readExitCode(error: unknown): number | null {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "number" ? code : null;
+  }
+  return null;
+}
+
+function readStdout(error: unknown): string {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "stdout" in error &&
+    typeof error.stdout === "string"
+  ) {
+    return error.stdout;
+  }
+  return "";
 }
 
 function readStderr(error: unknown): string {

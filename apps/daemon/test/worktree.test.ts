@@ -529,6 +529,15 @@ test("a timed-out setup hook kills a descendant that ignores SIGTERM before fail
     10,
   );
   assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
+  // Never let a 300s child hold this test process's stdio open if the
+  // assertion below fails; the suite must report the failure and exit.
+  t.after(() => {
+    try {
+      process.kill(descendantPid, "SIGKILL");
+    } catch {
+      // Already reaped.
+    }
+  });
   // A killed orphan can linger briefly as a zombie while the OS reaps it.
   const deadline = Date.now() + 2_000;
   let gone = false;

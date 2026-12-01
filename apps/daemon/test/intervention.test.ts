@@ -35,6 +35,33 @@ import {
   waitFor,
 } from "./helpers.ts";
 
+/** Resolves even when the abort already fired before the listener attached. */
+function waitForAbort(signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    signal?.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+/** Rejects even when the abort already fired before the listener attached. */
+function waitForAbortError(
+  signal: AbortSignal | undefined,
+  message = "aborted",
+): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error(message));
+      return;
+    }
+    signal?.addEventListener("abort", () => reject(new Error(message)), {
+      once: true,
+    });
+  });
+}
+
 type RunScript = (
   request: HarnessRunRequest,
   context: { signal: AbortSignal | undefined },
@@ -536,11 +563,7 @@ test("a stop-and-resume capability cancels the current attempt and resumes with 
       // Partial, UNCOMMITTED work that the checkpoint must preserve.
       await writeFile(path.join(request.projectPath, "partial.txt"), "partial\n");
       await writeFile(path.join(request.projectPath, "started.txt"), "started\n");
-      await new Promise<void>((_resolve, reject) => {
-        signal?.addEventListener("abort", () => reject(new Error("aborted")), {
-          once: true,
-        });
-      });
+      await waitForAbortError(signal);
     },
   });
   const mission = executingMission(daemon, projectId, "Stop and resume a Worker Run", "mission-interjection-stop");
@@ -597,11 +620,7 @@ test("a cancel-and-redispatch capability cancels and starts a fresh attempt", as
         await writeFile(path.join(request.projectPath, "redispatched.txt"), "fresh\n");
         return;
       }
-      await new Promise<void>((_resolve, reject) => {
-        signal?.addEventListener("abort", () => reject(new Error("aborted")), {
-          once: true,
-        });
-      });
+      await waitForAbortError(signal);
     },
   });
   const mission = executingMission(daemon, projectId, "Redispatch a Worker Run", "mission-interjection-redispatch");
@@ -1642,16 +1661,23 @@ test("stop_and_resume stops the Worker BEFORE checkpointing, keeping edits writt
         return;
       }
       await writeFile(path.join(request.projectPath, "before-abort.txt"), "before\n");
+      const writeAtAbort = (): void => {
+        // Written the instant the stop arrives. A checkpoint that ran BEFORE
+        // the stop would never see this file.
+        writeFileSync(
+          path.join(request.projectPath, "at-abort.txt"),
+          "written at abort\n",
+        );
+      };
+      if (signal?.aborted) {
+        writeAtAbort();
+        return;
+      }
       await new Promise<void>((resolve) => {
         signal?.addEventListener(
           "abort",
           () => {
-            // Written the instant the stop arrives. A checkpoint that ran BEFORE
-            // the stop would never see this file.
-            writeFileSync(
-              path.join(request.projectPath, "at-abort.txt"),
-              "written at abort\n",
-            );
+            writeAtAbort();
             resolve();
           },
           { once: true },
@@ -1853,9 +1879,7 @@ test("an abort during continuation admission expires the intervention instead of
     },
     codex: async (request, { signal }) => {
       await writeFile(path.join(request.projectPath, "started.txt"), "started\n");
-      await new Promise<void>((resolve) => {
-        signal?.addEventListener("abort", () => resolve(), { once: true });
-      });
+      await waitForAbort(signal);
     },
   });
   const mission = executingMission(
@@ -1897,35 +1921,38 @@ test("an abort during continuation admission expires the intervention instead of
     }
     return original(projectId);
   };
-  t.after(() => {
+  try {
+    const interjection = daemon.interventions.interject(
+      mission.id,
+      workerRunId,
+      "Stop and redo",
+    );
+    await waitFor(
+      async () =>
+        daemon.store.getWorkerRun(workerRunId)?.state === "cancelled" || null,
+      { label: "the attempt to be stopped" },
+    );
+    await waitFor(
+      async () => admissionStarted || null,
+      { label: "the continuation to enter admission" },
+    );
+    daemon.dispatch.abortMission(mission.id, "the user aborted the Mission");
+    releaseAdmission();
+
+    const result = await interjection;
+    assert.equal(result.followUpWorkerRunId, null);
+    assert.equal(result.intervention.outcome, "expired");
+    assert.equal(
+      daemon.store.listWorkerRunsForTask(taskId).length,
+      1,
+      "no zombie Worker Run may be registered after the abort",
+    );
+  } finally {
+    // Release BEFORE the setup teardown can stop the Daemon: a still-held
+    // admission would make daemon.stop() wait forever.
+    releaseAdmission();
     homeRepo.requireProject = original;
-  });
-
-  const interjection = daemon.interventions.interject(
-    mission.id,
-    workerRunId,
-    "Stop and redo",
-  );
-  await waitFor(
-    async () =>
-      daemon.store.getWorkerRun(workerRunId)?.state === "cancelled" || null,
-    { label: "the attempt to be stopped" },
-  );
-  await waitFor(
-    async () => admissionStarted || null,
-    { label: "the continuation to enter admission" },
-  );
-  daemon.dispatch.abortMission(mission.id, "the user aborted the Mission");
-  releaseAdmission();
-
-  const result = await interjection;
-  assert.equal(result.followUpWorkerRunId, null);
-  assert.equal(result.intervention.outcome, "expired");
-  assert.equal(
-    daemon.store.listWorkerRunsForTask(taskId).length,
-    1,
-    "no zombie Worker Run may be registered after the abort",
-  );
+  }
 });
 
 test("a failed Leader turn startup keeps undelivered sync notices for the next turn", async (t) => {
@@ -2142,9 +2169,7 @@ test("a failed stop_and_resume checkpoint preserves the worktree and surfaces th
         path.join(request.projectPath, "uncommitted.txt"),
         "precious work\n",
       );
-      await new Promise<void>((resolve) => {
-        signal?.addEventListener("abort", () => resolve(), { once: true });
-      });
+      await waitForAbort(signal);
     },
   });
   const mission = executingMission(
@@ -2182,14 +2207,12 @@ test("a failed stop_and_resume checkpoint preserves the worktree and surfaces th
     }
     return originalCommit(provision, message, options);
   };
-  t.after(() => {
-    patched.commit = originalCommit;
-  });
-
-  await assert.rejects(
-    () => daemon.interventions.interject(mission.id, workerRunId, "Stop and redo"),
-    /Could not checkpoint Worker Run .*preserved at .*simulated git failure/,
-  );
+  try {
+    await assert.rejects(
+      () =>
+        daemon.interventions.interject(mission.id, workerRunId, "Stop and redo"),
+      /Could not checkpoint Worker Run .*preserved at .*simulated git failure/,
+    );
   assert.equal(
     daemon.store.getWorkerRun(workerRunId)?.state,
     "cancelled",
@@ -2204,20 +2227,21 @@ test("a failed stop_and_resume checkpoint preserves the worktree and surfaces th
     daemon.store.listHumanInterventions(mission.id)[0]?.outcome,
     "expired",
   );
-  // The checkout is preserved on disk, so the uncommitted edit is never lost.
-  assert.equal(
-    await readFile(path.join(worktreePath, "uncommitted.txt"), "utf8"),
-    "precious work\n",
-  );
+    // The checkout is preserved on disk, so the uncommitted edit is never lost.
+    assert.equal(
+      await readFile(path.join(worktreePath, "uncommitted.txt"), "utf8"),
+      "precious work\n",
+    );
+  } finally {
+    patched.commit = originalCommit;
+  }
 });
 
 test("the control token file is 0600, authenticates a local client, and is removed on stop", async (t) => {
   const { daemon, url, projectId } = await setup(t, {
     codex: async (request, { signal }) => {
       if (request.objective.includes("Hold")) {
-        await new Promise<void>((resolve) => {
-          signal?.addEventListener("abort", () => resolve(), { once: true });
-        });
+        await waitForAbort(signal);
         return;
       }
       const outcome = await request.permissionGate?.authorize({
@@ -2304,9 +2328,7 @@ test("a checkpoint-failed worktree is durably preserved across a Daemon restart"
         path.join(request.projectPath, "uncommitted.txt"),
         "recover me\n",
       );
-      await new Promise<void>((resolve) => {
-        signal?.addEventListener("abort", () => resolve(), { once: true });
-      });
+      await waitForAbort(signal);
     },
   });
   const mission = executingMission(
@@ -2343,16 +2365,17 @@ test("a checkpoint-failed worktree is durably preserved across a Daemon restart"
     }
     return originalCommit(provision, message, options);
   };
-  await assert.rejects(
-    () => daemon.interventions.interject(mission.id, workerRunId, "Stop and redo"),
-    /Could not checkpoint Worker Run/,
-  );
-  patched.commit = originalCommit;
-  assert.equal(
-    daemon.store.getWorkerRun(workerRunId)?.preservedWorktree,
-    true,
-    "the preserved checkout is durably flagged on the Worker Run",
-  );
+  try {
+    await assert.rejects(
+      () =>
+        daemon.interventions.interject(mission.id, workerRunId, "Stop and redo"),
+      /Could not checkpoint Worker Run/,
+    );
+    assert.equal(
+      daemon.store.getWorkerRun(workerRunId)?.preservedWorktree,
+      true,
+      "the preserved checkout is durably flagged on the Worker Run",
+    );
 
   // Stop the Daemon and boot a SECOND one over the exact same runtime store: its
   // boot recovery + worktree sweep must not reclaim the preserved checkout.
@@ -2391,4 +2414,7 @@ test("a checkpoint-failed worktree is durably preserved across a Daemon restart"
     "recover me\n",
     "the uncommitted work is still on disk after the restart",
   );
+  } finally {
+    patched.commit = originalCommit;
+  }
 });

@@ -4,8 +4,8 @@ import {
   changeSetRecordSchema,
   frictionRecordSchema,
   missionAcceptanceRecordSchema,
-  missionDetailSchema,
   missionIntegrationRecordSchema,
+  missionPlanRecordSchema,
   missionRecordSchema,
   missionReviewRecordSchema,
   workerRunRecordSchema,
@@ -15,10 +15,14 @@ import {
   missionAcceptanceResultSchema,
   missionCompleteResultSchema,
   missionIntegrateResultSchema,
+  missionIntegrationDiffSchema,
   missionVerifyResultSchema,
   planSubmitInputSchema,
   workerMessageResultSchema,
+  workerRunControlResultSchema,
 } from "./commander.ts";
+import { projectFileOverlapSchema } from "./overlap.ts";
+import { missionTokenUsageSchema } from "./usage.ts";
 import {
   humanInterventionRecordSchema,
   permissionRequestRecordSchema,
@@ -512,15 +516,30 @@ export const missionAcceptanceRecordResponseSchema = z.object({
   acceptance: missionAcceptanceRecordSchema,
 });
 
+/** The exact Integration HEAD a human reviewed; a stale value is refused. */
+const expectedHeadCommitSchema = z
+  .string()
+  .trim()
+  .regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/, {
+    message: "expectedHeadCommit must be a full lowercase Git commit SHA",
+  });
+
 export const mergeMissionInputSchema = z.object({
   /** Merge commit message; a default is generated when omitted. */
   message: z.string().trim().min(1).max(2000).optional(),
+  /**
+   * The exact Integration HEAD the human reviewed. The Daemon refuses a stale
+   * value, so a re-integration or an external commit can never be merged
+   * unreviewed.
+   */
+  expectedHeadCommit: expectedHeadCommitSchema.optional(),
 });
 
 export type MergeMissionInput = z.infer<typeof mergeMissionInputSchema>;
 
 export const keepMissionBranchInputSchema = z.object({
   note: z.string().trim().min(1).max(2000).optional(),
+  expectedHeadCommit: expectedHeadCommitSchema.optional(),
 });
 
 export type KeepMissionBranchInput = z.infer<
@@ -530,6 +549,7 @@ export type KeepMissionBranchInput = z.infer<
 export const prHandoffInputSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   body: z.string().trim().max(10_000).optional(),
+  expectedHeadCommit: expectedHeadCommitSchema.optional(),
 });
 
 export type PrHandoffInput = z.infer<typeof prHandoffInputSchema>;
@@ -542,3 +562,118 @@ export const missionPolishInputSchema = z.object({
 export type MissionPolishInput = z.infer<typeof missionPolishInputSchema>;
 
 export const missionAcceptanceResponseSchema = missionAcceptanceResultSchema;
+
+// ---------------------------------------------------------------------------
+// Live Desktop Workbench read models
+// ---------------------------------------------------------------------------
+
+/** The list/detail shape of one Mission's proposed Dispatch Plans. */
+export const missionPlansResponseSchema = z.object({
+  plan: missionPlanRecordSchema.nullable(),
+  plans: z.array(missionPlanRecordSchema),
+});
+
+export type MissionPlansResponse = z.infer<typeof missionPlansResponseSchema>;
+
+/** The Daemon's answer to a human approve/reject/edit plan decision. */
+export const missionPlanTransitionResponseSchema = z.object({
+  mission: missionRecordSchema,
+  plan: missionPlanRecordSchema,
+  /** True when a waiting `plan_submit` call received the decision. */
+  decided: z.boolean(),
+  /** True when the Daemon itself resumed the Leader after a timed-out submit. */
+  resumed: z.boolean(),
+});
+
+export type MissionPlanTransitionResponse = z.infer<
+  typeof missionPlanTransitionResponseSchema
+>;
+
+/** The integrated diff of one Integration Branch (ADR-0010). */
+export const missionIntegrationDiffResponseSchema = missionIntegrationDiffSchema;
+
+/** Per-Mission token usage, summed from persisted Harness events. */
+export const missionTokenUsageResponseSchema = missionTokenUsageSchema;
+
+/** File overlaps across concurrent Missions of one Project. */
+export const projectFileOverlapsResponseSchema = z.object({
+  projectId: z.string().min(1),
+  overlaps: z.array(projectFileOverlapSchema),
+});
+
+export type ProjectFileOverlapsResponse = z.infer<
+  typeof projectFileOverlapsResponseSchema
+>;
+
+/** The human Worker Run control action (pause/cancel). */
+export const workerRunControlResponseSchema = workerRunControlResultSchema;
+
+/** Where a Worker Run's diff came from: its ChangeSet, or its live worktree. */
+export const WORKER_RUN_DIFF_SOURCES = [
+  "changeset",
+  "worktree",
+  "none",
+] as const;
+
+export type WorkerRunDiffSource = (typeof WORKER_RUN_DIFF_SOURCES)[number];
+
+export const workerRunDiffSourceSchema = z.enum(WORKER_RUN_DIFF_SOURCES);
+
+/**
+ * The reviewable diff of one Worker Run attempt. A delivered attempt answers
+ * from its committed ChangeSet; a still-running (or paused) attempt answers from
+ * its isolated worktree, so the Worker drawer can show progress before the
+ * ChangeSet exists.
+ */
+export interface WorkerRunDiff {
+  missionId: string;
+  workerRunId: string;
+  source: WorkerRunDiffSource;
+  baseCommit: string | null;
+  headCommit: string | null;
+  changedFiles: string[];
+  /** Files the attempt created but never staged (worktree source only). */
+  untrackedFiles: string[];
+  patch: string;
+}
+
+export const workerRunDiffSchema = z.object({
+  missionId: z.string().min(1),
+  workerRunId: z.string().min(1),
+  source: workerRunDiffSourceSchema,
+  baseCommit: z.string().min(1).nullable(),
+  headCommit: z.string().min(1).nullable(),
+  changedFiles: z.array(z.string()),
+  untrackedFiles: z.array(z.string()),
+  patch: z.string(),
+});
+
+export const workerRunDiffResponseSchema = workerRunDiffSchema;
+
+/** Which external application the Acceptance Boundary may open. */
+export const OPEN_EXTERNAL_TARGETS = ["editor", "terminal"] as const;
+
+export type OpenExternalTarget = (typeof OPEN_EXTERNAL_TARGETS)[number];
+
+export const openExternalTargetSchema = z.enum(OPEN_EXTERNAL_TARGETS);
+
+export const openExternalInputSchema = z.object({
+  target: openExternalTargetSchema,
+});
+
+export type OpenExternalInput = z.infer<typeof openExternalInputSchema>;
+
+export interface OpenExternalResult {
+  missionId: string;
+  target: OpenExternalTarget;
+  /** The authoritative Integration worktree path that was opened. */
+  path: string;
+  launched: boolean;
+}
+
+export const openExternalResultSchema = z.object({
+  missionId: z.string().min(1),
+  target: openExternalTargetSchema,
+  path: z.string().min(1),
+  launched: z.boolean(),
+});
