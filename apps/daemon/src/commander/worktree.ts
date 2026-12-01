@@ -324,22 +324,26 @@ export class WorktreeManager {
      * deleted), so post-acceptance cleanup can never discard unmerged work.
      */
     expectedHeadCommit?: string;
-  }): Promise<void> {
+  }): Promise<{ worktreeRemoved: boolean; branchDeleted: boolean }> {
     const repoRoot = await this.assertRepositoryIdentity(input.repoPath);
     const worktreePath = this.integrationWorktreePathFor(input.missionId);
     const branch = this.integrationBranchFor(input.missionId);
     await this.removeCheckoutPath(repoRoot, worktreePath);
-    if (input.deleteBranch) {
-      if (input.expectedHeadCommit !== undefined) {
-        await this.deleteBranchPinned(
-          repoRoot,
-          branch,
-          input.expectedHeadCommit,
-        );
-      } else {
-        await this.deleteBranchIfPresent(repoRoot, branch);
-      }
+    if (!input.deleteBranch) {
+      return { worktreeRemoved: true, branchDeleted: false };
     }
+    if (input.expectedHeadCommit !== undefined) {
+      // A moved branch is preserved (never force-deleted); the checkout removal
+      // still succeeded, so callers can report both facts accurately.
+      const deleted = await this.deleteBranchPinned(
+        repoRoot,
+        branch,
+        input.expectedHeadCommit,
+      );
+      return { worktreeRemoved: true, branchDeleted: deleted };
+    }
+    await this.deleteBranchIfPresent(repoRoot, branch);
+    return { worktreeRemoved: true, branchDeleted: true };
   }
 
   /**
@@ -1194,7 +1198,13 @@ export class WorktreeManager {
     repoPath: string,
     branch: string,
   ): Promise<void> {
-    await git(repoPath, ["branch", "-D", branch]).catch(() => {
+    await git(repoPath, [
+      "-c",
+      `core.hooksPath=${devNull}`,
+      "branch",
+      "-D",
+      branch,
+    ]).catch(() => {
       // The branch did not exist (first attempt) or is already gone.
     });
   }
@@ -1208,22 +1218,28 @@ export class WorktreeManager {
     repoPath: string,
     branch: string,
     expectedHeadCommit: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await git(repoPath, [
+        "-c",
+        `core.hooksPath=${devNull}`,
         "update-ref",
         "-d",
         `refs/heads/${branch}`,
         expectedHeadCommit,
       ]);
+      return true;
     } catch (error) {
       const current = await git(repoPath, [
         "rev-parse",
         "--verify",
         `refs/heads/${branch}^{commit}`,
       ]).catch(() => null);
-      if (current === null) return;
-      throw error;
+      // Already deleted: the desired end state holds. A moved branch is kept,
+      // and the caller reports branchDeleted: false.
+      if (current === null) return true;
+      void error;
+      return false;
     }
   }
 

@@ -1,5 +1,8 @@
 import { useMemo } from "react";
-import { Diff, Hunk, parseDiff, type FileData } from "react-diff-view";
+import { Diff, Hunk } from "react-diff-view";
+import { inspectPatch } from "./patchInspection";
+export { inspectPatch } from "./patchInspection";
+export type { PatchInspection } from "./patchInspection";
 
 /**
  * The one diff surface of the Workbench, built on the established
@@ -77,39 +80,4 @@ export function DiffView({
       })}
     </div>
   );
-}
-
-export type PatchInspection =
-  | { ok: true; files: FileData[] }
-  | { ok: false; error: string };
-
-/**
- * Parses a unified diff into renderable files. A patch that is not a standard
- * Git diff (or cannot be parsed) is reported as a failure instead of being
- * silently rendered as "no changes": acceptance must not be offered on a diff
- * the human could not actually review.
- */
-export function inspectPatch(patch: string): PatchInspection {
-  if (patch.trim().length === 0) return { ok: true, files: [] };
-  if (!/^diff --git /m.test(patch)) {
-    return {
-      ok: false,
-      error: "不是标准 unified diff（缺少 diff --git 文件头）。",
-    };
-  }
-  try {
-    const files = parseDiff(patch, { nearbySequences: "zip" });
-    if (files.length === 0) {
-      return { ok: false, error: "diff 中没有可渲染的文件。" };
-    }
-    if (files.some((file) => file.oldPath === "" && file.newPath === "")) {
-      return { ok: false, error: "diff 中的文件缺少可识别的路径。" };
-    }
-    return { ok: true, files };
-  } catch (error) {
-    return {
-      ok: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
 }

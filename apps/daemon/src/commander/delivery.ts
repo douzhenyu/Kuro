@@ -24,7 +24,7 @@ import {
   type PullRequestHandoff,
   latestChangeSetPerTask,
 } from "@kuro/core";
-import { git, gitHead, parseGitPorcelainZ } from "../git.ts";
+import { git, gitHead, parseGitPorcelainZ, safeReadConfigArgs } from "../git.ts";
 import type { MissionEventBus } from "../eventBus.ts";
 import type { HomeRepo } from "../homeRepo.ts";
 import type { RuntimeStore } from "../store.ts";
@@ -1083,9 +1083,10 @@ export class MissionDeliveryService {
     deleteIntegrationBranch: boolean,
     integration: MissionIntegrationRecord,
   ): Promise<{ worktreeRemoved: boolean; branchDeleted: boolean }> {
-    let worktreeRemoved = true;
+    let worktreeRemoved = false;
+    let branchDeleted = false;
     try {
-      await this.worktrees.releaseIntegration({
+      const result = await this.worktrees.releaseIntegration({
         repoPath: project.path,
         missionId,
         deleteBranch: deleteIntegrationBranch,
@@ -1093,8 +1094,9 @@ export class MissionDeliveryService {
           ? { expectedHeadCommit: integration.headCommit }
           : {}),
       });
+      worktreeRemoved = result.worktreeRemoved;
+      branchDeleted = result.branchDeleted;
     } catch (error) {
-      worktreeRemoved = false;
       console.error(
         `Mission ${missionId} acceptance cleanup failed: ${describeError(error)}`,
       );
@@ -1104,14 +1106,17 @@ export class MissionDeliveryService {
     // auditable; only the retained integration branch survives a non-merge
     // handoff.
     for (const branch of this.deliveredWorkerBranches(missionId)) {
-      await git(project.path, ["branch", "-D", branch]).catch(() => {
+      await git(project.path, [
+        "-c",
+        `core.hooksPath=${devNull}`,
+        "branch",
+        "-D",
+        branch,
+      ]).catch(() => {
         // Already gone, or still checked out; the acceptance is unaffected.
       });
     }
-    return {
-      worktreeRemoved,
-      branchDeleted: deleteIntegrationBranch && worktreeRemoved,
-    };
+    return { worktreeRemoved, branchDeleted };
   }
 
   /** The branches of the Worker Runs whose ChangeSets the Mission delivered. */
@@ -1189,15 +1194,8 @@ export class MissionDeliveryService {
   ): Promise<void> {
     const repoPath = project.path;
     // A primary-checkout Git operation must not execute the target repo's
-    // fsmonitor/untracked-cache helpers either.
-    const safety = [
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "core.untrackedCache=false",
-      "-c",
-      `core.hooksPath=${devNull}`,
-    ];
+    // fsmonitor/untracked-cache/filter helpers either.
+    const safety = await safeReadConfigArgs(repoPath);
     // The reviewed HEAD was already pinned by assertAcceptancePinned (which also
     // runs before the already-merged fast path), so no duplicate check here.
     // A retried acceptance must not merge twice. When the recorded integration
@@ -1579,16 +1577,9 @@ interface PrimaryState {
  */
 async function readPrimaryState(repoPath: string): Promise<PrimaryState> {
   // Reading the primary checkout must never execute a target repository's
-  // fsmonitor hook (or populate its untracked cache): the acceptance view is a
-  // read-only HTTP surface.
-  const safety = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.untrackedCache=false",
-    "-c",
-    `core.hooksPath=${devNull}`,
-  ];
+  // fsmonitor hook, filters, or untracked cache: the acceptance view is a
+  // read-only HTTP surface. The shared helper neutralizes [include] too.
+  const safety = await safeReadConfigArgs(repoPath);
   let branch: string | null = null;
   try {
     branch = await git(repoPath, [...safety, "symbolic-ref", "--short", "HEAD"]);

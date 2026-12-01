@@ -1373,6 +1373,13 @@ test("a CLI that exits with an error still reaps its surviving process-group des
     10,
   );
   assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
+  t.after(() => {
+    try {
+      process.kill(descendantPid, "SIGKILL");
+    } catch {
+      // Already reaped.
+    }
+  });
   const deadline = Date.now() + 2_000;
   let gone = false;
   while (Date.now() < deadline) {

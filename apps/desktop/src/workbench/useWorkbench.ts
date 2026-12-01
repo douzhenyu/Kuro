@@ -7,6 +7,7 @@ import type {
 import { KuroApiError, type KuroApiClient } from "../lib/api";
 import { describeWorkbenchError } from "./errors";
 import { createMissionEventStream } from "./missionEventStream";
+import { inspectPatch } from "./patchInspection";
 import { useProjectPolling } from "./useProjectPolling";
 import type {
   WorkbenchActions,
@@ -761,18 +762,26 @@ export function useWorkbench(api: KuroApiClient): WorkbenchController {
         const diff = stateRef.current.integrationDiff;
         const diffError = stateRef.current.integrationDiffError;
         if (integration === null || integration.state !== "merged") return;
-        // Acceptance is only offered against a diff the human has actually
-        // loaded AND that matches the recorded Integration HEAD.
+        // Acceptance is only offered against a COMPLETE diff the human actually
+        // loaded and that matches the recorded Integration HEAD.
+        const inspection =
+          diff !== null
+            ? inspectPatch(diff.patch, integration.changedFiles)
+            : null;
         if (
           diff === null ||
           diffError !== null ||
-          diff.headCommit !== integration.headCommit
+          diff.headCommit !== integration.headCommit ||
+          inspection === null ||
+          !inspection.ok
         ) {
           notify(
             "error",
             diffError !== null
               ? `整合 Diff 加载失败，无法验收：${diffError}`
-              : "尚未加载与当前 Integration HEAD 匹配的整合 Diff，无法验收。",
+              : inspection !== null && !inspection.ok
+                ? `整合 Diff 无法完整审阅，已拒绝验收：${inspection.error}`
+                : "尚未加载与当前 Integration HEAD 匹配的整合 Diff，无法验收。",
           );
           return;
         }

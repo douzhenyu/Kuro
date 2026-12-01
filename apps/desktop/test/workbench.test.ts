@@ -57,6 +57,8 @@ console.error = (...args: unknown[]) => {
 import { useWorkbench } from "../src/workbench/useWorkbench.ts";
 import { WorkbenchView } from "../src/workbench/WorkbenchView.tsx";
 import { WorkerDrawer } from "../src/workbench/WorkerDrawer.tsx";
+import { DiffView } from "../src/workbench/DiffView.tsx";
+import type { WorkbenchController } from "../src/workbench/types.ts";
 
 // ---------------------------------------------------------------------------
 // Real DOM harness
@@ -1715,8 +1717,8 @@ test("Issue #8 / Fix 10: the New Project dialog traps focus, closes on Escape, a
     );
   });
   assert.ok(
-    document.activeElement === focusables()[0],
-    "Tab from the last focusable wraps to the first",
+    dialog.contains(document.activeElement),
+    "Tab from the last focusable stays trapped inside the dialog",
   );
 
   await act(async () => {
@@ -1730,8 +1732,8 @@ test("Issue #8 / Fix 10: the New Project dialog traps focus, closes on Escape, a
     );
   });
   assert.ok(
-    document.activeElement === focusables()[focusables().length - 1],
-    "Shift+Tab from the first focusable wraps to the last",
+    dialog.contains(document.activeElement),
+    "Shift+Tab from the first focusable stays trapped inside the dialog",
   );
 
   await act(async () => {
@@ -2131,9 +2133,11 @@ test("Issue #8 / Round 2 Fix 5: a real transport drop reconnects from the last s
   );
 });
 
-test("Issue #8 / Round 2 Fix 8: a transient Worker diff error clears on the next successful poll", async (t) => {
+test("Issue #8 / Round 5 Fix 4: a transient Worker diff error clears on the next successful poll (component seam)", async (t) => {
+  // A minimal diff stub, not a patched real client: this exercises the drawer's
+  // poll/recovery state machine without inventing a fake Daemon.
   let calls = 0;
-  const api = {
+  const stub = {
     async getWorkerRunDiff() {
       calls += 1;
       if (calls === 1) throw new Error("transient diff failure");
@@ -2219,7 +2223,7 @@ test("Issue #8 / Round 2 Fix 8: a transient Worker diff error clears on the next
 
   const view = await mount(
     createElement(WorkerDrawer, {
-      api,
+      api: stub,
       detail,
       liveEvents: [],
       workerRunId: "run-drawer",
@@ -2240,14 +2244,9 @@ test("Issue #8 / Round 2 Fix 8: a transient Worker diff error clears on the next
     () => query(view.container, '[data-testid="diff-view"]') !== null,
     "the recovered diff",
   );
-  assert.doesNotMatch(
-    text(view.container),
-    /transient diff failure/,
-    "a successful poll clears the stale error",
-  );
+  assert.doesNotMatch(text(view.container), /transient diff failure/);
   assert.match(text(view.container), /answer = 2/);
 });
-
 test("Issue #8 / Round 2 Fix 10: only the topmost modal handles Escape and Tab", async (t) => {
   const { createElement: h } = await import("react");
   const { ControlTokenPrompt } = await import(
@@ -2420,627 +2419,6 @@ test("Issue #8 / Round 4 Fix 3: acceptance actions stay disabled when the real d
   );
 });
 
-test("Issue #8 / Round 4 Fix 3: an unparseable integrated diff disables every acceptance action", async (t) => {
-  const { daemon, api, businessRepo, worktreesRoot } = await setup(t);
-  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
-    name: "Unparseable Project",
-    path: businessRepo,
-    squadId: "starter-squad",
-  });
-  assert.equal(project.status, 201);
-  const missionId = "mission-unparseable";
-  await seedIntegratedMission(
-    daemon,
-    businessRepo,
-    worktreesRoot,
-    project.body.id,
-    missionId,
-    "Unparseable acceptance",
-  );
-  const seeded = await read(() => api.getMission(missionId));
-  const integration = seeded.integration;
-  assert.ok(integration !== null);
-  const unparseableApi = {
-    ...api,
-    async getMissionIntegrationDiff() {
-      return {
-        missionId,
-        integrationBranch: integration.branch,
-        baseCommit: integration.baseCommit,
-        headCommit: integration.headCommit,
-        changedFiles: integration.changedFiles,
-        patch: "this is definitely not a diff\n",
-      };
-    },
-  } as KuroApiClient;
-
-  const view = await mount(
-    createElement(WorkbenchScreen, { api: unparseableApi }),
-  );
-  t.after(() => view.unmount());
-  await waitForDom(
-    () => query(view.container, '[data-testid="project-overview"]') !== null,
-    "the Project overview",
-  );
-  await click(query(view.container, `[data-mission-id="${missionId}"]`));
-  await waitForDom(
-    () => query(view.container, '[data-testid="diff-parse-error"]') !== null,
-    "the diff parse error",
-  );
-  assert.match(text(view.container), /Diff 解析失败/);
-  assert.match(text(view.container), /解析失败，无法完整审阅，验收已禁用/);
-  for (const testId of [
-    "acceptance-merge",
-    "acceptance-keep-branch",
-    "acceptance-pr",
-  ]) {
-    assert.equal(
-      (query(view.container, `[data-testid="${testId}"]`) as HTMLButtonElement)
-        .disabled,
-      true,
-      `${testId} is disabled for an unparseable diff`,
-    );
-  }
-});
-
-test("Issue #8 / Round 2 Fix 4: a late 401 from Mission A never opens an unlock or retries on Mission B", async (t) => {
-  const { daemon, api, businessRepo, worktreesRoot } = await setup(t);
-  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
-    name: "Late Auth Project",
-    path: businessRepo,
-    squadId: "starter-squad",
-  });
-  assert.equal(project.status, 201);
-  await seedIntegratedMission(
-    daemon,
-    businessRepo,
-    worktreesRoot,
-    project.body.id,
-    "mission-late-a",
-    "Late auth A",
-  );
-  await seedIntegratedMission(
-    daemon,
-    businessRepo,
-    worktreesRoot,
-    project.body.id,
-    "mission-late-b",
-    "Late auth B",
-  );
-
-  let releaseAuth!: () => void;
-  const authGate = new Promise<void>((resolve) => {
-    releaseAuth = resolve;
-  });
-  let openCalls = 0;
-  const slowApi = {
-    ...api,
-    async openMissionExternally() {
-      openCalls += 1;
-      await authGate;
-      throw new KuroApiError(401, "unauthorized", "unauthorized");
-    },
-  } as KuroApiClient;
-
-  const view = await mount(createElement(WorkbenchScreen, { api: slowApi }));
-  t.after(() => view.unmount());
-  await waitForDom(
-    () => query(view.container, '[data-testid="project-overview"]') !== null,
-    "the Project overview",
-  );
-  await click(query(view.container, '[data-mission-id="mission-late-a"]'));
-  await waitForDom(
-    () => query(view.container, '[data-testid="acceptance-open-editor"]') !== null,
-    "Mission A's acceptance panel",
-  );
-  await click(query(view.container, '[data-testid="acceptance-open-editor"]'));
-  assert.equal(openCalls, 1);
-
-  // Switch to Mission B while Mission A's 401 is still in flight.
-  await click(query(view.container, '[aria-label="返回 Project 概览"]'));
-  await click(query(view.container, '[data-mission-id="mission-late-b"]'));
-  await waitForDom(
-    () =>
-      (query(view.container, '[data-testid="mission-stream"]')?.textContent ?? "").includes(
-        "Late auth B",
-      ) ||
-      (query(view.container, '[data-testid="acceptance-panel"]') !== null &&
-        text(view.container).includes("Late auth B")),
-    "Mission B's panel",
-  );
-
-  // The late 401 must be ignored: no unlock prompt, no Mission A retry.
-  releaseAuth();
-  await flush(500);
-  assert.equal(
-    query(view.container, '[data-testid="control-token-prompt"]'),
-    null,
-    "a stale 401 from Mission A must not open the unlock modal",
-  );
-  assert.equal(openCalls, 1, "Mission A's action must never be retried");
-  assert.match(text(view.container), /Late auth B/);
-});
-
-test("Issue #8 / Round 2 Fix 5: real SSE clean EOF after a Solo follow-up ends without reconnect errors", async (t) => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  class GatedSoloAdapter implements HarnessAdapter {
-    readonly descriptor = descriptorFor(specFor("claude"), {
-      installed: true,
-      version: "0.0.0-solo-eof",
-      binaryPath: null,
-    });
-    private runs = 0;
-
-    async *run(
-      _request: HarnessRunRequest,
-      signal?: AbortSignal,
-    ): AsyncIterable<HarnessStreamEvent> {
-      this.runs += 1;
-      if (this.runs === 1) {
-        yield { type: "completed", summary: "initial" };
-        return;
-      }
-      yield { type: "output", text: "SOLO FOLLOW-UP DELTA\n" };
-      await waitForGate(gate, signal);
-      yield { type: "completed", summary: "follow-up" };
-    }
-  }
-  const { api, businessRepo } = await setup(t, {
-    claudeAdapter: new GatedSoloAdapter(),
-  });
-  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
-    name: "EOF Project",
-    path: businessRepo,
-    agentId: "solo-engineer",
-  });
-  assert.equal(project.status, 201);
-  const mission = await read(() =>
-    api.startMission({ projectId: project.body.id, objective: "Settle cleanly" }),
-  );
-  await waitForValue(
-    async () => {
-      const current = await api.getMission(mission.id);
-      return current.mission.state === "completed" ? current : null;
-    },
-    "the finished Solo Mission",
-  );
-
-  // A settled Mission's stream closes explicitly as terminal, with no error.
-  const closes: string[] = [];
-  const errors: unknown[] = [];
-  let firstLastSequence = 0;
-  api.streamMissionEvents(mission.id, {
-    onEvent: (event) => {
-      if (event.sequence > firstLastSequence) firstLastSequence = event.sequence;
-    },
-    onError: (error) => errors.push(error),
-    onClose: (reason) => closes.push(reason),
-  });
-  await waitForValue(
-    async () => (closes.length > 0 ? true : null),
-    "the initial stream to close",
-  );
-  assert.deepEqual(closes, ["terminal"]);
-  assert.equal(errors.length, 0);
-
-  // A Solo follow-up on the finished Mission streams its delta and then closes
-  // cleanly as terminal (not as an unexpected drop that keeps retrying).
-  const follow = api.followUpMission(mission.id, { message: "Continue once" });
-  await flush(50);
-  const followCloses: string[] = [];
-  const followErrors: unknown[] = [];
-  let sawDelta = false;
-  let sawTerminalEvent = false;
-  api.streamMissionEvents(mission.id, {
-    // Resume AFTER the first turn's terminal event so this stream cannot pass by
-    // replaying that historical terminal event.
-    after: firstLastSequence,
-    onEvent: (event) => {
-      if (
-        event.type === "harness.output" &&
-        JSON.stringify(event.payload).includes("SOLO FOLLOW-UP DELTA")
-      ) {
-        sawDelta = true;
-      }
-      if (event.type === "mission.completed") sawTerminalEvent = true;
-    },
-    onError: (error) => followErrors.push(error),
-    onClose: (reason) => followCloses.push(reason),
-  });
-  release();
-  await follow;
-  await waitForValue(
-    async () => (followCloses.length > 0 ? true : null),
-    "the follow-up stream to close",
-  );
-  assert.equal(sawDelta, true);
-  assert.equal(
-    sawTerminalEvent,
-    false,
-    "the follow-up stream starts after the first turn's terminal event",
-  );
-  assert.deepEqual(followCloses, ["terminal"]);
-  assert.equal(followErrors.length, 0);
-  assert.ok(firstLastSequence > 0);
-});
-
-test("Issue #8 / Round 2 Fix 5: a real transport drop reconnects from the last sequence over HTTP", async (t) => {
-  const { daemon, api, businessRepo } = await setup(t);
-  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
-    name: "Drop Project",
-    path: businessRepo,
-    squadId: "starter-squad",
-  });
-  assert.equal(project.status, 201);
-  const mission = daemon.store.createMission({
-    id: "mission-drop",
-    projectId: project.body.id,
-    objective: "Survive a transport drop",
-    mode: "squad",
-    squadId: "starter-squad",
-    leaderAgentId: "solo-engineer",
-  });
-  daemon.store.updateMissionState(mission.id, "planning");
-  daemon.store.updateMissionState(mission.id, "executing");
-
-  // A real loopback proxy that kills the FIRST SSE connection after one chunk.
-  const upstream = new URL(api.baseUrl);
-  let dropped = false;
-  const sseRequests: { url: string; afterDrop: boolean }[] = [];
-  const proxy = createServer((incoming, response) => {
-    const isEvents = (incoming.url ?? "").includes("/events");
-    if (isEvents) {
-      sseRequests.push({
-        url: incoming.url ?? "",
-        afterDrop: dropped,
-      });
-    }
-    const upstreamRequest = httpRequest(
-      {
-        host: upstream.hostname,
-        port: upstream.port,
-        path: incoming.url,
-        method: incoming.method,
-        headers: incoming.headers,
-      },
-      (upstreamResponse) => {
-        response.writeHead(
-          upstreamResponse.statusCode ?? 502,
-          upstreamResponse.headers,
-        );
-        if (isEvents && !dropped) {
-          upstreamResponse.once("data", (chunk: Buffer) => {
-            // Flush the first frame, give the client a moment to parse it, then
-            // tear the transport down and only THEN report the drop.
-            response.write(chunk, () => {
-              setTimeout(() => {
-                response.destroy();
-                upstreamResponse.destroy();
-                dropped = true;
-              }, 300);
-            });
-          });
-          return;
-        }
-        upstreamResponse.pipe(response);
-      },
-    );
-    upstreamRequest.on("error", () => response.destroy());
-    incoming.pipe(upstreamRequest);
-  });
-  t.after(() => {
-    proxy.close();
-  });
-  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-  const proxyPort = (proxy.address() as AddressInfo).port;
-  const proxied = createKuroApiClient({
-    baseUrl: `http://127.0.0.1:${proxyPort}`,
-    controlToken: daemon.controlToken,
-  });
-
-  const view = await mount(createElement(WorkbenchScreen, { api: proxied }));
-  t.after(() => view.unmount());
-  await waitForDom(
-    () => query(view.container, '[data-testid="project-overview"]') !== null,
-    "the Project overview",
-  );
-  await click(query(view.container, '[data-mission-id="mission-drop"]'));
-  await waitForDom(
-    () => sseRequests.length > 0,
-    "the SSE connection to open",
-  );
-  // Let the Daemon's subscription attach before publishing the live frame.
-  await flush(150);
-  // The first frame is a LIVE event published after mount, so its appearance in
-  // the DOM proves the client actually received it over SSE before the drop.
-  const before = daemon.store.appendEvent({
-    missionId: mission.id,
-    type: "harness.output",
-    payload: {
-      leaderSession: true,
-      turnId: "turn-drop",
-      text: "BEFORE THE DROP\n",
-    },
-  });
-  daemon.bus.publish(before);
-  await waitForDom(
-    () =>
-      (query(view.container, '[data-testid="mission-stream"]')?.textContent ?? "")
-        .includes("BEFORE THE DROP"),
-    "the live event before the drop",
-  );
-  await waitForDom(() => dropped, "the proxy to drop the first connection");
-
-  // After the reconnect, a live event published on the bus must be rendered.
-  const after = daemon.store.appendEvent({
-    missionId: mission.id,
-    type: "harness.output",
-    payload: {
-      leaderSession: true,
-      turnId: "turn-drop",
-      text: "AFTER THE RECONNECT\n",
-    },
-  });
-  daemon.bus.publish(after);
-  await waitForDom(
-    () =>
-      (query(view.container, '[data-testid="mission-stream"]')?.textContent ?? "")
-        .includes("AFTER THE RECONNECT"),
-    "the event delivered after reconnecting",
-    10_000,
-  );
-  assert.doesNotMatch(
-    view.container.textContent ?? "",
-    /Mission 事件流已断开|Mission 事件流中断/,
-    "a recovered drop leaves no error banner",
-  );
-  const resumed = sseRequests.filter((request) => request.afterDrop);
-  assert.ok(resumed.length > 0, "the client reconnected after the drop");
-  const resumedAfter = resumed.map((request) => {
-    const after = new URL(`http://localhost${request.url}`).searchParams.get(
-      "after",
-    );
-    return after;
-  });
-  assert.ok(
-    resumedAfter.includes(String(before.sequence)),
-    `the reconnect resumed after the last received sequence (${before.sequence}), got ${resumedAfter.join(",")}`,
-  );
-});
-
-test("Issue #8 / Round 2 Fix 8: a transient Worker diff error clears on the next successful poll", async (t) => {
-  let calls = 0;
-  const api = {
-    async getWorkerRunDiff() {
-      calls += 1;
-      if (calls === 1) throw new Error("transient diff failure");
-      return {
-        missionId: "mission-drawer",
-        workerRunId: "run-drawer",
-        source: "worktree" as const,
-        baseCommit: null,
-        headCommit: null,
-        changedFiles: ["src.ts"],
-        untrackedFiles: [],
-        patch: [
-          "diff --git a/src.ts b/src.ts",
-          "--- a/src.ts",
-          "+++ b/src.ts",
-          "@@ -1 +1 @@",
-          "-export const answer = 1;",
-          "+export const answer = 2;",
-          "",
-        ].join("\n"),
-      };
-    },
-  } as unknown as KuroApiClient;
-  const detail: MissionDetail = {
-    mission: {
-      id: "mission-drawer",
-      projectId: "project-drawer",
-      objective: "Drawer recovery",
-      state: "executing",
-      mode: "squad",
-      squadId: "starter-squad",
-      leaderAgentId: "solo-engineer",
-      createdAt: "2026-01-01T00:00:00.000Z",
-      updatedAt: "2026-01-01T00:00:00.000Z",
-      completedAt: null,
-      failureReason: null,
-    },
-    tasks: [
-      {
-        id: "task-drawer",
-        missionId: "mission-drawer",
-        objective: "Write src.ts",
-        acceptanceCriteria: [],
-        writeScope: ["src.ts"],
-        dependsOn: [],
-        state: "running",
-        createdAt: "2026-01-01T00:00:00.000Z",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-      },
-    ],
-    workerRuns: [
-      {
-        id: "run-drawer",
-        missionId: "mission-drawer",
-        taskId: "task-drawer",
-        attempt: 1,
-        agentId: "coder",
-        harnessId: "codex",
-        state: "running",
-        contextSnapshotId: null,
-        worktreePath: "/tmp/worktree",
-        branch: "kuro/run-drawer",
-        permissionMode: "workspace-write",
-        summary: null,
-        nativeSessionId: null,
-        baseCommit: null,
-        preservedWorktree: false,
-        startedAt: "2026-01-01T00:00:00.000Z",
-        finishedAt: null,
-        failureReason: null,
-      },
-    ],
-    changeSets: [],
-    friction: [],
-    events: [],
-    plans: [],
-    reviews: [],
-    integration: null,
-    acceptance: null,
-    humanInterventions: [],
-    permissionRequests: [],
-  };
-
-  const view = await mount(
-    createElement(WorkerDrawer, {
-      api,
-      detail,
-      liveEvents: [],
-      workerRunId: "run-drawer",
-      harnesses: [],
-      pending: false,
-      onClose: () => {},
-      onPause: async () => {},
-      onCancel: async () => {},
-      onInterject: async () => {},
-    }),
-  );
-  t.after(() => view.unmount());
-  await waitForDom(
-    () => text(view.container).includes("transient diff failure"),
-    "the transient diff error",
-  );
-  await waitForDom(
-    () => query(view.container, '[data-testid="diff-view"]') !== null,
-    "the recovered diff",
-  );
-  assert.doesNotMatch(
-    text(view.container),
-    /transient diff failure/,
-    "a successful poll clears the stale error",
-  );
-  assert.match(text(view.container), /answer = 2/);
-});
-
-test("Issue #8 / Round 2 Fix 10: only the topmost modal handles Escape and Tab", async (t) => {
-  const { createElement: h } = await import("react");
-  const { ControlTokenPrompt } = await import(
-    "../src/workbench/ControlTokenPrompt.tsx"
-  );
-  const closes = { first: 0, second: 0 };
-  const view = await mount(
-    h("div", null,
-      h(ControlTokenPrompt, {
-        pending: false,
-        onSubmit: async () => {},
-        onClose: () => {
-          closes.first += 1;
-        },
-      }),
-      h(ControlTokenPrompt, {
-        pending: false,
-        onSubmit: async () => {},
-        onClose: () => {
-          closes.second += 1;
-        },
-      }),
-    ),
-  );
-  t.after(() => view.unmount());
-
-  const dialogs = [
-    ...view.container.querySelectorAll<HTMLElement>(
-      '[data-testid="control-token-prompt"]',
-    ),
-  ];
-  assert.equal(dialogs.length, 2);
-  const top = dialogs[1]!;
-  const topInput = top.querySelector<HTMLInputElement>(
-    'input[aria-label="Control Token"]',
-  )!;
-  await act(async () => {
-    topInput.focus();
-    document.dispatchEvent(
-      new window.KeyboardEvent("keydown", {
-        key: "Tab",
-        shiftKey: true,
-        bubbles: true,
-      }),
-    );
-  });
-  assert.ok(
-    top.contains(document.activeElement),
-    "Tab is trapped inside the topmost modal",
-  );
-
-  await act(async () => {
-    document.dispatchEvent(
-      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-    );
-  });
-  assert.equal(closes.first, 0, "the lower modal never handles Escape");
-  assert.equal(closes.second, 1, "only the topmost modal closes");
-});
-
-test("Issue #8 / Round 2 Fix 3: the UI refuses a merge whose Integration branch moved past the reviewed HEAD", async (t) => {
-  const { daemon, api, businessRepo, worktreesRoot } = await setup(t);
-  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
-    name: "Pinned UI Project",
-    path: businessRepo,
-    squadId: "starter-squad",
-  });
-  assert.equal(project.status, 201);
-  const missionId = "mission-pinned-ui";
-  await seedIntegratedMission(
-    daemon,
-    businessRepo,
-    worktreesRoot,
-    project.body.id,
-    missionId,
-    "Pinned UI acceptance",
-  );
-
-  // An external commit lands on the integration branch AFTER integration. The
-  // human has not reviewed it, so the pinned merge must be refused.
-  const integrationPath = path.join(worktreesRoot, `${missionId}-integration`);
-  await writeFile(
-    path.join(integrationPath, "src.ts"),
-    "export const answer = 50;\n",
-    "utf8",
-  );
-  await runGit(integrationPath, ["add", "--all"]);
-  await gitCommit(integrationPath, "feat: unreviewed follow-up commit");
-
-  const view = await mount(createElement(WorkbenchScreen, { api }));
-  t.after(() => view.unmount());
-  await waitForDom(
-    () => query(view.container, '[data-testid="project-overview"]') !== null,
-    "the Project overview",
-  );
-  await click(query(view.container, `[data-mission-id="${missionId}"]`));
-  await waitForDom(
-    () => query(view.container, '[data-testid="acceptance-merge"]') !== null,
-    "the Acceptance Boundary",
-  );
-  await click(query(view.container, '[data-testid="acceptance-merge"]'));
-  await waitForDom(
-    () => /refuse to (merge|accept) commits/.test(text(view.container)),
-    "the pinned-merge refusal",
-  );
-  const detail = await read(() => api.getMission(missionId));
-  assert.equal(
-    detail.mission.state,
-    "awaiting_acceptance",
-    "a refused merge never accepts the Mission",
-  );
-});
-
 test("Issue #8 / Round 3 Fix 5: unmounting a background modal keeps focus in the topmost modal", async (t) => {
   const { createElement: h, Fragment, useState } = await import("react");
   const { ControlTokenPrompt } = await import(
@@ -3159,5 +2537,245 @@ test("Issue #8 / Round 4 Fix 4: closing the topmost modal returns focus into the
   assert.ok(
     document.activeElement === lowerInput,
     "focus moves back into the newly topmost modal",
+  );
+});
+
+test("Issue #8 / Round 5 Fix 3: DiffView reports an unparseable patch instead of an empty diff", async (t) => {
+  const view = await mount(
+    createElement(DiffView, { patch: "this is definitely not a diff\n" }),
+  );
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="diff-parse-error"]') !== null,
+    "the diff parse error",
+  );
+  assert.match(text(view.container), /Diff 解析失败/);
+});
+
+test("Issue #8 / Round 5 Fix 3: acceptMission refuses an incomplete integrated diff at the action layer", async (t) => {
+  const head = "a".repeat(40);
+  const project = {
+    id: "project-incomplete",
+    name: "Incomplete",
+    path: "/tmp/incomplete",
+    squad: "starter-squad",
+    leader: "solo-engineer",
+    mode: "squad" as const,
+    registeredAt: "2026-01-01T00:00:00.000Z",
+    body: "",
+  };
+  const mission = {
+    id: "mission-incomplete",
+    projectId: project.id,
+    objective: "Incomplete diff",
+    state: "awaiting_acceptance" as const,
+    mode: "squad" as const,
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: null,
+    failureReason: null,
+  };
+  const integration = {
+    id: "integration-incomplete",
+    missionId: mission.id,
+    branch: "kuro/mission-incomplete/integration",
+    baseCommit: "b".repeat(40),
+    headCommit: head,
+    state: "merged" as const,
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: "/tmp/incomplete-worktree",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const detail: MissionDetail = {
+    mission,
+    tasks: [],
+    workerRuns: [],
+    changeSets: [],
+    friction: [],
+    events: [],
+    plans: [],
+    reviews: [],
+    integration,
+    acceptance: null,
+    humanInterventions: [],
+    permissionRequests: [],
+  };
+  let mergeCalls = 0;
+  const stub = {
+    baseUrl: "http://stub",
+    hasControlToken: true,
+    setControlToken() {},
+    async getHealth() {
+      return {
+        status: "ok" as const,
+        homeRepoPath: "/tmp/home",
+        homeHeadCommit: null,
+        stateDbPath: "/tmp/state.db",
+      };
+    },
+    async listAgents() {
+      return [];
+    },
+    async listSquads() {
+      return [];
+    },
+    async listHarnesses() {
+      return [];
+    },
+    async listProjects() {
+      return [project];
+    },
+    async listMissions() {
+      return [mission];
+    },
+    async getMission() {
+      return detail;
+    },
+    async getMissionAcceptance() {
+      return {
+        missionId: mission.id,
+        missionState: mission.state,
+        integrationBranch: integration.branch,
+        integrationWorktreePath: integration.worktreePath,
+        integrationState: "merged" as const,
+        conflicts: [],
+        crossMissionOverlaps: [],
+        changedFiles: integration.changedFiles,
+        primaryBranch: "main",
+        primaryDirty: false,
+        primaryModifiedFiles: [],
+        availableActions: [
+          "merge" as const,
+          "keep_branch" as const,
+          "pr_handoff" as const,
+          "polish" as const,
+        ],
+        blockedReasons: [],
+        acceptance: null,
+        pullRequest: null,
+      };
+    },
+    async getMissionIntegrationDiff() {
+      return {
+        missionId: mission.id,
+        integrationBranch: integration.branch,
+        baseCommit: integration.baseCommit,
+        headCommit: head,
+        changedFiles: integration.changedFiles,
+        // Header-only: a truncated/incomplete patch.
+        patch: "diff --git a/src.ts b/src.ts\n",
+      };
+    },
+    async getProjectFileOverlaps() {
+      return { projectId: project.id, overlaps: [] };
+    },
+    streamMissionEvents() {
+      return () => {};
+    },
+    async mergeMission() {
+      mergeCalls += 1;
+      throw new Error("mergeMission must not be called for an incomplete diff");
+    },
+  } as unknown as KuroApiClient;
+
+  let controller: WorkbenchController | null = null;
+  function Harness() {
+    const workbench = useWorkbench(stub);
+    controller = workbench;
+    return createElement(WorkbenchView, { controller: workbench, api: stub });
+  }
+  const view = await mount(createElement(Harness));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await click(query(view.container, `[data-mission-id="${mission.id}"]`));
+  await waitForDom(
+    () => query(view.container, '[data-testid="acceptance-panel"]') !== null,
+    "the Acceptance Boundary",
+  );
+  await waitForDom(
+    () => text(view.container).includes("解析失败，无法完整审阅，验收已禁用"),
+    "the incomplete-diff block reason",
+  );
+  assert.ok(controller !== null);
+  await act(async () => {
+    await controller!.actions.accept(mission.id, "merge");
+  });
+  assert.equal(mergeCalls, 0);
+  assert.match(
+    text(view.container),
+    /整合 Diff 无法完整审阅，已拒绝验收/,
+  );
+});
+
+test("Issue #8 / Round 5 Fix 5: a detached root trigger falls back safely when the last modal closes", async (t) => {
+  const { createElement: h, useState } = await import("react");
+  const { ControlTokenPrompt } = await import(
+    "../src/workbench/ControlTokenPrompt.tsx"
+  );
+  function Harness() {
+    const [open, setOpen] = useState(false);
+    const [triggerMounted, setTriggerMounted] = useState(true);
+    return h(
+      "div",
+      null,
+      triggerMounted
+        ? h(
+            "button",
+            {
+              "data-testid": "detached-trigger",
+              onClick: () => {
+                setOpen(true);
+                // The trigger is removed while the dialog is open (a route
+                // change, list refresh, etc.).
+                setTriggerMounted(false);
+              },
+            },
+            "open",
+          )
+        : null,
+      open
+        ? h(ControlTokenPrompt, {
+            pending: false,
+            onSubmit: async () => {},
+            onClose: () => setOpen(false),
+          })
+        : null,
+    );
+  }
+  const view = await mount(h(Harness));
+  t.after(() => view.unmount());
+  const trigger = query(view.container, '[data-testid="detached-trigger"]');
+  assert.ok(trigger);
+  await click(trigger);
+  await waitForDom(
+    () => query(view.container, '[data-testid="control-token-prompt"]') !== null,
+    "the dialog",
+  );
+  await act(async () => {
+    document.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+  });
+  await waitForDom(
+    () => query(view.container, '[data-testid="control-token-prompt"]') === null,
+    "the dialog to close",
+  );
+  assert.ok(
+    document.activeElement !== trigger,
+    "focus never returns to a detached trigger",
+  );
+  assert.ok(
+    document.activeElement === document.body ||
+      view.container.contains(document.activeElement),
+    "focus lands on a safe fallback",
   );
 });

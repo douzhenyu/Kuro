@@ -3,7 +3,7 @@ import { Plus, Wifi, WifiOff, X } from "lucide-react";
 import type { KuroApiClient } from "../lib/api";
 import { cn } from "../lib/cn";
 import { AcceptancePanel } from "./AcceptancePanel";
-import { inspectPatch } from "./DiffView";
+import { inspectPatch } from "./patchInspection";
 import { MissionComposer } from "./MissionComposer";
 import { MissionHeader } from "./MissionHeader";
 import { MissionInspector, type InspectorMode } from "./MissionInspectors";
@@ -77,7 +77,10 @@ export function WorkbenchView({
   const diffInspection = useMemo(
     () =>
       state.integrationDiff !== null
-        ? inspectPatch(state.integrationDiff.patch)
+        ? inspectPatch(
+            state.integrationDiff.patch,
+            state.mission?.integration?.changedFiles,
+          )
         : null,
     [state.integrationDiff],
   );

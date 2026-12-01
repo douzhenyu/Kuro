@@ -111,6 +111,54 @@ export async function git(
 }
 
 /**
+ * Neutralizes every EFFECTIVE repository-configured helper before a read-only
+ * Git operation. `--no-textconv`/`--no-ext-diff` do NOT disable `.gitattributes`
+ * clean/process filters or an fsmonitor hook, which are configured commands Git
+ * would execute while comparing a worktree. The enumeration uses `--includes`
+ * (system/global config are already neutralized by `gitEnvironment`) so
+ * `[include]`/`[includeIf]` files cannot smuggle a filter in, and any
+ * `git config` failure other than "no matches" fails CLOSED.
+ */
+export async function safeReadConfigArgs(cwd: string): Promise<string[]> {
+  const keys = await git(
+    cwd,
+    [
+      "config",
+      "--includes",
+      "--name-only",
+      "--get-regexp",
+      "^filter\\..*\\.(clean|process|smudge|required)$",
+    ],
+    // Exit 1 means "no matching keys"; any other failure is fatal.
+    { allowedExitCodes: [1] },
+  );
+  const filters = new Set<string>();
+  for (const line of keys.split("\n")) {
+    const match = /^filter\.(.+)\.(clean|process|smudge|required)$/.exec(
+      line.trim(),
+    );
+    if (match !== null) filters.add(match[1]!);
+  }
+  const args = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    `core.hooksPath=${devNull}`,
+    "-c",
+    "diff.external=",
+  ];
+  for (const name of [...filters].sort()) {
+    for (const attribute of ["clean", "process", "smudge"]) {
+      args.push("-c", `filter.${name}.${attribute}=`);
+    }
+    args.push("-c", `filter.${name}.required=false`);
+  }
+  return args;
+}
+
+/**
  * Stops Git from interpreting pathspec magic. `--` only ends option parsing:
  * `*`, `?`, `[...]`, and `:(...)` in a hand-authored file name would still act
  * as globs, so staging (or deleting) `notes/[draft].md` could silently touch a

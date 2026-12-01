@@ -1615,6 +1615,9 @@ test("the acceptance view never executes a repository fsmonitor hook", async (t)
 
   const marker = path.join(root, "acceptance-fsmonitor-marker.log");
   const script = path.join(root, "acceptance-fsmonitor.sh");
+  const filterMarker = path.join(root, "acceptance-filter-marker.log");
+  const filterScript = path.join(root, "acceptance-filter.sh");
+  const included = path.join(root, "acceptance-included.config");
   const { chmod, rm } = await import("node:fs/promises");
   const { existsSync } = await import("node:fs");
   await writeFile(
@@ -1623,13 +1626,41 @@ test("the acceptance view never executes a repository fsmonitor hook", async (t)
     "utf8",
   );
   await chmod(script, 0o755);
+  await writeFile(
+    filterScript,
+    '#!/bin/sh\necho executed >> "$1"\ncat\n',
+    "utf8",
+  );
+  await chmod(filterScript, 0o755);
+  await writeFile(
+    included,
+    `[filter "evil"]\n\tclean = ${filterScript} ${filterMarker}\n\trequired = false\n`,
+    "utf8",
+  );
+  await runGit(businessRepo, ["config", "--local", "include.path", included]);
   await runGit(businessRepo, ["config", "--local", "core.fsmonitor", script]);
   await rm(marker, { force: true });
+  await rm(filterMarker, { force: true });
 
   // Control: a plain status DOES execute the configured hook.
   await runGit(businessRepo, ["status", "--porcelain"]).catch(() => "");
   assert.equal(existsSync(marker), true, "the fsmonitor hook runs plainly");
+  // Control: a plain diff DOES execute the include-sourced filter.
+  await writeFile(
+    path.join(businessRepo, ".gitattributes"),
+    "* filter=evil\n",
+    "utf8",
+  );
+  // A tracked MODIFIED file is what makes `git diff` apply the clean filter.
+  await writeFile(
+    path.join(businessRepo, "src.ts"),
+    "export const answer = 999;\n",
+    "utf8",
+  );
+  await runGit(businessRepo, ["diff", "--no-color"]).catch(() => "");
+  assert.equal(existsSync(filterMarker), true, "the included filter runs plainly");
   await rm(marker, { force: true });
+  await rm(filterMarker, { force: true });
 
   const acceptance = await getJson<{ missionState: string }>(
     `${url}/api/missions/${mission.id}/acceptance`,
@@ -1639,6 +1670,11 @@ test("the acceptance view never executes a repository fsmonitor hook", async (t)
     existsSync(marker),
     false,
     "the acceptance view never executes the target repository's fsmonitor",
+  );
+  assert.equal(
+    existsSync(filterMarker),
+    false,
+    "the acceptance view never executes an [include]-sourced filter",
   );
 });
 
@@ -1708,4 +1744,125 @@ test("untracked inline diffs enforce the total byte cap and refuse symlinks", as
     controlHeaders(daemon),
   );
   assert.equal(cancelled.status, 200);
+});
+
+test("untracked reads count skipped binary bytes and reject intermediate symlinks", async () => {
+  const { untrackedFilePatches } = await import("../src/untrackedDiff.ts");
+  const root = await makeTempDir("untracked-budget");
+  const outside = await makeTempDir("untracked-outside");
+  await writeFile(path.join(root, "a.bin"), Buffer.alloc(200 * 1024));
+  await writeFile(path.join(root, "b.md"), "B".repeat(200 * 1024), "utf8");
+  await writeFile(path.join(root, "c.md"), "C".repeat(200 * 1024), "utf8");
+  const patch = await untrackedFilePatches(root, [
+    "a.bin",
+    "b.md",
+    "c.md",
+  ]);
+  // The binary read counts against the 512 KB budget: b.md fits, c.md does not.
+  assert.match(patch, /diff --git a\/b\.md b\/b\.md/);
+  assert.doesNotMatch(patch, /diff --git a\/c\.md b\/c\.md/);
+  assert.doesNotMatch(patch, /diff --git a\/a\.bin b\/a\.bin/);
+
+  // An intermediate DIRECTORY symlink is rejected even though the leaf is a
+  // real file in the outside directory.
+  await writeFile(path.join(outside, "inside.md"), "SECRET\n", "utf8");
+  await symlink(outside, path.join(root, "linkdir"));
+  await symlink(
+    path.join(outside, "inside.md"),
+    path.join(root, "leak.md"),
+  );
+  await writeFile(path.join(root, "ok.md"), "ok line\n", "utf8");
+  const guarded = await untrackedFilePatches(root, [
+    "linkdir/inside.md",
+    "leak.md",
+    "ok.md",
+  ]);
+  assert.doesNotMatch(guarded, /linkdir\/inside\.md/);
+  assert.doesNotMatch(guarded, /leak\.md/);
+  assert.doesNotMatch(guarded, /SECRET/);
+  assert.match(guarded, /diff --git a\/ok\.md b\/ok\.md/);
+});
+
+test("branch cleanup never runs a reference-transaction hook and reports a moved branch accurately", async (t) => {
+  const { daemon, root, businessRepo, worktreesRoot } = await setup(t);
+  const { chmod, mkdir, rm, writeFile: write } = await import("node:fs/promises");
+  const { existsSync } = await import("node:fs");
+  const project = await registerProject(
+    `http://127.0.0.1:0`,
+    businessRepo,
+  ).catch(() => null);
+  void project;
+  const hookDir = path.join(root, "hooks");
+  const hookMarker = path.join(root, "reference-transaction-marker.log");
+  await mkdir(hookDir, { recursive: true });
+  const hook = path.join(hookDir, "reference-transaction");
+  await write(
+    hook,
+    `#!/bin/sh\nstate="$(cat)"\necho "$state" >> "${hookMarker}"\nexit 0\n`,
+    "utf8",
+  );
+  await chmod(hook, 0o755);
+  await runGit(businessRepo, ["config", "--local", "core.hooksPath", hookDir]);
+
+  // Control: a plain branch deletion DOES run the hook.
+  await runGit(businessRepo, ["branch", "cleanup-control"]);
+  await rm(hookMarker, { force: true });
+  await runGit(businessRepo, ["branch", "-D", "cleanup-control"]);
+  assert.equal(existsSync(hookMarker), true, "a plain deletion runs the hook");
+
+  // Build an integration branch + checkout for one Mission, pinned at HEAD.
+  const missionId = "mission-cleanup-hook";
+  const branch = daemon.worktrees.integrationBranchFor(missionId);
+  const worktreePath = daemon.worktrees.integrationWorktreePathFor(missionId);
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
+  const headCommit = await runGit(worktreePath, ["rev-parse", "HEAD"]);
+  await rm(hookMarker, { force: true });
+  const released = await daemon.worktrees.releaseIntegration({
+    repoPath: businessRepo,
+    missionId,
+    deleteBranch: true,
+    expectedHeadCommit: headCommit,
+  });
+  assert.deepEqual(released, {
+    worktreeRemoved: true,
+    branchDeleted: true,
+  });
+  assert.equal(
+    existsSync(hookMarker),
+    false,
+    "pinned cleanup must not run a reference-transaction hook",
+  );
+
+  // A moved branch is preserved, while the checkout is still removed.
+  const missionId2 = "mission-cleanup-moved";
+  const branch2 = daemon.worktrees.integrationBranchFor(missionId2);
+  const worktreePath2 = daemon.worktrees.integrationWorktreePathFor(missionId2);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    branch2,
+    worktreePath2,
+    "HEAD",
+  ]);
+  await writeFile(path.join(worktreePath2, "src.ts"), "export const a = 1;\n", "utf8");
+  await runGit(worktreePath2, ["add", "--all"]);
+  await gitCommit(worktreePath2, "feat: move the cleanup branch");
+  const movedHead = await runGit(worktreePath2, ["rev-parse", "HEAD"]);
+  assert.notEqual(movedHead, baseCommit);
+  const moved = await daemon.worktrees.releaseIntegration({
+    repoPath: businessRepo,
+    missionId: missionId2,
+    deleteBranch: true,
+    expectedHeadCommit: baseCommit,
+  });
+  assert.deepEqual(moved, { worktreeRemoved: true, branchDeleted: false });
+  assert.equal(
+    await runGit(businessRepo, ["rev-parse", "--verify", `refs/heads/${branch2}`]),
+    movedHead,
+    "a moved branch is preserved, not force-deleted",
+  );
+  assert.equal(existsSync(worktreePath2), false);
+  void worktreesRoot;
 });

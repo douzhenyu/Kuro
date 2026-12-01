@@ -1,7 +1,4 @@
-import { constants as fsConstants } from "node:fs";
-import { devNull } from "node:os";
-import { lstat, open, realpath, stat } from "node:fs/promises";
-import path from "node:path";
+import { stat } from "node:fs/promises";
 import type {
   MissionIntegrationDiff,
   MissionIntegrationRecord,
@@ -21,7 +18,8 @@ import {
 import { IntegrationUnavailableError } from "./commander/errors.ts";
 import { WorkerRunNotFoundError } from "./commander/dispatch.ts";
 import type { ExternalLauncher } from "./externalLauncher.ts";
-import { git, gitHead } from "./git.ts";
+import { git, gitHead, safeReadConfigArgs } from "./git.ts";
+import { untrackedFilePatches } from "./untrackedDiff.ts";
 import { canonicalPath, isPathInside } from "./paths.ts";
 import type { RuntimeStore } from "./store.ts";
 
@@ -122,7 +120,7 @@ export class WorkbenchService {
    */
   async integrationDiff(missionId: string): Promise<MissionIntegrationDiff> {
     const { integration, directory } = await this.integrationWorktree(missionId);
-    const configArgs = await safeDiffConfigArgs(directory);
+    const configArgs = await safeReadConfigArgs(directory);
     const patch = await git(
       directory,
       [
@@ -197,7 +195,7 @@ export class WorkbenchService {
     // `git diff <base>` compares the base commit against the working tree, so a
     // running attempt's uncommitted edits are visible without touching its index.
     const base = workerRun.baseCommit;
-    const configArgs = await safeDiffConfigArgs(directory);
+    const configArgs = await safeReadConfigArgs(directory);
     const patch = await git(
       directory,
       [...configArgs, "diff", ...SAFE_DIFF_FLAGS, base],
@@ -295,148 +293,6 @@ export class WorkbenchService {
     }
     return { integration, directory };
   }
-}
-
-/**
- * Neutralizes every EFFECTIVE content filter and worktree accelerator before a
- * read-only diff. `--no-textconv`/`--no-ext-diff` do NOT disable `.gitattributes`
- * clean/process filters or an fsmonitor hook, which are configured commands Git
- * would execute while comparing a worktree. The query uses `--includes` (system
- * and global config are already neutralized by `gitEnvironment`) so
- * `[include]`/`[includeIf]` files cannot smuggle a filter in, and any
- * `git config` failure other than "no matches" fails CLOSED.
- */
-async function safeDiffConfigArgs(directory: string): Promise<string[]> {
-  const keys = await git(
-    directory,
-    [
-      "config",
-      "--includes",
-      "--name-only",
-      "--get-regexp",
-      "^filter\\..*\\.(clean|process|smudge|required)$",
-    ],
-    // Exit 1 means "no matching keys"; any other failure is fatal.
-    { allowedExitCodes: [1] },
-  );
-  const filters = new Set<string>();
-  for (const line of keys.split("\n")) {
-    const match = /^filter\.(.+)\.(clean|process|smudge|required)$/.exec(
-      line.trim(),
-    );
-    if (match !== null) filters.add(match[1]!);
-  }
-  const args = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.untrackedCache=false",
-    "-c",
-    `core.hooksPath=${devNull}`,
-    "-c",
-    "diff.external=",
-  ];
-  for (const name of [...filters].sort()) {
-    for (const attribute of ["clean", "process", "smudge"]) {
-      args.push("-c", `filter.${name}.${attribute}=`);
-    }
-    args.push("-c", `filter.${name}.required=false`);
-  }
-  return args;
-}
-
-/** Upper bounds for inlining untracked files into the review diff. */
-const MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
-const MAX_UNTRACKED_TOTAL_BYTES = 512 * 1024;
-const MAX_UNTRACKED_TOTAL_LINES = 20_000;
-const UNTRACKED_READ_CHUNK_BYTES = 64 * 1024;
-/** Atomically refuse symlinks on platforms that support O_NOFOLLOW. */
-const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
-
-/**
- * Builds standard `new file` unified-diff blocks for untracked files by reading
- * them directly in Node. Every read is FD-bound: the canonical parent directory
- * is verified inside the worktree, the file is opened with `O_NOFOLLOW`, and its
- * type/size are checked on the open handle before a bounded read. Symlinks
- * (including a symlink swapped in after the path check), binary files, files
- * over the per-file or total byte cap, and diff-hostile paths are skipped; they
- * still appear in `untrackedFiles` so the UI can list them honestly.
- */
-async function untrackedFilePatches(
-  directory: string,
-  files: readonly string[],
-): Promise<string> {
-  const blocks: string[] = [];
-  let remainingLines = MAX_UNTRACKED_TOTAL_LINES;
-  let remainingBytes = MAX_UNTRACKED_TOTAL_BYTES;
-  for (const file of files) {
-    if (remainingLines <= 0 || remainingBytes <= 0) break;
-    if (file.length === 0 || /[\s"\\]/.test(file)) continue;
-    const absolute = path.resolve(directory, file);
-    if (!isPathInside(absolute, directory)) continue;
-    const parent = await realpath(path.dirname(absolute)).catch(() => null);
-    // The parent may BE the worktree root (a file created at its top level);
-    // `isPathInside` is strict, so compare equality separately.
-    if (
-      parent === null ||
-      (parent !== directory && !isPathInside(parent, directory))
-    ) {
-      continue;
-    }
-    const candidate = path.join(parent, path.basename(absolute));
-    // Windows has no O_NOFOLLOW; an lstat there is a best-effort symlink refusal.
-    if (NOFOLLOW === 0) {
-      const info = await lstat(candidate).catch(() => null);
-      if (info === null || !info.isFile()) continue;
-    }
-    const handle = await open(
-      candidate,
-      fsConstants.O_RDONLY | NOFOLLOW,
-    ).catch(() => null);
-    if (handle === null) continue;
-    try {
-      const info = await handle.stat().catch(() => null);
-      if (info === null || !info.isFile() || info.size === 0) continue;
-      const limit = Math.min(MAX_UNTRACKED_FILE_BYTES, remainingBytes);
-      if (info.size > limit) continue;
-      const chunks: Buffer[] = [];
-      let total = 0;
-      while (total <= limit) {
-        const chunk = Buffer.alloc(
-          Math.min(UNTRACKED_READ_CHUNK_BYTES, limit + 1 - total),
-        );
-        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
-        if (bytesRead === 0) break;
-        chunks.push(chunk.subarray(0, bytesRead));
-        total += bytesRead;
-      }
-      if (total === 0 || total > limit) continue;
-      const buffer = Buffer.concat(chunks, total);
-      if (buffer.subarray(0, 8000).includes(0)) continue;
-      const lines = buffer.toString("utf8").split("\n");
-      if (lines[lines.length - 1] === "") lines.pop();
-      const shown = lines.slice(0, Math.max(0, remainingLines));
-      if (shown.length === 0) continue;
-      remainingLines -= shown.length;
-      remainingBytes -= total;
-      blocks.push(
-        [
-          `diff --git a/${file} b/${file}`,
-          "new file mode 100644",
-          "--- /dev/null",
-          `+++ b/${file}`,
-          `@@ -0,0 +1,${shown.length} @@`,
-          ...shown.map((line) => `+${line}`),
-          "",
-        ].join("\n"),
-      );
-    } finally {
-      await handle.close().catch(() => {
-        // The read outcome is authoritative; a close failure changes nothing.
-      });
-    }
-  }
-  return blocks.join("");
 }
 
 function splitNul(output: string): string[] {

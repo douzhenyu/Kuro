@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { FolderGit2, X } from "lucide-react";
 import type { AgentDefinition, ProjectBinding, SquadDefinition } from "@kuro/core";
 import {
@@ -36,7 +37,7 @@ export function NewProjectDialog({
     setupHook?: string;
   }) => Promise<ProjectBinding | null>;
 }) {
-  const dialogRef = useModalA11y(onClose);
+  const dialogRef = useModalA11y();
   const [name, setName] = useState("");
   const [path, setPath] = useState("");
   const [draft, setDraft] = useState<BindingDraft>(() =>
@@ -84,24 +85,28 @@ export function NewProjectDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1D1D1F]/20 px-4">
-      <div
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <Dialog.Overlay className="fixed inset-0 z-50 bg-[#1D1D1F]/20" />
+      <Dialog.Content
         ref={dialogRef}
-        role="dialog"
         aria-modal="true"
-        aria-labelledby="new-project-title"
+        aria-describedby={undefined}
         data-testid="new-project-dialog"
-        className="w-full max-w-[520px] overflow-hidden rounded-2xl border border-[#ECECE9] bg-white shadow-2xl"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        onCloseAutoFocus={(event) => event.preventDefault()}
+        className="fixed top-1/2 left-1/2 z-50 max-h-[90vh] w-full max-w-[520px] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-[#ECECE9] bg-white shadow-2xl"
       >
         <header className="flex items-center justify-between border-b border-[#F0F0ED] px-4 py-3">
           <div className="flex items-center gap-2">
             <FolderGit2 className="h-4 w-4 text-[#1D1D1F]" />
-            <span
-              id="new-project-title"
-              className="text-[13px] font-semibold text-[#1D1D1F]"
-            >
+            <Dialog.Title className="text-[13px] font-semibold text-[#1D1D1F]">
               登记本地 Git 仓库为 Project
-            </span>
+            </Dialog.Title>
           </div>
           <button type="button" onClick={onClose} aria-label="关闭新建 Project">
             <X className="h-4 w-4 text-[#86868B]" />
@@ -156,7 +161,7 @@ export function NewProjectDialog({
             登记 Project
           </PrimaryButton>
         </footer>
-      </div>
-    </div>
+      </Dialog.Content>
+    </Dialog.Root>
   );
 }
