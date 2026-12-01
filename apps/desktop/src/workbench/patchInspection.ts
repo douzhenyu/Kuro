@@ -4,30 +4,45 @@ export type PatchInspection =
   | { ok: true; files: FileData[] }
   | { ok: false; error: string };
 
-/** Metadata-only Git blocks that legitimately carry no `@@` hunks. */
-const METADATA_ONLY_MARKERS = [
-  "Binary files",
-  "GIT binary patch",
-  "old mode",
-  "new mode",
-  "similarity index",
-  "rename from",
-  "rename to",
-  "copy from",
-  "copy to",
-];
+const EMPTY_SHA1 = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+const EMPTY_SHA256 =
+  "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
+
+/** A Git zero hash uses any abbreviation length (4..64). */
+function isZeroHash(hash: string): boolean {
+  return /^0{4,64}$/.test(hash);
+}
+
+/** A prefix (4..40 SHA-1 / 4..64 SHA-256) of a known empty-blob hash. */
+function isEmptyBlobHash(hash: string): boolean {
+  return (
+    (hash.length >= 4 && hash.length <= 40 && EMPTY_SHA1.startsWith(hash)) ||
+    (hash.length >= 4 && hash.length <= 64 && EMPTY_SHA256.startsWith(hash))
+  );
+}
 
 /**
- * Decodes a Git C-quoted path ("...") including `\"`, `\\`, control escapes,
- * and octal UTF-8 byte escapes, then strips a leading `a/`/`b/` diff prefix.
+ * Raw `---`/`+++` headers append a TAB (never spaces) after a spaced path.
+ * Strip exactly one trailing TAB and decode C-quoting; never trim spaces.
+ */
+export function decodeDiffPath(raw: string): string {
+  const value = raw.endsWith("\t") ? raw.slice(0, -1) : raw;
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    return decodeCQuoted(value.slice(1, -1));
+  }
+  return value;
+}
+
+/**
+ * A path taken from a raw `diff --git a/... b/...` header: decode C-quoting and
+ * strip ONE `a/`/`b/` prefix. Parsed `FileData` paths must use `decodeDiffPath`
+ * instead: `parseDiff` already stripped those prefixes, and stripping again
+ * would let `a/nested.txt` falsely satisfy an expected `nested.txt`.
  */
 export function normalizeDiffPath(raw: string): string {
-  let value = raw.trim();
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    value = decodeCQuoted(value.slice(1, -1));
-  }
+  const value = decodeDiffPath(raw);
   if (value.startsWith("a/") || value.startsWith("b/")) {
-    value = value.slice(2);
+    return value.slice(2);
   }
   return value;
 }
@@ -35,10 +50,16 @@ export function normalizeDiffPath(raw: string): string {
 function decodeCQuoted(body: string): string {
   const bytes: number[] = [];
   const encoder = new TextEncoder();
-  for (let index = 0; index < body.length; index += 1) {
+  for (let index = 0; index < body.length; ) {
     const character = body[index]!;
     if (character !== "\\") {
-      bytes.push(...encoder.encode(character));
+      // Iterate by CODE POINT: a surrogate pair (emoji) must be encoded once,
+      // never as two replacement characters.
+      const codePoint = body.codePointAt(index);
+      const text =
+        codePoint === undefined ? character : String.fromCodePoint(codePoint);
+      bytes.push(...encoder.encode(text));
+      index += text.length;
       continue;
     }
     const next = body[index + 1];
@@ -46,7 +67,7 @@ function decodeCQuoted(body: string): string {
       bytes.push(0x5c);
       break;
     }
-    index += 1;
+    index += 2;
     switch (next) {
       case "\\":
         bytes.push(0x5c);
@@ -75,12 +96,9 @@ function decodeCQuoted(body: string): string {
       default:
         if (/[0-7]/.test(next)) {
           let octal = next;
-          while (
-            octal.length < 3 &&
-            /[0-7]/.test(body[index + 1] ?? "")
-          ) {
-            index += 1;
+          while (octal.length < 3 && /[0-7]/.test(body[index] ?? "")) {
             octal += body[index]!;
+            index += 1;
           }
           bytes.push(Number.parseInt(octal, 8) & 0xff);
         } else {
@@ -137,6 +155,54 @@ export function diffHeaderPaths(block: string): string[] {
     .filter((path) => path.length > 0 && path !== "/dev/null");
 }
 
+/** True when the block's index line is a zero hash plus an empty-blob hash. */
+function isEmptyBlobIndex(block: string): boolean {
+  for (const match of block.matchAll(/^index ([0-9a-f]+)\.\.([0-9a-f]+)$/gm)) {
+    const oldHash = match[1]!;
+    const newHash = match[2]!;
+    if (
+      (isZeroHash(oldHash) && isEmptyBlobHash(newHash)) ||
+      (isEmptyBlobHash(oldHash) && isZeroHash(newHash))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasIndexLine(body: readonly string[]): boolean {
+  return body.some((line) => line.startsWith("index "));
+}
+
+function isBinaryBlock(body: readonly string[]): boolean {
+  return body.some(
+    (line) =>
+      line.includes("Binary files") || line.includes("GIT binary patch"),
+  );
+}
+
+function isModeOnlyBlock(body: readonly string[]): boolean {
+  return (
+    !hasIndexLine(body) &&
+    body.some((line) => line.startsWith("old mode ")) &&
+    body.some((line) => line.startsWith("new mode "))
+  );
+}
+
+function isPureRenameCopyBlock(body: readonly string[]): boolean {
+  const similarity = body.some(
+    (line) => line.trim() === "similarity index 100%",
+  );
+  if (!similarity) return false;
+  const rename =
+    body.some((line) => line.startsWith("rename from ")) &&
+    body.some((line) => line.startsWith("rename to "));
+  const copy =
+    body.some((line) => line.startsWith("copy from ")) &&
+    body.some((line) => line.startsWith("copy to "));
+  return rename || copy;
+}
+
 function diffBlocks(patch: string): string[] {
   const blocks: string[][] = [];
   let current: string[] | null = null;
@@ -184,6 +250,14 @@ function hunkCounts(hunk: FileData["hunks"][number]): {
     }
   }
   return { oldLines, newLines };
+}
+
+/** Display paths (new path, or old for a deletion) for each diff block. */
+export function diffDisplayPaths(patch: string): string[] {
+  return diffBlocks(patch).map((block) => {
+    const paths = diffHeaderPaths(block);
+    return paths[paths.length - 1] ?? "";
+  });
 }
 
 /**
@@ -242,9 +316,6 @@ export function inspectPatch(
     const hasFileMarkers = body.some(
       (line) => line.startsWith("--- ") || line.startsWith("+++ "),
     );
-    const emptyBlob =
-      /^index (?:0{7}|[0-9a-f]{40,64})\.\.e69de29[0-9a-f]*$/m.test(block) ||
-      /^index e69de29[0-9a-f]*\.\.(?:0{7}|[0-9a-f]{40,64})$/m.test(block);
     if (file.hunks.length === 0) {
       if (hasHunkHeader) {
         return {
@@ -255,21 +326,19 @@ export function inspectPatch(
       if (body.length === 0) {
         return { ok: false, error: "diff 文件块只有头部，内容被截断。" };
       }
+      // Any ---/+++ line promises content hunks; a hunk-less block is truncated.
       if (hasFileMarkers) {
-        // A non-empty new/deleted/modified file must carry hunks; only an empty
-        // blob (e69de29) legitimately has none.
-        if (!emptyBlob) {
-          return {
-            ok: false,
-            error: "diff 文件块缺少 hunk（非空交付被截断）。",
-          };
-        }
-      } else if (
-        !emptyBlob &&
-        !body.some((line) =>
-          METADATA_ONLY_MARKERS.some((marker) => line.includes(marker)),
-        )
-      ) {
+        return {
+          ok: false,
+          error: "diff 文件块缺少 hunk（非空交付被截断）。",
+        };
+      }
+      const legitimatelyHunkless =
+        isEmptyBlobIndex(block) ||
+        isBinaryBlock(body) ||
+        isModeOnlyBlock(body) ||
+        isPureRenameCopyBlock(body);
+      if (!legitimatelyHunkless) {
         return {
           ok: false,
           error: "diff 文件块缺少 hunk，也没有可识别的元数据（可能被截断）。",
@@ -303,7 +372,7 @@ export function inspectPatch(
     for (const file of files) {
       for (const raw of [file.oldPath, file.newPath]) {
         if (raw === "" || raw === "/dev/null") continue;
-        covered.add(normalizeDiffPath(raw));
+        covered.add(decodeDiffPath(raw));
       }
     }
     // Quoted/spaced paths may defeat the parser; the headers are authoritative.

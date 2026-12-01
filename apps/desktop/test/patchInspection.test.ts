@@ -10,6 +10,8 @@ import {
   removeDir,
 } from "../../daemon/test/helpers.ts";
 import {
+  decodeDiffPath,
+  diffDisplayPaths,
   inspectPatch,
   normalizeDiffPath,
 } from "../src/workbench/patchInspection.ts";
@@ -239,7 +241,13 @@ test("inspectPatch matches real Git diffs for space, Unicode, and quote filename
   const root = await makeTempDir("patch-real-paths");
   t.after(() => removeDir(root));
   const repo = await makeGitRepository(root, "patch-paths");
-  const files = ["dir/my file.ts", "文档/说明.md", 'quote"name.ts'];
+  const files = [
+    "dir/my file.ts",
+    "文档/说明.md",
+    'quote"name.ts',
+    "trailing ",
+    'emoji😀"x.ts',
+  ];
   for (const file of files) {
     await mkdir(path.dirname(path.join(repo, file)), { recursive: true });
     await writeFile(path.join(repo, file), "before\n", "utf8");
@@ -257,4 +265,56 @@ test("inspectPatch matches real Git diffs for space, Unicode, and quote filename
   const inspection = inspectPatch(patch, files);
   assert.equal(inspection.ok, true, JSON.stringify(inspection));
   if (inspection.ok) assert.ok(inspection.files.length >= files.length);
+  const displayed = diffDisplayPaths(patch);
+  for (const file of files) {
+    assert.ok(displayed.includes(file), `display path covers ${file}`);
+  }
+  assert.ok(!displayed.some((path) => path.includes('\\"')));
+});
+
+test("inspectPatch does not double-strip a real a/ directory", () => {
+  const patch = [
+    "diff --git a/a/nested.txt b/a/nested.txt",
+    "--- a/a/nested.txt",
+    "+++ b/a/nested.txt",
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  assert.equal(inspectPatch(patch, ["nested.txt"]).ok, false);
+  assert.equal(inspectPatch(patch, ["a/nested.txt"]).ok, true);
+  assert.deepEqual(diffDisplayPaths(patch), ["a/nested.txt"]);
+});
+
+test("inspectPatch accepts an empty blob at a 12-character abbreviation", () => {
+  const inspection = inspectPatch(
+    [
+      "diff --git a/empty b/empty",
+      "new file mode 100644",
+      "index 000000000000..e69de29bb2d1",
+      "",
+    ].join("\n"),
+    ["empty"],
+  );
+  assert.equal(inspection.ok, true, JSON.stringify(inspection));
+});
+
+test("inspectPatch rejects a non-empty index line with no hunks", () => {
+  const inspection = inspectPatch(
+    [
+      "diff --git a/x.ts b/x.ts",
+      "new file mode 100644",
+      "index 1111111..2222222",
+      "",
+    ].join("\n"),
+    ["x.ts"],
+  );
+  assert.equal(inspection.ok, false);
+});
+
+test("decodeDiffPath preserves (and decodes) trailing spaces, emoji, and quotes", () => {
+  assert.equal(decodeDiffPath("trailing "), "trailing ");
+  assert.equal(decodeDiffPath('"a/emoji\\360\\237\\230\\200\\"x.ts"'), 'a/emoji😀"x.ts');
+  assert.equal(decodeDiffPath('"b/quote\\"name.ts"\t'), 'b/quote"name.ts');
 });

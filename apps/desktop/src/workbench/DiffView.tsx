@@ -1,6 +1,10 @@
 import { useMemo } from "react";
 import { Diff, Hunk } from "react-diff-view";
-import { inspectPatch } from "./patchInspection";
+import {
+  decodeDiffPath,
+  diffDisplayPaths,
+  inspectPatch,
+} from "./patchInspection";
 export { inspectPatch } from "./patchInspection";
 export type { PatchInspection } from "./patchInspection";
 
@@ -18,6 +22,7 @@ export function DiffView({
   emptyHint?: string;
 }) {
   const inspection = useMemo(() => inspectPatch(patch), [patch]);
+  const displayPaths = useMemo(() => diffDisplayPaths(patch), [patch]);
 
   if (!inspection.ok) {
     return (
@@ -46,8 +51,12 @@ export function DiffView({
 
   return (
     <div data-testid="diff-view" className="space-y-3">
-      {files.map((file) => {
-        const path = file.newPath === "/dev/null" ? file.oldPath : file.newPath;
+      {files.map((file, index) => {
+        const path =
+          displayPaths[index] ||
+          decodeDiffPath(
+            file.newPath === "/dev/null" ? file.oldPath : file.newPath,
+          );
         return (
           <section
             key={`${file.oldPath}->${file.newPath}`}

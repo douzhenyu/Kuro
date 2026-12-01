@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type {
@@ -472,7 +472,7 @@ test("the integrated diff and external open use only the authoritative Integrati
 
 });
 
-test("the external launcher resolves a canonical absolute executable and never routes through a shell", async () => {
+test("the external launcher resolves a canonical absolute executable and never routes through a shell", async (t) => {
   const {
     createExternalLauncher,
     externalCommand,
@@ -481,6 +481,7 @@ test("the external launcher resolves a canonical absolute executable and never r
   const { chmod } = await import("node:fs/promises");
 
   const binDir = await makeTempDir("launcher-bin");
+  t.after(() => removeDir(binDir));
   const { realpath } = await import("node:fs/promises");
   const fakeBin = async (name: string): Promise<string> => {
     const file = path.join(binDir, name);
@@ -579,6 +580,8 @@ test("the external launcher resolves a canonical absolute executable and never r
   // never against the worktree that will be opened.
   const daemonCwd = await makeTempDir("launcher-cwd");
   const worktree = await makeTempDir("launcher-worktree");
+  t.after(() => removeDir(daemonCwd));
+  t.after(() => removeDir(worktree));
   const daemonEvil = path.join(daemonCwd, "evil-editor");
   const worktreeEvil = path.join(worktree, "evil-editor");
   for (const file of [daemonEvil, worktreeEvil]) {
@@ -1496,10 +1499,11 @@ test("acceptance pinning applies to keep-branch, PR handoff, and already-merged 
   assert.equal(accepted.body.mission.state, "completed");
 });
 
-test("the Windows PATH lookup never double-appends an executable suffix", async () => {
+test("the Windows PATH lookup never double-appends an executable suffix", async (t) => {
   const { pathExecutableFinder } = await import("../src/externalLauncher.ts");
   const { chmod } = await import("node:fs/promises");
   const dir = await makeTempDir("win-path");
+  t.after(() => removeDir(dir));
   const codeExe = path.join(dir, "Code.exe");
   const decoy = path.join(dir, "Code.exe.exe");
   for (const file of [codeExe, decoy]) {
@@ -1746,10 +1750,12 @@ test("untracked inline diffs enforce the total byte cap and refuse symlinks", as
   assert.equal(cancelled.status, 200);
 });
 
-test("untracked reads count skipped binary bytes and reject intermediate symlinks", async () => {
+test("untracked reads count skipped binary bytes and reject intermediate symlinks", async (t) => {
   const { untrackedFilePatches } = await import("../src/untrackedDiff.ts");
   const root = await makeTempDir("untracked-budget");
   const outside = await makeTempDir("untracked-outside");
+  t.after(() => removeDir(root));
+  t.after(() => removeDir(outside));
   await writeFile(path.join(root, "a.bin"), Buffer.alloc(200 * 1024));
   await writeFile(path.join(root, "b.md"), "B".repeat(200 * 1024), "utf8");
   await writeFile(path.join(root, "c.md"), "C".repeat(200 * 1024), "utf8");
@@ -1867,10 +1873,11 @@ test("branch cleanup never runs a reference-transaction hook and reports a moved
   void worktreesRoot;
 });
 
-test("untracked reads verify the opened inode after a parent/file swap", async () => {
+test("untracked reads verify the opened inode after a parent/file swap", async (t) => {
   const { untrackedFilePatches } = await import("../src/untrackedDiff.ts");
   const { rename } = await import("node:fs/promises");
   const root = await makeTempDir("untracked-identity");
+  t.after(() => removeDir(root));
   const file = path.join(root, "a.md");
   await writeFile(file, "ORIGINAL\n", "utf8");
   const swapped = await untrackedFilePatches(root, ["a.md"], {
@@ -1917,15 +1924,98 @@ test("pathExists fails closed on non-ENOENT errors", async (t) => {
   );
 });
 
-test("safeReadConfigArgs disables quotePath and every configured filter", async () => {
-  const { safeReadConfigArgs } = await import("../src/git.ts");
-  const root = await makeTempDir("safe-read-args");
-  const repo = await makeGitRepository(root, "safe-read-repo");
-  await runGit(repo, ["config", "filter.evil.clean", "cat"]);
-  const args = await safeReadConfigArgs(repo);
-  assert.ok(args.includes("core.quotePath=false"));
-  assert.ok(args.includes("core.fsmonitor=false"));
-  assert.ok(args.includes("core.untrackedCache=false"));
-  assert.ok(args.includes("filter.evil.clean="));
-  assert.ok(args.includes("filter.evil.required=false"));
+test("the integration diff emits unquoted UTF-8 paths for non-ASCII filenames", async (t) => {
+  const { daemon, url, businessRepo, worktreesRoot } = await setup(t);
+  await mkdir(path.join(businessRepo, "文档"), { recursive: true });
+  await writeFile(
+    path.join(businessRepo, "文档", "说明.md"),
+    "before\n",
+    "utf8",
+  );
+  await runGit(businessRepo, ["add", "--all"]);
+  await gitCommit(businessRepo, "test: add a Unicode filename");
+
+  const project = await registerProject(url, businessRepo);
+  const mission = daemon.store.createMission({
+    id: "mission-unicode-diff",
+    projectId: project.id,
+    objective: "Unicode diff",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  const integrationPath = path.join(worktreesRoot, "unicode-integration");
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-unicode-diff/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "文档", "说明.md"),
+    "after\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: update the Unicode file");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+  daemon.store.recordMissionIntegration({
+    id: "integration-unicode",
+    missionId: mission.id,
+    branch: "kuro/mission-unicode-diff/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["文档/说明.md"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  const diff = await daemon.workbench.integrationDiff(mission.id);
+  assert.match(
+    diff.patch,
+    /diff --git a\/文档\/说明\.md b\/文档\/说明\.md/,
+  );
+  assert.doesNotMatch(diff.patch, /\\346/, "paths are not octal-quoted");
+});
+
+test("an unreadable branch ref is never reported as deleted", async (t) => {
+  const { daemon, businessRepo } = await setup(t);
+  const { chmod } = await import("node:fs/promises");
+  const missionId = "mission-unreadable-ref";
+  const branch = daemon.worktrees.integrationBranchFor(missionId);
+  const worktreePath = daemon.worktrees.integrationWorktreePathFor(missionId);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    branch,
+    worktreePath,
+    "HEAD",
+  ]);
+  const refPath = path.join(
+    businessRepo,
+    ".git",
+    "refs",
+    "heads",
+    ...branch.split("/"),
+  );
+  await chmod(refPath, 0o000);
+  t.after(() => chmod(refPath, 0o644).catch(() => {}));
+
+  const released = await daemon.worktrees.releaseIntegration({
+    repoPath: businessRepo,
+    missionId,
+    deleteBranch: true,
+  });
+  assert.equal(released.worktreeRemoved, true);
+  assert.equal(
+    released.branchDeleted,
+    false,
+    "an unreadable ref is not a deleted ref",
+  );
 });

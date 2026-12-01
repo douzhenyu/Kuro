@@ -17,8 +17,8 @@ import {
   git,
   gitCommitStaged,
   gitEnvironment,
-  gitExitCode,
   gitHead,
+  gitProbe,
   gitTopLevel,
   parseGitPorcelainZ,
   type GitOptions,
@@ -1525,16 +1525,25 @@ export async function pathExists(target: string): Promise<boolean> {
   }
 }
 
-/** True only when `show-ref --verify` reports the branch genuinely absent. */
+/**
+ * True only when `for-each-ref` answers cleanly with NO ref. `show-ref --quiet`
+ * exits 1 for both a missing ref and an unreadable/corrupt one, so it cannot
+ * distinguish absence from a permission failure; a non-zero exit or any stderr
+ * output fails closed.
+ */
 async function branchIsAbsent(
   repoPath: string,
   branch: string,
 ): Promise<boolean> {
-  const code = await gitExitCode(repoPath, [
-    "show-ref",
-    "--verify",
-    "--quiet",
+  const result = await gitProbe(repoPath, [
+    "for-each-ref",
+    "--format=%(objectname)",
     `refs/heads/${branch}`,
   ]).catch(() => null);
-  return code === 1;
+  if (result === null) return false;
+  return (
+    result.code === 0 &&
+    result.stderr.trim() === "" &&
+    result.stdout.trim() === ""
+  );
 }

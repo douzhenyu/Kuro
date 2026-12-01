@@ -2808,3 +2808,24 @@ test("Issue #8 / Round 5 Fix 5: a detached root trigger falls back safely when t
     "focus lands on a safe fallback",
   );
 });
+
+test("Issue #8 / Round 8 Fix 1: DiffView renders the decoded quote filename", async (t) => {
+  const patch = [
+    'diff --git "a/quote\\"name.ts" "b/quote\\"name.ts"',
+    '--- "a/quote\\"name.ts"',
+    '+++ "b/quote\\"name.ts"',
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  const view = await mount(createElement(DiffView, { patch }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="diff-view"]') !== null,
+    "the rendered diff",
+  );
+  const textContent = text(view.container);
+  assert.match(textContent, /quote"name\.ts/);
+  assert.doesNotMatch(textContent, /quote\\"name/);
+});

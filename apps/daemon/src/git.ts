@@ -189,29 +189,41 @@ const COMMIT_IDENTITY = [
  */
 const DISABLED_HOOKS_PATH = `core.hooksPath=${devNull}`;
 
+export interface GitProbeResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
 /**
- * Runs Git and returns its exit code, throwing only when the process could not
- * be started or reported no code. Used for ref-existence probes where exit 1 is
- * a normal "the ref is absent" answer and any other code is a real failure.
+ * Runs Git and returns its exit code plus both streams. Read-only existence
+ * probes use this instead of `git()` so a permission/ref-corruption warning on
+ * stderr is never mistaken for a genuinely empty result.
  */
-export async function gitExitCode(
+export async function gitProbe(
   cwd: string,
   args: readonly string[],
   options: GitOptions = {},
-): Promise<number> {
+): Promise<GitProbeResult> {
   try {
-    await execFileAsync("git", [...args], {
+    const { stdout, stderr } = await execFileAsync("git", [...args], {
       cwd,
       maxBuffer: 10 * 1024 * 1024,
       env: gitEnvironment(),
       signal: options.signal,
       killSignal: "SIGKILL",
     });
-    return 0;
+    return { code: 0, stdout, stderr };
   } catch (error) {
     const exitCode = readExitCode(error);
-    if (exitCode !== null) return exitCode;
-    throw new GitCommandError(args, cwd, readStderr(error), error);
+    if (exitCode === null) {
+      throw new GitCommandError(args, cwd, readStderr(error), error);
+    }
+    return {
+      code: exitCode,
+      stdout: readStdout(error),
+      stderr: readStderr(error),
+    };
   }
 }
 
