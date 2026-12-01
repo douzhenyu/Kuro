@@ -3540,9 +3540,3 @@ async function existingPaths(
     relativePath !== null,
   );
 }
-
-async function directoryExists(target: string): Promise<boolean> {
-  // `lstat` (not `stat`): a symlinked directory inside the Home Repo is not a
-  // knowledge container Kuro may read through.
-  return isRealDirectory(target);
-}

@@ -1,15 +1,19 @@
-import { parseFrontmatter } from "@kuro/core";
-import { stringify as stringifyYaml } from "yaml";
+import { splitFrontmatter } from "@kuro/core";
+import matter from "gray-matter";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { z } from "zod";
 
 /**
- * Home Repo documents are Markdown with YAML frontmatter: the shared
- * `@kuro/core` splitter/parser reads the frontmatter, `yaml` writes it, and Zod
- * validates the result against the core contracts (ADR-0009, ADR-0010).
+ * Home Repo documents are Markdown with YAML frontmatter: `gray-matter` +
+ * `yaml` parse the frontmatter (using the shared `@kuro/core` fence splitter so
+ * Daemon read, Daemon surgical lock-write, and Desktop Preview never disagree),
+ * `yaml` writes it, and Zod validates the result against the core contracts
+ * (ADR-0009, ADR-0010).
  *
  * Only plain `---` and explicit `---yaml` opening fences are accepted. Every
  * other `---<language>` spelling (`---js`, `---javascript`, `---json`, …) is
- * rejected outright, so no executable frontmatter engine can ever run.
+ * rejected outright and non-YAML gray-matter engines are disabled, so no
+ * executable frontmatter engine can ever run.
  */
 export class InvalidDocumentError extends Error {
   readonly filePath: string;
@@ -29,6 +33,20 @@ export interface ParsedDocument<T> {
 }
 
 const YAML_FENCES = ["---", "---yaml"] as const;
+
+function rejectInlineEngine(language: string) {
+  return (): never => {
+    throw new Error(`Refusing executable ${language} frontmatter`);
+  };
+}
+
+const YAML_ONLY_MATTER_OPTIONS = {
+  engines: {
+    yaml: { parse: (text: string) => parseYaml(text) },
+    js: { parse: rejectInlineEngine("js") },
+    javascript: { parse: rejectInlineEngine("javascript") },
+  },
+} as const;
 
 /**
  * The document's first line without a leading UTF-8 BOM, its trailing line
@@ -78,7 +96,7 @@ export function parseDocument<T>(
  *
  * A document whose `---` rules enclose plain Markdown prose has NO frontmatter
  * and its whole text is the body — the same decision the Desktop Preview makes
- * through the same shared parser. A block that looks like YAML but does not
+ * through the same shared splitter. A block that looks like YAML but does not
  * parse is an invalid document (400) instead of being silently rewritten.
  */
 export function parseMarkdownFrontmatter(
@@ -86,17 +104,32 @@ export function parseMarkdownFrontmatter(
   raw: string,
 ): { data: Record<string, unknown>; body: string } {
   assertSafeFrontmatterFence(filePath, raw);
-  const parsed = parseFrontmatter(raw);
-  if (parsed.status === "invalid") {
-    throw new InvalidDocumentError(
-      filePath,
-      parsed.issues.map((issue) => `<frontmatter>: ${issue}`),
-    );
-  }
-  if (parsed.status === "absent") {
+  const split = splitFrontmatter(raw);
+  if (split === null) {
     return { data: {}, body: raw.trim() };
   }
-  return { data: parsed.block.data, body: parsed.block.body.trim() };
+  if (split.frontmatterText.trim().length === 0) {
+    return { data: {}, body: split.body.trim() };
+  }
+  // Normalize only the fence lines for gray-matter (stripping BOM and trailing
+  // fence whitespace that splitFrontmatter already verified), while keeping the
+  // YAML text intact for gray-matter + yaml to parse.
+  const normalized = `---\n${split.frontmatterText}${split.frontmatterText.endsWith("\n") ? "" : "\n"}---\n`;
+  let parsed: matter.GrayMatterFile<string>;
+  try {
+    parsed = matter(normalized, YAML_ONLY_MATTER_OPTIONS);
+  } catch (error) {
+    throw new InvalidDocumentError(filePath, [
+      `<frontmatter>: ${error instanceof Error ? error.message : String(error)}`,
+    ]);
+  }
+  const data = parsed.data as unknown;
+  // A plain scalar or sequence between two `---` horizontal rules is Markdown
+  // prose, not metadata — treat the whole file as body so nothing is hidden.
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    return { data: {}, body: raw.trim() };
+  }
+  return { data: data as Record<string, unknown>, body: split.body.trim() };
 }
 
 export function serializeDocument(

@@ -697,3 +697,36 @@ test("P2/#10: a legacy Skill reference (id or stem) shows attached and toggling 
   assert.match(unmatchedMarkup, /ghost-skill/);
   assert.match(unmatchedMarkup, /移除未匹配的 Skill 引用 ghost-skill/);
 });
+
+test("R5/Spec#2: duplicate declared Skill names keep both cards independently selectable", () => {
+  const first = externalSkill({
+    id: "review",
+    name: "review",
+    relativePath: "root-a/review/SKILL.md",
+  });
+  const second = externalSkill({
+    id: "review-2",
+    name: "review",
+    relativePath: "root-b/review/SKILL.md",
+  });
+  const pool = [first, second];
+
+  // Selecting the second card stores its unique id so it actually resolves to
+  // the second card instead of being hijacked by the first card's name.
+  const attachedSecond = toggleDiscoveredSkill([], second, pool);
+  assert.deepEqual(attachedSecond, ["review-2"]);
+  assert.equal(skillIsAttached(attachedSecond, first, pool), false);
+  assert.equal(skillIsAttached(attachedSecond, second, pool), true);
+
+  // Selecting the first card still stores the canonical declared name.
+  const attachedBoth = toggleDiscoveredSkill(attachedSecond, first, pool);
+  assert.deepEqual(attachedBoth, ["review-2", "review"]);
+  assert.equal(skillIsAttached(attachedBoth, first, pool), true);
+  assert.equal(skillIsAttached(attachedBoth, second, pool), true);
+
+  // Toggling the second card off leaves only the first card attached.
+  const onlyFirst = toggleDiscoveredSkill(attachedBoth, second, pool);
+  assert.deepEqual(onlyFirst, ["review"]);
+  assert.equal(skillIsAttached(onlyFirst, first, pool), true);
+  assert.equal(skillIsAttached(onlyFirst, second, pool), false);
+});

@@ -55,12 +55,6 @@ export interface MarkdownPreviewParts {
   body: string;
 }
 
-const PREVIEW_FENCES = new Set(["---", "---yaml"]);
-
-function isPreviewFence(line: string): boolean {
-  return PREVIEW_FENCES.has(line.replace(/[ \t]+$/, ""));
-}
-
 /**
  * Splits a Home Repo document for the Preview tab through the SAME
  * `@kuro/core` parser the Daemon reads and writes with, so Preview can never

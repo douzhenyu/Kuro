@@ -194,18 +194,6 @@ export function squadFormFromDefinition(squad: SquadDefinition): SquadFormState 
   };
 }
 
-export function toggleSkill(skills: readonly string[], skillId: string): string[] {
-  return skills.includes(skillId)
-    ? skills.filter((id) => id !== skillId)
-    : [...skills, skillId];
-}
-
-/**
- * The folder (`review/SKILL.md` → `review`) or file (`review.md` → `review`)
- * stem a legacy Agent binding may name instead of the declared Skill name. The
- * Daemon resolves Skills through exactly this same fallback (`missionContext.ts`),
- * so the Studio must show the same attachment as attached.
- */
 export function skillStem(skill: Pick<SkillDocument, "id" | "relativePath">): string {
   const parts = skill.relativePath.split("/");
   const last = parts[parts.length - 1] ?? "";
@@ -263,7 +251,15 @@ export function toggleDiscoveredSkill(
         resolveSkillReference(reference, discovered)?.id !== skill.id,
     );
   }
-  return [...skills, skill.name];
+  // Prefer the canonical declared `name` so Home Repo override precedence
+  // applies naturally. When another Skill shares that exact `name` with higher
+  // precedence, store this Skill's unique `id` instead so both cards remain
+  // independently selectable and match Daemon resolution 1-to-1.
+  const preferred =
+    resolveSkillReference(skill.name, discovered)?.id === skill.id
+      ? skill.name
+      : skill.id;
+  return [...skills, preferred];
 }
 
 /** Removes one exact reference, used by an unmatched legacy chip. */

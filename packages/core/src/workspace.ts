@@ -1,6 +1,5 @@
 import { z } from "zod";
 import {
-  agentArgsAreSafe,
   agentArgsError,
   agentPermissionModeSchema,
   harnessIdSchema,
