@@ -406,6 +406,9 @@ export class ContinuityRunner {
       contextPrompt,
       // A Leader turn decides and delegates; it never writes the repository.
       permissionMode: "read-only",
+      ...(agent.model ? { model: agent.model } : {}),
+      args: [...agent.args],
+      worktreePreference: agent.worktreePreference,
       continuity,
       ...(mcpServers ? { mcpServers } : {}),
     };

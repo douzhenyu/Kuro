@@ -8,6 +8,7 @@ import {
   Trash2,
   UserRound,
   Users,
+  X,
 } from "lucide-react";
 import type {
   AgentDefinition,
@@ -20,54 +21,32 @@ import type {
 } from "@kuro/core";
 import { KuroApiError, type KuroApiClient } from "../lib/api";
 import { cn } from "../lib/cn";
+import {
+  EMPTY_AGENT_FORM,
+  EMPTY_SQUAD_FORM,
+  addArgument,
+  agentFormFromDefinition,
+  agentInputFromForm,
+  applyPermissionMode,
+  createAgentInputFromForm,
+  createSquadInputFromForm,
+  loadSquadStudioAssets,
+  pruneSquadDraft,
+  removeArgument,
+  squadFormFromDefinition,
+  squadInputFromForm,
+  submittedArguments,
+  toggleMember,
+  toggleSkill,
+  updateArgument,
+  worktreePreferenceOptions,
+  type AgentFormState,
+  type SquadFormState,
+} from "./squadStudioState.ts";
 
 interface SquadStudioViewProps {
   api: KuroApiClient;
 }
-
-interface AgentFormState {
-  editingId: string | null;
-  name: string;
-  role: string;
-  harness: HarnessId;
-  model: string;
-  argsText: string;
-  skills: string[];
-  permissionMode: AgentPermissionMode;
-  worktreePreference: AgentWorktreePreference;
-  locked: boolean;
-  instructions: string;
-}
-
-interface SquadFormState {
-  editingId: string | null;
-  name: string;
-  leader: string;
-  members: string[];
-  description: string;
-}
-
-const EMPTY_AGENT_FORM: AgentFormState = {
-  editingId: null,
-  name: "",
-  role: "",
-  harness: "claude",
-  model: "",
-  argsText: "",
-  skills: [],
-  permissionMode: "read-only",
-  worktreePreference: "auto",
-  locked: false,
-  instructions: "",
-};
-
-const EMPTY_SQUAD_FORM: SquadFormState = {
-  editingId: null,
-  name: "",
-  leader: "",
-  members: [],
-  description: "",
-};
 
 export function SquadStudioView({ api }: SquadStudioViewProps) {
   const [agents, setAgents] = useState<AgentDefinition[]>([]);
@@ -81,21 +60,24 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Squad Studio reads exactly the four assets it renders. Loading the whole
+  // Home Repo snapshot here also scanned Skills twice and let an unrelated
+  // Project note error block the Studio entirely.
   const load = useCallback(async () => {
     try {
       setError(null);
-      const [snapshot, harnessList, skillList] = await Promise.all([
-        api.getHomeRepo(),
-        api.listHarnesses(),
-        api.listSkills(),
-      ]);
-      setAgents(snapshot.agents);
-      setSquads(snapshot.squads);
+      const { agents: agentList, squads: squadList, skills: skillList, harnesses: harnessList } =
+        await loadSquadStudioAssets(api);
+      setAgents(agentList);
+      setSquads(squadList);
       setHarnesses(harnessList);
-      setSkills(skillList.skills);
-      setSquadForm((current) => {
-        if (current.leader || snapshot.agents.length === 0) return current;
-        return { ...current, leader: snapshot.agents[0]!.id };
+      setSkills(skillList);
+      setSquadForm((current) => pruneSquadDraft(current, agentList));
+      setAgentForm((current) => {
+        if (!current.editingId) return current;
+        const fresh = agentList.find((agent) => agent.id === current.editingId);
+        if (!fresh) return EMPTY_AGENT_FORM;
+        return { ...current, revision: fresh.revision };
       });
     } catch (cause) {
       setError(describeError(cause));
@@ -122,24 +104,13 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
     event.preventDefault();
     setSaving(true);
     setError(null);
-    const input = {
-      name: agentForm.name.trim(),
-      role: agentForm.role.trim(),
-      harness: agentForm.harness,
-      skills: agentForm.skills,
-      permissionMode: agentForm.permissionMode,
-      locked: agentForm.locked,
-      ...(agentForm.model.trim() ? { model: agentForm.model.trim() } : {}),
-      args: agentForm.argsText.split(/\s+/).filter(Boolean),
-      worktreePreference: agentForm.worktreePreference,
-      instructions: agentForm.instructions.trim(),
-    };
+    const input = agentInputFromForm(agentForm);
     try {
       if (agentForm.editingId) {
         await api.updateAgent(agentForm.editingId, input);
         showNotice(`已更新 Agent「${input.name}」并提交 Home Repo`);
       } else {
-        const agent = await api.createAgent(input);
+        const agent = await api.createAgent(createAgentInputFromForm(agentForm));
         showNotice(`已创建 Agent「${agent.name}」并提交 Home Repo`);
       }
       setAgentForm(EMPTY_AGENT_FORM);
@@ -152,19 +123,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   };
 
   const editAgent = (agent: AgentDefinition) => {
-    setAgentForm({
-      editingId: agent.id,
-      name: agent.name,
-      role: agent.role,
-      harness: agent.harness,
-      model: agent.model ?? "",
-      argsText: agent.args.join(" "),
-      skills: [...agent.skills],
-      permissionMode: agent.permissionMode,
-      worktreePreference: agent.worktreePreference,
-      locked: agent.locked,
-      instructions: agent.instructions,
-    });
+    setAgentForm(agentFormFromDefinition(agent));
   };
 
   const duplicateAgent = async (agent: AgentDefinition) => {
@@ -181,7 +140,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   const deleteAgent = async (agent: AgentDefinition) => {
     setError(null);
     try {
-      await api.deleteAgent(agent.id);
+      await api.deleteAgent(agent.id, agent.revision ?? undefined);
       if (agentForm.editingId === agent.id) setAgentForm(EMPTY_AGENT_FORM);
       showNotice(`已删除 Agent「${agent.name}」`);
       await load();
@@ -194,18 +153,13 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
     event.preventDefault();
     setSaving(true);
     setError(null);
-    const input = {
-      name: squadForm.name.trim(),
-      leader: squadForm.leader,
-      members: squadForm.members,
-      description: squadForm.description.trim(),
-    };
+    const input = squadInputFromForm(squadForm);
     try {
       if (squadForm.editingId) {
         await api.updateSquad(squadForm.editingId, input);
         showNotice(`已更新 Squad「${input.name}」并提交 Home Repo`);
       } else {
-        const squad = await api.createSquad(input);
+        const squad = await api.createSquad(createSquadInputFromForm(squadForm));
         showNotice(`已创建 Squad「${squad.name}」并提交 Home Repo`);
       }
       setSquadForm({
@@ -221,19 +175,13 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   };
 
   const editSquad = (squad: SquadDefinition) => {
-    setSquadForm({
-      editingId: squad.id,
-      name: squad.name,
-      leader: squad.leader,
-      members: [...squad.members],
-      description: squad.description,
-    });
+    setSquadForm(squadFormFromDefinition(squad));
   };
 
   const deleteSquad = async (squad: SquadDefinition) => {
     setError(null);
     try {
-      await api.deleteSquad(squad.id);
+      await api.deleteSquad(squad.id, squad.revision ?? undefined);
       if (squadForm.editingId === squad.id) {
         setSquadForm({ ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" });
       }
@@ -247,18 +195,14 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   const toggleAgentSkill = (skillId: string) => {
     setAgentForm((current) => ({
       ...current,
-      skills: current.skills.includes(skillId)
-        ? current.skills.filter((id) => id !== skillId)
-        : [...current.skills, skillId],
+      skills: toggleSkill(current.skills, skillId),
     }));
   };
 
   const toggleSquadMember = (agentId: string) => {
     setSquadForm((current) => ({
       ...current,
-      members: current.members.includes(agentId)
-        ? current.members.filter((id) => id !== agentId)
-        : [...current.members, agentId],
+      members: toggleMember(current.members, agentId),
     }));
   };
 
@@ -484,7 +428,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   );
 }
 
-function AgentForm({
+export function AgentForm({
   form,
   setForm,
   skills,
@@ -560,24 +504,20 @@ function AgentForm({
             placeholder="claude-sonnet"
           />
         </Field>
-        <Field label="Args（空格分隔）">
-          <input
-            value={form.argsText}
-            onChange={(event) =>
-              setForm((current) => ({ ...current, argsText: event.target.value }))
-            }
-            className={inputClass}
-            placeholder="--fast --no-color"
-          />
-        </Field>
+        <ArgumentEditor
+          args={form.args}
+          onChange={(args) => setForm((current) => ({ ...current, args }))}
+        />
         <Field label="Permission Mode">
           <select
             value={form.permissionMode}
             onChange={(event) =>
-              setForm((current) => ({
-                ...current,
-                permissionMode: event.target.value as AgentPermissionMode,
-              }))
+              setForm((current) =>
+                applyPermissionMode(
+                  current,
+                  event.target.value as AgentPermissionMode,
+                ),
+              )
             }
             className={inputClass}
           >
@@ -596,10 +536,17 @@ function AgentForm({
             }
             className={inputClass}
           >
-            <option value="auto">auto</option>
-            <option value="always">always</option>
-            <option value="never">never</option>
+            {worktreePreferenceOptions(form.permissionMode).map((option) => (
+              <option key={option} value={option}>
+                {option}
+              </option>
+            ))}
           </select>
+          <span className="block pt-1 text-[10.5px] leading-snug text-[#86868B]">
+            {form.permissionMode === "workspace-write"
+              ? "workspace-write Agent 只能在 Daemon 托管的 worktree 内写入（ADR-0007），因此不提供 never。"
+              : "read-only Agent 可选 always，让 Daemon 也为它准备隔离 worktree。"}
+          </span>
         </Field>
         <Field label="Locked">
           <label className="flex h-8 items-center gap-2 text-[12px] text-[#515155]">
@@ -623,6 +570,7 @@ function AgentForm({
               <button
                 key={skill.id}
                 type="button"
+                title={`${skill.origin}${skill.overridesExternal ? ` · 覆盖 ${skill.overriddenExternalPaths.length} 个外部同名` : ""}`}
                 onClick={() => onToggleSkill(skill.name)}
                 className={cn(
                   "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] transition-colors",
@@ -634,6 +582,16 @@ function AgentForm({
                 <span className="font-mono">/{skill.name}</span>
                 {skill.origin === "external-readonly" && (
                   <Lock className="h-2.5 w-2.5 opacity-70" />
+                )}
+                {skill.overridesExternal && (
+                  <span
+                    className={cn(
+                      "rounded px-1 text-[9px]",
+                      selected ? "bg-white/20" : "bg-[#FEF3C7] text-[#92400E]",
+                    )}
+                  >
+                    override
+                  </span>
                 )}
               </button>
             );
@@ -677,7 +635,7 @@ function AgentForm({
   );
 }
 
-function SquadForm({
+export function SquadForm({
   form,
   setForm,
   agents,
@@ -798,6 +756,70 @@ function SquadForm({
   );
 }
 
+/**
+ * One input per argument. A single argument may contain spaces (for example a
+ * prompt fragment), and unrelated edits can never re-split or re-join another
+ * row's value.
+ */
+export function ArgumentEditor({
+  args,
+  onChange,
+}: {
+  args: string[];
+  onChange: (args: string[]) => void;
+}) {
+  return (
+    <div className="sm:col-span-2">
+      <div className="block space-y-1">
+        <span className="text-[10.5px] font-medium tracking-wide text-[#86868B] uppercase">
+          Args（逐条编辑，保留参数内空格）
+        </span>
+        <div className="space-y-1.5">
+          {args.map((argument, index) => (
+            <div key={index} className="flex items-center gap-1.5">
+              <input
+                value={argument}
+                onChange={(event) =>
+                  onChange(updateArgument(args, index, event.target.value))
+                }
+                className={cn(inputClass, "font-mono")}
+                placeholder={index === 0 ? "--fast" : "--flag value"}
+                aria-label={`Argument ${index + 1}`}
+              />
+              <button
+                type="button"
+                onClick={() => onChange(removeArgument(args, index))}
+                aria-label={`Remove argument ${index + 1}`}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#E4E4E0] bg-white text-[#86868B] transition-colors hover:text-[#B3261E]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ))}
+          <button
+            type="button"
+            onClick={() => onChange(addArgument(args))}
+            className="inline-flex items-center gap-1 rounded-lg border border-[#E4E4E0] bg-white px-2 py-1 text-[11px] font-medium text-[#515155]"
+          >
+            <Plus className="h-3 w-3" />
+            添加参数
+          </button>
+          {args.length === 0 && (
+            <span className="pl-1 text-[10.5px] text-[#9A9AA0]">
+              当前没有额外参数；每个参数单独一行，空格原样保留。
+            </span>
+          )}
+          {submittedArguments(args).length !== args.length && (
+            <span className="block pl-1 text-[10.5px] text-[#B3261E]">
+              空参数不会被发送。
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const inputClass =
   "h-8 w-full rounded-lg border border-[#E4E4E0] bg-white px-2.5 text-[12px] text-[#1D1D1F] outline-none focus:border-[#1D1D1F]";
 
@@ -844,8 +866,14 @@ function agentName(agents: AgentDefinition[], agentId: string): string {
   return agents.find((agent) => agent.id === agentId)?.name ?? agentId;
 }
 
-function describeError(cause: unknown): string {
+export function describeError(cause: unknown): string {
   if (cause instanceof KuroApiError) {
+    if (cause.code === "document_conflict") {
+      return "该文档在你读取之后已被修改（revision 过期）。请刷新后重新编辑，未发送任何写入。";
+    }
+    if (cause.code === "document_dirty") {
+      return "该文档在磁盘上有未提交的修改；请先提交或撤销这些修改，再切换锁定状态。";
+    }
     const issues = cause.issues
       .map((issue) => `${issue.path}: ${issue.message}`)
       .join("; ");

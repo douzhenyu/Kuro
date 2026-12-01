@@ -305,6 +305,9 @@ export class MissionRunner {
         // A Solo Mission is a single read-only turn (Ticket #2): writable work
         // only ever happens through a Commander-dispatched worktree.
         permissionMode: "read-only",
+        ...(agent.model ? { model: agent.model } : {}),
+        args: [...agent.args],
+        worktreePreference: agent.worktreePreference,
         continuity: {
           mode: "fresh",
           nativeSessionId: null,
@@ -436,9 +439,12 @@ export class MissionRunner {
         harnessId: leader.harness,
         objective: mission.objective,
         contextPrompt: prepared.compiled.prompt,
-        // The Leader decides and dispatches; it never writes the business
+          // The Leader decides and dispatches; it never writes the business
         // repository directly, so its own session stays read-only.
         permissionMode: "read-only",
+        ...(leader.model ? { model: leader.model } : {}),
+        args: [...leader.args],
+        worktreePreference: leader.worktreePreference,
         mcpServers: [
           {
             name: "kuro-commander",

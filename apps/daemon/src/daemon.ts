@@ -55,6 +55,8 @@ export interface CreateDaemonOptions {
   contextCapTokens?: number;
   /** Read-only external Skill roots (default `KURO_EXTERNAL_SKILLS_DIRS`). */
   externalSkillsDirs?: readonly string[];
+  /** Browser origins trusted to call the Daemon (default `KURO_ALLOWED_ORIGINS`). */
+  allowedOrigins?: readonly string[];
   /** Daemon-owned root for writable Worker Run worktrees. */
   worktreesRoot?: string;
   /** Wall-clock bound for a Worker Run that omits its own `timeoutMs`. */
@@ -135,6 +137,7 @@ export class KuroDaemon {
       descriptors: this.descriptors,
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
+      allowedOrigins: this.paths.allowedOrigins,
     });
   }
 
@@ -282,6 +285,10 @@ export async function createDaemon(
       options.externalSkillsDirs !== undefined
         ? options.externalSkillsDirs.map((directory) => path.resolve(directory))
         : envPaths.externalSkillsDirs,
+    allowedOrigins:
+      options.allowedOrigins !== undefined
+        ? options.allowedOrigins.map((origin) => origin.trim()).filter((origin) => origin.length > 0)
+        : envPaths.allowedOrigins,
     ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
   };
 
@@ -318,10 +325,14 @@ export async function createDaemon(
         .filter((descriptor) => descriptor.installed)
         .map((descriptor) => descriptor.id);
 
+  // The managed worktree root is resolved before the Home Repo is opened so an
+  // external Skill root enclosing it is refused before `init()` writes a file.
+  const worktreesRoot = options.worktreesRoot ?? defaultWorktreesRoot(paths.stateDbPath);
   const homeRepo = new HomeRepo({
     path: paths.homeRepoPath,
     stateDbPath: paths.stateDbPath,
     externalSkillsDirs: paths.externalSkillsDirs,
+    worktreesRoot,
     now: options.now,
     idFactory: options.idFactory,
   });
@@ -350,7 +361,7 @@ export async function createDaemon(
 
     const projects = await homeRepo.listProjects();
     const worktrees = new WorktreeManager({
-      root: options.worktreesRoot ?? defaultWorktreesRoot(paths.stateDbPath),
+      root: worktreesRoot,
       owner: paths.stateDbPath,
       ...(options.worktreeSetupTimeoutMs !== undefined
         ? { setupTimeoutMs: options.worktreeSetupTimeoutMs }

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { HandoffReason, MissionResumeMode } from "./continuity.ts";
 import type { HarnessId } from "./domain.ts";
+import type { AgentWorktreePreference } from "./workspace.ts";
 
 /** Every Harness Kuro negotiates with (ADR-0008). */
 export const HARNESS_IDS = ["claude", "codex", "opencode", "pi"] as const;
@@ -87,6 +88,108 @@ export interface HarnessContinuity {
   reason: HandoffReason | null;
 }
 
+/**
+ * Harness CLI flags an Agent may never supply itself. Agent `args` are user
+ * authored, so the Daemon validates them against this denylist at the schema
+ * boundary AND again right before an invocation is built: a saved document can
+ * never widen the sandbox, change the permission mode, load MCP servers or
+ * hooks, or point at different settings (ADR-0007).
+ */
+export const RESERVED_AGENT_ARG_FLAGS = [
+  "-p",
+  "-t",
+  "-c",
+  "--add-dir",
+  "--agent",
+  "--allowed-tools",
+  "--allowedTools",
+  "--append-system-prompt",
+  "--approval-mode",
+  "--auto",
+  "--auto-approve",
+  "--bypass-approvals",
+  "--config",
+  "--continue",
+  "--dangerously-bypass-approvals-and-sandbox",
+  "--dangerously-skip-permissions",
+  "--disallowed-tools",
+  "--disallowedTools",
+  "--full-auto",
+  "--hooks",
+  "--mcp-config",
+  "--model",
+  "--no-sandbox",
+  "--no-session-persistence",
+  "--permission-mode",
+  "--permission-prompt-tool",
+  "--print",
+  "--profile",
+  "--resume",
+  "--safe-mode",
+  "--sandbox",
+  "--setting-sources",
+  "--settings",
+  "--strict-mcp-config",
+  "--system-prompt",
+  "--tools",
+] as const;
+
+/**
+ * Prefixes of reserved flags. Git-style `--flag=value` forms are matched on the
+ * flag name only, so `--sandbox=danger-full-access` is caught too.
+ */
+export const RESERVED_AGENT_ARG_PREFIXES = [
+  "--allowed",
+  "--append-system-prompt",
+  "--approval",
+  "--auto",
+  "--bypass",
+  "--config",
+  "--dangerous",
+  "--disallowed",
+  "--hook",
+  "--mcp",
+  "--no-sandbox",
+  "--permission",
+  "--profile",
+  "--safe-mode",
+  "--sandbox",
+  "--setting",
+  "--strict-mcp",
+  "--system-prompt",
+  "--tool",
+  "mcp__",
+] as const;
+
+const RESERVED_AGENT_ARG_FLAG_SET: ReadonlySet<string> = new Set(
+  RESERVED_AGENT_ARG_FLAGS,
+);
+
+/** True when one Agent-authored CLI argument would override Kuro's safety setup. */
+export function isReservedAgentArg(argument: string): boolean {
+  const flag = argument.split("=", 1)[0]?.trim() ?? "";
+  if (flag.length === 0) return false;
+  if (RESERVED_AGENT_ARG_FLAG_SET.has(flag)) return true;
+  return RESERVED_AGENT_ARG_PREFIXES.some((prefix) => flag.startsWith(prefix));
+}
+
+/**
+ * Refuses Agent arguments that could escalate permissions or load executable
+ * configuration. Called by the Zod schemas and by every CLI invocation builder,
+ * so a document written before this check existed is still rejected at run time.
+ */
+export function assertAgentArgsSafe(
+  args: readonly string[] | undefined,
+): void {
+  for (const argument of args ?? []) {
+    if (isReservedAgentArg(argument)) {
+      throw new Error(
+        `Agent argument ${JSON.stringify(argument)} is reserved by Kuro and may never override the sandbox, permission mode, MCP servers, hooks, settings, or tool allowlist`,
+      );
+    }
+  }
+}
+
 /** Everything a Harness needs to execute one Worker Run or Leader turn. */
 export interface HarnessRunRequest {
   missionId: string;
@@ -114,6 +217,15 @@ export interface HarnessRunRequest {
   continuity?: HarnessContinuity;
   /** The Agent's permission boundary for this run. */
   permissionMode?: AgentPermissionMode;
+  /** Optional Agent model override forwarded to the Harness CLI. */
+  model?: string;
+  /**
+   * Extra Agent-authored CLI arguments. Validated against the reserved-flag
+   * denylist before they are ever appended to a real invocation.
+   */
+  args?: readonly string[];
+  /** The Agent's worktree isolation preference (ADR-0007). */
+  worktreePreference?: AgentWorktreePreference;
   /** Mission-scoped Commander MCP endpoints a Leader Session may call. */
   mcpServers?: readonly HarnessMcpServer[];
 }

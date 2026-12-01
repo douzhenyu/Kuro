@@ -99,6 +99,15 @@ export async function git(
   }
 }
 
+/**
+ * Stops Git from interpreting pathspec magic. `--` only ends option parsing:
+ * `*`, `?`, `[...]`, and `:(...)` in a hand-authored file name would still act
+ * as globs, so staging (or deleting) `notes/[draft].md` could silently touch a
+ * sibling file. Passing this global flag before the subcommand makes every path
+ * Kuro hands Git a literal file name.
+ */
+const LITERAL_PATHSPECS = "--literal-pathspecs";
+
 /** Commits always use an explicit identity so fresh machines work offline. */
 const COMMIT_IDENTITY = [
   "-c",
@@ -254,6 +263,33 @@ export async function gitHead(
  * when `HEAD` or that path does not exist. Used to prove a repository carries
  * Kuro's own marker before it is adopted as the Home Repo.
  */
+/**
+ * True when any commit reachable from `HEAD` ever contained `relativePath`.
+ * A starter asset that is absent from `HEAD` but present in history was
+ * deliberately deleted and must never be recreated (a user's decision outlives
+ * a Daemon restart).
+ */
+export async function gitPathInHistory(
+  cwd: string,
+  relativePath: string,
+): Promise<boolean> {
+  if ((await gitHead(cwd)) === null) return false;
+  try {
+    const found = await git(cwd, [
+      LITERAL_PATHSPECS,
+      "rev-list",
+      "-n",
+      "1",
+      "HEAD",
+      "--",
+      relativePath,
+    ]);
+    return found.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function gitShowFile(
   cwd: string,
   objectPath: string,
@@ -270,7 +306,7 @@ export async function gitAdd(
   paths: readonly string[],
 ): Promise<void> {
   if (paths.length === 0) return;
-  await git(cwd, ["add", "--", ...paths]);
+  await git(cwd, [LITERAL_PATHSPECS, "add", "--", ...paths]);
 }
 
 /**
@@ -283,7 +319,7 @@ export async function gitRm(
   paths: readonly string[],
 ): Promise<void> {
   if (paths.length === 0) return;
-  await git(cwd, ["rm", "--", ...paths]);
+  await git(cwd, [LITERAL_PATHSPECS, "rm", "--", ...paths]);
 }
 
 /**
@@ -298,6 +334,7 @@ export async function gitCommit(
   const pathspec = paths.length > 0 ? ["--only", "--", ...paths] : [];
   await git(cwd, [
     ...COMMIT_IDENTITY,
+    LITERAL_PATHSPECS,
     "-c",
     DISABLED_HOOKS_PATH,
     "commit",
@@ -345,7 +382,15 @@ export async function gitPathsChanged(
   paths: readonly string[],
 ): Promise<boolean> {
   if (paths.length === 0) return false;
-  return (await git(cwd, ["status", "--porcelain", "--", ...paths])) !== "";
+  return (
+    (await git(cwd, [
+      LITERAL_PATHSPECS,
+      "status",
+      "--porcelain",
+      "--",
+      ...paths,
+    ])) !== ""
+  );
 }
 
 /** Splits `-z` output, which separates entries with — and ends on — a NUL. */
@@ -373,7 +418,15 @@ export async function gitPathsNotInHead(
   if ((await gitHead(cwd)) !== null) {
     const listed = await git(
       cwd,
-      ["ls-tree", "-z", "--name-only", "HEAD", "--", ...paths],
+      [
+        LITERAL_PATHSPECS,
+        "ls-tree",
+        "-z",
+        "--name-only",
+        "HEAD",
+        "--",
+        ...paths,
+      ],
       { trim: false },
     );
     for (const entry of splitNulSeparated(listed)) inHead.add(entry);
@@ -397,14 +450,25 @@ export async function gitTrackedPaths(
 ): Promise<string[]> {
   if (paths.length === 0) return [];
   const known = new Set<string>();
-  const indexed = await git(cwd, ["ls-files", "-z", "--", ...paths], {
-    trim: false,
-  });
+  const indexed = await git(
+    cwd,
+    [LITERAL_PATHSPECS, "ls-files", "-z", "--", ...paths],
+    { trim: false },
+  );
   for (const entry of splitNulSeparated(indexed)) known.add(entry);
   if ((await gitHead(cwd)) !== null) {
     const committed = await git(
       cwd,
-      ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", ...paths],
+      [
+        LITERAL_PATHSPECS,
+        "ls-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "HEAD",
+        "--",
+        ...paths,
+      ],
       { trim: false },
     );
     for (const entry of splitNulSeparated(committed)) known.add(entry);
@@ -417,7 +481,7 @@ export async function gitResetPaths(
   paths: readonly string[],
 ): Promise<void> {
   try {
-    await git(cwd, ["reset", "--", ...paths]);
+    await git(cwd, [LITERAL_PATHSPECS, "reset", "--", ...paths]);
   } catch {
     // Best-effort rollback of a failed Home Repo write.
   }

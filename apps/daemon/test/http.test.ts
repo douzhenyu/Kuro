@@ -155,8 +155,8 @@ test("a non-loopback Origin cannot register a Project or mutate API state", asyn
     "a rejected cross-origin request must write nothing",
   );
 
-  // A browser on the local machine (a local dev UI) is a trusted caller.
-  const loopback = await register("http://localhost:5173");
+  // The Desktop app's own dev origin is a trusted caller.
+  const loopback = await register("http://localhost:1420");
   assert.equal(loopback.status, 201);
   const created = (await loopback.json()) as { id: string };
   assert.equal(
@@ -372,4 +372,96 @@ test("concurrent start() calls share one bound listener", async (t) => {
 
   await daemon.stop();
   await assert.rejects(fetch(`${first.url}/health`));
+});
+
+test("a non-loopback Host header is rejected for DNS-rebinding defence while the Desktop origins stay trusted", async (t) => {
+  const { url } = await setup(t);
+  const { hostname, port } = new URL(url);
+
+  // `fetch` derives Host from the URL, so a raw request is required to forge it
+  // exactly as a rebound browser page would.
+  const rawRequest = async (
+    requestPath: string,
+    headers: Record<string, string>,
+  ): Promise<{ status: number; allowOrigin: string | null; body: string }> => {
+    const { request } = await import("node:http");
+    return new Promise((resolve, reject) => {
+      const req = request(
+        {
+          host: hostname,
+          port: Number(port),
+          path: requestPath,
+          method: "GET",
+          headers,
+        },
+        (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk) => {
+            body += chunk;
+          });
+          response.on("end", () =>
+            resolve({
+              status: response.statusCode ?? 0,
+              allowOrigin: (response.headers["access-control-allow-origin"] as
+                | string
+                | undefined) ?? null,
+              body,
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  };
+
+  const rebound = await rawRequest("/api/agents", {
+    host: "evil.example:4311",
+  });
+  assert.equal(rebound.status, 403);
+  assert.equal(
+    (JSON.parse(rebound.body) as { error: { code: string } }).error.code,
+    "forbidden_host",
+  );
+
+  const reboundHealth = await rawRequest("/health", {
+    host: "evil.example:4311",
+  });
+  assert.equal(reboundHealth.status, 403);
+
+  const loopbackHost = await rawRequest("/health", {
+    host: `127.0.0.1:${port}`,
+  });
+  assert.equal(loopbackHost.status, 200);
+
+  // A hostile page on an unrelated loopback port is still not the Desktop app.
+  const unrelatedLoopback = await rawRequest("/api/agents", {
+    host: `127.0.0.1:${port}`,
+    origin: "http://localhost:9999",
+  });
+  assert.equal(unrelatedLoopback.status, 403);
+  assert.equal(
+    (JSON.parse(unrelatedLoopback.body) as { error: { code: string } }).error.code,
+    "forbidden_origin",
+  );
+  assert.equal(
+    unrelatedLoopback.allowOrigin,
+    null,
+    "a rejected Origin must never receive an allow header",
+  );
+
+  const desktop = await rawRequest("/api/agents", {
+    host: `127.0.0.1:${port}`,
+    origin: "http://localhost:1420",
+  });
+  assert.equal(desktop.status, 200);
+  assert.equal(desktop.allowOrigin, "http://localhost:1420");
+
+  const tauri = await rawRequest("/api/agents", {
+    host: `127.0.0.1:${port}`,
+    origin: "tauri://localhost",
+  });
+  assert.equal(tauri.status, 200);
+  assert.equal(tauri.allowOrigin, "tauri://localhost");
 });

@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { agentPermissionModeSchema, harnessIdSchema } from "./harness.ts";
+import {
+  agentPermissionModeSchema,
+  harnessIdSchema,
+  isReservedAgentArg,
+} from "./harness.ts";
 
 /**
  * Home Repo documents (ADR-0003, ADR-0009). These are parse/serialize
@@ -55,6 +59,11 @@ export interface HabitDocument extends HabitFrontmatter {
   body: string;
   /** Exact on-disk Markdown, for source previews in the UI. */
   rawMarkdown?: string;
+  /**
+   * Deterministic content revision (sha256 of the raw file bytes). An edit,
+   * lock, or delete may name it as `expectedRevision` to detect a stale read.
+   */
+  revision: string;
 }
 
 /**
@@ -71,7 +80,7 @@ export type AgentWorktreePreference = z.infer<
   typeof agentWorktreePreferenceSchema
 >;
 
-export const agentFrontmatterSchema = z.object({
+const agentFrontmatterShape = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   role: z.string().min(1),
@@ -87,6 +96,31 @@ export const agentFrontmatterSchema = z.object({
   worktreePreference: agentWorktreePreferenceSchema.default("auto"),
 });
 
+/**
+ * Agent arguments are user-authored CLI flags, so a reserved safety flag is
+ * refused at the document boundary. The invocation builder validates again.
+ */
+export const agentFrontmatterSchema = agentFrontmatterShape
+  .refine((agent) => !agent.args.some(isReservedAgentArg), {
+    message:
+      "Agent args may not contain reserved safety, sandbox, permission, MCP, hook, settings, or tool flags",
+    path: ["args"],
+  })
+  // ADR-0007: a writable Agent only ever writes inside a Daemon worktree, so it
+  // can never opt out of that isolation.
+  .refine(
+    (agent) =>
+      !(
+        agent.permissionMode === "workspace-write" &&
+        agent.worktreePreference === "never"
+      ),
+    {
+      message:
+        "A workspace-write Agent must use a Daemon-managed worktree; worktreePreference \"never\" is refused (ADR-0007)",
+      path: ["worktreePreference"],
+    },
+  );
+
 export type AgentFrontmatter = z.infer<typeof agentFrontmatterSchema>;
 
 /** A reusable Agent persona stored under `agents/` in the Home Repo. */
@@ -95,6 +129,8 @@ export interface AgentDefinition extends AgentFrontmatter {
   instructions: string;
   /** Exact on-disk Markdown, for source previews in the UI. */
   rawMarkdown?: string;
+  /** Deterministic content revision (sha256 of the raw file bytes). */
+  revision: string;
 }
 
 export const squadFrontmatterSchema = z
@@ -117,6 +153,8 @@ export interface SquadDefinition extends SquadFrontmatter {
   body: string;
   /** Exact on-disk Markdown, for source previews in the UI. */
   rawMarkdown?: string;
+  /** Deterministic content revision (sha256 of the raw file bytes). */
+  revision: string;
 }
 
 export const projectModeSchema = z.enum(["solo", "squad"]);
@@ -133,7 +171,9 @@ const timestampSchema = z.union([
 ]);
 
 export const projectFrontmatterSchema = z.object({
-  id: z.string().min(1),
+  // A Project id becomes a directory name under `projects/`, so it is held to
+  // the same safe document-id contract as every other Home Repo id.
+  id: documentIdSchema,
   name: z.string().min(1),
   path: z.string().min(1),
   squad: z.string().min(1),
@@ -200,6 +240,10 @@ export const projectNoteDocumentSchema = z.object({
   body: z.string(),
   rawMarkdown: z.string(),
   updatedAt: z.string().nullable().default(null),
+  /** Whether this note's frontmatter pins it against autonomous changes. */
+  locked: z.boolean().default(false),
+  /** Deterministic content revision (sha256 of the raw file bytes). */
+  revision: z.string().min(1),
 });
 
 export type ProjectNoteDocument = z.infer<typeof projectNoteDocumentSchema>;

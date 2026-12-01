@@ -1,12 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
   mkdir,
+  open,
   readFile,
   readdir,
   rename,
   rm,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
@@ -40,6 +42,7 @@ import type {
   SquadFrontmatter,
   SquadInput,
   UpdateAgentInput,
+  UpdateProjectBindingInput,
   UpdateSquadInput,
 } from "@kuro/core";
 import { parseDocument, parseMarkdownFrontmatter, serializeDocument } from "./documents.ts";
@@ -49,6 +52,7 @@ import {
   gitEnclosingRepository,
   gitHead,
   gitInit,
+  gitPathInHistory,
   gitPathsChanged,
   gitPathsNotInHead,
   gitResetPaths,
@@ -108,6 +112,74 @@ const TEMP_FILE_SUFFIX = ".kuro-tmp";
  */
 const TEMP_FILE_NAME =
   /^(.+)\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.kuro-tmp$/;
+
+/** Cross-process mutation lock, kept inside `.git/` so it is never tracked. */
+const PROCESS_LOCK_FILE = "kuro-home.lock";
+const PROCESS_LOCK_TIMEOUT_MS = 15_000;
+const PROCESS_LOCK_INITIAL_BACKOFF_MS = 10;
+const PROCESS_LOCK_MAX_BACKOFF_MS = 200;
+/** A lock older than this is reclaimed even if its PID still looks alive. */
+const PROCESS_LOCK_STALE_MS = 2 * 60 * 1000;
+/**
+ * A lock file whose owner metadata is still empty is being written right now
+ * (`open(...,"wx")` then `writeFile`). It is only treated as abandoned once it
+ * has stayed unreadable for this grace, so two Daemons cannot both win a
+ * freshly created lock.
+ */
+const PROCESS_LOCK_UNREADABLE_GRACE_MS = 5_000;
+
+/** One path's bytes before a mutation, or `null` when it did not exist. */
+interface FileSnapshot {
+  relativePath: string;
+  content: string | null;
+}
+
+/**
+ * Deterministic document revision: sha256 of the exact file bytes. Any edit
+ * changes it, so `expectedRevision` detects a stale read without keeping a
+ * second piece of metadata in sync.
+ */
+function contentRevision(raw: string): string {
+  return createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+/**
+ * Updates only the `locked` scalar inside a document's YAML frontmatter.
+ *
+ * The rest of the frontmatter (including YAML comments and unknown keys) and
+ * every byte of the Markdown body are preserved verbatim: re-serializing the
+ * document would drop comments and re-indent fenced code. A document without
+ * frontmatter gets a clean `locked` block prepended.
+ */
+function withLockFlag(raw: string, locked: boolean): string {
+  const lines = raw.split("\n");
+  const opener = lines[0]?.replace(/\r$/, "");
+  if (opener !== "---" && opener !== "---yaml") {
+    return `---\nlocked: ${locked}\n---\n\n${raw}`;
+  }
+  let closing = -1;
+  for (let index = 1; index < lines.length; index += 1) {
+    if (lines[index]?.replace(/\r$/, "") === "---") {
+      closing = index;
+      break;
+    }
+  }
+  if (closing === -1) {
+    // Malformed (unterminated) frontmatter: close it before the body so the
+    // update cannot swallow the whole document.
+    return `---\nlocked: ${locked}\n---\n\n${lines.slice(1).join("\n")}`;
+  }
+  for (let index = 1; index < closing; index += 1) {
+    const line = lines[index] ?? "";
+    const match = /^locked:(\s*)([^#]*?)(\s*#.*)?\s*$/.exec(line.replace(/\r$/, ""));
+    if (!match) continue;
+    const comment = match[3] ?? "";
+    lines[index] = `locked:${match[1]}${locked}${comment}`;
+    return lines.join("\n");
+  }
+  lines.splice(closing, 0, `locked: ${locked}`);
+  return lines.join("\n");
+}
 
 export class ProjectPathNotRepositoryError extends Error {
   readonly projectPath: string;
@@ -234,7 +306,7 @@ export class AgentInUseError extends Error {
 
   constructor(agentId: string, referencedBy: string) {
     super(
-      `Agent ${agentId} is referenced by ${referencedBy}; remove that reference before deleting it`,
+      `Agent ${agentId} is referenced by ${referencedBy}; rebind that Project (PATCH /api/projects/:projectId) or remove the Squad reference before deleting it`,
     );
     this.name = "AgentInUseError";
     this.agentId = agentId;
@@ -252,6 +324,84 @@ export class SquadInUseError extends Error {
     this.name = "SquadInUseError";
     this.squadId = squadId;
     this.reason = reason;
+  }
+}
+
+/**
+ * A caller named `expectedRevision` that no longer matches the document on
+ * disk: someone else edited the file since it was read. Nothing is written.
+ */
+export class DocumentConflictError extends Error {
+  readonly documentId: string;
+  readonly expectedRevision: string;
+  readonly actualRevision: string;
+
+  constructor(
+    documentId: string,
+    expectedRevision: string,
+    actualRevision: string,
+  ) {
+    super(
+      `Document ${documentId} changed since it was read (expected revision ${expectedRevision}, found ${actualRevision}); reload and try again`,
+    );
+    this.name = "DocumentConflictError";
+    this.documentId = documentId;
+    this.expectedRevision = expectedRevision;
+    this.actualRevision = actualRevision;
+  }
+}
+
+/**
+ * The target document has uncommitted edits on disk. Committing a lock toggle
+ * would sweep those manual edits into Kuro's commit, so the toggle is refused
+ * and the working tree is left exactly as the user wrote it.
+ */
+export class DocumentDirtyError extends Error {
+  readonly relativePath: string;
+
+  constructor(relativePath: string) {
+    super(
+      `Document ${relativePath} has uncommitted changes on disk; commit or revert them before changing its lock`,
+    );
+    this.name = "DocumentDirtyError";
+    this.relativePath = relativePath;
+  }
+}
+
+export class ProjectNoteNotFoundError extends Error {
+  readonly projectId: string;
+  readonly noteId: string;
+
+  constructor(projectId: string, noteId: string) {
+    super(`Project note not found: ${projectId}/${noteId}`);
+    this.name = "ProjectNoteNotFoundError";
+    this.projectId = projectId;
+    this.noteId = noteId;
+  }
+}
+
+/**
+ * An external read-only Skill root overlaps a writable Daemon path. A root that
+ * is (or contains) the Home Repo, or contains the runtime store or the managed
+ * worktree root, could be scanned for files Kuro then writes or deletes inside.
+ */
+export class ExternalSkillsPathConflictError extends Error {
+  readonly externalSkillsDir: string;
+  readonly conflictingPath: string;
+  readonly detail: string;
+
+  constructor(
+    externalSkillsDir: string,
+    conflictingPath: string,
+    detail: string,
+  ) {
+    super(
+      `External Skills root ${externalSkillsDir} ${detail} ${conflictingPath}; external Skill roots must be disjoint from every writable Daemon path`,
+    );
+    this.name = "ExternalSkillsPathConflictError";
+    this.externalSkillsDir = externalSkillsDir;
+    this.conflictingPath = conflictingPath;
+    this.detail = detail;
   }
 }
 
@@ -310,6 +460,8 @@ export interface HomeRepoOptions {
    * Kuro never writes inside them (ADR-0003).
    */
   externalSkillsDirs?: readonly string[];
+  /** Daemon-managed worktree root, checked against external Skill roots. */
+  worktreesRoot?: string;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -327,6 +479,7 @@ export class HomeRepo {
   readonly path: string;
   readonly externalSkillsDirs: string[];
   private readonly stateDbPath: string | null;
+  private readonly worktreesRoot: string | null;
   private readonly now: () => Date;
   private readonly idFactory: () => string;
   /**
@@ -344,12 +497,65 @@ export class HomeRepo {
     this.stateDbPath = options.stateDbPath
       ? path.resolve(options.stateDbPath)
       : null;
+    this.worktreesRoot = options.worktreesRoot
+      ? path.resolve(options.worktreesRoot)
+      : null;
     this.now = options.now ?? (() => new Date());
     this.idFactory = options.idFactory ?? (() => randomUUID());
   }
 
+  /**
+   * A read-only Skill root must be disjoint from every path Kuro writes. If it
+   * equals, encloses, or is enclosed by the Home Repo — or encloses the runtime
+   * store or the managed worktree root — discovery could scan files that a
+   * later mutation deletes or rewrites.
+   */
+  private assertExternalSkillRootsSafe(): void {
+    for (const directory of this.externalSkillsDirs) {
+      const canonicalDir = canonicalPath(directory);
+      const canonicalHome = canonicalPath(this.path);
+      if (
+        canonicalDir === canonicalHome ||
+        isPathInside(canonicalDir, canonicalHome) ||
+        isPathInside(canonicalHome, canonicalDir)
+      ) {
+        throw new ExternalSkillsPathConflictError(
+          directory,
+          this.path,
+          "equals, encloses, or is enclosed by the Home Repo",
+        );
+      }
+      for (const [writablePath, description] of [
+        [this.stateDbPath, "encloses the runtime store"],
+        [this.worktreesRoot, "encloses the managed worktree root"],
+      ] as const) {
+        if (writablePath === null) continue;
+        const canonicalWritable = canonicalPath(writablePath);
+        if (
+          canonicalDir === canonicalWritable ||
+          isPathInside(canonicalWritable, canonicalDir)
+        ) {
+          throw new ExternalSkillsPathConflictError(
+            directory,
+            writablePath,
+            description,
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Serializes one mutation inside this process AND across processes. Two
+   * Daemons (or a test holding two HomeRepo instances) pointed at the same
+   * directory would otherwise both compute commit state and interleave writes
+   * in one index, producing lost documents or partially committed changes.
+   */
   private enqueueWrite<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.writeQueue.then(operation, operation);
+    const result = this.writeQueue.then(
+      () => this.withProcessLock(operation),
+      () => this.withProcessLock(operation),
+    );
     // Failures are the caller's business; the queue must keep accepting work.
     this.writeQueue = result.then(
       () => undefined,
@@ -358,7 +564,101 @@ export class HomeRepo {
     return result;
   }
 
+  /**
+   * Cross-process mutual exclusion through a lock file inside `.git/`, so it is
+   * never part of the working tree, never staged, and never committed. A lock
+   * left by a killed process is reclaimed once its PID is gone or it is older
+   * than the stale bound; acquisition is bounded and every failure path releases
+   * the lock it owns.
+   */
+  private async withProcessLock<T>(operation: () => Promise<T>): Promise<T> {
+    const release = await this.acquireProcessLock();
+    try {
+      return await operation();
+    } finally {
+      await release();
+    }
+  }
+
+  private async acquireProcessLock(): Promise<() => Promise<void>> {
+    const gitDirectory = path.join(this.path, ".git");
+    if (!(await isRealDirectory(gitDirectory))) {
+      // Not a repository (yet): there is no shared index to protect and no
+      // `.git/` to hold a lock file, so the in-process queue is sufficient.
+      return async () => {};
+    }
+    const lockPath = path.join(gitDirectory, PROCESS_LOCK_FILE);
+    const deadline = Date.now() + PROCESS_LOCK_TIMEOUT_MS;
+    let delay = PROCESS_LOCK_INITIAL_BACKOFF_MS;
+    for (;;) {
+      try {
+        const handle = await open(lockPath, "wx");
+        try {
+          await handle.writeFile(
+            JSON.stringify({
+              pid: process.pid,
+              createdAt: new Date().toISOString(),
+            }),
+            "utf8",
+          );
+        } finally {
+          await handle.close();
+        }
+        return async () => {
+          await ignoreFailure(() => unlink(lockPath));
+        };
+      } catch (error) {
+        if (!isErrno(error, "EEXIST")) throw error;
+        await this.reclaimStaleProcessLock(lockPath);
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Timed out waiting for the Home Repo mutation lock ${lockPath}`,
+          );
+        }
+        await sleep(delay);
+        delay = Math.min(delay * 2, PROCESS_LOCK_MAX_BACKOFF_MS);
+      }
+    }
+  }
+
+  /** Removes a lock whose owner is demonstrably gone or far too old. */
+  private async reclaimStaleProcessLock(lockPath: string): Promise<void> {
+    let raw: string;
+    try {
+      raw = await readFile(lockPath, "utf8");
+    } catch {
+      return;
+    }
+    let owner: { pid?: unknown } | null = null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      owner =
+        typeof parsed === "object" && parsed !== null
+          ? (parsed as { pid?: unknown })
+          : null;
+    } catch {
+      owner = null;
+    }
+    if (owner === null) {
+      // Metadata not written yet (or corrupt): only a lock that has stayed
+      // unreadable past the grace period is reclaimed.
+      if (await isLockFileOlderThan(lockPath, PROCESS_LOCK_UNREADABLE_GRACE_MS)) {
+        await ignoreFailure(() => unlink(lockPath));
+      }
+      return;
+    }
+    const pid = typeof owner.pid === "number" ? owner.pid : null;
+    const stale =
+      pid === null || !isProcessAlive(pid) || (await isLockFileTooOld(lockPath));
+    if (!stale) return;
+    await ignoreFailure(() => unlink(lockPath));
+  }
+
   async init(options: HomeRepoInitOptions = {}): Promise<void> {
+    // A misconfigured read-only root could make Skill discovery read inside the
+    // Home Repo (or the runtime store) and then be mutated by a later write.
+    this.assertExternalSkillRootsSafe();
+
     const enclosing = await gitEnclosingRepository(this.path);
     if (enclosing !== null) {
       // Only the root of a work tree can be a Home Repo. Git's own metadata
@@ -413,6 +713,21 @@ export class HomeRepo {
         (hadHead || (await this.starterFileParses(target, relativePath)))
       ) {
         continue;
+      }
+      if (!(await fileExists(target)) && hadHead) {
+        // A missing starter file has two very different meanings. If `HEAD`
+        // still records it, the working tree is an uncommitted deletion (a
+        // crash between `rm` and commit, or a user edit in progress) and the
+        // asset is restored. If `HEAD` does not mention it but history does,
+        // the deletion was committed deliberately: a restart must never
+        // resurrect a starter Agent or Squad the user removed.
+        const inHead = await gitShowFile(this.path, `HEAD:${relativePath}`);
+        if (
+          inHead === null &&
+          (await gitPathInHistory(this.path, relativePath))
+        ) {
+          continue;
+        }
       }
       await this.assertHomeRepoWriteTarget(target);
       pending.push({ relativePath, content });
@@ -470,6 +785,7 @@ export class HomeRepo {
       ...data,
       body,
       rawMarkdown: raw,
+      revision: contentRevision(raw),
     }));
   }
 
@@ -482,6 +798,7 @@ export class HomeRepo {
       ...data,
       instructions: body,
       rawMarkdown: raw,
+      revision: contentRevision(raw),
     }));
   }
 
@@ -494,18 +811,34 @@ export class HomeRepo {
       ...data,
       body,
       rawMarkdown: raw,
+      revision: contentRevision(raw),
     }));
   }
 
   async listProjects(): Promise<ProjectBinding[]> {
-    const documents = await this.readDocumentFiles(
-      "projects",
-      projectFrontmatterSchema,
-      // A Project folder also holds human notes. Only the binding document is
-      // a Project; parsing notes as bindings would reject every Project that
-      // keeps notes beside it.
-      (file) => path.basename(file) === "project.md",
-    );
+    // A Project binding is only ever `projects/<id>/project.md`. Walking the
+    // tree recursively would also pick up `projects/<id>/notes/project.md` and
+    // turn a human note into a second Project with the same id.
+    const root = path.join(this.path, "projects");
+    if (!(await isRealDirectory(root))) return [];
+    const entries = await readdir(root, { withFileTypes: true });
+    const documents: HomeRepoDocumentFile<z.infer<typeof projectFrontmatterSchema>>[] =
+      [];
+    for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+      // A symlinked Project folder is never followed: it could point anywhere.
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const file = path.join(root, entry.name, "project.md");
+      if (!(await isRealFile(file))) continue;
+      const raw = await readFile(file, "utf8");
+      const { data, body } = parseDocument(file, raw, projectFrontmatterSchema);
+      documents.push({
+        filePath: file,
+        relativePath: path.relative(this.path, file).split(path.sep).join("/"),
+        raw,
+        data,
+        body,
+      });
+    }
     return documents.map(({ data, body, raw }) => ({
       ...data,
       body,
@@ -523,12 +856,22 @@ export class HomeRepo {
     externalSkillCount: number;
   }> {
     const external: SkillDocument[] = [];
+    // Canonical realpaths already read, so two roots linked to one directory
+    // (or a symlink cycle) can never make discovery loop or duplicate a Skill.
+    const visited = new Set<string>();
     for (const directory of this.externalSkillsDirs) {
-      external.push(...(await discoverSkillsInRoot(directory, "external-readonly")));
+      external.push(
+        ...(await discoverSkillsInRoot(directory, "external-readonly", {
+          visited,
+        })),
+      );
     }
     const home = await discoverSkillsInRoot(
       path.join(this.path, "skills"),
       "home-repo",
+      // A Home Repo Skill is read from inside the Home Repo only: a symlinked
+      // skill directory may never leak a file from outside it.
+      { containmentRoot: this.path },
     );
 
     const externalByName = new Map<string, SkillDocument[]>();
@@ -572,7 +915,7 @@ export class HomeRepo {
     project: Pick<ProjectBinding, "id">,
   ): Promise<ProjectNoteDocument[]> {
     const root = path.join(this.path, "projects", project.id);
-    const files = await listMarkdownFiles(root);
+    const files = await listMarkdownFiles(root, this.path);
     const notes: ProjectNoteDocument[] = [];
     for (const file of files) {
       if (path.relative(root, file) === "project.md") continue;
@@ -601,6 +944,8 @@ export class HomeRepo {
         body: parsed.body,
         rawMarkdown: raw,
         updatedAt,
+        locked: parsed.data.locked === true,
+        revision: contentRevision(raw),
       });
     }
     return notes.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
@@ -650,8 +995,13 @@ export class HomeRepo {
     return this.enqueueWrite(() => this.duplicateAgentUnlocked(agentId, input));
   }
 
-  async deleteAgent(agentId: string): Promise<void> {
-    return this.enqueueWrite(() => this.deleteAgentUnlocked(agentId));
+  async deleteAgent(
+    agentId: string,
+    expectedRevision?: string,
+  ): Promise<void> {
+    return this.enqueueWrite(() =>
+      this.deleteAgentUnlocked(agentId, expectedRevision),
+    );
   }
 
   async createSquad(input: SquadInput): Promise<SquadDefinition> {
@@ -665,16 +1015,45 @@ export class HomeRepo {
     return this.enqueueWrite(() => this.updateSquadUnlocked(squadId, input));
   }
 
-  async deleteSquad(squadId: string): Promise<void> {
-    return this.enqueueWrite(() => this.deleteSquadUnlocked(squadId));
+  async deleteSquad(
+    squadId: string,
+    expectedRevision?: string,
+  ): Promise<void> {
+    return this.enqueueWrite(() =>
+      this.deleteSquadUnlocked(squadId, expectedRevision),
+    );
   }
 
   /** Locking a Habit is a user action; autonomous RSI never edits locked rules. */
   async setHabitLocked(
     habitId: string,
     locked: boolean,
+    expectedRevision?: string,
   ): Promise<HabitDocument> {
-    return this.enqueueWrite(() => this.setHabitLockedUnlocked(habitId, locked));
+    return this.enqueueWrite(() =>
+      this.setHabitLockedUnlocked(habitId, locked, expectedRevision),
+    );
+  }
+
+  /**
+   * Locks or unlocks a Project note. The same rules as a Habit apply: a stale
+   * revision is refused, uncommitted manual edits are never swept into the
+   * lock commit, and the Markdown body stays byte-identical.
+   */
+  async setProjectNoteLocked(
+    projectId: string,
+    noteId: string,
+    locked: boolean,
+    expectedRevision?: string,
+  ): Promise<ProjectNoteDocument> {
+    return this.enqueueWrite(() =>
+      this.setProjectNoteLockedUnlocked(
+        projectId,
+        noteId,
+        locked,
+        expectedRevision,
+      ),
+    );
   }
 
   private async createAgentUnlocked(input: AgentInput): Promise<AgentDefinition> {
@@ -683,11 +1062,19 @@ export class HomeRepo {
     const instructions = input.instructions.trim();
     const content = serializeAgentDocument({ ...input, id: agentId });
     const relativePath = agentDocumentPath(agentId);
-    await this.writeHomeRepoFile(relativePath, content);
-    await this.commitDocument(
-      relativePath,
-      `feat: add Agent "${input.name}" to Home Repo`,
-    );
+    // A create failure must leave no half-created document and no staged path:
+    // a retry then sees a clean Home Repo instead of a false `agent_exists`.
+    const snapshot = await this.snapshotPath(relativePath);
+    try {
+      await this.writeHomeRepoFile(relativePath, content);
+      await this.commitDocument(
+        relativePath,
+        `feat: add Agent "${input.name}" to Home Repo`,
+      );
+    } catch (error) {
+      await this.rollbackSnapshot(snapshot);
+      throw error;
+    }
     return toAgentDefinition({ ...input, id: agentId }, instructions, content);
   }
 
@@ -697,16 +1084,40 @@ export class HomeRepo {
   ): Promise<AgentDefinition> {
     const document = await this.findAgentDocument(agentId);
     if (!document) throw new AgentNotFoundError(agentId);
+    this.assertRevision(agentId, document.raw, input.expectedRevision);
     const instructions = input.instructions.trim();
-    const content = serializeAgentDocument({ ...input, id: agentId });
+    const existing = parseMarkdownFrontmatter(
+      document.filePath,
+      document.raw,
+    ).data;
+    const content = serializeAgentDocument(
+      { ...input, id: agentId },
+      existing,
+    );
+    const revision = contentRevision(
+      content === document.raw ? document.raw : content,
+    );
     if (content !== document.raw) {
-      await this.writeHomeRepoFile(document.relativePath, content);
-      await this.commitDocument(
-        document.relativePath,
-        `feat: update Agent "${input.name}" in Home Repo`,
-      );
+      const snapshot = await this.snapshotPath(document.relativePath);
+      try {
+        await this.writeHomeRepoFile(document.relativePath, content);
+        await this.commitDocument(
+          document.relativePath,
+          `feat: update Agent "${input.name}" in Home Repo`,
+        );
+      } catch (error) {
+        // Restore the previous bytes and drop the staged path so the document
+        // the user had is exactly the document that survives the failure.
+        await this.rollbackSnapshot(snapshot);
+        throw error;
+      }
     }
-    return toAgentDefinition({ ...input, id: agentId }, instructions, content);
+    return toAgentDefinition(
+      { ...input, id: agentId },
+      instructions,
+      content,
+      revision,
+    );
   }
 
   private async duplicateAgentUnlocked(
@@ -725,11 +1136,17 @@ export class HomeRepo {
       instructions: source.body,
     });
     const relativePath = agentDocumentPath(agentId);
-    await this.writeHomeRepoFile(relativePath, content);
-    await this.commitDocument(
-      relativePath,
-      `feat: duplicate Agent "${source.data.name}" as "${name}" in Home Repo`,
-    );
+    const snapshot = await this.snapshotPath(relativePath);
+    try {
+      await this.writeHomeRepoFile(relativePath, content);
+      await this.commitDocument(
+        relativePath,
+        `feat: duplicate Agent "${source.data.name}" as "${name}" in Home Repo`,
+      );
+    } catch (error) {
+      await this.rollbackSnapshot(snapshot);
+      throw error;
+    }
     return toAgentDefinition(
       { ...source.data, id: agentId, name },
       source.body,
@@ -737,9 +1154,13 @@ export class HomeRepo {
     );
   }
 
-  private async deleteAgentUnlocked(agentId: string): Promise<void> {
+  private async deleteAgentUnlocked(
+    agentId: string,
+    expectedRevision?: string,
+  ): Promise<void> {
     const document = await this.findAgentDocument(agentId);
     if (!document) throw new AgentNotFoundError(agentId);
+    this.assertRevision(agentId, document.raw, expectedRevision);
 
     // `locked` protects a document from autonomous RSI, never from an explicit
     // user action. The only blocker here is a dangling Squad or Project binding.
@@ -755,10 +1176,18 @@ export class HomeRepo {
     const project = projects.find((candidate) => candidate.leader === agentId);
     if (project) throw new AgentInUseError(agentId, `Project ${project.id}`);
 
-    await this.deleteDocument(
-      document.relativePath,
-      `feat: remove Agent "${document.data.name}" from Home Repo`,
-    );
+    // A failed `git rm`/commit restores the deleted file so a retry finds the
+    // Agent again instead of a false 404.
+    const snapshot = await this.snapshotPath(document.relativePath);
+    try {
+      await this.deleteDocument(
+        document.relativePath,
+        `feat: remove Agent "${document.data.name}" from Home Repo`,
+      );
+    } catch (error) {
+      await this.rollbackSnapshot(snapshot);
+      throw error;
+    }
   }
 
   private async createSquadUnlocked(input: SquadInput): Promise<SquadDefinition> {
@@ -768,11 +1197,17 @@ export class HomeRepo {
     const body = squadBody(input);
     const content = serializeSquadDocument({ ...input, id: squadId, body });
     const relativePath = squadDocumentPath(squadId);
-    await this.writeHomeRepoFile(relativePath, content);
-    await this.commitDocument(
-      relativePath,
-      `feat: add Squad "${input.name}" to Home Repo`,
-    );
+    const snapshot = await this.snapshotPath(relativePath);
+    try {
+      await this.writeHomeRepoFile(relativePath, content);
+      await this.commitDocument(
+        relativePath,
+        `feat: add Squad "${input.name}" to Home Repo`,
+      );
+    } catch (error) {
+      await this.rollbackSnapshot(snapshot);
+      throw error;
+    }
     return toSquadDefinition({ ...input, id: squadId, body }, content);
   }
 
@@ -782,67 +1217,92 @@ export class HomeRepo {
   ): Promise<SquadDefinition> {
     const document = await this.findSquadDocument(squadId);
     if (!document) throw new SquadNotFoundError(squadId);
+    this.assertRevision(squadId, document.raw, input.expectedRevision);
     await this.validateSquadAgents(input.leader, input.members);
-
-    const projects = (await this.listProjects()).filter(
-      (project) => project.squad === squadId,
-    );
-    for (const project of projects) {
-      if (project.leader !== input.leader) {
-        throw new SquadInUseError(
-          squadId,
-          `is bound to Project ${project.id}, whose Leader must remain ${project.leader}`,
-        );
-      }
-      if (project.mode === "solo" && input.members.length > 0) {
-        throw new SquadInUseError(
-          squadId,
-          `is bound to Solo Project ${project.id}, so it must keep zero subordinate members`,
-        );
-      }
-      if (project.mode === "squad" && input.members.length === 0) {
-        throw new SquadInUseError(
-          squadId,
-          `is bound to Squad Project ${project.id}, so it must keep at least one subordinate member`,
-        );
-      }
-    }
 
     // A body the caller did not supply is the existing Markdown, never a
     // regenerated description: editing metadata must not discard prose.
     const body = input.body?.trim() || document.body.trim() || squadBody(input);
-    const content = serializeSquadDocument({ ...input, id: squadId, body });
+    const existing = parseMarkdownFrontmatter(
+      document.filePath,
+      document.raw,
+    ).data;
+    const content = serializeSquadDocument(
+      { ...input, id: squadId, body },
+      existing,
+    );
+
+    // A Squad bound to one or more Projects keeps those bindings coherent:
+    // the Leader and the Solo/Squad mode are written into every bound
+    // `project.md` in the SAME commit, so a Project can never point at a Squad
+    // whose shape contradicts it.
+    const mode = input.members.length > 0 ? "squad" : "solo";
+    const writes: { relativePath: string; content: string }[] = [];
     if (content !== document.raw) {
-      await this.writeHomeRepoFile(document.relativePath, content);
-      await this.commitDocument(
-        document.relativePath,
+      writes.push({ relativePath: document.relativePath, content });
+    }
+    for (const project of await this.listProjects()) {
+      if (project.squad !== squadId) continue;
+      if (project.leader === input.leader && project.mode === mode) continue;
+      const projectRelativePath = projectDocumentPath(project.id);
+      const projectRaw =
+        project.rawMarkdown ??
+        (await readFileIfExists(path.join(this.path, projectRelativePath)));
+      if (projectRaw === null) continue;
+      const parsed = parseMarkdownFrontmatter(
+        path.join(this.path, projectRelativePath),
+        projectRaw,
+      );
+      writes.push({
+        relativePath: projectRelativePath,
+        content: serializeDocument(
+          { ...parsed.data, leader: input.leader, mode },
+          parsed.body,
+        ),
+      });
+    }
+
+    if (writes.length > 0) {
+      await this.writeManyAndCommit(
+        writes,
         `feat: update Squad "${input.name}" in Home Repo`,
       );
     }
     return toSquadDefinition({ ...input, id: squadId, body }, content);
   }
 
-  private async deleteSquadUnlocked(squadId: string): Promise<void> {
+  private async deleteSquadUnlocked(
+    squadId: string,
+    expectedRevision?: string,
+  ): Promise<void> {
     const document = await this.findSquadDocument(squadId);
     if (!document) throw new SquadNotFoundError(squadId);
+    this.assertRevision(squadId, document.raw, expectedRevision);
     const project = (await this.listProjects()).find(
       (candidate) => candidate.squad === squadId,
     );
     if (project) {
       throw new SquadInUseError(
         squadId,
-        `is referenced by Project ${project.id}; re-register that Project before deleting it`,
+        `is referenced by Project ${project.id}; rebind that Project to another Squad or Solo Agent first (PATCH /api/projects/${project.id})`,
       );
     }
-    await this.deleteDocument(
-      document.relativePath,
-      `feat: remove Squad "${document.data.name}" from Home Repo`,
-    );
+    const snapshot = await this.snapshotPath(document.relativePath);
+    try {
+      await this.deleteDocument(
+        document.relativePath,
+        `feat: remove Squad "${document.data.name}" from Home Repo`,
+      );
+    } catch (error) {
+      await this.rollbackSnapshot(snapshot);
+      throw error;
+    }
   }
 
   private async setHabitLockedUnlocked(
     habitId: string,
     locked: boolean,
+    expectedRevision?: string,
   ): Promise<HabitDocument> {
     const documents = await this.readDocumentFiles(
       "habits",
@@ -850,33 +1310,260 @@ export class HomeRepo {
     );
     const document = documents.find((entry) => entry.data.id === habitId);
     if (!document) throw new HabitNotFoundError(habitId);
+    this.assertRevision(habitId, document.raw, expectedRevision);
+    // The target file's own uncommitted edits are never swept into a lock
+    // commit. An unrelated dirty file in the Home Repo is not this document's
+    // business and does not block the toggle.
+    await this.assertPathClean(document.relativePath);
     if (document.data.locked === locked) {
       return {
         ...document.data,
         body: document.body,
         rawMarkdown: document.raw,
+        revision: contentRevision(document.raw),
       };
     }
-    // Only the lock flag changes, so the user's own extra frontmatter keys and
-    // body text are preserved verbatim instead of being normalized away.
-    const parsed = parseMarkdownFrontmatter(document.filePath, document.raw);
-    const content = serializeDocument(
-      { ...parsed.data, locked },
-      parsed.body,
-    );
-    await this.writeHomeRepoFile(document.relativePath, content);
-    await this.commitDocument(
-      document.relativePath,
-      locked
-        ? `chore: lock Habit "${document.data.title}" in Home Repo`
-        : `chore: unlock Habit "${document.data.title}" in Home Repo`,
-    );
+    // Only the `locked` scalar changes: YAML comments, unknown keys, and every
+    // byte of the Markdown body (including leading code-block indentation) are
+    // preserved verbatim instead of being re-serialized.
+    const content = withLockFlag(document.raw, locked);
+    const snapshot = await this.snapshotPath(document.relativePath);
+    try {
+      await this.writeHomeRepoFile(document.relativePath, content);
+      await this.commitDocument(
+        document.relativePath,
+        locked
+          ? `chore: lock Habit "${document.data.title}" in Home Repo`
+          : `chore: unlock Habit "${document.data.title}" in Home Repo`,
+      );
+    } catch (error) {
+      await this.rollbackSnapshot(snapshot);
+      throw error;
+    }
+    const parsed = parseMarkdownFrontmatter(document.filePath, content);
     return {
       ...document.data,
       locked,
       body: parsed.body,
       rawMarkdown: content,
+      revision: contentRevision(content),
     };
+  }
+
+  private async setProjectNoteLockedUnlocked(
+    projectId: string,
+    noteId: string,
+    locked: boolean,
+    expectedRevision?: string,
+  ): Promise<ProjectNoteDocument> {
+    const project = await this.requireProject(projectId);
+    const notes = await this.listProjectNotes(project);
+    const note =
+      notes.find((entry) => entry.id === noteId) ??
+      notes.find((entry) => entry.relativePath === noteId) ??
+      null;
+    if (!note) throw new ProjectNoteNotFoundError(projectId, noteId);
+    this.assertRevision(`${projectId}/${noteId}`, note.rawMarkdown, expectedRevision);
+    // A note's own `relativePath` is relative to its Project folder; Git and the
+    // Home Repo write target need the full `projects/<id>/<note>` path.
+    const homeRelativePath = path.posix.join(
+      "projects",
+      projectId,
+      note.relativePath,
+    );
+    await this.assertPathClean(homeRelativePath);
+    if (note.locked === locked) return note;
+
+    // A note that has no frontmatter yet gets one clean block prepended; its
+    // body bytes are otherwise untouched. A note that already has frontmatter
+    // is updated surgically so comments and formatting survive.
+    const content = withLockFlag(note.rawMarkdown, locked);
+    const snapshot = await this.snapshotPath(homeRelativePath);
+    try {
+      await this.writeHomeRepoFile(homeRelativePath, content);
+      await this.commitDocument(
+        homeRelativePath,
+        locked
+          ? `chore: lock Project note "${note.title}" in Home Repo`
+          : `chore: unlock Project note "${note.title}" in Home Repo`,
+      );
+    } catch (error) {
+      await this.rollbackSnapshot(snapshot);
+      throw error;
+    }
+    const refreshed = await this.listProjectNotes(project);
+    return (
+      refreshed.find((entry) => entry.relativePath === note.relativePath) ?? note
+    );
+  }
+
+  /**
+   * Re-binds a Project to another reusable Squad or Solo Agent. The binding
+   * document and a freshly generated Solo Squad land in ONE commit, and a
+   * failure restores both files so the Project keeps its previous valid binding.
+   */
+  private async updateProjectBindingUnlocked(
+    projectId: string,
+    input: UpdateProjectBindingInput,
+  ): Promise<ProjectBinding> {
+    const project = await this.requireProject(projectId);
+    const projectRelativePath = projectDocumentPath(projectId);
+    const projectRaw =
+      project.rawMarkdown ??
+      (await readFileIfExists(path.join(this.path, projectRelativePath)));
+    if (projectRaw === null) throw new ProjectNotFoundError(projectId);
+
+    let squadId = project.squad;
+    let leader = project.leader;
+    let mode = project.mode;
+    const writes: { relativePath: string; content: string }[] = [];
+
+    if (input.squadId !== undefined) {
+      const squad = await this.findSquad(input.squadId);
+      if (!squad) throw new UnknownSquadError(input.squadId);
+      if (!(await this.findAgent(squad.leader))) {
+        throw new UnknownAgentError(squad.leader);
+      }
+      for (const memberId of squad.members) {
+        if (!(await this.findAgent(memberId))) {
+          throw new UnknownAgentError(memberId);
+        }
+      }
+      squadId = squad.id;
+      leader = squad.leader;
+      mode = squad.members.length > 0 ? "squad" : "solo";
+    } else if (input.agentId !== undefined) {
+      const agent = await this.findAgent(input.agentId);
+      if (!agent) throw new UnknownAgentError(input.agentId);
+      squadId = generatedSoloSquadId(projectId);
+      leader = agent.id;
+      mode = "solo";
+      const existingSquad = await this.findSquad(squadId);
+      if (existingSquad && existingSquad.members.length > 0) {
+        throw new ProjectSquadInvalidError(
+          projectId,
+          squadId,
+          existingSquad.members.length,
+        );
+      }
+      if (!existingSquad || existingSquad.leader !== agent.id) {
+        writes.push({
+          relativePath: squadDocumentPath(squadId),
+          content: serializeSoloSquadDocument(
+            project.name,
+            squadId,
+            agent.id,
+          ),
+        });
+      }
+    }
+
+    const parsed = parseMarkdownFrontmatter(
+      path.join(this.path, projectRelativePath),
+      projectRaw,
+    );
+    const frontmatter: Record<string, unknown> = {
+      ...parsed.data,
+      squad: squadId,
+      leader,
+      mode,
+    };
+    if (input.setupHook === null) {
+      delete frontmatter.setupHook;
+    } else if (input.setupHook !== undefined) {
+      frontmatter.setupHook = input.setupHook;
+    }
+    const content = serializeDocument(frontmatter, parsed.body);
+    if (content !== projectRaw) {
+      writes.push({ relativePath: projectRelativePath, content });
+    }
+    if (writes.length === 0) return project;
+
+    await this.writeManyAndCommit(
+      writes,
+      input.agentId !== undefined
+        ? `feat: rebind Project "${project.name}" to Solo Agent ${leader}`
+        : input.squadId !== undefined
+          ? `feat: rebind Project "${project.name}" to Squad ${squadId}`
+          : `feat: update Project "${project.name}" binding`,
+    );
+    const updated = await this.findProject(projectId);
+    if (!updated) throw new ProjectNotFoundError(projectId);
+    return updated;
+  }
+
+  /** Refuses a stale read: the caller's revision must match the bytes on disk. */
+  private assertRevision(
+    documentId: string,
+    raw: string,
+    expectedRevision: string | undefined,
+  ): void {
+    if (expectedRevision === undefined) return;
+    const actual = contentRevision(raw);
+    if (actual !== expectedRevision) {
+      throw new DocumentConflictError(documentId, expectedRevision, actual);
+    }
+  }
+
+  /** Refuses to touch a document whose own bytes are uncommitted edits. */
+  private async assertPathClean(relativePath: string): Promise<void> {
+    if (await gitPathsChanged(this.path, [relativePath])) {
+      throw new DocumentDirtyError(relativePath);
+    }
+  }
+
+  /** Immutable snapshot of one path's bytes, or `null` when it is absent. */
+  private async snapshotPath(relativePath: string): Promise<FileSnapshot> {
+    return {
+      relativePath,
+      content: await readFileIfExists(path.join(this.path, relativePath)),
+    };
+  }
+
+  /** Best-effort restore of one path, then drop it from the index. */
+  private async rollbackSnapshot(snapshot: FileSnapshot): Promise<void> {
+    await ignoreFailure(() => this.restoreSnapshot(snapshot));
+    await gitResetPaths(this.path, [snapshot.relativePath]);
+  }
+
+  /** Restores a snapshot; a path that did not exist before is removed again. */
+  private async restoreSnapshot(snapshot: FileSnapshot): Promise<void> {
+    const target = path.join(this.path, snapshot.relativePath);
+    if (snapshot.content === null) {
+      await rm(target, { force: true });
+      return;
+    }
+    await this.writeHomeRepoFile(snapshot.relativePath, snapshot.content);
+  }
+
+  /**
+   * Writes several documents and commits exactly them in one commit. Every
+   * target is snapshotted first, so a failed write or Git step restores all of
+   * them and leaves no staged path behind.
+   */
+  private async writeManyAndCommit(
+    writes: readonly { relativePath: string; content: string }[],
+    message: string,
+  ): Promise<void> {
+    const snapshots: FileSnapshot[] = [];
+    for (const write of writes) {
+      await this.assertHomeRepoWriteTarget(path.join(this.path, write.relativePath));
+      snapshots.push(await this.snapshotPath(write.relativePath));
+    }
+    const relativePaths = writes.map((write) => write.relativePath);
+    try {
+      for (const write of writes) {
+        await this.writeHomeRepoFile(write.relativePath, write.content);
+      }
+      await gitAdd(this.path, relativePaths);
+      await gitCommit(this.path, message, relativePaths);
+    } catch (error) {
+      for (const snapshot of snapshots) {
+        await ignoreFailure(() => this.restoreSnapshot(snapshot));
+      }
+      await gitResetPaths(this.path, relativePaths);
+      throw error;
+    }
   }
 
   private async findAgentDocument(
@@ -974,6 +1661,19 @@ export class HomeRepo {
    * zero-member Squad (ADR-0006); a non-empty Squad runs in Squad mode and its
    * Leader receives the Commander MCP surface.
    */
+  /**
+   * Re-binds an existing Project to another Squad or Solo Agent. This is the
+   * recovery path a user needs after a limited Squad gets bound to a Project.
+   */
+  async updateProjectBinding(
+    projectId: string,
+    input: UpdateProjectBindingInput,
+  ): Promise<ProjectBinding> {
+    return this.enqueueWrite(() =>
+      this.updateProjectBindingUnlocked(projectId, input),
+    );
+  }
+
   async registerProject(
     options: RegisterProjectOptions,
   ): Promise<RegisterProjectResult> {
@@ -1490,7 +2190,7 @@ export class HomeRepo {
     include: (file: string) => boolean = () => true,
   ): Promise<HomeRepoDocumentFile<TFrontmatter>[]> {
     const root = path.join(this.path, directory);
-    const files = (await listMarkdownFiles(root)).filter(include);
+    const files = (await listMarkdownFiles(root, this.path)).filter(include);
     const documents: HomeRepoDocumentFile<TFrontmatter>[] = [];
     for (const file of files) {
       const raw = await readFile(file, "utf8");
@@ -1530,23 +2230,33 @@ function squadDocumentPath(squadId: string): string {
   return path.posix.join("squads", `${squadId}.md`);
 }
 
-/** One canonical serialization for a reusable Agent document. */
-function serializeAgentDocument(input: AgentInput & { id: string }): string {
-  const frontmatter: Record<string, unknown> = {
-    id: input.id,
-    name: input.name,
-    role: input.role,
-    harness: input.harness,
-    skills: [...input.skills],
-    permissionMode: input.permissionMode,
-    locked: input.locked,
-  };
+/**
+ * One canonical serialization for a reusable Agent document. Unrecognized
+ * frontmatter keys already in the file are carried over verbatim, so an update
+ * from the UI never silently drops a user's custom metadata.
+ */
+function serializeAgentDocument(
+  input: AgentInput & { id: string },
+  existing: Record<string, unknown> = {},
+): string {
+  const frontmatter: Record<string, unknown> = { ...existing };
+  frontmatter.id = input.id;
+  frontmatter.name = input.name;
+  frontmatter.role = input.role;
+  frontmatter.harness = input.harness;
+  frontmatter.skills = [...input.skills];
+  frontmatter.permissionMode = input.permissionMode;
+  frontmatter.locked = input.locked;
   if (input.model) frontmatter.model = input.model;
+  else delete frontmatter.model;
   if (input.args.length > 0) frontmatter.args = [...input.args];
+  else delete frontmatter.args;
   // `auto` is the default, so omitting it keeps the document minimal while a
   // re-read still reports `auto`.
   if (input.worktreePreference !== "auto") {
     frontmatter.worktreePreference = input.worktreePreference;
+  } else {
+    delete frontmatter.worktreePreference;
   }
   return serializeDocument(frontmatter, input.instructions);
 }
@@ -1555,6 +2265,7 @@ function toAgentDefinition(
   input: Omit<AgentInput, "instructions"> & { id: string },
   instructions: string,
   rawMarkdown: string,
+  revision = contentRevision(rawMarkdown),
 ): AgentDefinition {
   return {
     id: input.id,
@@ -1569,6 +2280,7 @@ function toAgentDefinition(
     worktreePreference: input.worktreePreference,
     instructions,
     rawMarkdown,
+    revision,
   };
 }
 
@@ -1582,17 +2294,15 @@ function squadBody(input: SquadInput | UpdateSquadInput): string {
 
 function serializeSquadDocument(
   input: SquadInput & { id: string; body: string },
+  existing: Record<string, unknown> = {},
 ): string {
-  return serializeDocument(
-    {
-      id: input.id,
-      name: input.name,
-      leader: input.leader,
-      members: [...input.members],
-      description: input.description,
-    },
-    input.body,
-  );
+  const frontmatter: Record<string, unknown> = { ...existing };
+  frontmatter.id = input.id;
+  frontmatter.name = input.name;
+  frontmatter.leader = input.leader;
+  frontmatter.members = [...input.members];
+  frontmatter.description = input.description;
+  return serializeDocument(frontmatter, input.body);
 }
 
 function toSquadDefinition(
@@ -1607,6 +2317,7 @@ function toSquadDefinition(
     description: input.description,
     body: input.body,
     rawMarkdown,
+    revision: contentRevision(rawMarkdown),
   };
 }
 
@@ -1652,14 +2363,35 @@ const MAX_SKILL_FILE_BYTES = 1024 * 1024;
 
 /**
  * Discovers Skills in one root: `<root>/<skill>/SKILL.md` (the standard skill
- * layout) and `<root>/<skill>.md`. Directory entries are followed through a
- * symlink when one is present, but nothing is ever written and the walk never
- * recurses beyond one level.
+ * layout) and `<root>/<skill>.md`.
+ *
+ * An external read-only root may legitimately use symlinked skill directories
+ * and files (a dotfiles checkout linked into `~/.agents/skills`), so those are
+ * followed while nothing is ever written. Canonical realpaths are tracked so a
+ * link cycle cannot hang discovery. A Home Repo root is the opposite: it is
+ * never allowed to follow a symlink, and every file it reads must canonically
+ * live inside the Home Repo.
  */
 async function discoverSkillsInRoot(
   root: string,
   origin: SkillDocument["origin"],
+  options: {
+    containmentRoot?: string;
+    visited?: Set<string>;
+  } = {},
 ): Promise<SkillDocument[]> {
+  const followSymlinks = origin === "external-readonly";
+  const containmentRoot = options.containmentRoot
+    ? canonicalPath(options.containmentRoot)
+    : null;
+  const visited = options.visited ?? new Set<string>();
+
+  if (containmentRoot !== null) {
+    // A symlinked `skills/` directory points outside the Home Repo: refuse the
+    // whole root rather than reading through it.
+    if (!isStrictlyInsideCanonical(root, containmentRoot)) return [];
+  }
+
   let entries;
   try {
     entries = await readdir(root, { withFileTypes: true });
@@ -1671,21 +2403,44 @@ async function discoverSkillsInRoot(
   const skills: SkillDocument[] = [];
   for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
     const candidate = path.join(root, entry.name);
+    if (!followSymlinks && entry.isSymbolicLink()) continue;
     let info;
     try {
-      // `stat` follows symlinks, so a linked external skill directory is read
-      // like any other while the external tree itself stays untouched.
-      info = await stat(candidate);
+      // `stat` follows a symlink for an external root; a Home Repo entry must
+      // be a real file or directory and is resolved with `lstat` only.
+      info = await (followSymlinks ? stat(candidate) : lstat(candidate));
     } catch {
       // A dangling symlink or a vanished entry is simply not a Skill.
       continue;
     }
+    if (containmentRoot !== null && !isStrictlyInsideCanonical(candidate, containmentRoot)) {
+      continue;
+    }
+    const canonicalCandidate = canonicalPath(candidate);
+    if (visited.has(canonicalCandidate)) continue;
+    visited.add(canonicalCandidate);
 
     let filePath: string | null = null;
     let fallbackName = entry.name;
     if (info.isDirectory()) {
-      filePath = path.join(candidate, "SKILL.md");
-      if (!(await fileExists(filePath))) continue;
+      const nested = path.join(candidate, "SKILL.md");
+      let nestedInfo;
+      try {
+        nestedInfo = await (followSymlinks ? stat(nested) : lstat(nested));
+      } catch {
+        continue;
+      }
+      if (!nestedInfo.isFile()) continue;
+      if (
+        containmentRoot !== null &&
+        !isStrictlyInsideCanonical(nested, containmentRoot)
+      ) {
+        continue;
+      }
+      const canonicalFile = canonicalPath(nested);
+      if (visited.has(canonicalFile)) continue;
+      visited.add(canonicalFile);
+      filePath = nested;
     } else if (info.isFile() && entry.name.endsWith(".md")) {
       filePath = candidate;
       fallbackName = entry.name.slice(0, -3);
@@ -1695,7 +2450,7 @@ async function discoverSkillsInRoot(
 
     let fileInfo;
     try {
-      fileInfo = await stat(filePath);
+      fileInfo = await (followSymlinks ? stat(filePath) : lstat(filePath));
     } catch {
       continue;
     }
@@ -1766,10 +2521,57 @@ function uniqueId(base: string, used: Set<string>): string {
 
 async function fileModifiedAt(filePath: string): Promise<string | null> {
   try {
-    return (await stat(filePath)).mtime.toISOString();
+    return (await lstat(filePath)).mtime.toISOString();
   } catch {
     return null;
   }
+}
+
+/** True for a real directory: a symlink is never a Home Repo container. */
+async function isRealDirectory(target: string): Promise<boolean> {
+  try {
+    return (await lstat(target)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** True for a real regular file: a symlink is never a Home Repo document. */
+async function isRealFile(target: string): Promise<boolean> {
+  try {
+    return (await lstat(target)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !isErrno(error, "ESRCH");
+  }
+}
+
+async function isLockFileTooOld(lockPath: string): Promise<boolean> {
+  return isLockFileOlderThan(lockPath, PROCESS_LOCK_STALE_MS);
+}
+
+async function isLockFileOlderThan(
+  lockPath: string,
+  ageMs: number,
+): Promise<boolean> {
+  try {
+    const info = await lstat(lockPath);
+    return Date.now() - info.mtimeMs > ageMs;
+  } catch {
+    return false;
+  }
+}
+
+function sleep(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 async function resolveRepositoryPath(projectPath: string): Promise<string> {
@@ -1825,21 +2627,52 @@ function starterSchemaFor(relativePath: string): z.ZodType | null {
   }
 }
 
-async function listMarkdownFiles(root: string): Promise<string[]> {
-  if (!(await directoryExists(root))) return [];
+/**
+ * Markdown files under `root`, restricted to real files that canonically live
+ * inside `homeRoot`. Dirent-based recursion never follows a symlinked
+ * directory, and the canonical check refuses a file whose own path escapes the
+ * Home Repo, so a symlink planted under `skills/` or a Project folder can never
+ * leak an outside file into a rendered document.
+ */
+async function listMarkdownFiles(
+  root: string,
+  homeRoot: string,
+): Promise<string[]> {
+  if (!(await isRealDirectory(root))) return [];
+  const canonicalHome = canonicalPath(homeRoot);
   const entries = await readdir(root, { recursive: true, withFileTypes: true });
-  return entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
-    .map((entry) => path.join(entry.parentPath, entry.name))
-    .sort();
+  const files: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    if (!entry.name.endsWith(".md")) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    if (!isStrictlyInsideCanonical(file, canonicalHome)) continue;
+    files.push(file);
+  }
+  return files.sort();
 }
 
+/** True for a real regular file; a symlink is never a Home Repo document. */
 async function fileExists(target: string): Promise<boolean> {
-  try {
-    return (await stat(target)).isFile();
-  } catch {
-    return false;
-  }
+  return isRealFile(target);
+}
+
+/**
+ * True when `candidate` canonically lives strictly below `canonicalRoot`.
+ * Both sides are canonicalized, so a symlinked ancestor cannot smuggle a path
+ * across the boundary.
+ */
+function isStrictlyInsideCanonical(
+  candidate: string,
+  canonicalRoot: string,
+): boolean {
+  const relative = path.relative(canonicalRoot, canonicalPath(candidate));
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
 }
 
 /** File contents, or `null` when the file does not exist. */
@@ -1993,9 +2826,7 @@ async function existingPaths(
 }
 
 async function directoryExists(target: string): Promise<boolean> {
-  try {
-    return (await stat(target)).isDirectory();
-  } catch {
-    return false;
-  }
+  // `lstat` (not `stat`): a symlinked directory inside the Home Repo is not a
+  // knowledge container Kuro may read through.
+  return isRealDirectory(target);
 }

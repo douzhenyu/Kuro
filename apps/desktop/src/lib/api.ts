@@ -6,11 +6,13 @@ import type {
   HabitDocument,
   HarnessDescriptor,
   HomeReposSnapshot,
+  ProjectBinding,
   ProjectNoteDocument,
   SkillDocument,
   SquadDefinition,
   SquadInput,
   UpdateAgentInput,
+  UpdateProjectBindingInput,
   UpdateSquadInput,
 } from "@kuro/core";
 
@@ -72,7 +74,11 @@ export interface KuroApiClient {
   getHomeRepo(): Promise<HomeReposSnapshot>;
   listHarnesses(): Promise<HarnessDescriptor[]>;
   listHabits(): Promise<HabitDocument[]>;
-  setHabitLocked(habitId: string, locked: boolean): Promise<HabitDocument>;
+  setHabitLocked(
+    habitId: string,
+    locked: boolean,
+    expectedRevision?: string,
+  ): Promise<HabitDocument>;
   listAgents(): Promise<AgentDefinition[]>;
   createAgent(input: AgentInput): Promise<AgentDefinition>;
   updateAgent(agentId: string, input: UpdateAgentInput): Promise<AgentDefinition>;
@@ -80,13 +86,23 @@ export interface KuroApiClient {
     agentId: string,
     input?: DuplicateAgentInput,
   ): Promise<AgentDefinition>;
-  deleteAgent(agentId: string): Promise<void>;
+  deleteAgent(agentId: string, expectedRevision?: string): Promise<void>;
   listSquads(): Promise<SquadDefinition[]>;
   createSquad(input: SquadInput): Promise<SquadDefinition>;
   updateSquad(squadId: string, input: UpdateSquadInput): Promise<SquadDefinition>;
-  deleteSquad(squadId: string): Promise<void>;
+  deleteSquad(squadId: string, expectedRevision?: string): Promise<void>;
   listSkills(): Promise<SkillListResponse>;
   getProjectNotes(projectId: string): Promise<ProjectNoteDocument[]>;
+  setProjectNoteLocked(
+    projectId: string,
+    noteId: string,
+    locked: boolean,
+    expectedRevision?: string,
+  ): Promise<ProjectNoteDocument>;
+  updateProjectBinding(
+    projectId: string,
+    input: UpdateProjectBindingInput,
+  ): Promise<ProjectBinding>;
 }
 
 export interface CreateKuroApiClientOptions {
@@ -167,10 +183,16 @@ export function createKuroApiClient(
       const body = await request<{ habits: HabitDocument[] }>("/api/habits");
       return body.habits;
     },
-    async setHabitLocked(habitId, locked) {
+    async setHabitLocked(habitId, locked, expectedRevision) {
       const body = await request<{ habit: HabitDocument }>(
         `/api/habits/${encodeURIComponent(habitId)}`,
-        { method: "PATCH", body: JSON.stringify({ locked }) },
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            locked,
+            ...(expectedRevision ? { expectedRevision } : {}),
+          }),
+        },
       );
       return body.habit;
     },
@@ -199,9 +221,12 @@ export function createKuroApiClient(
       );
       return body.agent;
     },
-    async deleteAgent(agentId) {
+    async deleteAgent(agentId, expectedRevision) {
       await request(`/api/agents/${encodeURIComponent(agentId)}`, {
         method: "DELETE",
+        ...(expectedRevision
+          ? { headers: { "if-match": expectedRevision } }
+          : {}),
       });
     },
     async listSquads() {
@@ -222,9 +247,12 @@ export function createKuroApiClient(
       );
       return body.squad;
     },
-    async deleteSquad(squadId) {
+    async deleteSquad(squadId, expectedRevision) {
       await request(`/api/squads/${encodeURIComponent(squadId)}`, {
         method: "DELETE",
+        ...(expectedRevision
+          ? { headers: { "if-match": expectedRevision } }
+          : {}),
       });
     },
     async listSkills() {
@@ -235,6 +263,25 @@ export function createKuroApiClient(
         `/api/projects/${encodeURIComponent(projectId)}/notes`,
       );
       return body.notes;
+    },
+    async setProjectNoteLocked(projectId, noteId, locked, expectedRevision) {
+      const body = await request<{ note: ProjectNoteDocument }>(
+        `/api/projects/${encodeURIComponent(projectId)}/notes/${encodeURIComponent(noteId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            locked,
+            ...(expectedRevision ? { expectedRevision } : {}),
+          }),
+        },
+      );
+      return body.note;
+    },
+    async updateProjectBinding(projectId, input) {
+      return request<ProjectBinding>(
+        `/api/projects/${encodeURIComponent(projectId)}`,
+        { method: "PATCH", body: JSON.stringify(input) },
+      );
     },
   };
 }

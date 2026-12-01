@@ -18,8 +18,14 @@ import type {
   SkillDocument,
   SquadDefinition,
 } from "@kuro/core";
-import { KuroApiError, type KuroApiClient } from "../lib/api";
+import type { KuroApiClient } from "../lib/api";
 import { cn } from "../lib/cn";
+import {
+  describeHomeRepoError,
+  projectNoteSelectionId,
+  toggleHabitLock,
+  toggleProjectNoteLock,
+} from "./homeRepoState.ts";
 
 interface HomeRepoViewProps {
   api: KuroApiClient;
@@ -45,6 +51,7 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [pendingHabitId, setPendingHabitId] = useState<string | null>(null);
+  const [pendingNoteId, setPendingNoteId] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
 
   const load = useCallback(async () => {
@@ -52,7 +59,7 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
       setError(null);
       setSnapshot(await api.getHomeRepo());
     } catch (cause) {
-      setError(describeError(cause));
+      setError(describeHomeRepoError(cause));
     } finally {
       setLoading(false);
     }
@@ -62,15 +69,29 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
     void load();
   }, [load]);
 
-  const toggleHabitLock = async (habit: HabitDocument) => {
+  const toggleHabit = async (habit: HabitDocument) => {
     setPendingHabitId(habit.id);
+    setError(null);
     try {
-      await api.setHabitLocked(habit.id, !habit.locked);
+      await toggleHabitLock(api, habit);
       await load();
     } catch (cause) {
-      setError(describeError(cause));
+      setError(describeHomeRepoError(cause));
     } finally {
       setPendingHabitId(null);
+    }
+  };
+
+  const toggleNote = async (note: ProjectNoteDocument) => {
+    setPendingNoteId(projectNoteSelectionId(note));
+    setError(null);
+    try {
+      await toggleProjectNoteLock(api, note);
+      await load();
+    } catch (cause) {
+      setError(describeHomeRepoError(cause));
+    } finally {
+      setPendingNoteId(null);
     }
   };
 
@@ -126,7 +147,7 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
 
       {error && (
         <div className="border-b border-[#F5D4D4] bg-[#FEF4F4] px-6 py-2 text-[12px] text-[#B3261E]">
-          无法加载 Home Repo：{error}
+          Home Repo：{error}
         </div>
       )}
 
@@ -168,7 +189,7 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
                       disabled={pendingHabitId === habit.id}
                       onClick={(event) => {
                         event.stopPropagation();
-                        void toggleHabitLock(habit);
+                        void toggleHabit(habit);
                       }}
                       className={cn(
                         "inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50",
@@ -319,28 +340,66 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
                     {project.path}
                   </div>
                   <div className="mt-2 space-y-1">
-                    {project.notes.map((note) => (
-                      <button
-                        key={note.id}
-                        type="button"
-                        onClick={() =>
-                          setSelection({
-                            kind: "note",
-                            id: `${project.id}::${note.id}`,
-                          })
-                        }
-                        className={cn(
-                          "flex w-full items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left text-[11.5px] transition-colors",
-                          selection?.kind === "note" &&
-                            selection.id === `${project.id}::${note.id}`
-                            ? "border-[#1D1D1F] bg-white text-[#1D1D1F]"
-                            : "border-transparent text-[#515155] hover:border-[#E4E4E0] hover:bg-white",
-                        )}
-                      >
-                        <FileText className="h-3 w-3 shrink-0" />
-                        <span className="truncate">{note.title}</span>
-                      </button>
-                    ))}
+                    {project.notes.map((note) => {
+                      const selectionId = projectNoteSelectionId(note);
+                      const selected =
+                        selection?.kind === "note" && selection.id === selectionId;
+                      return (
+                        <div
+                          key={note.id}
+                          className={cn(
+                            "flex items-center gap-1 rounded-lg border px-1 transition-colors",
+                            selected
+                              ? "border-[#1D1D1F] bg-white"
+                              : "border-transparent hover:border-[#E4E4E0] hover:bg-white",
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelection({ kind: "note", id: selectionId })
+                            }
+                            className={cn(
+                              "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1 py-1.5 text-left text-[11.5px] transition-colors",
+                              selected ? "text-[#1D1D1F]" : "text-[#515155]",
+                            )}
+                          >
+                            <FileText className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{note.title}</span>
+                            {note.locked && (
+                              <Lock className="h-2.5 w-2.5 shrink-0 text-[#6E6E73]" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={pendingNoteId === selectionId}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void toggleNote(note);
+                            }}
+                            aria-label={`${note.locked ? "解锁" : "锁定"}笔记 ${note.title}`}
+                            className={cn(
+                              "inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-50",
+                              note.locked
+                                ? "border-[#1D1D1F] bg-[#1D1D1F] text-white"
+                                : "border-[#E4E4E0] bg-white text-[#6E6E73] hover:text-[#1D1D1F]",
+                            )}
+                          >
+                            {note.locked ? (
+                              <>
+                                <Lock className="h-2.5 w-2.5" />
+                                已锁定
+                              </>
+                            ) : (
+                              <>
+                                <LockOpen className="h-2.5 w-2.5" />
+                                Lock
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
                     {project.notes.length === 0 && (
                       <span className="text-[11px] text-[#9A9AA0]">
                         暂无笔记（可放在 projects/{project.id}/notes/）
@@ -458,7 +517,7 @@ function ListRow({
   );
 }
 
-function SkillCard({
+export function SkillCard({
   skill,
   selected,
   onSelect,
@@ -570,7 +629,7 @@ function resolvePreview(
   if (!note) return null;
   return {
     title: note.title,
-    subtitle: `Project ${note.projectId}`,
+    subtitle: `Project ${note.projectId}${note.locked ? " · locked" : ""}`,
     filePath: note.filePath,
     markdown: note.rawMarkdown,
   };
@@ -588,9 +647,4 @@ function squadMarkdown(squad: SquadDefinition): string {
   return `---\nid: ${squad.id}\nname: ${squad.name}\nleader: ${squad.leader}\nmembers: [${squad.members.join(", ")}]\ndescription: ${squad.description}\n---\n\n${squad.body}`;
 }
 
-function describeError(cause: unknown): string {
-  if (cause instanceof KuroApiError) {
-    return `${cause.code} (${cause.status}): ${cause.message}`;
-  }
-  return cause instanceof Error ? cause.message : String(cause);
-}
+

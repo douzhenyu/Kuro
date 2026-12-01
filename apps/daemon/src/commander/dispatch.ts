@@ -567,6 +567,10 @@ export class WorkerDispatchService {
     const { mission, agent, adapter, dependsOn, input } = admission;
     const harnessId = adapter.descriptor.id;
     const writable = agent.permissionMode === "workspace-write";
+    // A read-only Agent may still ask for guaranteed isolation (`always`): the
+    // Daemon then provisions a disposable worktree for it too, so its reads and
+    // any accidental writes are confined away from the Project checkout.
+    const isolated = writable || agent.worktreePreference === "always";
 
     const { task, workerRun } = this.commit(mission.id, (append) => {
       // admit() awaited Home Repo I/O, so every invariant it checked is
@@ -610,7 +614,7 @@ export class WorkerDispatchService {
         attempt,
         permissionMode: agent.permissionMode,
       });
-      if (writable) {
+      if (isolated) {
         // Persist the deterministic checkout and branch BEFORE Git creates
         // either of them: a crash during the setup hook must still leave enough
         // evidence for the next boot to reclaim the registration and branch.
@@ -673,6 +677,7 @@ export class WorkerDispatchService {
       input;
     const handle = input.handle;
     const writable = agent.permissionMode === "workspace-write";
+    const isolated = writable || agent.worktreePreference === "always";
 
     handle.timer = setTimeout(() => {
       this.terminate(handle, "timed_out", `Worker Run timed out after ${input.timeoutMs}ms`);
@@ -681,7 +686,7 @@ export class WorkerDispatchService {
 
     let provision: WorktreeProvision | null = null;
     let provisionError: unknown = null;
-    if (writable) {
+    if (isolated) {
       try {
         provision = await this.worktrees.provision({
           repoPath: project.path,
@@ -737,6 +742,9 @@ export class WorkerDispatchService {
         objective: task.objective,
         contextPrompt: prepared.compiled.prompt,
         permissionMode: agent.permissionMode,
+        ...(agent.model ? { model: agent.model } : {}),
+        args: [...agent.args],
+        worktreePreference: agent.worktreePreference,
         continuity: {
           mode: "fresh",
           nativeSessionId: null,
@@ -800,7 +808,7 @@ export class WorkerDispatchService {
         diffStat: WorktreeCommit["diffStat"];
         patch: string;
       } | null = null;
-      if (provision !== null) {
+      if (provision !== null && writable) {
         // Cancellation and timeout stay live through commit and capture, and
         // abort any blocked Git subprocess immediately via `signal`.
         const commit = await this.worktrees.commit(
@@ -859,6 +867,18 @@ export class WorkerDispatchService {
           });
         } catch (error) {
           this.reportCleanupFailure("release", provision.worktreePath, error);
+        }
+      } else if (provision !== null) {
+        // A read-only `always` run delivers nothing: its disposable checkout and
+        // branch are removed so no ChangeSet and no leftover ref survive.
+        try {
+          await this.worktrees.discard({
+            repoPath: project.path,
+            worktreePath: provision.worktreePath,
+            branch: provision.branch,
+          });
+        } catch (error) {
+          this.reportCleanupFailure("discard", provision.worktreePath, error);
         }
       }
 

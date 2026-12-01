@@ -12,7 +12,9 @@ import {
   missionFollowUpInputSchema,
   registerProjectInputSchema,
   setHabitLockedInputSchema,
+  setProjectNoteLockedInputSchema,
   squadInputSchema,
+  updateProjectBindingInputSchema,
   startMissionInputSchema,
   updateAgentInputSchema,
   updateMissionPinInputSchema,
@@ -21,14 +23,19 @@ import {
   type HarnessDescriptor,
   type MissionEvent,
 } from "@kuro/core";
+import { DEFAULT_ALLOWED_ORIGINS } from "./paths.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import {
   AgentExistsError,
   AgentInUseError,
   AgentNotFoundError,
+  DocumentConflictError,
+  DocumentDirtyError,
+  ExternalSkillsPathConflictError,
   HabitNotFoundError,
   HomeRepoSymlinkEscapeError,
   ProjectNotFoundError,
+  ProjectNoteNotFoundError,
   ProjectPathConflictError,
   ProjectPathNotRepositoryError,
   ProjectSquadInvalidError,
@@ -42,7 +49,6 @@ import {
 import { InvalidDocumentError } from "./documents.ts";
 import {
   COMMANDER_MCP_PATH,
-  isLoopbackOrigin,
   type CommanderMcpEndpoint,
 } from "./commander/mcp.ts";
 import {
@@ -73,6 +79,8 @@ export interface HttpDependencies {
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
+  /** Desktop origins trusted for browser-originated calls (default on ports 1420). */
+  allowedOrigins?: readonly string[];
 }
 
 /**
@@ -82,24 +90,44 @@ export interface HttpDependencies {
 export function createHttpApp(deps: HttpDependencies): Hono {
   const app = new Hono();
 
-  // Browser-originated mutations are only trusted from the local machine. A
-  // hostile page on a non-loopback origin could otherwise POST a `setupHook`
-  // (which runs with local developer privileges) or mutate Mission state on
-  // `127.0.0.1`. Requests without an `Origin` header (CLI, desktop app, tests)
-  // are unaffected. The Vite dev server is a legitimate loopback caller, so its
-  // preflight is answered and exactly that origin is echoed back.
-  app.use("/api/*", async (c, next) => {
+  const allowedOrigins = new Set(
+    (deps.allowedOrigins ?? DEFAULT_ALLOWED_ORIGINS).map(normalizeOrigin),
+  );
+
+  // DNS-rebinding defence: a browser page served from `evil.example` can point
+  // that name at 127.0.0.1, and an "originless" simple GET then carries
+  // `Host: evil.example`. Rejecting any non-loopback Host closes that hole for
+  // every route, including the Commander MCP endpoint.
+  app.use("*", async (c, next) => {
+    if (!isLoopbackHost(c.req.header("host"))) {
+      return jsonError(
+        c,
+        403,
+        "forbidden_host",
+        `Requests with non-loopback Host ${c.req.header("host") ?? "(missing)"} are rejected`,
+      );
+    }
+    return next();
+  });
+
+  // Browser-originated calls are only trusted from the Desktop app's own
+  // origins. A hostile page — including one on an unrelated loopback port —
+  // could otherwise POST a `setupHook` (which runs with local developer
+  // privileges) or mutate Mission state on `127.0.0.1`. Requests without an
+  // `Origin` header (CLI, native desktop app, tests) are unaffected, and an
+  // allowed preflight is answered with exactly that origin echoed back.
+  app.use("*", async (c, next) => {
     const origin = c.req.header("origin");
-    const isLoopback = origin !== undefined && isLoopbackOrigin(origin);
-    if (origin !== undefined && !isLoopback) {
+    const allowed = origin !== undefined && allowedOrigins.has(normalizeOrigin(origin));
+    if (origin !== undefined && !allowed) {
       return jsonError(
         c,
         403,
         "forbidden_origin",
-        `Requests from non-loopback Origin ${origin} are rejected`,
+        `Requests from untrusted Origin ${origin} are rejected`,
       );
     }
-    if (isLoopback) {
+    if (allowed) {
       c.header("Access-Control-Allow-Origin", origin);
       c.header("Vary", "Origin");
       c.header(
@@ -109,7 +137,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       c.header(
         "Access-Control-Allow-Headers",
         c.req.header("access-control-request-headers") ??
-          "content-type, authorization",
+          "content-type, authorization, if-match",
       );
       c.header("Access-Control-Max-Age", "600");
     }
@@ -131,6 +159,18 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof HabitNotFoundError) {
       return jsonError(c, 404, "habit_not_found", error.message);
+    }
+    if (error instanceof ProjectNoteNotFoundError) {
+      return jsonError(c, 404, "project_note_not_found", error.message);
+    }
+    if (error instanceof DocumentConflictError) {
+      return jsonError(c, 409, "document_conflict", error.message);
+    }
+    if (error instanceof DocumentDirtyError) {
+      return jsonError(c, 409, "document_dirty", error.message);
+    }
+    if (error instanceof ExternalSkillsPathConflictError) {
+      return jsonError(c, 400, "external_skills_path_conflict", error.message);
     }
     if (error instanceof AgentExistsError) {
       return jsonError(c, 409, "agent_exists", error.message);
@@ -223,6 +263,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     const habit = await deps.homeRepo.setHabitLocked(
       c.req.param("habitId"),
       parsed.data.locked,
+      parsed.data.expectedRevision,
     );
     return c.json({ habit });
   });
@@ -261,7 +302,10 @@ export function createHttpApp(deps: HttpDependencies): Hono {
   });
 
   app.delete("/api/agents/:agentId", async (c) => {
-    await deps.homeRepo.deleteAgent(c.req.param("agentId"));
+    await deps.homeRepo.deleteAgent(
+      c.req.param("agentId"),
+      expectedRevisionFromRequest(c),
+    );
     return c.json({ removed: true as const });
   });
 
@@ -309,7 +353,10 @@ export function createHttpApp(deps: HttpDependencies): Hono {
   });
 
   app.delete("/api/squads/:squadId", async (c) => {
-    await deps.homeRepo.deleteSquad(c.req.param("squadId"));
+    await deps.homeRepo.deleteSquad(
+      c.req.param("squadId"),
+      expectedRevisionFromRequest(c),
+    );
     return c.json({ removed: true as const });
   });
 
@@ -333,6 +380,28 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       );
     }
     return c.json({ notes: await deps.homeRepo.listProjectNotes(project) });
+  });
+
+  app.patch("/api/projects/:projectId/notes/:noteId{.+}", async (c) => {
+    const parsed = await readJson(c, setProjectNoteLockedInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const note = await deps.homeRepo.setProjectNoteLocked(
+      c.req.param("projectId"),
+      c.req.param("noteId"),
+      parsed.data.locked,
+      parsed.data.expectedRevision,
+    );
+    return c.json({ note });
+  });
+
+  app.patch("/api/projects/:projectId", async (c) => {
+    const parsed = await readJson(c, updateProjectBindingInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const project = await deps.homeRepo.updateProjectBinding(
+      c.req.param("projectId"),
+      parsed.data,
+    );
+    return c.json(project);
   });
 
   app.get("/api/harnesses", (c) => {
@@ -641,6 +710,54 @@ export function createHttpApp(deps: HttpDependencies): Hono {
   });
 
   return app;
+}
+
+/**
+ * An `If-Match` header or `expectedRevision` query parameter names the revision
+ * the caller read. Quoted ETag syntax is accepted so a standard HTTP client
+ * works, but the value is compared to the raw sha256 revision.
+ */
+function expectedRevisionFromRequest(c: Context): string | undefined {
+  const header = c.req.header("if-match")?.trim();
+  const raw =
+    header && header !== "*"
+      ? header
+      : c.req.query("expectedRevision")?.trim();
+  if (!raw) return undefined;
+  const unquoted = raw.replace(/^W\//i, "").replace(/^"(.*)"$/, "$1").trim();
+  return unquoted.length > 0 && unquoted !== "*" ? unquoted : undefined;
+}
+
+/** A `Host` header is trusted only when it names this machine's loopback. */
+function isLoopbackHost(host: string | undefined): boolean {
+  if (!host) return false;
+  const value = host.trim().toLowerCase();
+  if (value.length === 0) return false;
+  let hostname: string;
+  if (value.startsWith("[")) {
+    const end = value.indexOf("]");
+    if (end === -1) return false;
+    hostname = value.slice(1, end);
+    const rest = value.slice(end + 1);
+    if (rest !== "" && !/^:\d+$/.test(rest)) return false;
+  } else {
+    const colon = value.lastIndexOf(":");
+    if (colon === -1) {
+      hostname = value;
+    } else {
+      if (!/^\d+$/.test(value.slice(colon + 1))) return false;
+      hostname = value.slice(0, colon);
+    }
+  }
+  return (
+    hostname === "127.0.0.1" ||
+    hostname === "localhost" ||
+    hostname === "::1"
+  );
+}
+
+function normalizeOrigin(origin: string): string {
+  return origin.trim().replace(/\/+$/, "").toLowerCase();
 }
 
 async function readJson<T>(

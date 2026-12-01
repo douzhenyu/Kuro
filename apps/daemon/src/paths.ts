@@ -12,10 +12,26 @@ export interface DaemonPaths {
   contextCapTokens?: number;
   /** Read-only external Skill roots discovered after the Home Repo (ADR-0003). */
   externalSkillsDirs: string[];
+  /** Browser origins trusted to call the Daemon (Desktop app only). */
+  allowedOrigins: string[];
 }
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 4317;
+
+/**
+ * The Desktop app's own origins: the Vite dev server on 1420 and the Tauri
+ * webview. Only these may make browser-originated calls to the Daemon; an
+ * unrelated loopback port is still an untrusted page.
+ */
+export const DEFAULT_ALLOWED_ORIGINS: readonly string[] = [
+  "http://localhost:1420",
+  "http://127.0.0.1:1420",
+  "http://[::1]:1420",
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+];
 
 /**
  * The runtime store must stay physically separate from every Git-backed
@@ -65,8 +81,23 @@ export function resolveDaemonPaths(
     host: env.KURO_HOST?.trim() || DEFAULT_DAEMON_HOST,
     port,
     externalSkillsDirs: parseExternalSkillsDirs(env.KURO_EXTERNAL_SKILLS_DIRS),
+    allowedOrigins: parseAllowedOrigins(env.KURO_ALLOWED_ORIGINS),
     ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
   };
+}
+
+/**
+ * Parses `KURO_ALLOWED_ORIGINS` (comma-separated origins). Origins cannot use
+ * the platform path delimiter because `:` is part of every scheme.
+ */
+export function parseAllowedOrigins(value: string | undefined): string[] {
+  const raw = value?.trim();
+  if (!raw) return [...DEFAULT_ALLOWED_ORIGINS];
+  const origins = raw
+    .split(",")
+    .map((entry) => entry.trim().replace(/\/+$/, ""))
+    .filter((entry) => entry.length > 0);
+  return origins.length > 0 ? [...new Set(origins)] : [...DEFAULT_ALLOWED_ORIGINS];
 }
 
 /** The default read-only Skill root, matching ADR-0003. */
