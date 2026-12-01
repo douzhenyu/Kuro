@@ -13,7 +13,6 @@ import {
   decodeDiffPath,
   diffDisplayPaths,
   inspectPatch,
-  normalizeDiffPath,
 } from "../src/workbench/patchInspection.ts";
 import { safeReadConfigArgs } from "../../daemon/src/git.ts";
 
@@ -163,15 +162,6 @@ test("inspectPatch fails when expected files are not all covered", () => {
     ["old.ts", "new.ts"],
   );
   assert.equal(renamed.ok, true, JSON.stringify(renamed));
-});
-
-test("normalizeDiffPath decodes C-quoted UTF-8 and strips diff prefixes", () => {
-  const chinese =
-    '"a/\\346\\226\\207\\346\\241\\243/\\350\\257\\264\\346\\230\\216.md"';
-  assert.equal(normalizeDiffPath(chinese), "文档/说明.md");
-  assert.equal(normalizeDiffPath('"a/quote\\"name.ts"'), 'quote"name.ts');
-  assert.equal(normalizeDiffPath('"b/dir/my file.ts"'), "dir/my file.ts");
-  assert.equal(normalizeDiffPath("a/plain.ts"), "plain.ts");
 });
 
 test("inspectPatch covers paths with spaces, Unicode, and quotes", () => {

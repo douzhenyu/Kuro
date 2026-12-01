@@ -2848,3 +2848,26 @@ test("Issue #8 / Round 9 Fix 2: DiffView displays the decoded NEW path for a quo
   assert.match(textContent, /new"name\.ts/);
   assert.doesNotMatch(textContent, /old"name\.ts/);
 });
+
+test("Issue #8 / Round 10 Fix 3: DiffView surfaces mode changes and binary files", async (t) => {
+  const patch = [
+    "diff --git a/m.sh b/m.sh",
+    "old mode 100644",
+    "new mode 100755",
+    "diff --git a/img.png b/img.png",
+    "new file mode 100644",
+    "index 0000000..abc1234",
+    "Binary files /dev/null and b/img.png differ",
+    "",
+  ].join("\n");
+  const view = await mount(createElement(DiffView, { patch }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="diff-view"]') !== null,
+    "the rendered mode/binary diff",
+  );
+  const textContent = text(view.container);
+  assert.match(textContent, /100644 → 100755/);
+  assert.match(textContent, /二进制文件/);
+  assert.match(textContent, /img\.png/);
+});

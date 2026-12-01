@@ -33,20 +33,6 @@ export function decodeDiffPath(raw: string): string {
   return value;
 }
 
-/**
- * A path taken from a raw `diff --git a/... b/...` header: decode C-quoting and
- * strip ONE `a/`/`b/` prefix. Parsed `FileData` paths must use `decodeDiffPath`
- * instead: `parseDiff` already stripped those prefixes, and stripping again
- * would let `a/nested.txt` falsely satisfy an expected `nested.txt`.
- */
-export function normalizeDiffPath(raw: string): string {
-  const value = decodeDiffPath(raw);
-  if (value.startsWith("a/") || value.startsWith("b/")) {
-    return value.slice(2);
-  }
-  return value;
-}
-
 function decodeCQuoted(body: string): string {
   const bytes: number[] = [];
   const encoder = new TextEncoder();
@@ -309,6 +295,30 @@ function hunkCounts(hunk: FileData["hunks"][number]): {
     }
   }
   return { oldLines, newLines };
+}
+
+/** Mode and binary indicators per diff block, for the review UI. */
+export interface DiffFileMetadata {
+  oldMode: string | null;
+  newMode: string | null;
+  binary: boolean;
+}
+
+export function diffFileMetadata(patch: string): DiffFileMetadata[] {
+  return diffBlocks(patch).map((block) => {
+    const lines = block.split("\n");
+    const oldMode =
+      lines
+        .find((line) => line.startsWith("old mode "))
+        ?.slice("old mode ".length)
+        .trim() ?? null;
+    const newMode =
+      lines
+        .find((line) => line.startsWith("new mode "))
+        ?.slice("new mode ".length)
+        .trim() ?? null;
+    return { oldMode, newMode, binary: isBinaryBlock(lines) };
+  });
 }
 
 /** Display paths (decoded new path, or old for a deletion) per block. */

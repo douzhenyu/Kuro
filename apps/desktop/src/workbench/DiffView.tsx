@@ -3,6 +3,7 @@ import { Diff, Hunk } from "react-diff-view";
 import {
   decodeDiffPath,
   diffDisplayPaths,
+  diffFileMetadata,
   inspectPatch,
 } from "./patchInspection";
 export { inspectPatch } from "./patchInspection";
@@ -26,6 +27,7 @@ export function DiffView({
     () => (inspection.ok ? diffDisplayPaths(patch, inspection.files) : []),
     [patch, inspection],
   );
+  const metadata = useMemo(() => diffFileMetadata(patch), [patch]);
 
   if (!inspection.ok) {
     return (
@@ -70,14 +72,34 @@ export function DiffView({
               <span className="truncate font-mono text-[11px] text-[#3A3A3D]">
                 {path}
               </span>
-              <span className="shrink-0 text-[10.5px] text-[#86868B]">
-                {file.type === "add"
-                  ? "新增"
-                  : file.type === "delete"
-                    ? "删除"
-                    : file.type === "rename"
-                      ? "重命名"
-                      : "修改"}
+              <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-[#86868B]">
+                {metadata[index]?.binary === true && (
+                  <span
+                    data-badge="binary"
+                    className="rounded border border-[#D3DAFB] bg-[#F1F3FD] px-1.5 py-0.5 font-medium text-[#3C4BB8]"
+                  >
+                    二进制文件
+                  </span>
+                )}
+                {metadata[index]?.oldMode !== null &&
+                  metadata[index]?.newMode !== null &&
+                  metadata[index]?.oldMode !== metadata[index]?.newMode && (
+                    <span
+                      data-badge="mode"
+                      className="rounded border border-[#F6E3C4] bg-[#FDF7EC] px-1.5 py-0.5 font-mono font-medium text-[#8A5A12]"
+                    >
+                      {metadata[index]?.oldMode} → {metadata[index]?.newMode}
+                    </span>
+                  )}
+                <span>
+                  {file.type === "add"
+                    ? "新增"
+                    : file.type === "delete"
+                      ? "删除"
+                      : file.type === "rename"
+                        ? "重命名"
+                        : "修改"}
+                </span>
               </span>
             </header>
             <div className="overflow-x-auto">

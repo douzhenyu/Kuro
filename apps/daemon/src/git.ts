@@ -151,11 +151,20 @@ export async function safeReadConfigArgs(cwd: string): Promise<string[]> {
     // Emit UTF-8 paths unquoted so review/coverage matching sees the real name.
     "-c",
     "core.quotePath=false",
-    // Never let a repository's diff config strip or alter the a/ b/ prefixes.
+    // Never let a repository's diff config strip or alter the a/ b/ prefixes,
+    // blank-context whitespace, or relative-path rendering.
     "-c",
     "diff.noprefix=false",
     "-c",
     "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.srcPrefix=a/",
+    "-c",
+    "diff.dstPrefix=b/",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "-c",
+    "diff.relative=false",
   ];
   for (const name of [...filters].sort()) {
     for (const attribute of ["clean", "process", "smudge"]) {

@@ -101,6 +101,24 @@ export interface WorktreeArtifact {
 }
 
 /** An isolated checkout the Daemon prepared for one writable Worker Run. */
+/** Canonical diff rendering for ChangeSets, independent of repo config. */
+const CANONICAL_DIFF_ARGS = [
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "diff.srcPrefix=a/",
+  "-c",
+  "diff.dstPrefix=b/",
+  "-c",
+  "diff.suppressBlankEmpty=false",
+  "-c",
+  "diff.relative=false",
+] as const;
+
 export interface WorktreeProvision {
   /** The Project repository the checkout belongs to. */
   repoPath: string;
@@ -754,6 +772,7 @@ export class WorktreeManager {
     const patch = await git(
       provision.worktreePath,
       [
+        ...CANONICAL_DIFF_ARGS,
         "diff",
         "--no-textconv",
         "--no-ext-diff",

@@ -2094,3 +2094,118 @@ test("integrationDiff pins a/b prefixes even when the repo disables them", async
   );
   assert.equal(inspectPatch(diff.patch, ["empty"]).ok, true);
 });
+
+test("canonical diff config protects Integration and ChangeSet diffs", async (t) => {
+  const { daemon, url, businessRepo, worktreesRoot } = await setup(t, {
+    codexAdapter: new FakeHarnessAdapter({
+      id: "codex",
+      onRun: async (request) => {
+        await writeFile(
+          path.join(request.projectPath, "blank.txt"),
+          "line one\n\nline three changed\n",
+          "utf8",
+        );
+        const { chmod } = await import("node:fs/promises");
+        await chmod(path.join(request.projectPath, "script.sh"), 0o755);
+      },
+    }),
+  });
+  await writeFile(
+    path.join(businessRepo, "script.sh"),
+    "#!/bin/sh\necho hi\n",
+    "utf8",
+  );
+  await writeFile(
+    path.join(businessRepo, "blank.txt"),
+    "line one\n\nline three\n",
+    "utf8",
+  );
+  await runGit(businessRepo, ["add", "--all"]);
+  await gitCommit(businessRepo, "test: add mode and blank-line fixtures");
+  for (const [key, value] of [
+    ["diff.noprefix", "true"],
+    ["diff.srcPrefix", "old/"],
+    ["diff.dstPrefix", "new/"],
+    ["diff.suppressBlankEmpty", "true"],
+  ] as const) {
+    await runGit(businessRepo, ["config", key, value]);
+  }
+  const { inspectPatch } = await import(
+    "../../desktop/src/workbench/patchInspection.ts"
+  );
+
+  // ----- Integration diff -----
+  const project = await registerProject(url, businessRepo);
+  const mission = executingMission(
+    daemon,
+    project.id,
+    "mission-canonical-diff",
+  );
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  const integrationPath = path.join(worktreesRoot, "canonical-integration");
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-canonical-diff/integration",
+    integrationPath,
+    baseCommit,
+  ]);
+  await writeFile(
+    path.join(integrationPath, "blank.txt"),
+    "line one\n\nline three changed\n",
+    "utf8",
+  );
+  const { chmod } = await import("node:fs/promises");
+  await chmod(path.join(integrationPath, "script.sh"), 0o755);
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: canonical integration");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+  daemon.store.recordMissionIntegration({
+    id: "integration-canonical",
+    missionId: mission.id,
+    branch: "kuro/mission-canonical-diff/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["blank.txt", "script.sh"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  const integration = await daemon.workbench.integrationDiff(mission.id);
+  assert.match(integration.patch, /diff --git a\/blank\.txt b\/blank\.txt/);
+  assert.match(integration.patch, /diff --git a\/script\.sh b\/script\.sh/);
+  assert.doesNotMatch(integration.patch, /diff --git old\//);
+  assert.doesNotMatch(integration.patch, /diff --git new\//);
+  assert.match(integration.patch, /old mode 100644/);
+  assert.match(integration.patch, /new mode 100755/);
+  assert.match(integration.patch, /\n \n/);
+  assert.equal(
+    inspectPatch(integration.patch, ["blank.txt", "script.sh"]).ok,
+    true,
+  );
+
+  // ----- ChangeSet diff -----
+  const run = await daemon.dispatch.dispatch(mission.id, {
+    objective: "Change mode and a blank line",
+    acceptanceCriteria: [],
+    writeScope: ["blank.txt", "script.sh"],
+    dependsOn: [],
+    agentId: "coder",
+  });
+  await daemon.dispatch.waitFor(mission.id, run.workerRunId);
+  const changeSet = daemon.store.getChangeSetByWorkerRun(run.workerRunId);
+  assert.ok(changeSet !== null);
+  assert.match(changeSet.patch, /diff --git a\/blank\.txt b\/blank\.txt/);
+  assert.match(changeSet.patch, /diff --git a\/script\.sh b\/script\.sh/);
+  assert.doesNotMatch(changeSet.patch, /diff --git old\//);
+  assert.doesNotMatch(changeSet.patch, /diff --git new\//);
+  assert.match(changeSet.patch, /old mode 100644/);
+  assert.match(changeSet.patch, /new mode 100755/);
+  assert.equal(
+    inspectPatch(changeSet.patch, ["blank.txt", "script.sh"]).ok,
+    true,
+  );
+});
