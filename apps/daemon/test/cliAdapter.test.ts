@@ -26,6 +26,7 @@ interface SpawnCall {
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     detached?: boolean;
+    stdio?: readonly string[];
   };
 }
 
@@ -65,6 +66,7 @@ function fakeSpawn(options: FakeSpawnOptions = {}) {
       cwd?: string;
       env?: NodeJS.ProcessEnv;
       detached?: boolean;
+      stdio?: readonly string[];
     },
   ): ChildProcess => {
     const child = new EventEmitter() as FakeChild;
@@ -859,13 +861,32 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.ok(settingsIndex > 0);
   const writableSettings = JSON.parse(claudeArgs[settingsIndex + 1] ?? "{}") as {
     sandbox?: Record<string, unknown>;
+    permissions?: Record<string, unknown>;
   };
-  assert.deepEqual(writableSettings.sandbox, {
-    enabled: true,
-    failIfUnavailable: true,
-    allowUnsandboxedCommands: false,
-    autoAllowBashIfSandboxed: true,
-  });
+  assert.deepEqual(
+    writableSettings.sandbox,
+    {
+      enabled: true,
+      failIfUnavailable: true,
+      allowUnsandboxedCommands: false,
+      // Bash is never self-authorizing just because it is sandboxed: every
+      // invocation is routed to the Daemon's HTTP MCP permission prompt.
+      autoAllowBashIfSandboxed: false,
+      excludedCommands: [],
+      filesystem: { allowWrite: [] },
+      network: {
+        allowedDomains: [],
+        allowAllUnixSockets: false,
+        allowLocalBinding: false,
+      },
+    },
+    "a writable Claude run is fail-closed and never auto-approves Bash natively",
+  );
+  assert.deepEqual(
+    writableSettings.permissions,
+    { allow: [], ask: [], deny: [] },
+    "inherited user permission rules cannot auto-allow or bypass the prompt tool",
+  );
 
   const claudeReadOnly = fakeSpawn({
     stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
@@ -927,6 +948,24 @@ test("every Harness switches between read-only and workspace-write invocations h
     "OpenCode has no subprocess sandbox, so Bash is denied entirely",
   );
   assert.equal(writablePermission.external_directory, "deny");
+  assert.equal(
+    opencodeCall.options.env?.OPENCODE_DISABLE_PROJECT_CONFIG,
+    "true",
+    "a target repository's opencode.json must never override the policy",
+  );
+  const inlineConfig = JSON.parse(
+    opencodeCall.options.env?.OPENCODE_CONFIG_CONTENT ?? "{}",
+  ) as {
+    permission?: Record<string, unknown>;
+    agent?: Record<string, { permission?: Record<string, unknown> }>;
+  };
+  assert.deepEqual(inlineConfig.permission?.bash, { "*": "deny" });
+  assert.deepEqual(inlineConfig.agent?.build?.permission?.bash, {
+    "*": "deny",
+  });
+  assert.deepEqual(inlineConfig.agent?.plan?.permission?.bash, {
+    "*": "deny",
+  });
 
   const opencodeReadOnly = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
   await collect(adapterFor("opencode", opencodeReadOnly.spawnImpl), {
@@ -1013,6 +1052,25 @@ test("a writable Claude run wires the Daemon's OS sandbox permission prompt", as
   });
   const allowed = (args[args.indexOf("--allowedTools") + 1] ?? "").split(",");
   assert.ok(allowed.includes("mcp__kuro-permission-gate__permission_prompt"));
+  // Every real CLI is spawned with stdin CLOSED: `codex exec`, `claude -p`, and
+  // `opencode run` block at startup on an open stdin pipe, and the permission
+  // answer travels over HTTP MCP instead.
+  assert.deepEqual(fake.calls[0]?.options.stdio, ["ignore", "pipe", "pipe"]);
+});
+
+test("no Harness is ever spawned with an open stdin pipe", async () => {
+  for (const id of ["claude", "codex", "opencode", "pi"] as const) {
+    const fake = fakeSpawn({ stdout: lines({ type: "turn.completed" }) });
+    await collect(adapterFor(id, fake.spawnImpl), {
+      ...requestFor(id),
+      permissionMode: "read-only",
+    });
+    assert.deepEqual(
+      fake.calls[0]?.options.stdio,
+      ["ignore", "pipe", "pipe"],
+      `${id} must never wait on stdin`,
+    );
+  }
 });
 
 test("a Claude Leader Session receives an authenticated Commander --mcp-config and pre-approved tools", async () => {

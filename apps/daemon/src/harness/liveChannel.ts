@@ -6,14 +6,13 @@ import type { HarnessInterjection } from "@kuro/core";
  * polling; closing the channel ends the iteration cleanly.
  */
 export class LiveInterjectionChannel {
-  private readonly queue: HarnessInterjection[] = [];
   private readonly waiters: ((
     result: IteratorResult<HarnessInterjection>,
   ) => void)[] = [];
   private closed = false;
   /** Number of consumers currently iterating this channel. */
   private attached = 0;
-  /** Resolved when a consumer attaches, or the channel closes. */
+  /** Resolved when a consumer starts awaiting `.next()`, or on close. */
   private readonly attachmentWaiters: (() => void)[] = [];
 
   /** True while an active adapter consumer is reading this channel. */
@@ -21,14 +20,20 @@ export class LiveInterjectionChannel {
     return this.attached > 0 && !this.closed;
   }
 
+  /** True while a consumer is actually awaiting `.next()`. */
+  get hasWaiter(): boolean {
+    return this.waiters.length > 0 && !this.closed;
+  }
+
   /**
-   * Waits briefly for an adapter consumer to attach. Real runs start their
-   * iterator moments after dispatch, so this closes the startup race without
-   * ever reporting a delivery nobody is reading as live.
+   * Waits briefly for a consumer to be actively awaiting `.next()`. Real runs
+   * start their iterator moments after dispatch, so this closes the startup
+   * race without ever reporting a delivery nobody is reading as live.
    */
   async waitForAttachment(timeoutMs: number): Promise<boolean> {
-    if (this.isAttached) return true;
+    if (this.hasWaiter) return true;
     if (this.closed) return false;
+    if (timeoutMs <= 0) return false;
     await new Promise<void>((resolve) => {
       let settled = false;
       const finish = (): void => {
@@ -41,24 +46,21 @@ export class LiveInterjectionChannel {
       timer.unref?.();
       this.attachmentWaiters.push(finish);
     });
-    return this.isAttached;
+    return this.hasWaiter;
   }
 
   /**
-   * Pushes one message. False when the run already finished OR no consumer is
-   * attached: claiming a live delivery nobody is reading would be dishonest.
+   * Hands one message directly to a consumer that is awaiting it right now.
+   * False when the run already finished OR nobody is awaiting: claiming a live
+   * delivery nobody reads would be dishonest, and buffering it would either
+   * double-deliver it to a later `.next()` or replay it after a rejected push.
    */
   push(interjection: HarnessInterjection): boolean {
     if (this.closed) return false;
     const waiter = this.waiters.shift();
-    if (waiter) {
-      waiter({ done: false, value: interjection });
-      return true;
-    }
-    // No consumer is reading right now. The message is still queued for the
-    // turn's message loop, but it is NOT reported as a live delivery.
-    this.queue.push(interjection);
-    return this.attached > 0;
+    if (!waiter) return false;
+    waiter({ done: false, value: interjection });
+    return true;
   }
 
   close(): void {
@@ -82,10 +84,6 @@ export class LiveInterjectionChannel {
       };
       return {
         next: (): Promise<IteratorResult<HarnessInterjection>> => {
-          const queued = this.queue.shift();
-          if (queued) {
-            return Promise.resolve({ done: false, value: queued });
-          }
           if (this.closed) {
             finish();
             return Promise.resolve({ done: true, value: undefined });
@@ -95,6 +93,9 @@ export class LiveInterjectionChannel {
               if (result.done) finish();
               resolve(result);
             });
+            // An awaiting consumer is what `push()` needs before it can hand a
+            // message over without buffering it.
+            for (const wake of this.attachmentWaiters.splice(0)) wake();
           });
         },
         return: (): Promise<IteratorResult<HarnessInterjection>> => {

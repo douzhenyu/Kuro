@@ -429,6 +429,79 @@ test("two Daemons sharing one state directory never sweep each other's worktrees
   );
 });
 
+test("a setup hook runs on the trusted base commit and never on unreviewed Worker edits", async (t) => {
+  const root = await makeTempDir("worktree-trusted-base");
+  t.after(() => removeDir(root));
+  const repo = await makeGitRepository(root, "business-repo");
+  const baseCommit = await runGit(repo, ["rev-parse", "HEAD"]);
+
+  // Attempt 1's UNREVIEWED work: a checkpoint commit that only a follow-up may
+  // start from, never code the host-privileged setup hook executes beside.
+  await writeFile(path.join(repo, "worker.txt"), "unreviewed worker edit\n", "utf8");
+  await writeFile(path.join(repo, "README.md"), "# Business repo (worker)\n", "utf8");
+  await runGit(repo, ["add", "--all"]);
+  await gitCommit(repo, "chore: unreviewed worker edit");
+  const workerCommit = await runGit(repo, ["rev-parse", "HEAD"]);
+  // The Project checkout itself goes back to the reviewed base: the follow-up
+  // can only reach the worker commit through `startPoint`.
+  await runGit(repo, ["reset", "--hard", baseCommit]);
+
+  const observedReadme = path.join(root, "setup-readme.txt");
+  const observedListing = path.join(root, "setup-listing.txt");
+  const manager = new WorktreeManager({ root: path.join(root, "worktrees") });
+  const provision = await manager.provision({
+    repoPath: repo,
+    missionId: "mission-1",
+    workerRunId: "worker-run-2",
+    setupHook: `cat README.md > '${observedReadme}' && ls -A > '${observedListing}' && printf 'SETUP=1\\n' > .env`,
+    startPoint: workerCommit,
+    baseCommit,
+  });
+
+  assert.equal(
+    (await readFile(observedReadme, "utf8")).trim(),
+    "# Business repo",
+    "the setup hook must see the trusted base content, not the worker's edit",
+  );
+  assert.doesNotMatch(
+    await readFile(observedListing, "utf8"),
+    /worker\.txt/,
+    "the setup hook must never observe an unreviewed Worker file",
+  );
+
+  // The follow-up Worker, however, sees BOTH attempt 1's committed work and the
+  // setup hook's own output.
+  assert.equal(
+    (await readFile(path.join(provision.worktreePath, "worker.txt"), "utf8")).trim(),
+    "unreviewed worker edit",
+  );
+  assert.equal(
+    await runGit(provision.worktreePath, ["rev-parse", "HEAD"]),
+    workerCommit,
+    "the tracked tree is advanced to the follow-up start point",
+  );
+  assert.equal(await exists(path.join(provision.worktreePath, ".env")), true);
+  assert.deepEqual(
+    provision.setupArtifacts.map((artifact) => artifact.path),
+    [".env"],
+    "setup artifacts are still tracked so commit() never sweeps them in",
+  );
+  const delivery = await manager.commit(provision, "chore: follow-up");
+  assert.ok(delivery);
+  assert.deepEqual(delivery.changedFiles.sort(), ["README.md", "worker.txt"]);
+  assert.equal(
+    delivery.changedFiles.includes(".env"),
+    false,
+    "a setup artifact alone must never be swept into the ChangeSet",
+  );
+
+  await manager.discard({
+    repoPath: repo,
+    worktreePath: provision.worktreePath,
+    branch: provision.branch,
+  });
+});
+
 test("a timed-out setup hook kills a descendant that ignores SIGTERM before failing", async (t) => {
   const root = await makeTempDir("worktree-setup-sigterm");
   t.after(() => removeDir(root));

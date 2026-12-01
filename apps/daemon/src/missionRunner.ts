@@ -612,11 +612,14 @@ export class MissionRunner {
     });
 
     // The notices were part of this turn's volatile context, so they will not
-    // be replayed into another Leader turn.
-    this.store.markHumanInterventionsLeaderSyncDelivered(
-      mission.id,
-      prepared.syncNoticeIds,
-    );
+    // be replayed into another Leader turn. A turn that FAILED to start or run
+    // never consumed them: they stay undelivered for the retry/next turn.
+    if (outcome.failure === null) {
+      this.store.markHumanInterventionsLeaderSyncDelivered(
+        mission.id,
+        prepared.syncNoticeIds,
+      );
+    }
 
     // The Leader turn is over, so no further dispatch may be admitted; a Leader
     // that reported completion must never leave a still-deciding tool call

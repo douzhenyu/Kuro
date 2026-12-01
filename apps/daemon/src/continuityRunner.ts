@@ -444,11 +444,14 @@ export class ContinuityRunner {
     });
 
     // The notices were part of this turn's volatile context; a later Leader turn
-    // must not receive them again.
-    this.store.markHumanInterventionsLeaderSyncDelivered(
-      mission.id,
-      finalPrepared.syncNoticeIds,
-    );
+    // must not receive them again. A FAILED turn never consumed them, so they
+    // stay undelivered for the retry/next turn instead of being lost.
+    if (attempt.failure === null) {
+      this.store.markHumanInterventionsLeaderSyncDelivered(
+        mission.id,
+        finalPrepared.syncNoticeIds,
+      );
+    }
 
     const assistantTurn = this.store.appendMissionTurn({
       id: this.idFactory(),

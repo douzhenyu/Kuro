@@ -514,6 +514,9 @@ export function harnessActionPathCandidates(
   const tokens =
     kind === "git" ? ["git", ...trimmed.split(/\s+/)] : trimmed.split(/\s+/);
   const candidates: string[] = [];
+  // The executable (and, for Git, its subcommand) names a program, not a path.
+  const executableWords = kind === "git" ? 2 : 1;
+  let executableSeen = 0;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index] ?? "";
     if (token.length === 0 || token === "--") continue;
@@ -549,7 +552,13 @@ export function harnessActionPathCandidates(
       }
       continue;
     }
-    if (looksPathLike(token)) candidates.push(token);
+    // A plain relative token is a path argument too: `cat secret-link` names a
+    // file (or symlink) the Daemon must resolve before it can be authorized, and
+    // a lexical check alone would never see an escape through it. The command
+    // word itself is skipped so a binary name is never mistaken for a path.
+    const isExecutableWord = executableSeen < executableWords;
+    executableSeen += 1;
+    if (looksPathLike(token) || !isExecutableWord) candidates.push(token);
   }
   return candidates;
 }
@@ -660,9 +669,17 @@ export function classifyHarnessAction(input: {
       !/^(npm|pnpm|yarn|bun|npx|node|tsc|vitest|jest|pytest|python|cargo|go|make)\b/.test(
         action,
       );
-    return readOnly
-      ? ROUTINE
-      : explicitAction("A read-only Agent may not execute or build");
+    if (!readOnly) {
+      return explicitAction("A read-only Agent may not execute or build");
+    }
+    // A read-only allowlisted command is still refused when one of its arguments
+    // names a location outside the isolated worktree: `cat /etc/passwd` and
+    // `rg secret ../other` read the host, whatever the command prefix allows.
+    const escaping = escapingPathArgument("command", action, input.worktreePath);
+    if (escaping !== null) {
+      return explicitAction(`${escaping} points outside the isolated worktree`);
+    }
+    return ROUTINE;
   }
 
   const invocation = commandInvocation(action);
@@ -681,4 +698,3 @@ export function classifyHarnessAction(input: {
   }
   return ROUTINE;
 }
-

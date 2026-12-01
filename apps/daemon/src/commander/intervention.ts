@@ -193,7 +193,13 @@ export class WorkerInterventionService {
       const updated = this.store.updateHumanIntervention(
         mission.id,
         intervention.id,
-        { outcome: "pending", leaderNotified },
+        {
+          outcome: "pending",
+          leaderNotified,
+          // A notice that reached an active Leader Session live was consumed by
+          // that turn already, so a later turn must not replay it.
+          leaderSyncDelivered: leaderNotified,
+        },
       );
       append("leader.synchronized", {
         interventionId: intervention.id,
@@ -255,6 +261,7 @@ export class WorkerInterventionService {
       synced.id,
       outcome,
       strategy === "stop_and_resume",
+      synced.source,
     );
     // A Leader turn may be settling while this interjection stops and restarts
     // the attempt; settlement must wait for the continuation's own admission.
@@ -372,18 +379,22 @@ export class WorkerInterventionService {
     interventionId: string,
     outcome: "resumed" | "redispatched",
     checkpointFirst: boolean,
+    source: HumanInterventionSource,
   ): Promise<string | null> {
+    const reason =
+      source === "leader"
+        ? `stopped for a Leader message (${outcome})`
+        : `stopped for a live user interjection (${outcome})`;
     try {
-      // A stop-and-resume interjection preserves whatever the attempt had in
-      // its working tree by committing a checkpoint BEFORE the run is stopped.
+      // A stop-and-resume interjection stops the Harness FIRST and only then
+      // commits the quiescent working tree: no concurrent write can race the
+      // checkpoint commit, and work written right up to the abort survives.
       const checkpoint = checkpointFirst
-        ? await this.dispatch.checkpoint(missionId, workerRun.id)
+        ? await this.dispatch.stopAndCheckpoint(missionId, workerRun.id, reason)
         : null;
-      await this.dispatch.cancel(
-        missionId,
-        workerRun.id,
-        `stopped for a live user interjection (${outcome})`,
-      );
+      if (!checkpointFirst) {
+        await this.dispatch.cancel(missionId, workerRun.id, reason);
+      }
       if (this.shuttingDown) {
         this.finish(missionId, interventionId, { outcome: "expired" });
         return null;
@@ -450,6 +461,9 @@ export class WorkerInterventionService {
         baseCommit,
         fromHarness: previous.harnessId,
         handoffReason: canResume ? null : "resume_unavailable",
+        // A checkpointed attempt's branch is superseded by this follow-up and is
+        // reclaimed only once the new checkout exists.
+        ...(checkpoint !== null ? { supersededBranch: previous.branch } : {}),
       };
     }
 

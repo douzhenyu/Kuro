@@ -177,9 +177,10 @@ export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 
 /**
  * Tools a writable Worker Run may use inside its disposable Daemon worktree.
- * Bash is enabled but only authorized through Claude's OS-level sandbox below:
- * a sandboxed command may run non-interactively, while an unsandboxed one is
- * refused instead of escalating to a terminal prompt.
+ * Bash is enabled because every invocation is routed to Kuro's
+ * `PermissionGate` through the `--permission-prompt-tool` endpoint below: an
+ * allowlisted in-worktree command is approved immediately, anything else pauses
+ * the run for the user instead of escalating to a terminal prompt.
  */
 export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash";
 
@@ -187,12 +188,26 @@ export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash";
  * Claude Code's native OS sandbox for a writable Worker Run, fail-closed. When
  * the Seatbelt/Bubblewrap sandbox is unavailable the run fails instead of
  * silently executing routine commands unsandboxed on the host.
+ *
+ * `autoAllowBashIfSandboxed: false` is DELIBERATE: a sandboxed command is not
+ * self-authorizing. Every Bash invocation is routed through the Daemon's HTTP
+ * MCP permission prompt, so the authoritative `PermissionGate` decides (routine
+ * in-worktree commands are approved immediately; `rm -rf`, `git push`, symlink
+ * escapes, and network egress pause for the user). The filesystem/network
+ * allowlists start empty and only grow through that gate.
  */
 export const CLAUDE_WRITABLE_SANDBOX = {
   enabled: true,
   failIfUnavailable: true,
   allowUnsandboxedCommands: false,
-  autoAllowBashIfSandboxed: true,
+  autoAllowBashIfSandboxed: false,
+  excludedCommands: [],
+  filesystem: { allowWrite: [] },
+  network: {
+    allowedDomains: [],
+    allowAllUnixSockets: false,
+    allowLocalBinding: false,
+  },
 } as const;
 
 /**
@@ -230,7 +245,12 @@ export function commanderMcpConfig(
   });
 }
 
-/** Settings applied on top of user-level settings for one Claude run. */
+/**
+ * Settings applied on top of user-level settings for one Claude run. The
+ * `permissions` lists are pinned EMPTY so an inherited `~/.claude/settings.json`
+ * allow/ask/deny rule can never silently auto-allow a dangerous command or
+ * bypass `--permission-prompt-tool`: only Kuro's gate decides.
+ */
 export function claudeSettingsJson(
   options: { plansDirectory?: string; writable?: boolean } = {},
 ): string {
@@ -238,6 +258,9 @@ export function claudeSettingsJson(
   return JSON.stringify({
     disableAllHooks: true,
     plansDirectory,
+    // An empty list is an explicit LOCK, not "inherit": user-level permission
+    // rules would otherwise apply before the Daemon's prompt tool is consulted.
+    permissions: { allow: [], ask: [], deny: [] },
     ...(options.writable ? { sandbox: CLAUDE_WRITABLE_SANDBOX } : {}),
   });
 }
@@ -276,6 +299,30 @@ export function openCodePermissionEnv(
     ...(mode === "workspace-write"
       ? OPENCODE_WRITABLE_PERMISSION
       : OPENCODE_READ_ONLY_PERMISSION),
+  });
+}
+
+/**
+ * The inline OpenCode config a run is pinned to. `OPENCODE_CONFIG_CONTENT` is
+ * merged ABOVE user and project config, so pinning the global `permission` AND
+ * both built-in agents' permissions here means no user-level agent definition
+ * (nor a target repository's `opencode.json`) can re-enable `bash`, reach an
+ * external directory, or drop the enforced policy.
+ */
+export function openCodeConfigContent(
+  env: NodeJS.ProcessEnv = process.env,
+  mode: AgentPermissionMode = "read-only",
+): string {
+  const policy =
+    mode === "workspace-write"
+      ? OPENCODE_WRITABLE_PERMISSION
+      : OPENCODE_READ_ONLY_PERMISSION;
+  return JSON.stringify({
+    permission: policy,
+    agent: {
+      build: { permission: OPENCODE_WRITABLE_PERMISSION },
+      plan: { permission: OPENCODE_READ_ONLY_PERMISSION },
+    },
   });
 }
 
@@ -424,6 +471,10 @@ export function cliInvocationFor(
         ],
         env: {
           OPENCODE_PERMISSION: openCodePermissionEnv(env, input.permissionMode),
+          // A target repository's own `opencode.json` must never override the
+          // enforced permission policy or add agent rules.
+          OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+          OPENCODE_CONFIG_CONTENT: openCodeConfigContent(env, input.permissionMode),
         },
       };
     }

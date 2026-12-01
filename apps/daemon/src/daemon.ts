@@ -1,4 +1,5 @@
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { serve, type ServerType } from "@hono/node-server";
 import type { Hono } from "hono";
 import type {
@@ -72,6 +73,12 @@ export interface CreateDaemonOptions {
   planApprovalTimeoutMs?: number;
   /** Daemon-enforced cap on automatic Reviewer rework attempts. */
   maxReworkAttempts?: number;
+  /**
+   * Bearer token required by the human control endpoints (permission decisions
+   * and Worker Run messages). Generated per Daemon when omitted; it is NEVER
+   * handed to a child Harness process.
+   */
+  controlToken?: string;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -98,6 +105,7 @@ export class KuroDaemon {
   readonly plans: MissionPlanService;
   readonly delivery: MissionDeliveryService;
   readonly commander: CommanderMcpEndpoint;
+  readonly commanderAuth: CommanderSessionAuth;
   readonly permissions: PermissionGateService;
   readonly interventions: WorkerInterventionService;
   readonly leaderChannels: LeaderInterjectionChannels;
@@ -107,6 +115,11 @@ export class KuroDaemon {
   readonly adapters: HarnessAdapterRegistry;
   readonly paths: DaemonPaths;
   readonly recovery: InterruptedRecoverySummary;
+  /**
+   * Bearer token for the human control endpoints. It authenticates a human (or
+   * the Desktop app), never a Harness: no child process receives it.
+   */
+  readonly controlToken: string;
 
   private server: ServerType | null = null;
   private address: DaemonAddress | null = null;
@@ -127,12 +140,14 @@ export class KuroDaemon {
     plans: MissionPlanService;
     delivery: MissionDeliveryService;
     commander: CommanderMcpEndpoint;
+    commanderAuth: CommanderSessionAuth;
     permissions: PermissionGateService;
     interventions: WorkerInterventionService;
     leaderChannels: LeaderInterjectionChannels;
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
     recovery: InterruptedRecoverySummary;
+    controlToken: string;
   }) {
     this.paths = params.paths;
     this.homeRepo = params.homeRepo;
@@ -146,12 +161,14 @@ export class KuroDaemon {
     this.plans = params.plans;
     this.delivery = params.delivery;
     this.commander = params.commander;
+    this.commanderAuth = params.commanderAuth;
     this.permissions = params.permissions;
     this.interventions = params.interventions;
     this.leaderChannels = params.leaderChannels;
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
     this.recovery = params.recovery;
+    this.controlToken = params.controlToken;
     this.app = createHttpApp({
       homeRepo: this.homeRepo,
       store: this.store,
@@ -166,6 +183,7 @@ export class KuroDaemon {
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
       allowedOrigins: this.paths.allowedOrigins,
+      controlToken: this.controlToken,
     });
   }
 
@@ -414,6 +432,9 @@ export async function createDaemon(
       capTokens: paths.contextCapTokens,
     });
     const commanderAuth = new CommanderSessionAuth();
+    // A fresh cryptographically random control token per Daemon, minted before
+    // anything can listen. It never enters a Harness environment.
+    const controlToken = options.controlToken ?? randomBytes(32).toString("hex");
 
     const projects = await homeRepo.listProjects();
     const worktrees = new WorktreeManager({
@@ -560,12 +581,14 @@ export async function createDaemon(
       plans,
       delivery,
       commander,
+      commanderAuth,
       permissions,
       interventions,
       leaderChannels,
       adapters,
       descriptors,
       recovery,
+      controlToken,
     });
     return daemon;
   } catch (error) {

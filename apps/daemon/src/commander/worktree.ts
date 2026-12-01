@@ -422,6 +422,13 @@ export class WorktreeManager {
     }
     const startPoint = input.startPoint ?? headCommit;
     const baseCommit = input.baseCommit ?? startPoint;
+    // A setup hook is host-privileged code. It may only ever run on REVIEWED
+    // state, so a follow-up attempt whose start point is an unreviewed Worker
+    // commit creates the checkout at the trusted base first, runs the hook
+    // there, and only then advances the tracked tree to the start point.
+    const hookOnTrustedBase =
+      input.setupHook !== undefined && startPoint !== baseCommit;
+    const checkoutPoint = hookOnTrustedBase ? baseCommit : startPoint;
 
     await mkdir(path.dirname(worktreePath), { recursive: true });
     // A reused workerRunId (restored runtime store) must never inherit a
@@ -439,7 +446,7 @@ export class WorktreeManager {
         "-b",
         branch,
         worktreePath,
-        startPoint,
+        checkoutPoint,
       ]);
     } catch (error) {
       // A partial `worktree add` can leave the checkout directory and the branch
@@ -454,6 +461,21 @@ export class WorktreeManager {
       try {
         await this.runSetupHook(worktreePath, input.setupHook, input.signal);
         setupArtifacts = await this.snapshotWorkingTree(worktreePath);
+        if (hookOnTrustedBase) {
+          // Advance to the reviewed follow-up start point with a fast-forward
+          // merge: no repository hook runs (`core.hooksPath=/dev/null`) and no
+          // untracked setup artifact is deleted, so the follow-up sees BOTH the
+          // setup output and the previous attempt's committed work. The setup
+          // fingerprints above stay valid because the merge refuses to touch a
+          // locally modified tracked file instead of silently overwriting it.
+          await git(worktreePath, [
+            "-c",
+            SUPPRESS_REPOSITORY_HOOKS,
+            "merge",
+            "--ff-only",
+            startPoint,
+          ]);
+        }
       } catch (error) {
         // A hook that fails must not leave a half-prepared checkout or branch:
         // the attempt never reaches the Agent, so nothing here is a delivery.
@@ -892,6 +914,20 @@ export class WorktreeManager {
   }): Promise<void> {
     const repoRoot = await this.assertRepositoryIdentity(input.repoPath);
     await this.removeCheckoutPath(repoRoot, input.worktreePath);
+    await this.deleteBranchIfPresent(repoRoot, input.branch);
+  }
+
+  /**
+   * Deletes one superseded worker branch. A stop-and-resume checkpoint keeps its
+   * branch until the follow-up checkout has been created from that commit, so
+   * the preserved work is never unreachable in between.
+   */
+  async deleteBranch(input: {
+    repoPath: string;
+    branch: string;
+  }): Promise<void> {
+    if (input.branch.trim().length === 0) return;
+    const repoRoot = await this.assertRepositoryIdentity(input.repoPath);
     await this.deleteBranchIfPresent(repoRoot, input.branch);
   }
 

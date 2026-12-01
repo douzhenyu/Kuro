@@ -109,14 +109,12 @@ export class CliHarnessAdapter implements HarnessAdapter {
     const child = this.spawnImpl(executable, invocation.args, {
       cwd: request.projectPath,
       env: sanitizeGitEnv({ ...this.env, ...invocation.env }),
-      // stdin stays piped only when a permission gate may answer a structured
-      // mid-turn request; otherwise it stays closed so no CLI waits on it.
-      stdio: [request.permissionGate ? "pipe" : "ignore", "pipe", "pipe"],
+      // stdin is CLOSED for every real CLI. `codex exec`, `claude -p`, and
+      // `opencode run` all block at startup waiting for stdin EOF when it is a
+      // pipe, and Claude's interactive permission gating runs over HTTP MCP
+      // (`--permission-prompt-tool`) instead of stdin.
+      stdio: ["ignore", "pipe", "pipe"],
       detached,
-    });
-    // A CLI that exits while a decision is being written must not crash the run.
-    child.stdin?.on("error", () => {
-      // EPIPE after a denied run terminated the child is expected.
     });
 
     let stderr = "";
@@ -295,15 +293,11 @@ export class CliHarnessAdapter implements HarnessAdapter {
               };
             }
             // Pause stream processing until the Daemon's authoritative gate
-            // answers. The CLI may have no other way to reach the user.
+            // answers. Real CLIs reach that gate over HTTP MCP
+            // (`--permission-prompt-tool`); a structured JSONL request is
+            // answered here, but the decision is NEVER written to stdin: the
+            // child's stdin is closed, so an adapter cannot rely on it.
             const outcome = await gate.authorize(event.request);
-            const decision = {
-              type: "permission_decision",
-              requestId: outcome.requestId,
-              decision: outcome.decision,
-              note: outcome.note,
-            };
-            child.stdin?.write(`${JSON.stringify(decision)}\n`);
             if (outcome.decision === "allow") {
               yield {
                 type: "tool",
@@ -314,7 +308,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
               continue;
             }
             // A denied action ends the run: the child is terminated even if it
-            // ignored the decision line.
+            // ignored the decision.
             aborted = true;
             terminate();
             return {

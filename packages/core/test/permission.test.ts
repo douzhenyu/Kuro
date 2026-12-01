@@ -81,6 +81,18 @@ test("a read-only Agent may inspect the worktree but may not execute or build", 
   );
 });
 
+test("a read-only Agent may not read outside the isolated worktree either", () => {
+  for (const command of ["cat /etc/passwd", "rg secret ../other", "ls ~/.ssh"]) {
+    const result = classify(command, { permissionMode: "read-only" });
+    assert.equal(result.risk, "explicit", command);
+    assert.match(result.reason, /outside the isolated worktree/, command);
+  }
+  // A plain relative argument is still a path candidate the Daemon must resolve.
+  assert.deepEqual(harnessActionPathCandidates("command", "cat secret-link"), [
+    "secret-link",
+  ]);
+});
+
 test("paths are routine only inside the isolated worktree", () => {
   assert.equal(isPathInsideWorktree("src/index.ts", WORKTREE), true);
   assert.equal(isPathInsideWorktree("./src/../package.json", WORKTREE), true);

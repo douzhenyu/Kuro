@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -104,24 +104,52 @@ export class PermissionGateService {
    * interactive CLI can call mid-turn (`--permission-prompt-tool`).
    */
   gateFor(scope: PermissionScope): HarnessPermissionGate {
+    // A released gate belongs to a Worker Run that already ended: a late
+    // `authorize()` may never insert another pending row (or hang an MCP call).
+    let released = false;
     const authorize = (
       request: HarnessPermissionRequest,
-    ): Promise<HarnessPermissionOutcome> => this.request(scope, request);
-    const baseUrl = this.promptBaseUrl?.() ?? null;
-    if (baseUrl === null) return { authorize };
-    const token = `${randomUUID()}${randomUUID()}`;
-    this.promptTokens.set(token, authorize);
-    const promptServer: HarnessMcpServer = {
-      name: PERMISSION_PROMPT_MCP_SERVER_NAME,
-      url: `${baseUrl.replace(/\/$/, "")}/mcp/permission-prompts/${token}`,
-      headers: { Authorization: `Bearer ${token}` },
+    ): Promise<HarnessPermissionOutcome> => {
+      if (released) {
+        return Promise.resolve({
+          decision: "deny",
+          requestId: null,
+          note: "The Worker Run has already finished; no action can be authorized",
+          autoApproved: false,
+        });
+      }
+      return this.request(scope, request);
     };
+    const baseUrl = this.promptBaseUrl?.() ?? null;
+    const token =
+      baseUrl === null ? null : `${randomUUID()}${randomUUID()}`;
+    if (token !== null) this.promptTokens.set(token, authorize);
+    const promptServer: HarnessMcpServer | null =
+      baseUrl === null || token === null
+        ? null
+        : {
+            name: PERMISSION_PROMPT_MCP_SERVER_NAME,
+            url: `${baseUrl.replace(/\/$/, "")}/mcp/permission-prompts/${token}`,
+            headers: { Authorization: `Bearer ${token}` },
+          };
     return {
       authorize,
-      promptServer,
-      promptToolName: PERMISSION_PROMPT_TOOL_NAME,
+      ...(promptServer !== null
+        ? {
+            promptServer,
+            promptToolName: PERMISSION_PROMPT_TOOL_NAME,
+          }
+        : {}),
       release: () => {
-        this.promptTokens.delete(token);
+        released = true;
+        if (token !== null) this.promptTokens.delete(token);
+        // A terminal Worker Run can never leave a pending request (or a hanging
+        // MCP tool call) behind: every request it still owns expires here.
+        this.expirePendingFor(
+          scope.workerRunId,
+          "The Worker Run finished before the user answered",
+          "gate_released",
+        );
       },
     };
   }
@@ -361,6 +389,29 @@ export class PermissionGateService {
   }
 
   /**
+   * Expires every pending request one Worker Run still owns and releases the
+   * caller waiting inside the gate. Used when the run is over: nothing may stay
+   * pending (or hang an MCP permission prompt) after its process exited.
+   */
+  private expirePendingFor(
+    workerRunId: string,
+    note: string,
+    reason: string,
+  ): void {
+    for (const entry of [...this.pending.values()]) {
+      if (entry.scope.workerRunId !== workerRunId) continue;
+      const settled = this.settle(entry.record, "expired", note, reason);
+      entry.scope.signal?.removeEventListener("abort", entry.onAbort);
+      entry.resolve({
+        decision: "deny",
+        requestId: settled.id,
+        note: settled.decisionNote,
+        autoApproved: false,
+      });
+    }
+  }
+
+  /**
    * The first path-like argument of a request that resolves outside the real
    * worktree. Only the nearest existing ancestor is resolved, so a not-yet
    * created target is still judged by the directory it would land in.
@@ -388,10 +439,12 @@ export class PermissionGateService {
   ): PermissionRequestRecord {
     const entry = this.pending.get(record.id);
     if (entry) this.pending.delete(record.id);
-    // The request row and the event that describes its decision commit
-    // together; a concurrent settle must never rewrite an already terminal row.
-    const { settled, event } = this.store.withTransaction(() => {
+    // The request row, the event that describes its decision, and (for a
+    // denial) its Friction record commit together; a concurrent settle must
+    // never rewrite an already terminal row.
+    const { settled, event, frictionEvent } = this.store.withTransaction(() => {
       const latest = this.store.getPermissionRequest(record.missionId, record.id);
+      const transitioning = latest === null || latest.state === "pending";
       const settled =
         latest && latest.state !== "pending"
           ? latest
@@ -401,29 +454,55 @@ export class PermissionGateService {
               state,
               note,
             );
-      const event =
-        latest?.state === "pending" || latest === null
-          ? this.store.appendEvent({
-              missionId: record.missionId,
-              type: "permission.decided",
-              payload: {
-                requestId: settled.id,
-                workerRunId: settled.workerRunId,
-                taskId: settled.taskId,
-                decision:
-                  settled.state === "allowed"
-                    ? "allow"
-                    : settled.state === "denied"
-                      ? "deny"
-                      : "expired",
-                note: settled.decisionNote,
-                reason,
-              },
-            })
-          : null;
-      return { settled, event };
+      const event = transitioning
+        ? this.store.appendEvent({
+            missionId: record.missionId,
+            type: "permission.decided",
+            payload: {
+              requestId: settled.id,
+              workerRunId: settled.workerRunId,
+              taskId: settled.taskId,
+              decision:
+                settled.state === "allowed"
+                  ? "allow"
+                  : settled.state === "denied"
+                    ? "deny"
+                    : "expired",
+              note: settled.decisionNote,
+              reason,
+            },
+          })
+        : null;
+      // A denial is durable evidence, persisted atomically with the decision: a
+      // crash right after `decide(..., "deny")` and BEFORE the Worker Run's own
+      // terminal transaction still leaves the denial recorded.
+      let frictionEvent: ReturnType<RuntimeStore["appendEvent"]> | null = null;
+      if (transitioning && settled.state === "denied") {
+        const friction = this.store.addFriction({
+          id: this.idFactory(),
+          missionId: settled.missionId,
+          workerRunId: settled.workerRunId,
+          kind: "permission_denied",
+          message: `Permission denied for ${settled.kind} ${settled.action} (permission request ${settled.id})${
+            settled.decisionNote ? `: ${settled.decisionNote}` : ""
+          }`,
+        });
+        frictionEvent = this.store.appendEvent({
+          missionId: settled.missionId,
+          type: "friction.recorded",
+          payload: {
+            frictionId: friction.id,
+            workerRunId: friction.workerRunId,
+            kind: friction.kind,
+            message: friction.message,
+            permissionRequestId: settled.id,
+          },
+        });
+      }
+      return { settled, event, frictionEvent };
     });
     if (event) this.bus.publish(event);
+    if (frictionEvent) this.bus.publish(frictionEvent);
     return settled;
   }
 }
@@ -446,6 +525,38 @@ function realpathOrNearest(target: string): string | null {
 }
 
 /**
+ * True when `target` (already canonical) is outside `root`.
+ */
+function isOutsideRoot(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return (
+    relative !== "" &&
+    (relative === ".." ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative))
+  );
+}
+
+/**
+ * True when the entry itself is a symlink whose target resolves outside `root`.
+ * `realpathSync` cannot see a BROKEN symlink, yet writing through one still
+ * reaches the host path it names, so its target is resolved explicitly.
+ */
+function brokenSymlinkEscapes(absolute: string, root: string): boolean {
+  let link: string;
+  try {
+    if (!lstatSync(absolute).isSymbolicLink()) return false;
+    link = readlinkSync(absolute);
+  } catch {
+    return false;
+  }
+  const resolved = path.resolve(path.dirname(absolute), link);
+  const target = realpathOrNearest(resolved);
+  if (target === null) return false;
+  return isOutsideRoot(root, target);
+}
+
+/**
  * True when `candidate` resolves (through symlinks) outside the real worktree.
  * Relative candidates resolve against the worktree itself.
  */
@@ -458,15 +569,10 @@ function resolvesOutsideWorktree(
   const absolute = path.isAbsolute(candidate)
     ? candidate
     : path.resolve(worktreePath, candidate);
+  if (brokenSymlinkEscapes(absolute, root)) return true;
   const target = realpathOrNearest(absolute);
   if (target === null) return false;
-  const relative = path.relative(root, target);
-  return (
-    relative !== "" &&
-    (relative === ".." ||
-      relative.startsWith(`..${path.sep}`) ||
-      path.isAbsolute(relative))
-  );
+  return isOutsideRoot(root, target);
 }
 
 /** Translates one `permission_prompt` tool call into a Daemon request. */
