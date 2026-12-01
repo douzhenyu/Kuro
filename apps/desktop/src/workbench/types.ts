@@ -3,6 +3,7 @@ import type {
   ChangeSetRecord,
   ContextSnapshotRecord,
   HarnessDescriptor,
+  MissionAcceptanceResult,
   MissionAcceptanceView,
   MissionBriefRecord,
   MissionDetail,
@@ -44,6 +45,12 @@ export interface WorkbenchState {
   assets: WorkbenchAssets;
   selectedProjectId: string | null;
   selectedMissionId: string | null;
+  /**
+   * The Mission whose authoritative detail is actually loaded. Mission panels
+   * and mutations are only enabled while this equals `selectedMissionId`, so a
+   * switch can never show (or act on) the previous Mission's data.
+   */
+  loadedMissionId: string | null;
   /** Authoritative Mission detail, refreshed on every significant SSE event. */
   mission: MissionDetail | null;
   /** Live events received after the detail snapshot; never merged destructively. */
@@ -59,6 +66,10 @@ export interface WorkbenchState {
   notice: WorkbenchNotice | null;
   /** True while the New Project dialog is open (a shell control may open it). */
   newProjectOpen: boolean;
+  /** True when a human-control call returned 401 and needs an in-session token. */
+  controlTokenRequired: boolean;
+  /** The Daemon's last acceptance result, including a PR handoff payload. */
+  lastAcceptance: MissionAcceptanceResult | null;
 }
 
 /** A Worker Run plus the Task and Agent context the drawer needs. */
@@ -78,6 +89,9 @@ export interface WorkbenchActions {
   closeNewProject(): void;
   selectProject(projectId: string): Promise<void>;
   selectMission(missionId: string): Promise<void>;
+  /** Stores a human control token in memory and retries the blocked action. */
+  unlockControlToken(token: string): Promise<void>;
+  dismissControlTokenPrompt(): void;
   clearNotice(): void;
   registerProject(input: {
     name: string;
@@ -87,29 +101,43 @@ export interface WorkbenchActions {
     squadId?: string;
     setupHook?: string;
   }): Promise<ProjectBinding | null>;
-  rebindProject(input: {
-    mode: "solo" | "squad";
-    agentId?: string;
-    squadId?: string;
-    setupHook?: string | null;
-  }): Promise<void>;
-  startMission(objective: string): Promise<void>;
-  approvePlan(note?: string): Promise<void>;
-  rejectPlan(reason?: string): Promise<void>;
+  rebindProject(
+    projectId: string,
+    input: {
+      mode: "solo" | "squad";
+      agentId?: string;
+      squadId?: string;
+      setupHook?: string | null;
+    },
+  ): Promise<void>;
+  startMission(projectId: string, objective: string): Promise<void>;
+  approvePlan(missionId: string, note?: string): Promise<void>;
+  rejectPlan(missionId: string, reason?: string): Promise<void>;
   decidePermission(
+    missionId: string,
     requestId: string,
     decision: "allow" | "deny",
     note?: string,
   ): Promise<void>;
-  pauseWorkerRun(workerRunId: string): Promise<void>;
-  cancelWorkerRun(workerRunId: string): Promise<void>;
-  interjectWorkerRun(workerRunId: string, message: string): Promise<void>;
-  loadTokenUsage(): Promise<void>;
-  loadSnapshots(): Promise<void>;
-  followUp(message: string): Promise<void>;
-  polish(message: string): Promise<void>;
-  accept(strategy: "merge" | "keep_branch" | "pr_handoff"): Promise<void>;
-  openExternally(target: "editor" | "terminal"): Promise<void>;
+  pauseWorkerRun(missionId: string, workerRunId: string): Promise<void>;
+  cancelWorkerRun(missionId: string, workerRunId: string): Promise<void>;
+  interjectWorkerRun(
+    missionId: string,
+    workerRunId: string,
+    message: string,
+  ): Promise<void>;
+  loadTokenUsage(missionId: string): Promise<void>;
+  loadSnapshots(missionId: string): Promise<void>;
+  followUp(missionId: string, message: string): Promise<void>;
+  polish(missionId: string, message: string): Promise<void>;
+  accept(
+    missionId: string,
+    strategy: "merge" | "keep_branch" | "pr_handoff",
+  ): Promise<void>;
+  openExternally(
+    missionId: string,
+    target: "editor" | "terminal",
+  ): Promise<void>;
 }
 
 export interface WorkbenchController {

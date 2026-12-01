@@ -13,6 +13,8 @@ import {
   summarizeMissionTokenUsage,
   workerRunControlInputSchema,
   workerRunControlResultSchema,
+  latestChangeSetPerTask,
+  workerRunDiffSchema,
 } from "../src/index.ts";
 
 let sequence = 0;
@@ -171,6 +173,51 @@ test("the Worker Run control contract only accepts pause/cancel with an optional
     workerRunControlResultSchema.safeParse({ ...result, action: "resume" })
       .success,
     false,
+  );
+});
+
+test("the Worker Run diff contract identifies its source and untracked files", () => {
+  const model = {
+    missionId: "mission-one",
+    workerRunId: "run-one",
+    source: "worktree" as const,
+    baseCommit: "a".repeat(40),
+    headCommit: "b".repeat(40),
+    changedFiles: ["src.ts"],
+    untrackedFiles: ["notes.md"],
+    patch: "diff --git a/src.ts b/src.ts",
+  };
+  assert.equal(workerRunDiffSchema.safeParse(model).success, true);
+  assert.equal(
+    workerRunDiffSchema.safeParse({ ...model, source: "guess" }).success,
+    false,
+  );
+
+  const changeSet = (
+    id: string,
+    taskId: string,
+  ) => ({
+    id,
+    missionId: "mission-one",
+    taskId,
+    workerRunId: `run-${id}`,
+    baseCommit: "a".repeat(40),
+    headCommit: "b".repeat(40),
+    branch: "kuro/branch",
+    changedFiles: ["src.ts"],
+    diffStat: { filesChanged: 1, insertions: 1, deletions: 0 },
+    patch: "diff",
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  // Only each Task's CURRENT delivery is returned, ordered by the position of
+  // that latest delivery (integration order).
+  assert.deepEqual(
+    latestChangeSetPerTask([
+      changeSet("old", "task-a"),
+      changeSet("current-b", "task-b"),
+      changeSet("current-a", "task-a"),
+    ]).map((entry) => entry.id),
+    ["current-b", "current-a"],
   );
 });
 

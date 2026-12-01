@@ -560,6 +560,9 @@ export class WorkerInterventionService {
         missionId,
         workerRunId,
         input.reason ?? "paused by the user",
+        // A pause exists so the human can inspect the work: keep the committed
+        // checkpoint checkout (and its branch) instead of releasing it.
+        { keepWorktree: true },
       );
       const settled = this.dispatch.view(missionId, workerRunId);
       return {

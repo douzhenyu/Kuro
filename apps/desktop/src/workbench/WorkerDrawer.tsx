@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, Pause, Square, X } from "lucide-react";
 import type {
-  ChangeSetRecord,
   HarnessDescriptor,
   MissionDetail,
   MissionEvent,
+  WorkerRunDiff,
 } from "@kuro/core";
 import { cn } from "../lib/cn";
 import type { KuroApiClient } from "../lib/api";
@@ -49,7 +49,7 @@ export function WorkerDrawer({
   const workerRun = detail.workerRuns.find((run) => run.id === workerRunId);
   const task = detail.tasks.find((entry) => entry.id === workerRun?.taskId);
   const harness = harnesses.find((entry) => entry.id === workerRun?.harnessId);
-  const [changeSet, setChangeSet] = useState<ChangeSetRecord | null>(null);
+  const [diff, setDiff] = useState<WorkerRunDiff | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const outputRef = useRef<HTMLPreElement>(null);
@@ -87,28 +87,37 @@ export function WorkerDrawer({
     if (element !== null) element.scrollTop = element.scrollHeight;
   }, [output]);
 
+  const live = workerRun !== undefined && isLiveWorkerRun(workerRun);
+
   useEffect(() => {
     let cancelled = false;
-    setChangeSet(null);
     setDiffError(null);
-    void api
-      .getWorkerRunChangeSet(detail.mission.id, workerRunId)
-      .then((record) => {
-        if (!cancelled) setChangeSet(record);
-      })
-      .catch((error: unknown) => {
+    const load = async (): Promise<void> => {
+      try {
+        const record = await api.getWorkerRunDiff(
+          detail.mission.id,
+          workerRunId,
+        );
+        if (!cancelled) setDiff(record);
+      } catch (error) {
         if (!cancelled) {
           setDiffError(error instanceof Error ? error.message : String(error));
         }
-      });
+      }
+    };
+    void load();
+    // A running attempt's worktree changes continuously and a delivered attempt
+    // starts answering from its ChangeSet, so the drawer refreshes the diff while
+    // the Worker Run is live and once more when it settles.
+    const timer =
+      live && typeof window !== "undefined"
+        ? window.setInterval(() => void load(), 1_500)
+        : null;
     return () => {
       cancelled = true;
+      if (timer !== null) window.clearInterval(timer);
     };
-    // A ChangeSet only exists once the attempt delivers, so a state transition
-    // (running → completed) must re-read it instead of caching the first miss.
-  }, [api, detail.mission.id, workerRunId, workerRun?.state]);
-
-  const live = workerRun !== undefined && isLiveWorkerRun(workerRun);
+  }, [api, detail.mission.id, workerRunId, workerRun?.state, live]);
   const graceful = harness?.capabilities.gracefulCancel ?? false;
   const liveInterjection = harness?.capabilities.liveInterjection ?? false;
 
@@ -228,23 +237,51 @@ export function WorkerDrawer({
 
         <div className="flex min-h-0 flex-1 flex-col border-t border-[#F0F0ED]">
           <div className="flex items-center justify-between px-4 py-2">
-            <SectionLabel>ChangeSet Diff</SectionLabel>
-            {changeSet !== null && (
+            <SectionLabel>Diff</SectionLabel>
+            {diff !== null && diff.source !== "none" && (
               <span className="text-[10.5px] text-[#86868B]">
-                {changeSet.diffStat.filesChanged} 文件 · +
-                {changeSet.diffStat.insertions} / -{changeSet.diffStat.deletions}
+                {diff.source === "changeset" ? "ChangeSet" : "实时 worktree"} ·{" "}
+                {diff.changedFiles.length} 文件
               </span>
             )}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-3">
             {diffError !== null ? (
               <p className="text-[11.5px] text-[#B91C1C]">{diffError}</p>
-            ) : changeSet === null ? (
+            ) : diff === null ? (
+              <p className="text-[11.5px] text-[#9A9AA0]">正在读取 Diff…</p>
+            ) : diff.source === "none" ? (
               <p className="text-[11.5px] text-[#9A9AA0]">
-                该 Worker Run 尚未产出 ChangeSet。
+                该 Worker Run 还没有可审阅的文件改动。
               </p>
             ) : (
-              <DiffView patch={changeSet.patch} />
+              <div className="space-y-2">
+                {diff.untrackedFiles.length > 0 && (
+                  <div className="rounded-lg border border-[#F6E3C4] bg-[#FDF7EC] px-2.5 py-1.5">
+                    <p className="text-[10.5px] font-medium text-[#B45309]">
+                      未跟踪的新文件（尚未进入 diff）
+                    </p>
+                    <ul className="mt-0.5 space-y-0.5">
+                      {diff.untrackedFiles.map((file) => (
+                        <li
+                          key={file}
+                          className="font-mono text-[10px] text-[#8A5A12]"
+                        >
+                          {file}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <DiffView
+                  patch={diff.patch}
+                  emptyHint={
+                    diff.untrackedFiles.length > 0
+                      ? "只有未跟踪的新文件，暂无可渲染的文本 diff。"
+                      : "该 Worker Run 还没有可审阅的文件改动。"
+                  }
+                />
+              </div>
             )}
           </div>
         </div>

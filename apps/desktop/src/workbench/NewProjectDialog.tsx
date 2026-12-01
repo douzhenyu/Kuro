@@ -7,6 +7,7 @@ import {
   type BindingDraft,
 } from "./ProjectBindingFields";
 import { PrimaryButton, SecondaryButton, SectionLabel } from "./ui";
+import { useModalA11y } from "./useModalA11y";
 
 /**
  * Registers a local Git repository as a Project. The Daemon validates that the
@@ -35,6 +36,7 @@ export function NewProjectDialog({
     setupHook?: string;
   }) => Promise<ProjectBinding | null>;
 }) {
+  const dialogRef = useModalA11y(onClose);
   const [name, setName] = useState("");
   const [path, setPath] = useState("");
   const [draft, setDraft] = useState<BindingDraft>(() =>
@@ -84,15 +86,20 @@ export function NewProjectDialog({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1D1D1F]/20 px-4">
       <div
+        ref={dialogRef}
         role="dialog"
-        aria-label="新建 Project"
+        aria-modal="true"
+        aria-labelledby="new-project-title"
         data-testid="new-project-dialog"
         className="w-full max-w-[520px] overflow-hidden rounded-2xl border border-[#ECECE9] bg-white shadow-2xl"
       >
         <header className="flex items-center justify-between border-b border-[#F0F0ED] px-4 py-3">
           <div className="flex items-center gap-2">
             <FolderGit2 className="h-4 w-4 text-[#1D1D1F]" />
-            <span className="text-[13px] font-semibold text-[#1D1D1F]">
+            <span
+              id="new-project-title"
+              className="text-[13px] font-semibold text-[#1D1D1F]"
+            >
               登记本地 Git 仓库为 Project
             </span>
           </div>

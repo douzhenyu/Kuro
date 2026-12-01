@@ -399,3 +399,10 @@ export function pendingPermissionRequests(
     (request) => request.state === "pending",
   );
 }
+
+/** Bounded exponential backoff for a dropped Mission event stream. */
+export const STREAM_MAX_RECONNECT_ATTEMPTS = 8;
+
+export function reconnectDelay(attempt: number): number {
+  return Math.min(5_000, 250 * 2 ** Math.max(0, Math.min(attempt, 5)));
+}

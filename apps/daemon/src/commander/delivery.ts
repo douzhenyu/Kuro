@@ -21,6 +21,7 @@ import {
   type MissionVerifyResult,
   type ProjectBinding,
   type PullRequestHandoff,
+  latestChangeSetPerTask,
 } from "@kuro/core";
 import { git, gitHead, parseGitPorcelainZ } from "../git.ts";
 import type { MissionEventBus } from "../eventBus.ts";
@@ -1389,18 +1390,6 @@ function latestChangeSetTaskId(
  * historical attempt would report a file overlap against work that is already
  * obsolete.
  */
-function latestChangeSetPerTask(
-  changeSets: readonly ChangeSetRecord[],
-): ChangeSetRecord[] {
-  const latest = new Map<string, { changeSet: ChangeSetRecord; index: number }>();
-  for (const [index, changeSet] of changeSets.entries()) {
-    latest.set(changeSet.taskId, { changeSet, index });
-  }
-  return [...latest.values()]
-    .sort((left, right) => left.index - right.index)
-    .map((entry) => entry.changeSet);
-}
-
 function crossMissionWarnings(
   overlaps: readonly CrossMissionFileOverlap[],
 ): string[] {

@@ -91,7 +91,7 @@ export function summarizeMissionTokenUsage(input: {
   snapshots: readonly ContextSnapshotRecord[];
 }): MissionTokenUsage {
   const leader: TokenCount = { inputTokens: 0, outputTokens: 0 };
-  const byWorkerRun = new Map<string | null, TokenCount>();
+  const byWorkerRun = new Map<string, TokenCount>();
   let total: TokenCount = { inputTokens: 0, outputTokens: 0 };
 
   for (const event of input.events) {
@@ -127,9 +127,7 @@ export function summarizeMissionTokenUsage(input: {
     leader: { ...leader },
     workerRuns: [...byWorkerRun.entries()]
       .map(([workerRunId, count]) => ({ workerRunId, ...count }))
-      .sort((left, right) =>
-        (left.workerRunId ?? "").localeCompare(right.workerRunId ?? ""),
-      ),
+      .sort((left, right) => left.workerRunId.localeCompare(right.workerRunId)),
     contexts,
     contextTokens: contexts.reduce(
       (sum, context) => sum + context.tokenEstimate,

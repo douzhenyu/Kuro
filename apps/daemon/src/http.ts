@@ -707,6 +707,17 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }),
   );
 
+  app.get("/api/missions/:missionId/worker-runs/:workerRunId/diff", (c) =>
+    withMission(c, async (missionId) =>
+      c.json(
+        await deps.workbench.workerRunDiff(
+          missionId,
+          c.req.param("workerRunId"),
+        ),
+      ),
+    ),
+  );
+
   app.get("/api/missions/:missionId/worker-runs/:workerRunId/changeset", (c) =>
     withMission(c, (missionId) => {
       const workerRun = deps.store.getWorkerRun(c.req.param("workerRunId"));
@@ -1137,6 +1148,18 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         // Re-read authoritative state after replay; the earlier snapshot may
         // have become terminal while events were being delivered.
         const latest = deps.store.getMission(missionId);
+        if (
+          latest !== null &&
+          isTerminalMissionState(latest.state) &&
+          deps.continuity.isTurnInFlight(missionId)
+        ) {
+          // A follow-up turn on an already-terminal Mission still streams its
+          // Leader deltas. Keep the stream open until that turn settles instead
+          // of closing on the Mission's pre-existing terminal state.
+          while (!closed && deps.continuity.isTurnInFlight(missionId)) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+          }
+        }
         if (!latest || isTerminalMissionState(latest.state)) {
           finish();
         }

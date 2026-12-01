@@ -1,19 +1,24 @@
 import { stat } from "node:fs/promises";
 import type {
   MissionIntegrationDiff,
+  MissionIntegrationRecord,
   MissionTokenUsage,
   OpenExternalResult,
   OpenExternalTarget,
   ProjectFileOverlap,
+  WorkerRunDiff,
 } from "@kuro/core";
 import {
   detectProjectFileOverlaps,
+  isInflightTaskState,
   isTerminalMissionState,
+  latestChangeSetPerTask,
   summarizeMissionTokenUsage,
 } from "@kuro/core";
 import { IntegrationUnavailableError } from "./commander/errors.ts";
+import { WorkerRunNotFoundError } from "./commander/dispatch.ts";
 import type { ExternalLauncher } from "./externalLauncher.ts";
-import { git } from "./git.ts";
+import { git, gitHead } from "./git.ts";
 import { canonicalPath, isPathInside } from "./paths.ts";
 import type { RuntimeStore } from "./store.ts";
 
@@ -37,15 +42,24 @@ export interface WorkbenchServiceOptions {
   launcher: ExternalLauncher;
 }
 
+/** Diff hygiene shared by every read-only review surface (ADR-0010). */
+const SAFE_DIFF_FLAGS = [
+  "--no-color",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-renames",
+  "--ignore-submodules=none",
+] as const;
+
 /**
  * Read models and safe host actions the Desktop Workbench needs but that are
  * not themselves Mission transitions: live cross-Mission overlap advisories,
- * per-Mission token usage, the integrated diff, and opening the Integration
- * worktree in an external editor or terminal.
+ * per-Mission token usage, the integrated diff, the live Worker Run diff, and
+ * opening the Integration worktree in an external editor or terminal.
  *
  * Everything here is derived from authoritative Daemon state; the UI never
- * recomputes a number the Daemon can answer, and the external-open path can only
- * ever be a validated Integration worktree.
+ * recomputes a number the Daemon can answer, and a worktree path can only ever
+ * be a validated Daemon-managed checkout.
  */
 export class WorkbenchService {
   private readonly store: RuntimeStore;
@@ -60,9 +74,9 @@ export class WorkbenchService {
 
   /**
    * Files claimed by two or more concurrent Missions of one Project. Claims are
-   * the authoritative ChangeSets plus each Mission's planned write scopes
-   * (Task write scopes and a pending Dispatch Plan), so an overlap is visible
-   * before any Worker Run delivers.
+   * each Task's CURRENT ChangeSet plus the write scopes of Tasks that are still
+   * in flight and a pending Dispatch Plan; superseded ChangeSets and
+   * terminal Missions never produce an advisory.
    */
   projectFileOverlaps(projectId: string): ProjectFileOverlap[] {
     const claims = this.store
@@ -70,10 +84,13 @@ export class WorkbenchService {
       .filter((mission) => !isTerminalMissionState(mission.state))
       .map((mission) => {
         const files = new Set<string>();
-        for (const changeSet of this.store.listChangeSets(mission.id)) {
+        for (const changeSet of latestChangeSetPerTask(
+          this.store.listChangeSets(mission.id),
+        )) {
           for (const file of changeSet.changedFiles) files.add(file);
         }
         for (const task of this.store.listTasks(mission.id)) {
+          if (!isInflightTaskState(task.state)) continue;
           for (const file of task.writeScope) files.add(file);
         }
         const plan = this.store.latestMissionPlan(mission.id);
@@ -101,46 +118,12 @@ export class WorkbenchService {
    * authoritative record so the UI renders the real delivery.
    */
   async integrationDiff(missionId: string): Promise<MissionIntegrationDiff> {
-    if (this.store.getMission(missionId) === null) {
-      throw new IntegrationUnavailableError(
-        missionId,
-        "the Mission does not exist",
-      );
-    }
-    const integration = this.store.getMissionIntegration(missionId);
-    if (integration === null || integration.state !== "merged") {
-      throw new IntegrationUnavailableError(
-        missionId,
-        "it has no merged integration yet",
-      );
-    }
-    if (integration.worktreePath === null) {
-      throw new IntegrationUnavailableError(
-        missionId,
-        "its Integration worktree is no longer on disk",
-      );
-    }
-    const directory = canonicalPath(integration.worktreePath);
-    if (!isPathInside(directory, this.worktreesRoot)) {
-      throw new IntegrationUnavailableError(
-        missionId,
-        "its Integration worktree is outside the Daemon-managed worktrees root",
-      );
-    }
-    if (!(await isDirectory(directory))) {
-      throw new IntegrationUnavailableError(
-        missionId,
-        "its Integration worktree is no longer on disk",
-      );
-    }
+    const { integration, directory } = await this.integrationWorktree(missionId);
     const patch = await git(
       directory,
       [
         "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-renames",
-        "--ignore-submodules=none",
+        ...SAFE_DIFF_FLAGS,
         integration.baseCommit,
         integration.headCommit,
       ],
@@ -157,15 +140,114 @@ export class WorkbenchService {
   }
 
   /**
+   * The reviewable diff of one Worker Run attempt: its committed ChangeSet once
+   * one exists, otherwise the live isolated worktree (so the Worker drawer shows
+   * progress before delivery). Untracked files are reported as a summary because
+   * staging them would mutate the running attempt's index.
+   */
+  async workerRunDiff(
+    missionId: string,
+    workerRunId: string,
+  ): Promise<WorkerRunDiff> {
+    const workerRun = this.store.getWorkerRun(workerRunId);
+    if (!workerRun || workerRun.missionId !== missionId) {
+      throw new WorkerRunNotFoundError(workerRunId);
+    }
+    const changeSet = this.store.getChangeSetByWorkerRun(workerRunId);
+    if (changeSet !== null) {
+      return {
+        missionId,
+        workerRunId,
+        source: "changeset",
+        baseCommit: changeSet.baseCommit,
+        headCommit: changeSet.headCommit,
+        changedFiles: changeSet.changedFiles,
+        untrackedFiles: [],
+        patch: changeSet.patch,
+      };
+    }
+    const empty: WorkerRunDiff = {
+      missionId,
+      workerRunId,
+      source: "none",
+      baseCommit: workerRun.baseCommit,
+      headCommit: null,
+      changedFiles: [],
+      untrackedFiles: [],
+      patch: "",
+    };
+    // `worktreePath` is persisted BEFORE Git creates the checkout (crash
+    // evidence), while `baseCommit` is only recorded once provisioning and
+    // context preparation finished. Without a base the directory may still be
+    // mid-checkout, so a diff now would falsely report every file as deleted.
+    if (workerRun.worktreePath === null || workerRun.baseCommit === null) {
+      return empty;
+    }
+    const directory = canonicalPath(workerRun.worktreePath);
+    if (!isPathInside(directory, this.worktreesRoot)) {
+      return empty;
+    }
+    if (!(await isDirectory(directory))) return empty;
+
+    // `git diff <base>` compares the base commit against the working tree, so a
+    // running attempt's uncommitted edits are visible without touching its index.
+    const base = workerRun.baseCommit;
+    const patch = await git(directory, ["diff", ...SAFE_DIFF_FLAGS, base], {
+      trim: false,
+    });
+    const changedFiles = await git(
+      directory,
+      ["diff", ...SAFE_DIFF_FLAGS, "--name-only", "-z", base],
+      { trim: false },
+    ).then(splitNul);
+    const untrackedFiles = await git(
+      directory,
+      ["ls-files", "--others", "--exclude-standard", "-z"],
+      { trim: false },
+    ).then(splitNul);
+    const headCommit = await gitHead(directory);
+    return {
+      missionId,
+      workerRunId,
+      source: "worktree",
+      baseCommit: workerRun.baseCommit,
+      headCommit,
+      changedFiles: [...new Set([...changedFiles, ...untrackedFiles])].sort(),
+      untrackedFiles,
+      patch,
+    };
+  }
+
+  /**
    * Opens the Mission's Integration worktree in an external editor or terminal.
    * The path comes from the Daemon's own integration record and must be a real
    * directory inside the managed worktrees root: the request body can never
-   * name a directory, and no shell string is ever formed.
+   * name a directory, no shell string is ever formed, and no file manager is
+   * launched as a stand-in for an editor.
    */
   async openExternal(
     missionId: string,
     target: OpenExternalTarget,
   ): Promise<OpenExternalResult> {
+    const { directory } = await this.integrationWorktree(missionId);
+    await this.launcher.open(target, directory);
+    return { missionId, target, path: directory, launched: true };
+  }
+
+  /**
+   * Resolves a Mission's merged Integration checkout once. Both the diff and the
+   * external open read the same authoritative record and the same validations,
+   * so the two surfaces can never disagree about which directory is real.
+   */
+  private async integrationWorktree(
+    missionId: string,
+  ): Promise<{ integration: MissionIntegrationRecord; directory: string }> {
+    if (this.store.getMission(missionId) === null) {
+      throw new IntegrationUnavailableError(
+        missionId,
+        "the Mission does not exist",
+      );
+    }
     const integration = this.store.getMissionIntegration(missionId);
     if (integration === null || integration.state !== "merged") {
       throw new IntegrationUnavailableError(
@@ -192,9 +274,12 @@ export class WorkbenchService {
         "its Integration worktree is no longer on disk",
       );
     }
-    await this.launcher.open(target, directory);
-    return { missionId, target, path: directory, launched: true };
+    return { integration, directory };
   }
+}
+
+function splitNul(output: string): string[] {
+  return output.split("\0").filter((entry) => entry.length > 0);
 }
 
 async function isDirectory(directory: string): Promise<boolean> {

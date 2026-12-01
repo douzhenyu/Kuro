@@ -7,7 +7,12 @@ import {
   Terminal,
   Wand2,
 } from "lucide-react";
-import type { MissionAcceptanceView, MissionIntegrationDiff } from "@kuro/core";
+import type {
+  MissionAcceptanceResult,
+  MissionAcceptanceView,
+  MissionIntegrationDiff,
+  MissionReviewRecord,
+} from "@kuro/core";
 import { DiffView } from "./DiffView";
 import { Card, PrimaryButton, SecondaryButton, SectionLabel } from "./ui";
 
@@ -26,6 +31,8 @@ const STRATEGY_LABELS: Record<string, string> = {
 export function AcceptancePanel({
   acceptance,
   diff,
+  reviews,
+  lastAcceptance,
   pending,
   onAccept,
   onPolish,
@@ -33,6 +40,8 @@ export function AcceptancePanel({
 }: {
   acceptance: MissionAcceptanceView;
   diff: MissionIntegrationDiff | null;
+  reviews: readonly MissionReviewRecord[];
+  lastAcceptance: MissionAcceptanceResult | null;
   pending: boolean;
   onAccept: (strategy: "merge" | "keep_branch" | "pr_handoff") => void;
   onPolish: (message: string) => void;
@@ -80,6 +89,47 @@ export function AcceptancePanel({
       </header>
 
       <div className="space-y-3 px-3.5 py-3">
+        {acceptance.conflicts.length > 0 && (
+          <div className="rounded-lg border border-[#F5C6C6] bg-[#FDF2F2] px-2.5 py-2">
+            <p className="text-[11px] font-medium text-[#B91C1C]">
+              Integration 冲突（{acceptance.conflicts.length}）
+            </p>
+            <ul className="mt-1 space-y-0.5">
+              {acceptance.conflicts.map((conflict, index) => (
+                <li
+                  key={`${conflict.kind}-${conflict.path ?? index}`}
+                  className="text-[10.5px] text-[#8A2626]"
+                >
+                  [{conflict.kind}] {conflict.path ?? "整体合并"} · {conflict.detail}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div
+          data-testid="acceptance-primary-state"
+          className={
+            acceptance.primaryDirty
+              ? "rounded-lg border border-[#F6E3C4] bg-[#FDF7EC] px-2.5 py-2"
+              : "rounded-lg border border-[#ECECE9] bg-[#FAFAF9] px-2.5 py-2"
+          }
+        >
+          <p className="text-[11px] text-[#515155]">
+            主仓库：{acceptance.primaryBranch ?? "detached"}
+            {acceptance.primaryDirty ? " · 有未提交改动（不能安全合并）" : " · 干净可合并"}
+          </p>
+          {acceptance.primaryDirty && acceptance.primaryModifiedFiles.length > 0 && (
+            <ul className="mt-1 space-y-0.5">
+              {acceptance.primaryModifiedFiles.map((file) => (
+                <li key={file} className="font-mono text-[10px] text-[#8A5A12]">
+                  {file}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
         {acceptance.crossMissionOverlaps.length > 0 && (
           <div className="rounded-lg border border-[#F6E3C4] bg-[#FDF7EC] px-2.5 py-2">
             <p className="text-[11px] font-medium text-[#B45309]">
@@ -114,14 +164,94 @@ export function AcceptancePanel({
         <div className="max-h-[360px] overflow-y-auto">
           {diff === null ? (
             <p className="text-[11.5px] text-[#9A9AA0]">
-              {acceptance.integrationState === "merged"
-                ? "Integration Diff 不可用：该 worktree 已被回收或无法读取。"
-                : "正在等待 Integration Branch 的整合 Diff…"}
+              {acceptance.integrationState === "conflict"
+                ? "Integration 未能合并（存在冲突），没有可审阅的整合 Diff。"
+                : acceptance.integrationState === "merged"
+                  ? "Integration Diff 不可用：该 worktree 已被回收或无法读取。"
+                  : "正在等待 Integration Branch 的整合 Diff…"}
             </p>
           ) : (
             <DiffView patch={diff.patch} emptyHint="Integration Branch 没有文本差异。" />
           )}
         </div>
+
+        <div className="rounded-lg border border-[#ECECE9] px-2.5 py-2">
+          <p className="text-[11px] font-medium text-[#3A3A3D]">
+            Reviewer 结论
+            {reviews.length === 0 ? " · 尚无审核记录" : `（${reviews.length}）`}
+          </p>
+          {reviews.length > 0 && (
+            <ul className="mt-1 space-y-1">
+              {reviews.map((review) => (
+                <li key={review.id} className="text-[11px] text-[#515155]">
+                  <span
+                    className={
+                      review.verdict === "approved"
+                        ? "font-medium text-[#047857]"
+                        : "font-medium text-[#B91C1C]"
+                    }
+                  >
+                    {review.verdict === "approved" ? "通过" : "拒绝"}
+                  </span>
+                  <span className="text-[#9A9AA0]">
+                    {review.integrated ? " · 整体集成" : " · 单个 ChangeSet"}
+                  </span>
+                  <span className="block">{review.summary}</span>
+                  {review.findings.length > 0 && (
+                    <ul className="mt-0.5 space-y-0.5">
+                      {review.findings.map((finding) => (
+                        <li key={finding} className="text-[10.5px] text-[#6E6E73]">
+                          · {finding}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {lastAcceptance !== null && (
+          <div
+            data-testid="acceptance-result"
+            className="rounded-lg border border-[#CDEBDF] bg-[#F1FAF6] px-2.5 py-2"
+          >
+            <p className="text-[11px] font-medium text-[#047857]">
+              验收完成 ·{" "}
+              {STRATEGY_LABELS[lastAcceptance.acceptance.strategy] ??
+                lastAcceptance.acceptance.strategy}
+            </p>
+            <p className="text-[10.5px] text-[#3A3A3D]">
+              分支 {lastAcceptance.acceptance.branch}
+              {lastAcceptance.acceptance.primaryBranch !== null
+                ? ` → ${lastAcceptance.acceptance.primaryBranch}`
+                : ""}
+              {lastAcceptance.acceptance.commit !== null
+                ? ` · ${lastAcceptance.acceptance.commit.slice(0, 8)}`
+                : ""}
+            </p>
+            {lastAcceptance.pullRequest !== null && (
+              <div className="mt-1 space-y-0.5 border-t border-[#CDEBDF] pt-1">
+                <p className="text-[11px] font-medium text-[#1D1D1F]">
+                  PR：{lastAcceptance.pullRequest.title}
+                </p>
+                <p className="text-[10.5px] text-[#515155]">
+                  {lastAcceptance.pullRequest.headBranch} →{" "}
+                  {lastAcceptance.pullRequest.baseBranch}
+                  {lastAcceptance.pullRequest.manual
+                    ? " · 无远端推送，请在托管平台手动创建"
+                    : ""}
+                </p>
+                {lastAcceptance.pullRequest.body.length > 0 && (
+                  <pre className="max-h-40 overflow-y-auto rounded bg-white/70 p-2 font-mono text-[10px] whitespace-pre-wrap text-[#3A3A3D]">
+                    {lastAcceptance.pullRequest.body}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {acceptance.blockedReasons.length > 0 && (
           <ul className="space-y-0.5 rounded-lg border border-[#F0F0ED] bg-[#FAFAF9] px-2.5 py-2">

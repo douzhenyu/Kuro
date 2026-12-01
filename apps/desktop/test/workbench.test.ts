@@ -13,6 +13,7 @@ import type {
   HarnessRunRequest,
   HarnessStreamEvent,
   MissionDetail,
+  MissionEvent,
   ProjectBinding,
 } from "@kuro/core";
 import { createDaemon } from "../../daemon/src/daemon.ts";
@@ -31,7 +32,11 @@ import {
   removeDir,
   runGit,
 } from "../../daemon/test/helpers.ts";
-import { createKuroApiClient, type KuroApiClient } from "../src/lib/api.ts";
+import {
+  createKuroApiClient,
+  KuroApiError,
+  type KuroApiClient,
+} from "../src/lib/api.ts";
 
 // These are live-Daemon integration tests: real HTTP/SSE callbacks resolve
 // between `act` scopes, so React's advisory "not wrapped in act" message is
@@ -129,6 +134,7 @@ async function waitForValue<T>(
 async function click(element: HTMLElement | null | undefined): Promise<void> {
   assert.ok(element, "the clickable element exists");
   await act(async () => {
+    element.focus();
     element.click();
     // Let the action's first async step settle inside the scope.
     await settle(25);
@@ -223,13 +229,18 @@ class GatedCoderAdapter implements HarnessAdapter {
   });
   private readonly gate: Promise<void>;
   private readonly work: (request: HarnessRunRequest) => Promise<void>;
+  private readonly beforeGate:
+    | ((request: HarnessRunRequest) => Promise<void>)
+    | undefined;
 
   constructor(
     gate: Promise<void>,
     work: (request: HarnessRunRequest) => Promise<void>,
+    beforeGate?: (request: HarnessRunRequest) => Promise<void>,
   ) {
     this.gate = gate;
     this.work = work;
+    this.beforeGate = beforeGate;
   }
 
   async *run(
@@ -238,6 +249,7 @@ class GatedCoderAdapter implements HarnessAdapter {
   ): AsyncIterable<HarnessStreamEvent> {
     yield { type: "output", text: "Reading src.ts in the isolated worktree…\n" };
     yield { type: "tool", tool: "read", label: "src.ts", status: "done" };
+    if (this.beforeGate !== undefined) await this.beforeGate(request);
     await waitForGate(this.gate, signal);
     if (signal?.aborted) throw new Error("gated Harness Run aborted");
     await this.work(request);
@@ -276,8 +288,10 @@ async function setup(
   t: TestContext,
   options: {
     leader?: RunScript;
+    claudeAdapter?: HarnessAdapter;
     coderGate?: Promise<void>;
     coderRun?: (request: HarnessRunRequest) => Promise<void>;
+    coderWritesBeforeGate?: boolean;
   } = {},
 ) {
   const root = await makeTempDir("workbench-ui");
@@ -293,9 +307,11 @@ async function setup(
   const coderRun =
     options.coderRun ??
     (async (request: HarnessRunRequest) => {
+      // A distinct marker per objective keeps consecutive delivered Missions
+      // real edits even after an earlier Mission's merge landed in the primary.
       await writeFile(
         path.join(request.projectPath, "src.ts"),
-        "export const answer = 43;\n",
+        `export const answer = 43; // ${request.objective}\n`,
         "utf8",
       );
     });
@@ -307,17 +323,30 @@ async function setup(
     defaultWorkerTimeoutMs: 20_000,
     externalLauncher: launcher,
     adapters: [
-      new FakeHarnessAdapter({
-        id: "claude",
-        delayMs: 5,
-        onRun: options.leader ?? (async () => {}),
-        events: [
-          { type: "output", text: "Dispatch Plan submitted for your approval.\n" },
-          { type: "token_usage", inputTokens: 200, outputTokens: 40 },
-          { type: "completed", summary: "Leader turn settled." },
-        ],
-      }),
-      new GatedCoderAdapter(coderGate, coderRun),
+      options.claudeAdapter ??
+        new FakeHarnessAdapter({
+          id: "claude",
+          delayMs: 5,
+          onRun: options.leader ?? (async () => {}),
+          events: [
+            { type: "output", text: "Dispatch Plan submitted for your approval.\n" },
+            { type: "token_usage", inputTokens: 200, outputTokens: 40 },
+            { type: "completed", summary: "Leader turn settled." },
+          ],
+        }),
+      new GatedCoderAdapter(
+        coderGate,
+        coderRun,
+        options.coderWritesBeforeGate === true
+          ? async (request) => {
+              await writeFile(
+                path.join(request.projectPath, "src.ts"),
+                "export const answer = 43;\n",
+                "utf8",
+              );
+            }
+          : undefined,
+      ),
       new FakeHarnessAdapter({ id: "opencode", onRun: async () => {} }),
       new FakeHarnessAdapter({ id: "pi", onRun: async () => {} }),
     ],
@@ -350,6 +379,7 @@ test("Issue #8 / Spec 1-4: register a Project, start a Squad Mission, approve it
   const gate = deferred();
   const { api, businessRepo, launches } = await setup(t, {
     coderGate: gate.promise,
+    coderWritesBeforeGate: true,
     leader: leaderScript(async (tools) => {
       const plan = (await tools.call("plan_submit", {
         summary: "Let the coder update src.ts",
@@ -459,6 +489,16 @@ test("Issue #8 / Spec 1-4: register a Project, start a Squad Mission, approve it
         "Reading src.ts",
       ) ?? false,
     "the live Worker output",
+  );
+
+  // The drawer shows the running attempt's worktree diff BEFORE its ChangeSet
+  // exists (the Worker is still gated and has not completed).
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="diff-view"]')?.textContent?.includes(
+        "answer = 43",
+      ) ?? false,
+    "the live worktree diff in the drawer",
   );
 
   // 5. Interject live over HTTP; the Daemon records a human intervention.
@@ -839,4 +879,840 @@ test("Issue #8 / Spec 5: an independent Permission Gate is answered end-to-end f
     "the Worker Run to resume after the decision",
   );
   assert.equal(settled.state, "completed");
+});
+
+// ---------------------------------------------------------------------------
+// Review-fix regressions (Issue #8)
+// ---------------------------------------------------------------------------
+
+/** A Leader that takes one real Mission all the way to `awaiting_acceptance`. */
+function deliveryLeader(): RunScript {
+  return leaderScript(async (tools, request) => {
+    const planned = (await tools.call("plan_submit", {
+      summary: `Deliver ${request.objective}`,
+      dispatches: [
+        {
+          agentId: "coder",
+          objective: request.objective,
+          writeScope: ["src.ts"],
+          estimatedCostTier: "low",
+        },
+      ],
+    })) as { decision: string };
+    if (planned.decision !== "approved") return;
+    const dispatched = (await tools.call("worker_dispatch", {
+      objective: request.objective,
+      writeScope: ["src.ts"],
+      agentId: "coder",
+    })) as { workerRunId: string };
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      const status = (await tools.call("worker_status", {
+        workerRunId: dispatched.workerRunId,
+      })) as { workerRun: { state: string } };
+      if (
+        ["completed", "failed", "cancelled", "timed_out", "interrupted"].includes(
+          status.workerRun.state,
+        )
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await tools.call("mission_integrate", {});
+    await tools.call("mission_complete", { summary: "delivered" });
+  });
+}
+
+async function driveToAcceptance(
+  api: KuroApiClient,
+  projectId: string,
+  objective: string,
+): Promise<MissionDetail> {
+  const mission = await read(() => api.startMission({ projectId, objective }));
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const plans = await read(() => api.getMissionPlans(mission.id));
+    if (plans.plan?.state === "pending") {
+      await read(() => api.approveMissionPlan(mission.id));
+    }
+    const detail = await read(() => api.getMission(mission.id));
+    if (detail.mission.state === "awaiting_acceptance") return detail;
+    if (
+      ["completed", "failed", "interrupted"].includes(detail.mission.state)
+    ) {
+      throw new Error(
+        `Mission reached ${detail.mission.state} instead of awaiting_acceptance: ${detail.mission.failureReason ?? "no reason"}\n` +
+          JSON.stringify({
+            workerRuns: detail.workerRuns.map((run) => [run.attempt, run.state, run.failureReason, run.worktreePath, run.baseCommit, run.branch]),
+            friction: detail.friction.map((entry) => [entry.kind, entry.message]),
+            plans: detail.plans.map((plan) => [plan.revision, plan.state]),
+            changeSets: detail.changeSets.length,
+          }),
+      );
+    }
+    await flush(25);
+  }
+  throw new Error("Timed out driving the Mission to awaiting_acceptance");
+}
+
+test("Issue #8 / Fix 9: a real Mission reaches the Acceptance Boundary, merges cleanly, and refuses a dirty primary checkout", async (t) => {
+  const { api, businessRepo } = await setup(t, { leader: deliveryLeader() });
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Driven Acceptance",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  const openMission = async (missionId: string): Promise<void> => {
+    await click(query(view.container, '[data-testid="refresh-workbench"]'));
+    await waitForDom(
+      () => query(view.container, `[data-mission-id="${missionId}"]`) !== null,
+      `the Mission ${missionId} row`,
+    );
+    await click(query(view.container, `[data-mission-id="${missionId}"]`));
+  };
+
+  // 1. A real Mission through execute → integrate → accept boundary.
+  const first = await driveToAcceptance(
+    api,
+    project.body.id,
+    "Ship the first integrated change",
+  );
+  await openMission(first.mission.id);
+  await waitForDom(
+    () => query(view.container, '[data-testid="acceptance-panel"]') !== null,
+    "the Acceptance Boundary",
+  );
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="diff-view"]')?.textContent?.includes(
+        "answer = 43",
+      ) ?? false,
+    "the integrated diff",
+  );
+  assert.match(
+    query(view.container, '[data-testid="acceptance-primary-state"]')
+      ?.textContent ?? "",
+    /干净可合并/,
+  );
+  await click(query(view.container, '[data-testid="acceptance-merge"]'));
+  const merged = await waitForValue(
+    async () => {
+      const current = await api.getMission(first.mission.id);
+      return current.mission.state === "completed" ? current : null;
+    },
+    "the merged Mission",
+  );
+  assert.equal(merged.acceptance?.strategy, "merge");
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="acceptance-result"]')?.textContent?.includes(
+        "合并到主分支",
+      ) ?? false,
+    "the acceptance result",
+  );
+
+  // 2. A dirty primary checkout refuses merge but offers keep-branch.
+  await click(query(view.container, '[aria-label="返回 Project 概览"]'));
+  const second = await driveToAcceptance(
+    api,
+    project.body.id,
+    "Ship the second change onto a dirty checkout",
+  );
+  await writeFile(
+    path.join(businessRepo, "README.md"),
+    "# Business repo\n\nuncommitted local work\n",
+    "utf8",
+  );
+  await openMission(second.mission.id);
+  await waitForDom(
+    () => query(view.container, '[data-testid="acceptance-panel"]') !== null,
+    "the dirty-checkout Acceptance Boundary",
+  );
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="acceptance-primary-state"]')
+        ?.textContent?.includes("有未提交改动") ?? false,
+    "the dirty primary checkout state",
+  );
+  assert.equal(
+    (query(view.container, '[data-testid="acceptance-merge"]') as
+      | HTMLButtonElement
+      | null)?.disabled,
+    true,
+    "merge is refused while the primary checkout is dirty",
+  );
+  assert.match(text(view.container), /keep the branch|保留分支/);
+  await click(query(view.container, '[data-testid="acceptance-keep-branch"]'));
+  const kept = await waitForValue(
+    async () => {
+      const current = await api.getMission(second.mission.id);
+      return current.mission.state === "completed" ? current : null;
+    },
+    "the kept-branch Mission",
+  );
+  assert.equal(kept.acceptance?.strategy, "keep_branch");
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="acceptance-result"]')?.textContent?.includes(
+        "保留分支",
+      ) ?? false,
+    "the keep-branch result",
+  );
+
+  // 3. PR handoff renders the returned title and body.
+  await click(query(view.container, '[aria-label="返回 Project 概览"]'));
+  const third = await driveToAcceptance(
+    api,
+    project.body.id,
+    "Ship the third change as a pull request",
+  );
+  await openMission(third.mission.id);
+  await waitForDom(
+    () => query(view.container, '[data-testid="acceptance-panel"]') !== null,
+    "the PR Acceptance Boundary",
+  );
+  await click(query(view.container, '[data-testid="acceptance-pr"]'));
+  const handoff = await waitForValue(
+    async () => {
+      const current = await api.getMission(third.mission.id);
+      return current.acceptance?.strategy === "pr_handoff" ? current : null;
+    },
+    "the PR handoff",
+  );
+  assert.equal(handoff.acceptance?.strategy, "pr_handoff");
+  await waitForDom(
+    () =>
+      (query(view.container, '[data-testid="acceptance-result"]')?.textContent ?? "")
+        .includes("PR：") ?? false,
+    "the PR handoff payload",
+  );
+  const handoffText =
+    query(view.container, '[data-testid="acceptance-result"]')?.textContent ??
+    "";
+  assert.match(handoffText, /pull request/i);
+  assert.match(handoffText, /primary checkout was left untouched/);
+});
+
+test("Issue #8 / Fix 2: switching Missions never shows or acts on the previous Mission's acceptance state", async (t) => {
+  const { daemon, api, businessRepo, worktreesRoot } = await setup(t);
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Switch Project",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+
+  // Mission A has a real integration diff; Mission B has none.
+  const integrationPath = path.join(worktreesRoot, "switch-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-switch-a/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 44;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: switch acceptance");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+
+  const missionA = daemon.store.createMission({
+    id: "mission-switch-a",
+    projectId: project.body.id,
+    objective: "Mission A delivers a diff",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  for (const state of ["planning", "executing", "verifying"] as const) {
+    daemon.store.updateMissionState(missionA.id, state);
+  }
+  daemon.store.recordMissionIntegration({
+    id: "integration-switch",
+    missionId: missionA.id,
+    branch: "kuro/mission-switch-a/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  daemon.store.updateMissionState(missionA.id, "awaiting_acceptance");
+
+  const missionB = daemon.store.createMission({
+    id: "mission-switch-b",
+    projectId: project.body.id,
+    objective: "Mission B has no diff",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  daemon.store.updateMissionState(missionB.id, "planning");
+  daemon.store.updateMissionState(missionB.id, "executing");
+
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await click(query(view.container, `[data-mission-id="${missionA.id}"]`));
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="diff-view"]')?.textContent?.includes(
+        "answer = 44",
+      ) ?? false,
+    "Mission A's integrated diff",
+  );
+
+  // A significant event for A schedules a debounced detail refresh; switch to B
+  // immediately afterwards so that stale refresh must not repaint A.
+  daemon.store.appendEvent({
+    missionId: missionA.id,
+    type: "mission.state_changed",
+    payload: { from: "verifying", to: "awaiting_acceptance" },
+  });
+  await click(query(view.container, '[aria-label="返回 Project 概览"]'));
+  await click(query(view.container, `[data-mission-id="${missionB.id}"]`));
+
+  // The previous Mission's state is cleared synchronously: no stale diff, no
+  // stale acceptance panel, and no stale mutation target.
+  assert.doesNotMatch(
+    text(view.container),
+    /answer = 44/,
+    "the previous Mission's diff must never survive the switch",
+  );
+  assert.equal(
+    query(view.container, '[data-testid="acceptance-panel"]'),
+    null,
+    "the previous Mission's acceptance panel must never survive the switch",
+  );
+
+  await waitForDom(
+    () => query(view.container, '[data-testid="mission-stream"]') !== null,
+    "Mission B's stream",
+  );
+  await flush(400);
+  assert.doesNotMatch(
+    text(view.container),
+    /answer = 44/,
+    "a stale refresh for Mission A must not overwrite Mission B",
+  );
+  assert.equal(
+    query(view.container, '[data-testid="acceptance-panel"]'),
+    null,
+    "Mission B has nothing to accept",
+  );
+  assert.match(text(view.container), /Mission B has no diff/);
+});
+
+test("Issue #8 / Fix 8: project overlap warnings refresh while a sibling Mission gains a claim", async (t) => {
+  const { daemon, api, businessRepo } = await setup(t);
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Poll Project",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+  const missionA = daemon.store.createMission({
+    id: "mission-poll-a",
+    projectId: project.body.id,
+    objective: "Polling mission A",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  const missionB = daemon.store.createMission({
+    id: "mission-poll-b",
+    projectId: project.body.id,
+    objective: "Polling mission B",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  assert.equal(query(view.container, '[data-testid="overlap-warning"]'), null);
+
+  // Sibling claims appear AFTER the Workbench mounted: polling must surface them.
+  daemon.store.createTask({
+    id: "task-poll-a",
+    missionId: missionA.id,
+    objective: "A writes src.ts",
+    writeScope: ["src.ts"],
+  });
+  daemon.store.createTask({
+    id: "task-poll-b",
+    missionId: missionB.id,
+    objective: "B writes src.ts",
+    writeScope: ["src.ts"],
+  });
+  await waitForDom(
+    () => query(view.container, '[data-testid="overlap-warning"]') !== null,
+    "the polled overlap warning",
+    // The advisory poll is 4s; allow one cycle plus scheduling slack.
+    8_000,
+  );
+});
+
+test("Issue #8 / Fix 1: a control call without a token opens an in-memory unlock and retries", async (t) => {
+  const { daemon, api, businessRepo, worktreesRoot, launches } = await setup(t);
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Token Project",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+
+  const integrationPath = path.join(worktreesRoot, "token-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-token/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 45;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: token acceptance");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+
+  const mission = daemon.store.createMission({
+    id: "mission-token",
+    projectId: project.body.id,
+    objective: "Needs a human token",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  for (const state of ["planning", "executing", "verifying"] as const) {
+    daemon.store.updateMissionState(mission.id, state);
+  }
+  daemon.store.recordMissionIntegration({
+    id: "integration-token",
+    missionId: mission.id,
+    branch: "kuro/mission-token/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  daemon.store.updateMissionState(mission.id, "awaiting_acceptance");
+
+  // A client with no control token is refused by the Daemon…
+  const tokenless = createKuroApiClient({ baseUrl: api.baseUrl });
+  const unauthorized = await read(() =>
+    tokenless.decidePermission(mission.id, "request-ghost", {
+      decision: "allow",
+    }),
+  ).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  assert.ok(unauthorized instanceof KuroApiError);
+  assert.equal(unauthorized.status, 401);
+  assert.equal(unauthorized.code, "unauthorized");
+
+  // …and the Workbench lets the human unlock it in memory, then retries.
+  const view = await mount(createElement(WorkbenchScreen, { api: tokenless }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await click(query(view.container, `[data-mission-id="${mission.id}"]`));
+  await waitForDom(
+    () => query(view.container, '[data-testid="acceptance-panel"]') !== null,
+    "the Acceptance Boundary",
+  );
+  // Opening the Integration worktree externally is a control-gated action.
+  await click(query(view.container, '[data-testid="acceptance-open-editor"]'));
+  await waitForDom(
+    () => query(view.container, '[data-testid="control-token-prompt"]') !== null,
+    "the in-memory Control Token prompt",
+  );
+  assert.equal(tokenless.hasControlToken, false);
+  assert.equal(launches.length, 0);
+  await typeInto(
+    query(view.container, 'input[aria-label="Control Token"]') as HTMLInputElement,
+    daemon.controlToken,
+  );
+  await click(query(view.container, '[data-testid="unlock-control"]'));
+  await waitForDom(() => launches.length === 1, "the retried external open");
+  assert.equal(launches[0]?.target, "editor");
+  assert.equal(tokenless.hasControlToken, true);
+  assert.equal(
+    query(view.container, '[data-testid="control-token-prompt"]'),
+    null,
+    "the prompt closes after the token is used",
+  );
+});
+
+test("Issue #8 / Fix 6: a follow-up turn on a finished Mission streams live deltas", async (t) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  class FollowUpStreamAdapter implements HarnessAdapter {
+    readonly descriptor = descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "0.0.0-followup",
+      binaryPath: null,
+    });
+    private runs = 0;
+
+    async *run(
+      _request: HarnessRunRequest,
+      signal?: AbortSignal,
+    ): AsyncIterable<HarnessStreamEvent> {
+      this.runs += 1;
+      if (this.runs === 1) {
+        yield { type: "completed", summary: "initial turn" };
+        return;
+      }
+      yield { type: "output", text: "FOLLOW-UP DELTA from the Leader Session.\n" };
+      await waitForGate(gate, signal);
+      yield { type: "completed", summary: "follow-up settled" };
+    }
+  }
+
+  const { api, businessRepo } = await setup(t, {
+    claudeAdapter: new FollowUpStreamAdapter(),
+  });
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Follow-up Project",
+    path: businessRepo,
+    agentId: "solo-engineer",
+  });
+  assert.equal(project.status, 201);
+  const mission = await read(() =>
+    api.startMission({
+      projectId: project.body.id,
+      objective: "Complete once, then continue",
+    }),
+  );
+  await waitForValue(
+    async () => {
+      const current = await api.getMission(mission.id);
+      return current.mission.state === "completed" ? current : null;
+    },
+    "the finished Mission",
+  );
+
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await click(query(view.container, `[data-mission-id="${mission.id}"]`));
+  await waitForDom(
+    () => query(view.container, '[data-testid="mission-stream"]') !== null,
+    "the Mission stream",
+  );
+
+  await typeInto(
+    query(view.container, 'textarea[aria-label="Mission follow-up"]') as HTMLTextAreaElement,
+    "Continue with the polish pass",
+  );
+  await click(query(view.container, '[data-testid="mission-send"]'));
+
+  // The delta must paint WHILE the turn is still gated: the stream was
+  // re-attached before the POST and the Daemon keeps it open for the turn.
+  await waitForDom(
+    () =>
+      query(view.container, '[data-stream="leader"]')?.textContent?.includes(
+        "FOLLOW-UP DELTA",
+      ) ?? false,
+    "the live follow-up delta",
+  );
+  const turnsDuring = await api.listMissionTurns(mission.id);
+  assert.ok(
+    turnsDuring.length >= 2,
+    "the follow-up turn is being written while the stream is live",
+  );
+
+  release();
+  await waitForValue(
+    async () => {
+      const current = await api.getMission(mission.id);
+      return current.humanInterventions.length >= 0 &&
+        current.mission.state === "completed"
+        ? current
+        : null;
+    },
+    "the follow-up turn to settle",
+  );
+});
+
+test("Issue #8 / Fix 6: a dropped Mission stream reconnects from the last sequence", async (t) => {
+  const project = {
+    id: "project-reconnect",
+    name: "Reconnect",
+    path: "/tmp/reconnect",
+    squad: "starter-squad",
+    leader: "solo-engineer",
+    mode: "squad" as const,
+    registeredAt: "2026-01-01T00:00:00.000Z",
+    body: "",
+  };
+  const missionRecord = {
+    id: "mission-reconnect",
+    projectId: project.id,
+    objective: "Reconnect and stream",
+    state: "executing" as const,
+    mode: "squad" as const,
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    completedAt: null,
+    failureReason: null,
+  };
+  const detail: MissionDetail = {
+    mission: missionRecord,
+    tasks: [],
+    workerRuns: [],
+    changeSets: [],
+    friction: [],
+    events: [],
+    plans: [],
+    reviews: [],
+    integration: null,
+    acceptance: null,
+    humanInterventions: [],
+    permissionRequests: [],
+  };
+  let opens = 0;
+  let lastAfter = -1;
+  const fake = {
+    baseUrl: "http://fake",
+    hasControlToken: true,
+    setControlToken() {},
+    async getHealth() {
+      return {
+        status: "ok" as const,
+        homeRepoPath: "/tmp/home",
+        homeHeadCommit: null,
+        stateDbPath: "/tmp/state.db",
+      };
+    },
+    async listAgents() {
+      return [];
+    },
+    async listSquads() {
+      return [];
+    },
+    async listHarnesses() {
+      return [];
+    },
+    async listProjects() {
+      return [project];
+    },
+    async listMissions() {
+      return [missionRecord];
+    },
+    async getMission() {
+      return detail;
+    },
+    async getMissionAcceptance() {
+      return {
+        missionId: missionRecord.id,
+        missionState: missionRecord.state,
+        integrationBranch: null,
+        integrationWorktreePath: null,
+        integrationState: null,
+        conflicts: [],
+        crossMissionOverlaps: [],
+        changedFiles: [],
+        primaryBranch: "main",
+        primaryDirty: false,
+        primaryModifiedFiles: [],
+        availableActions: [],
+        blockedReasons: [],
+      };
+    },
+    async getMissionIntegrationDiff() {
+      throw new Error("not used");
+    },
+    async getProjectFileOverlaps() {
+      return { projectId: project.id, overlaps: [] };
+    },
+    streamMissionEvents(
+      _missionId: string,
+      handlers: {
+        after?: number;
+        onEvent: (event: MissionEvent) => void;
+        onClose?: (reason: "terminal" | "ended" | "closed") => void;
+      },
+    ) {
+      opens += 1;
+      lastAfter = handlers.after ?? 0;
+      if (opens === 1) {
+        handlers.onEvent({
+          id: 41,
+          missionId: missionRecord.id,
+          sequence: 41,
+          type: "harness.tool",
+          payload: {
+            leaderSession: true,
+            turnId: "turn-1",
+            tool: "read",
+            label: "CONTEXT.md",
+            status: "done",
+          },
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        handlers.onClose?.("ended");
+      } else {
+        handlers.onEvent({
+          id: 99,
+          missionId: missionRecord.id,
+          sequence: 99,
+          type: "harness.output",
+          payload: {
+            leaderSession: true,
+            turnId: "turn-1",
+            text: "RECONNECTED DELTA after backoff.\n",
+          },
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+      }
+      return () => {};
+    },
+  } as unknown as KuroApiClient;
+
+  const view = await mount(createElement(WorkbenchScreen, { api: fake }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await click(query(view.container, `[data-mission-id="${missionRecord.id}"]`));
+  await waitForDom(
+    () =>
+      query(view.container, '[data-stream="leader"]')?.textContent?.includes(
+        "RECONNECTED DELTA",
+      ) ?? false,
+    "the reconnected stream delta",
+    8_000,
+  );
+  assert.ok(opens >= 2, "the stream was reopened after the drop");
+  assert.equal(
+    lastAfter,
+    41,
+    "the reconnect resumed after the last sequence it saw",
+  );
+});
+
+test("Issue #8 / Fix 10: the New Project dialog traps focus, closes on Escape, and restores focus", async (t) => {
+  const { api } = await setup(t);
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+
+  await waitForDom(
+    () => text(view.container).includes("还没有登记 Project"),
+    "the empty Workbench",
+  );
+  const trigger = [...view.container.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "登记第一个 Project",
+  ) as HTMLElement;
+  await click(trigger);
+  await waitForDom(
+    () => query(view.container, '[data-testid="new-project-dialog"]') !== null,
+    "the dialog",
+  );
+
+  const dialog = query(view.container, '[data-testid="new-project-dialog"]');
+  assert.ok(dialog);
+  assert.equal(dialog.getAttribute("role"), "dialog");
+  assert.equal(dialog.getAttribute("aria-modal"), "true");
+  const labelledBy = dialog.getAttribute("aria-labelledby");
+  assert.ok(labelledBy);
+  assert.ok(view.container.querySelector(`#${labelledBy}`));
+  // Initial focus lands on the first field.
+  assert.ok(
+    document.activeElement ===
+      query(view.container, 'input[aria-label="Project 名称"]'),
+    "initial focus moves to the Project name field",
+  );
+
+  // Tab from the last focusable wraps to the first; Shift+Tab wraps back.
+  const focusables = () =>
+    [...dialog.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )];
+  const last = focusables()[focusables().length - 1]!;
+  await act(async () => {
+    last.focus();
+    document.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+    );
+  });
+  assert.ok(
+    document.activeElement === focusables()[0],
+    "Tab from the last focusable wraps to the first",
+  );
+
+  await act(async () => {
+    focusables()[0]!.focus();
+    document.dispatchEvent(
+      new window.KeyboardEvent("keydown", {
+        key: "Tab",
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+  });
+  assert.ok(
+    document.activeElement === focusables()[focusables().length - 1],
+    "Shift+Tab from the first focusable wraps to the last",
+  );
+
+  await act(async () => {
+    document.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+  });
+  await waitForDom(
+    () => query(view.container, '[data-testid="new-project-dialog"]') === null,
+    "the dialog to close on Escape",
+  );
+  assert.ok(
+    document.activeElement === trigger,
+    "focus returns to the element that opened the dialog",
+  );
 });

@@ -268,9 +268,10 @@ export interface WorkerRunRecord {
    */
   baseCommit: string | null;
   /**
-   * True when this attempt's checkpoint could not be committed and its checkout
-   * was deliberately PRESERVED on disk (uncommitted work for a human to recover).
-   * Boot recovery must never sweep such a checkout away.
+   * True when this attempt's checkout was deliberately PRESERVED on disk: either
+   * a checkpoint that could not be committed (uncommitted work for a human to
+   * recover) or a committed checkpoint from an explicit human pause. Boot
+   * recovery must never sweep such a checkout (or its branch) away.
    */
   preservedWorktree: boolean;
   startedAt: string;
@@ -332,6 +333,26 @@ export const changeSetRecordSchema = z.object({
   patch: z.string(),
   createdAt: z.string().min(1),
 });
+
+/**
+ * The current (non-superseded) ChangeSet of every Task, in Task order. A Task
+ * that produced several attempts delivers only its latest one, so an overlap,
+ * integration, or review decision never reads work that was already replaced.
+ */
+export function latestChangeSetPerTask(
+  changeSets: readonly ChangeSetRecord[],
+): ChangeSetRecord[] {
+  const latest = new Map<
+    string,
+    { changeSet: ChangeSetRecord; index: number }
+  >();
+  for (const [index, changeSet] of changeSets.entries()) {
+    latest.set(changeSet.taskId, { changeSet, index });
+  }
+  return [...latest.values()]
+    .sort((left, right) => left.index - right.index)
+    .map((entry) => entry.changeSet);
+}
 
 export const FRICTION_KINDS = [
   "worker_failed",

@@ -592,6 +592,48 @@ export type ProjectFileOverlapsResponse = z.infer<
 /** The human Worker Run control action (pause/cancel). */
 export const workerRunControlResponseSchema = workerRunControlResultSchema;
 
+/** Where a Worker Run's diff came from: its ChangeSet, or its live worktree. */
+export const WORKER_RUN_DIFF_SOURCES = [
+  "changeset",
+  "worktree",
+  "none",
+] as const;
+
+export type WorkerRunDiffSource = (typeof WORKER_RUN_DIFF_SOURCES)[number];
+
+export const workerRunDiffSourceSchema = z.enum(WORKER_RUN_DIFF_SOURCES);
+
+/**
+ * The reviewable diff of one Worker Run attempt. A delivered attempt answers
+ * from its committed ChangeSet; a still-running (or paused) attempt answers from
+ * its isolated worktree, so the Worker drawer can show progress before the
+ * ChangeSet exists.
+ */
+export interface WorkerRunDiff {
+  missionId: string;
+  workerRunId: string;
+  source: WorkerRunDiffSource;
+  baseCommit: string | null;
+  headCommit: string | null;
+  changedFiles: string[];
+  /** Files the attempt created but never staged (worktree source only). */
+  untrackedFiles: string[];
+  patch: string;
+}
+
+export const workerRunDiffSchema = z.object({
+  missionId: z.string().min(1),
+  workerRunId: z.string().min(1),
+  source: workerRunDiffSourceSchema,
+  baseCommit: z.string().min(1).nullable(),
+  headCommit: z.string().min(1).nullable(),
+  changedFiles: z.array(z.string()),
+  untrackedFiles: z.array(z.string()),
+  patch: z.string(),
+});
+
+export const workerRunDiffResponseSchema = workerRunDiffSchema;
+
 /** Which external application the Acceptance Boundary may open. */
 export const OPEN_EXTERNAL_TARGETS = ["editor", "terminal"] as const;
 

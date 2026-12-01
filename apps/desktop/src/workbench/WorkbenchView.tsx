@@ -12,6 +12,7 @@ import {
   pendingPermissionRequests,
   squadRoster,
 } from "./missionStream";
+import { ControlTokenPrompt } from "./ControlTokenPrompt";
 import { NewProjectDialog } from "./NewProjectDialog";
 import { ProjectOverview } from "./ProjectOverview";
 import { EmptyState, PrimaryButton, SecondaryButton } from "./ui";
@@ -63,6 +64,12 @@ export function WorkbenchView({
       ),
     [state.mission, state.assets.agents, state.assets.harnesses, state.liveEvents],
   );
+  const missionReady =
+    state.mission !== null &&
+    state.selectedMissionId !== null &&
+    state.loadedMissionId === state.selectedMissionId &&
+    state.mission.mission.id === state.selectedMissionId;
+  const displayedMissionId = missionReady ? state.mission!.mission.id : null;
   const plan = pendingPlan(state.mission);
   const permissions = pendingPermissionRequests(state.mission);
 
@@ -72,6 +79,13 @@ export function WorkbenchView({
       element.scrollTop = element.scrollHeight;
     }
   }, [entries.length, state.liveEvents.length]);
+
+  useEffect(() => {
+    // Mission-scoped panels belong to exactly one Mission; switching Missions
+    // (including back to the Project overview) closes them.
+    setInspector(null);
+    setDrawerWorkerRunId(null);
+  }, [state.selectedMissionId]);
 
   useEffect(() => {
     // A closed Mission cannot host an open drawer for a run it no longer shows.
@@ -86,8 +100,9 @@ export function WorkbenchView({
 
   const openInspector = (mode: InspectorMode | null): void => {
     setInspector(mode);
-    if (mode === "usage") void actions.loadTokenUsage();
-    if (mode === "snapshots") void actions.loadSnapshots();
+    if (displayedMissionId === null) return;
+    if (mode === "usage") void actions.loadTokenUsage(displayedMissionId);
+    if (mode === "snapshots") void actions.loadSnapshots(displayedMissionId);
   };
 
   const selectMission = async (missionId: string): Promise<void> => {
@@ -96,12 +111,15 @@ export function WorkbenchView({
     await actions.selectMission(missionId);
   };
 
-  const rebind = (input: {
+  const rebind = async (input: {
     mode: "solo" | "squad";
     agentId?: string;
     squadId?: string;
     setupHook?: string | null;
-  }) => actions.rebindProject(input);
+  }): Promise<void> => {
+    if (project === null) return;
+    await actions.rebindProject(project.id, input);
+  };
 
   const topBar = (
     <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[#ECECE9] bg-white/85 px-4 backdrop-blur-md">
@@ -175,6 +193,13 @@ export function WorkbenchView({
             }
           />
         )
+      ) : state.selectedMissionId !== null && !missionReady ? (
+        <div
+          data-testid="mission-loading"
+          className="flex h-full items-center justify-center text-[12px] text-[#9A9AA0]"
+        >
+          正在载入 Mission…
+        </div>
       ) : state.mission === null ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <ProjectOverview
@@ -184,7 +209,9 @@ export function WorkbenchView({
             squads={state.assets.squads}
             overlaps={state.projectOverlaps}
             pending={state.pending !== null}
-            onStartMission={actions.startMission}
+            onStartMission={(objective) =>
+              actions.startMission(project.id, objective)
+            }
             onSelectMission={selectMission}
             onRebind={rebind}
             onNewProject={actions.openNewProject}
@@ -247,23 +274,46 @@ export function WorkbenchView({
                 runs={runs}
                 pending={state.pending !== null}
                 onOpenWorker={setDrawerWorkerRunId}
-                onApprovePlan={actions.approvePlan}
-                onRejectPlan={actions.rejectPlan}
-                onDecidePermission={actions.decidePermission}
+                onApprovePlan={(note) =>
+                  void actions.approvePlan(displayedMissionId!, note)
+                }
+                onRejectPlan={(reason) =>
+                  void actions.rejectPlan(displayedMissionId!, reason)
+                }
+                onDecidePermission={(requestId, decision, note) =>
+                  void actions.decidePermission(
+                    displayedMissionId!,
+                    requestId,
+                    decision,
+                    note,
+                  )
+                }
               />
               {state.acceptance !== null &&
-                !["completed", "failed", "interrupted"].includes(
-                  state.mission.mission.state,
-                ) &&
-                (state.acceptance.integrationState === "merged" ||
-                  state.acceptance.missionState === "awaiting_acceptance") && (
+                // A finished Mission keeps its acceptance RESULT visible, while
+                // an unfinished one only shows the boundary once integrated.
+                (state.lastAcceptance !== null ||
+                  !["completed", "failed", "interrupted"].includes(
+                    state.mission.mission.state,
+                  )) &&
+                (state.acceptance.integrationState !== null ||
+                  state.acceptance.missionState === "awaiting_acceptance" ||
+                  state.lastAcceptance !== null) && (
                   <AcceptancePanel
                     acceptance={state.acceptance}
                     diff={state.integrationDiff}
+                    reviews={state.mission.reviews}
+                    lastAcceptance={state.lastAcceptance}
                     pending={state.pending !== null}
-                    onAccept={actions.accept}
-                    onPolish={actions.polish}
-                    onOpenExternally={actions.openExternally}
+                    onAccept={(strategy) =>
+                      void actions.accept(displayedMissionId!, strategy)
+                    }
+                    onPolish={(message) =>
+                      void actions.polish(displayedMissionId!, message)
+                    }
+                    onOpenExternally={(target) =>
+                      void actions.openExternally(displayedMissionId!, target)
+                    }
                   />
                 )}
             </div>
@@ -273,7 +323,9 @@ export function WorkbenchView({
               state={state.mission.mission.state}
               pending={state.pending !== null}
               pendingPermissions={permissions.length}
-              onSend={(message) => void actions.followUp(message)}
+              onSend={(message) =>
+                void actions.followUp(displayedMissionId!, message)
+              }
             />
             <div className="mx-auto mt-1 flex w-full max-w-[760px] items-center gap-2 text-[10.5px] text-[#9A9AA0]">
               <span>{plan !== null ? "Dispatch Plan 等待批准" : ""}</span>
@@ -281,6 +333,14 @@ export function WorkbenchView({
             </div>
           </div>
         </>
+      )}
+
+      {state.controlTokenRequired && (
+        <ControlTokenPrompt
+          pending={state.pending !== null}
+          onSubmit={(token) => actions.unlockControlToken(token)}
+          onClose={actions.dismissControlTokenPrompt}
+        />
       )}
 
       {state.newProjectOpen && (
@@ -313,9 +373,15 @@ export function WorkbenchView({
           harnesses={state.assets.harnesses}
           pending={state.pending !== null}
           onClose={() => setDrawerWorkerRunId(null)}
-          onPause={actions.pauseWorkerRun}
-          onCancel={actions.cancelWorkerRun}
-          onInterject={actions.interjectWorkerRun}
+          onPause={(workerRunId) =>
+            actions.pauseWorkerRun(displayedMissionId!, workerRunId)
+          }
+          onCancel={(workerRunId) =>
+            actions.cancelWorkerRun(displayedMissionId!, workerRunId)
+          }
+          onInterject={(workerRunId, message) =>
+            actions.interjectWorkerRun(displayedMissionId!, workerRunId, message)
+          }
         />
       )}
 
