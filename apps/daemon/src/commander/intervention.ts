@@ -385,13 +385,30 @@ export class WorkerInterventionService {
       source === "leader"
         ? `stopped for a Leader message (${outcome})`
         : `stopped for a live user interjection (${outcome})`;
+    // A stop-and-resume interjection stops the Harness FIRST and only then
+    // commits the quiescent working tree: no concurrent write can race the
+    // checkpoint commit, and work written right up to the abort survives. A Git
+    // failure here is NEVER folded into a success: the intervention expires, the
+    // checkout is preserved, and the caller receives an explicit error.
+    let checkpoint: string | null = null;
     try {
-      // A stop-and-resume interjection stops the Harness FIRST and only then
-      // commits the quiescent working tree: no concurrent write can race the
-      // checkpoint commit, and work written right up to the abort survives.
-      const checkpoint = checkpointFirst
-        ? await this.dispatch.stopAndCheckpoint(missionId, workerRun.id, reason)
-        : null;
+      if (checkpointFirst) {
+        checkpoint = await this.dispatch.stopAndCheckpoint(
+          missionId,
+          workerRun.id,
+          reason,
+        );
+      }
+    } catch (error) {
+      this.finish(missionId, interventionId, { outcome: "expired" });
+      const current = this.store.getWorkerRun(workerRun.id) ?? workerRun;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Could not checkpoint Worker Run ${workerRun.id} for stop_and_resume. ` +
+          `Its worktree was preserved at ${current.worktreePath ?? "(unknown)"} so no work was discarded: ${detail}`,
+      );
+    }
+    try {
       if (!checkpointFirst) {
         await this.dispatch.cancel(missionId, workerRun.id, reason);
       }

@@ -123,13 +123,17 @@ export interface CliInvocation {
 }
 
 /**
- * OpenCode permissions are read from `OPENCODE_PERMISSION` as JSON. A read-only
- * run denies every mutating tool and all shell execution so a Mission can never
- * touch the target business repository.
+ * OpenCode permissions are read from `OPENCODE_PERMISSION`/`OPENCODE_CONFIG_CONTENT`
+ * as JSON. A read-only run denies every mutating tool and all shell execution so
+ * a Mission can never touch the target business repository.
+ *
+ * `bash` is a SCALAR `"deny"`, never a `{ "*": "deny" }` map: OpenCode DEEP-MERGES
+ * user-level and inline config, so an inherited `bash["npm test*"] = "allow"` could
+ * shadow a wildcard entry. A scalar primitive overwrites any inherited object map.
  */
 const OPENCODE_READ_ONLY_PERMISSION = {
   edit: "deny",
-  bash: { "*": "deny" },
+  bash: "deny",
   webfetch: "deny",
   websearch: "deny",
   task: "deny",
@@ -141,8 +145,9 @@ const OPENCODE_READ_ONLY_PERMISSION = {
  * A writable Worker Run is already inside a disposable Daemon worktree, so
  * OpenCode may edit files there. OpenCode has NO OS-level subprocess sandbox for
  * `bash`: a permitted script such as `npm test` would run unsandboxed on the
- * host. Bash is therefore denied entirely; file tools stay allowed inside the
- * worktree and every write outside it is denied.
+ * host. Bash is therefore denied entirely (as a scalar, so no inherited rule can
+ * re-enable it); file tools stay allowed inside the worktree and every write
+ * outside it is denied.
  */
 const OPENCODE_WRITABLE_PERMISSION = {
   read: "allow",
@@ -151,7 +156,7 @@ const OPENCODE_WRITABLE_PERMISSION = {
   list: "allow",
   edit: "allow",
   write: "allow",
-  bash: { "*": "deny" },
+  bash: "deny",
   webfetch: "deny",
   websearch: "deny",
   task: "deny",
@@ -194,7 +199,9 @@ export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash";
  * MCP permission prompt, so the authoritative `PermissionGate` decides (routine
  * in-worktree commands are approved immediately; `rm -rf`, `git push`, symlink
  * escapes, and network egress pause for the user). The filesystem/network
- * allowlists start empty and only grow through that gate.
+ * allowlists start empty and only grow through that gate, and
+ * `filesystem.disabled: false` makes sure filesystem isolation itself can never
+ * be switched off.
  */
 export const CLAUDE_WRITABLE_SANDBOX = {
   enabled: true,
@@ -202,7 +209,7 @@ export const CLAUDE_WRITABLE_SANDBOX = {
   allowUnsandboxedCommands: false,
   autoAllowBashIfSandboxed: false,
   excludedCommands: [],
-  filesystem: { allowWrite: [] },
+  filesystem: { disabled: false, allowWrite: [] },
   network: {
     allowedDomains: [],
     allowAllUnixSockets: false,
@@ -307,7 +314,9 @@ export function openCodePermissionEnv(
  * merged ABOVE user and project config, so pinning the global `permission` AND
  * both built-in agents' permissions here means no user-level agent definition
  * (nor a target repository's `opencode.json`) can re-enable `bash`, reach an
- * external directory, or drop the enforced policy.
+ * external directory, or drop the enforced policy. `tools: { bash: false }`
+ * disables the tool itself, so even an inherited permission rule cannot resurrect
+ * it.
  */
 export function openCodeConfigContent(
   env: NodeJS.ProcessEnv = process.env,
@@ -320,8 +329,14 @@ export function openCodeConfigContent(
   return JSON.stringify({
     permission: policy,
     agent: {
-      build: { permission: OPENCODE_WRITABLE_PERMISSION },
-      plan: { permission: OPENCODE_READ_ONLY_PERMISSION },
+      build: {
+        permission: OPENCODE_WRITABLE_PERMISSION,
+        tools: { bash: false },
+      },
+      plan: {
+        permission: OPENCODE_READ_ONLY_PERMISSION,
+        tools: { bash: false },
+      },
     },
   });
 }
@@ -373,7 +388,18 @@ export function cliInvocationFor(
           "stream-json",
           ...modelArgs,
           "--permission-mode",
-          writable ? "acceptEdits" : "plan",
+          // A GATED writable run needs `manual`: `acceptEdits` natively
+          // auto-approves some filesystem commands (`rm`, `mv`, `cp`, `mkdir`)
+          // WITHOUT consulting `--permission-prompt-tool`. `manual` routes every
+          // write and Bash call to Kuro's `PermissionGate` MCP tool, which
+          // auto-approves routine in-worktree actions and pauses for anything
+          // dangerous or out of scope. An ungated writable run keeps
+          // `acceptEdits` (its Bash is denied non-interactively).
+          writable
+            ? promptTool
+              ? "manual"
+              : "acceptEdits"
+            : "plan",
           // Plan mode alone still allows file writes, so the tool allowlist is
           // the actual read-only boundary and no plan-file writer may run. A
           // writable Worker Run is already inside a disposable Daemon worktree.
@@ -423,11 +449,13 @@ export function cliInvocationFor(
             ? ["--resume", input.nativeSessionId]
             : []),
           "--disable-slash-commands",
-          // Only user-level settings may load. `project` and `local` sources
-          // would execute `.claude/settings*.json` startup hooks inside the
-          // target business repository, which a read-only run must never do.
+          // NO settings source is loaded. Claude merges LISTS across sources
+          // instead of overriding them, so `user` would let
+          // `~/.claude/settings.json` inject `permissions.allow`,
+          // `sandbox.excludedCommands`, or `sandbox.filesystem.allowWrite`.
+          // Kuro's `--settings` JSON is therefore the sole settings source.
           "--setting-sources",
-          "user",
+          "",
           "--append-system-prompt",
           input.agentInstructions,
           // Safe Agent-authored flags land just before the prompt, after every

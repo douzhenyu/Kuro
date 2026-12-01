@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync } from "node:fs";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -86,6 +86,8 @@ export class PermissionGateService {
   private readonly idFactory: () => string;
   private readonly promptBaseUrl: (() => string | null) | null;
   private readonly pending = new Map<string, PendingRequest>();
+  /** Worker Runs whose gate was released: they may never authorize anything. */
+  private readonly releasedWorkerRuns = new Set<string>();
   private readonly promptTokens = new Map<
     string,
     (request: HarnessPermissionRequest) => Promise<HarnessPermissionOutcome>
@@ -142,6 +144,7 @@ export class PermissionGateService {
         : {}),
       release: () => {
         released = true;
+        this.releasedWorkerRuns.add(scope.workerRunId);
         if (token !== null) this.promptTokens.delete(token);
         // A terminal Worker Run can never leave a pending request (or a hanging
         // MCP tool call) behind: every request it still owns expires here.
@@ -229,6 +232,26 @@ export class PermissionGateService {
     scope: PermissionScope,
     request: HarnessPermissionRequest,
   ): Promise<HarnessPermissionOutcome> {
+    // A finished or cancelled Worker Run authorizes NOTHING — not even a routine
+    // action. These guards therefore run BEFORE classification: a late
+    // `pnpm test` from an already-cancelled attempt is denied instead of being
+    // auto-approved after the run is gone.
+    if (this.releasedWorkerRuns.has(scope.workerRunId)) {
+      return {
+        decision: "deny",
+        requestId: null,
+        note: "The Worker Run has already finished; no action can be authorized",
+        autoApproved: false,
+      };
+    }
+    if (scope.signal?.aborted) {
+      return {
+        decision: "deny",
+        requestId: null,
+        note: "The Worker Run was cancelled before authorization",
+        autoApproved: false,
+      };
+    }
     let classification = classifyHarnessAction({
       permissionMode: scope.permissionMode,
       worktreePath: scope.worktreePath,
@@ -255,15 +278,6 @@ export class PermissionGateService {
         autoApproved: true,
       };
     }
-    if (scope.signal?.aborted) {
-      return {
-        decision: "deny",
-        requestId: null,
-        note: "The Worker Run was cancelled before authorization",
-        autoApproved: false,
-      };
-    }
-
     const { record, event } = this.store.withTransaction(() => {
       const record = this.store.createPermissionRequest({
         id: this.idFactory(),
@@ -507,21 +521,89 @@ export class PermissionGateService {
   }
 }
 
-/** The real path of `target`, or of its nearest existing ancestor. */
-function realpathOrNearest(target: string): string | null {
-  let current = path.resolve(target);
-  const tail: string[] = [];
-  while (true) {
-    try {
-      const real = realpathSync(current);
-      return tail.length === 0 ? real : path.resolve(real, ...tail.reverse());
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return null;
-      tail.push(path.basename(current));
-      current = parent;
+/** Symlink hops allowed while resolving one path before it counts as a loop. */
+const MAX_SYMLINK_HOPS = 40;
+
+/** The path segments of `absolute`, without its root. */
+function pathSegments(absolute: string): string[] {
+  return absolute
+    .slice(path.parse(absolute).root.length)
+    .split(path.sep)
+    .filter((segment) => segment.length > 0);
+}
+
+/**
+ * Resolves `absolute` component by component, following EVERY symlink it meets —
+ * dangling intermediate/ancestor links, multi-hop chains, and relative targets —
+ * without requiring the target to exist. Remaining segments are appended
+ * lexically once a component is missing (nothing below a missing component can
+ * exist yet). `null` means the walk could not be proven safe: a symlink loop
+ * (`maxHops` exhausted) or an unreadable component.
+ */
+function resolveCanonicalPath(
+  absolute: string,
+  maxHops = MAX_SYMLINK_HOPS,
+): string | null {
+  const target = path.resolve(absolute);
+  const resolved: string[] = [path.parse(target).root];
+  const queue = pathSegments(target);
+  let hops = maxHops;
+  while (queue.length > 0) {
+    const segment = queue.shift() as string;
+    if (segment.length === 0 || segment === ".") continue;
+    if (segment === "..") {
+      if (resolved.length > 1) resolved.pop();
+      continue;
     }
+    const candidate = path.join(...resolved, segment);
+    let stats;
+    try {
+      stats = lstatSync(candidate);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") return null;
+      // Nothing below a non-existent component can exist yet: append the rest
+      // lexically, still normalizing `.` and `..`.
+      resolved.push(segment);
+      for (const rest of queue) {
+        if (rest.length === 0 || rest === ".") continue;
+        if (rest === "..") {
+          if (resolved.length > 1) resolved.pop();
+          continue;
+        }
+        resolved.push(rest);
+      }
+      return path.join(...resolved);
+    }
+    if (!stats.isSymbolicLink()) {
+      resolved.push(segment);
+      continue;
+    }
+    if (hops <= 0) {
+      // A symlink loop (or an unresolvable chain) is never treated as safe.
+      return null;
+    }
+    hops -= 1;
+    let link: string;
+    try {
+      link = readlinkSync(candidate);
+    } catch {
+      return null;
+    }
+    if (path.isAbsolute(link)) {
+      // An absolute target restarts the walk at its own root.
+      resolved.length = 1;
+      resolved[0] = path.parse(link).root;
+      queue.unshift(...pathSegments(link));
+      continue;
+    }
+    // A relative target is resolved from the link's own directory, which is
+    // exactly where `resolved` currently stands.
+    queue.unshift(
+      ...link.split(path.sep).filter((segment) => segment.length > 0),
+    );
   }
+  return path.join(...resolved);
 }
 
 /**
@@ -538,40 +620,22 @@ function isOutsideRoot(root: string, target: string): boolean {
 }
 
 /**
- * True when the entry itself is a symlink whose target resolves outside `root`.
- * `realpathSync` cannot see a BROKEN symlink, yet writing through one still
- * reaches the host path it names, so its target is resolved explicitly.
- */
-function brokenSymlinkEscapes(absolute: string, root: string): boolean {
-  let link: string;
-  try {
-    if (!lstatSync(absolute).isSymbolicLink()) return false;
-    link = readlinkSync(absolute);
-  } catch {
-    return false;
-  }
-  const resolved = path.resolve(path.dirname(absolute), link);
-  const target = realpathOrNearest(resolved);
-  if (target === null) return false;
-  return isOutsideRoot(root, target);
-}
-
-/**
  * True when `candidate` resolves (through symlinks) outside the real worktree.
- * Relative candidates resolve against the worktree itself.
+ * Relative candidates resolve against the worktree itself. A path the walker
+ * cannot prove (a symlink loop, an unreadable component) is treated as outside:
+ * the Daemon must never auto-approve what it cannot verify.
  */
 function resolvesOutsideWorktree(
   candidate: string,
   worktreePath: string,
 ): boolean {
-  const root = realpathOrNearest(worktreePath);
+  const root = resolveCanonicalPath(worktreePath);
   if (root === null) return false;
   const absolute = path.isAbsolute(candidate)
-    ? candidate
+    ? path.resolve(candidate)
     : path.resolve(worktreePath, candidate);
-  if (brokenSymlinkEscapes(absolute, root)) return true;
-  const target = realpathOrNearest(absolute);
-  if (target === null) return false;
+  const target = resolveCanonicalPath(absolute);
+  if (target === null) return true;
   return isOutsideRoot(root, target);
 }
 

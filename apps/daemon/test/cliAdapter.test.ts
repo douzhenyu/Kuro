@@ -261,11 +261,12 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
     "--strict-mcp-config must not be passed so enterprise managed MCP config cannot abort startup",
   );
   assert.ok(call.args.includes("--disable-slash-commands"));
-  // `project` and `local` setting sources can run startup hooks that write into
-  // the target business repository, so only user-level settings may load.
+  // NO setting source may load. Claude merges LISTS across sources instead of
+  // overriding them, so `user` would let `~/.claude/settings.json` inject
+  // permissions or sandbox allowlists; Kuro's `--settings` is the only source.
   const settingSourcesIndex = call.args.indexOf("--setting-sources");
   assert.ok(settingSourcesIndex > 0);
-  assert.equal(call.args[settingSourcesIndex + 1], "user");
+  assert.equal(call.args[settingSourcesIndex + 1], "");
   // Plan mode is not enough on its own: restrict Claude to read-only tools so
   // no Write/Edit/NotebookEdit/Bash (or plan-file writer) can reach the target
   // business repository.
@@ -467,7 +468,7 @@ test("OpenCode runs in plan mode with a read-only permission env and parses JSON
   ) as Record<string, unknown>;
   assert.equal(permission.read, "allow");
   assert.equal(permission.edit, "deny");
-  assert.deepEqual(permission.bash, { "*": "deny" });
+  assert.equal(permission.bash, "deny");
   assert.equal(permission.webfetch, "deny");
   assert.equal(permission.todowrite, "deny");
 });
@@ -873,7 +874,7 @@ test("every Harness switches between read-only and workspace-write invocations h
       // invocation is routed to the Daemon's HTTP MCP permission prompt.
       autoAllowBashIfSandboxed: false,
       excludedCommands: [],
-      filesystem: { allowWrite: [] },
+      filesystem: { disabled: false, allowWrite: [] },
       network: {
         allowedDomains: [],
         allowAllUnixSockets: false,
@@ -941,11 +942,10 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.equal(writablePermission.glob, "allow");
   assert.equal(writablePermission.grep, "allow");
   assert.equal(writablePermission.list, "allow");
-  const writableBash = writablePermission.bash as Record<string, string>;
-  assert.deepEqual(
-    writableBash,
-    { "*": "deny" },
-    "OpenCode has no subprocess sandbox, so Bash is denied entirely",
+  assert.equal(
+    writablePermission.bash,
+    "deny",
+    "a scalar deny cannot be shadowed by an inherited bash rule map",
   );
   assert.equal(writablePermission.external_directory, "deny");
   assert.equal(
@@ -957,15 +957,16 @@ test("every Harness switches between read-only and workspace-write invocations h
     opencodeCall.options.env?.OPENCODE_CONFIG_CONTENT ?? "{}",
   ) as {
     permission?: Record<string, unknown>;
-    agent?: Record<string, { permission?: Record<string, unknown> }>;
+    agent?: Record<
+      string,
+      { permission?: Record<string, unknown>; tools?: Record<string, unknown> }
+    >;
   };
-  assert.deepEqual(inlineConfig.permission?.bash, { "*": "deny" });
-  assert.deepEqual(inlineConfig.agent?.build?.permission?.bash, {
-    "*": "deny",
-  });
-  assert.deepEqual(inlineConfig.agent?.plan?.permission?.bash, {
-    "*": "deny",
-  });
+  assert.equal(inlineConfig.permission?.bash, "deny");
+  assert.equal(inlineConfig.agent?.build?.permission?.bash, "deny");
+  assert.equal(inlineConfig.agent?.plan?.permission?.bash, "deny");
+  assert.deepEqual(inlineConfig.agent?.build?.tools, { bash: false });
+  assert.deepEqual(inlineConfig.agent?.plan?.tools, { bash: false });
 
   const opencodeReadOnly = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
   await collect(adapterFor("opencode", opencodeReadOnly.spawnImpl), {
@@ -1032,6 +1033,11 @@ test("a writable Claude run wires the Daemon's OS sandbox permission prompt", as
     },
   });
   const args = fake.calls[0]?.args ?? [];
+  assert.equal(
+    args[args.indexOf("--permission-mode") + 1],
+    "manual",
+    "a gated writable run routes EVERY write and Bash call to the prompt tool",
+  );
   assert.equal(
     args[args.indexOf("--permission-prompts") + 1],
     "host",
@@ -1144,6 +1150,8 @@ test("a Harness child process never inherits Git repository locators and owns it
         GIT_WORK_TREE: "/somewhere/else",
         GIT_CONFIG_COUNT: "1",
         KURO_KEEP_ME: "yes",
+        KURO_CONTROL_TOKEN: "human-authority-token",
+        KURO_CONTROL_TOKEN_FILE: "/tmp/control.token",
       },
     },
   );
@@ -1155,6 +1163,10 @@ test("a Harness child process never inherits Git repository locators and owns it
   assert.equal(call.options.env?.GIT_WORK_TREE, undefined);
   assert.equal(call.options.env?.GIT_CONFIG_COUNT, undefined);
   assert.equal(call.options.env?.KURO_KEEP_ME, "yes");
+  // A Harness must never hold human authority: the control token (and its file)
+  // authenticate a human to the permission/message endpoints.
+  assert.equal(call.options.env?.KURO_CONTROL_TOKEN, undefined);
+  assert.equal(call.options.env?.KURO_CONTROL_TOKEN_FILE, undefined);
   if (process.platform !== "win32") {
     assert.equal(
       call.options.detached,

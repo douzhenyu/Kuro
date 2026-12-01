@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  mkdir,
   mkdtemp,
   readFile,
   rm,
@@ -1827,6 +1828,17 @@ test("a Worker native resume failure falls back to a Handoff Packet inside the s
     2,
     "the fallback re-runs inside attempt 2 instead of starting a third attempt",
   );
+  // Provenance names the Context Snapshot that ACTUALLY executed: the Handoff
+  // Packet built for the fallback, not the superseded native-resume one.
+  const snapshotId = followUp.contextSnapshotId;
+  assert.ok(snapshotId, "the attempt still cites a Context Snapshot");
+  const snapshot = daemon.store.getContextSnapshot(mission.id, snapshotId);
+  assert.ok(snapshot);
+  assert.match(
+    snapshot.prompt,
+    /Handoff Packet/,
+    "the linked snapshot is the Handoff one that produced the delivery",
+  );
   const changeSet = daemon.store.getChangeSetByWorkerRun(followUp.id);
   assert.ok(changeSet?.changedFiles.includes("first.txt"));
   assert.ok(changeSet?.changedFiles.includes("handoff.txt"));
@@ -1956,6 +1968,14 @@ test("a failed Leader turn startup keeps undelivered sync notices for the next t
     source: "user",
   });
 
+  // A warm native session makes every turn here a `native_resume`, which is the
+  // mode whose volatile suffix carries an undelivered synchronization notice.
+  daemon.store.upsertHarnessSession({
+    missionId: mission.id,
+    harnessId: "claude",
+    sessionId: "seed-native-session",
+  });
+
   const failed = await postJson<{ failure: string | null }>(
     `${url}/api/missions/${mission.id}/turns`,
     { message: "first follow-up" },
@@ -1981,4 +2001,293 @@ test("a failed Leader turn startup keeps undelivered sync notices for the next t
     daemon.store.listHumanInterventions(mission.id)[0]?.leaderSyncDelivered,
     true,
   );
+});
+
+test("dangling ancestor, multi-hop, and looping symlinks are all explicit", async (t) => {
+  const { daemon } = await setup(t);
+  const root = await mkdtemp(path.join(tmpdir(), "kuro-symlink-walk-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const worktree = path.join(root, "worktree");
+  await mkdir(worktree, { recursive: true });
+  const outside = path.join(root, "outside");
+  await mkdir(outside, { recursive: true });
+  await writeFile(path.join(worktree, "inside.txt"), "inside\n");
+  await writeFile(path.join(outside, "secret.txt"), "host secret\n");
+  // A dangling ANCESTOR link: its target directory does not exist at all.
+  symlinkSync(path.join(root, "missing-dir"), path.join(worktree, "broken-dir-link"));
+  // A multi-hop chain that finally leaves the worktree.
+  symlinkSync(path.join(outside), path.join(worktree, "hop2"));
+  symlinkSync(path.join(worktree, "hop2"), path.join(worktree, "hop1"));
+  // A symlink loop that can never be resolved.
+  symlinkSync(path.join(worktree, "loop2"), path.join(worktree, "loop1"));
+  symlinkSync(path.join(worktree, "loop1"), path.join(worktree, "loop2"));
+  // A multi-hop chain that stays INSIDE the worktree must stay routine.
+  symlinkSync(path.join(worktree, "inside.txt"), path.join(worktree, "inside-hop2"));
+  symlinkSync(path.join(worktree, "inside-hop2"), path.join(worktree, "inside-hop1"));
+
+  const mission = executingMission(
+    daemon,
+    "project-unused",
+    "Walk symlinks",
+    "mission-symlink-walk",
+  );
+  const task = daemon.store.createTask({
+    id: "task-symlink-walk",
+    missionId: mission.id,
+    objective: "Walk me",
+  });
+  const run = daemon.store.createWorkerRun({
+    id: "run-symlink-walk",
+    missionId: mission.id,
+    taskId: task.id,
+    agentId: "coder",
+    harnessId: "codex",
+  });
+  const gate = daemon.permissions.gateFor({
+    missionId: mission.id,
+    workerRunId: run.id,
+    taskId: task.id,
+    agentId: "coder",
+    permissionMode: "workspace-write",
+    worktreePath: worktree,
+  });
+
+  const routine = await gate.authorize({
+    kind: "command",
+    action: "cat inside-hop1",
+    reason: "read a link chain that stays inside",
+  });
+  assert.equal(routine.decision, "allow");
+  assert.equal(routine.autoApproved, true);
+  assert.equal(daemon.permissions.pendingFor(mission.id).length, 0);
+
+  for (const action of [
+    "cat broken-dir-link/nested/file.txt",
+    "cat hop1/secret.txt",
+    "cat loop1/secret.txt",
+  ]) {
+    const outcome = gate.authorize({
+      kind: "command",
+      action,
+      reason: "follow a symlink",
+    });
+    const request = await waitFor(
+      async () => daemon.permissions.pendingFor(mission.id).at(-1) ?? null,
+      { label: `a pending request for ${action}` },
+    );
+    assert.equal(
+      request.action,
+      action,
+      `${action} must be explicit, not auto-approved`,
+    );
+    daemon.permissions.decide(mission.id, request.id, "deny", null);
+    assert.equal((await outcome).decision, "deny");
+  }
+  gate.release?.();
+});
+
+test("a routine request arriving after cancellation is denied, not auto-approved", async (t) => {
+  const { daemon } = await setup(t);
+  const mission = executingMission(
+    daemon,
+    "project-unused",
+    "Cancel a gate",
+    "mission-cancelled-gate",
+  );
+  const task = daemon.store.createTask({
+    id: "task-cancelled-gate",
+    missionId: mission.id,
+    objective: "Cancel me",
+  });
+  const run = daemon.store.createWorkerRun({
+    id: "run-cancelled-gate",
+    missionId: mission.id,
+    taskId: task.id,
+    agentId: "coder",
+    harnessId: "codex",
+  });
+  const controller = new AbortController();
+  const gate = daemon.permissions.gateFor({
+    missionId: mission.id,
+    workerRunId: run.id,
+    taskId: task.id,
+    agentId: "coder",
+    permissionMode: "workspace-write",
+    worktreePath: path.dirname(daemon.paths.stateDbPath),
+    signal: controller.signal,
+  });
+  controller.abort("cancelled by the test");
+
+  // `pnpm test` is routine; after a cancellation it must NOT be auto-approved.
+  const routine = await gate.authorize({
+    kind: "command",
+    action: "pnpm test",
+    reason: "run the tests",
+  });
+  assert.equal(routine.decision, "deny");
+  assert.equal(routine.autoApproved, false);
+  assert.equal(daemon.permissions.pendingFor(mission.id).length, 0);
+  gate.release?.();
+});
+
+test("a failed stop_and_resume checkpoint preserves the worktree and surfaces the Git error", async (t) => {
+  const { daemon, projectId } = await setup(t, {
+    codexCapabilities: {
+      liveInterjection: false,
+      sessionResume: false,
+      gracefulCancel: true,
+    },
+    codex: async (request, { signal }) => {
+      await writeFile(
+        path.join(request.projectPath, "uncommitted.txt"),
+        "precious work\n",
+      );
+      await new Promise<void>((resolve) => {
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+  });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Fail a checkpoint",
+    "mission-checkpoint-failure",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Keep my work");
+  const taskId = daemon.store.getWorkerRun(workerRunId)?.taskId ?? "";
+  const worktreePath = daemon.store.getWorkerRun(workerRunId)?.worktreePath ?? "";
+  await waitFor(
+    async () => {
+      try {
+        await stat(path.join(worktreePath, "uncommitted.txt"));
+        return true;
+      } catch {
+        return null;
+      }
+    },
+    { label: "the attempt's uncommitted work" },
+  );
+
+  const originalCommit = daemon.worktrees.commit.bind(daemon.worktrees);
+  const patched = daemon.worktrees as unknown as {
+    commit: typeof originalCommit;
+  };
+  patched.commit = async (
+    provision: Parameters<typeof originalCommit>[0],
+    message: string,
+    options: Parameters<typeof originalCommit>[2] = {},
+  ) => {
+    if (message.includes("checkpoint")) {
+      throw new Error("simulated git failure while checkpointing");
+    }
+    return originalCommit(provision, message, options);
+  };
+  t.after(() => {
+    patched.commit = originalCommit;
+  });
+
+  await assert.rejects(
+    () => daemon.interventions.interject(mission.id, workerRunId, "Stop and redo"),
+    /Could not checkpoint Worker Run .*preserved at .*simulated git failure/,
+  );
+  assert.equal(
+    daemon.store.getWorkerRun(workerRunId)?.state,
+    "cancelled",
+    "the Worker is still stopped: only preserving its work failed",
+  );
+  assert.equal(
+    daemon.store.listWorkerRunsForTask(taskId).length,
+    1,
+    "no follow-up may be dispatched from a failed checkpoint",
+  );
+  assert.equal(
+    daemon.store.listHumanInterventions(mission.id)[0]?.outcome,
+    "expired",
+  );
+  // The checkout is preserved on disk, so the uncommitted edit is never lost.
+  assert.equal(
+    await readFile(path.join(worktreePath, "uncommitted.txt"), "utf8"),
+    "precious work\n",
+  );
+});
+
+test("the control token file is 0600, authenticates a local client, and is removed on stop", async (t) => {
+  const { daemon, url, projectId } = await setup(t, {
+    codex: async (request, { signal }) => {
+      if (request.objective.includes("Hold")) {
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return;
+      }
+      const outcome = await request.permissionGate?.authorize({
+        kind: "command",
+        action: "git push origin main",
+        reason: "publish",
+      });
+      if (outcome?.decision !== "allow") throw new Error("denied");
+      await writeFile(path.join(request.projectPath, "allowed.txt"), "ok\n");
+    },
+  });
+  const tokenPath = daemon.paths.controlTokenPath;
+  const stats = await stat(tokenPath);
+  assert.equal(
+    stats.mode & 0o777,
+    0o600,
+    "only the owner may read the control token",
+  );
+  assert.equal(await readFile(tokenPath, "utf8"), daemon.controlToken);
+
+  const external = {
+    Authorization: `Bearer ${(await readFile(tokenPath, "utf8")).trim()}`,
+  };
+
+  // A trusted local client can answer a permission request with that token.
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Authenticate from the token file",
+    "mission-token-file",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Push the branch");
+  const request = await waitFor(
+    async () => daemon.permissions.pendingFor(mission.id)[0] ?? null,
+    { label: "a pending permission request" },
+  );
+  const decision = await postJson<{ request: { state: string } }>(
+    `${url}/api/missions/${mission.id}/permission-requests/${request.id}/decision`,
+    { decision: "allow" },
+    external,
+  );
+  assert.equal(decision.status, 200);
+  await waitFor(
+    async () => daemon.store.getWorkerRun(workerRunId)?.state === "completed" || null,
+    { label: "the allowed Worker Run to complete" },
+  );
+
+  // …and message a running Worker Run with it.
+  const holdMission = executingMission(
+    daemon,
+    projectId,
+    "Message from the token file",
+    "mission-token-file-message",
+  );
+  const holdRunId = await dispatchToCoder(daemon, holdMission.id, "Hold the run");
+  await waitFor(
+    async () => daemon.store.getWorkerRun(holdRunId)?.state === "running" || null,
+    { label: "the held Worker Run" },
+  );
+  const message = await postJson<{ strategy: string }>(
+    `${url}/api/missions/${holdMission.id}/worker-runs/${holdRunId}/message`,
+    { workerRunId: holdRunId, message: "Stop now" },
+    external,
+  );
+  assert.equal(message.status, 202);
+  assert.equal(message.body.strategy, "stop_and_resume");
+  daemon.dispatch.abortMission(holdMission.id, "the test is done");
+  await daemon.dispatch.settled(holdMission.id);
+
+  // Stopping the Daemon revokes the published token.
+  await daemon.stop();
+  await assert.rejects(() => stat(tokenPath), /ENOENT/);
 });

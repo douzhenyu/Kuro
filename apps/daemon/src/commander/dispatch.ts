@@ -967,6 +967,11 @@ export class WorkerDispatchService {
         })
       : null;
 
+    // Provenance: the Context Snapshot this attempt actually ran against. It is
+    // set once the workspace has been compiled and only linked in the `finally`
+    // below, so it can never be superseded by a resume fallback afterwards.
+    let executedSnapshotId: string | null = null;
+
     try {
       // Every attempt — including one whose setup hook failed — is linked to an
       // immutable Context Snapshot compiled from the workspace it actually ran in.
@@ -983,11 +988,14 @@ export class WorkerDispatchService {
         handoff,
       });
       this.store.setWorkerRunWorkspace(workerRun.id, {
-        contextSnapshotId: prepared.snapshot.id,
         worktreePath: provision?.worktreePath ?? null,
         branch: provision?.branch ?? null,
         baseCommit: provision?.baseCommit ?? null,
       });
+      // The snapshot this attempt actually executed with. A native-resume
+      // fallback replaces it with the Handoff Context Snapshot, so provenance is
+      // linked (exactly once) after the stream instead of before it.
+      executedSnapshotId = prepared.snapshot.id;
 
       if (provisionError !== null) throw provisionError;
 
@@ -1090,6 +1098,7 @@ export class WorkerDispatchService {
             turnIndex: workerRun.attempt - 1,
             reason: "resume_failure",
           };
+          executedSnapshotId = handoffPrepared.snapshot.id;
           outcome = await runAdapter();
         }
       } finally {
@@ -1291,6 +1300,24 @@ export class WorkerDispatchService {
         },
       });
     } finally {
+      // Linked exactly once, with the snapshot that actually executed: a failed
+      // native resume re-runs with a Handoff Context Snapshot, and that is the
+      // one this attempt cites. A link failure must never replace the attempt's
+      // own outcome, so it is reported instead of thrown.
+      if (executedSnapshotId !== null) {
+        const snapshotId = executedSnapshotId;
+        try {
+          this.store.setWorkerRunWorkspace(workerRun.id, {
+            contextSnapshotId: snapshotId,
+          });
+        } catch (linkError) {
+          console.error(
+            `Worker Run ${workerRun.id} could not cite Context Snapshot ${snapshotId}: ${
+              linkError instanceof Error ? linkError.message : String(linkError)
+            }`,
+          );
+        }
+      }
       permissionGate?.release?.();
     }
   }
@@ -1333,18 +1360,24 @@ export class WorkerDispatchService {
             error,
           );
         }
-        try {
-          await this.worktrees.release({
-            repoPath: input.project.path,
-            worktreePath: input.provision.worktreePath,
-          });
-        } catch (error) {
-          this.reportCleanupFailure(
-            "release",
-            input.provision.worktreePath,
-            error,
-          );
+        if (handle.checkpointError === null) {
+          try {
+            await this.worktrees.release({
+              repoPath: input.project.path,
+              worktreePath: input.provision.worktreePath,
+            });
+          } catch (error) {
+            this.reportCleanupFailure(
+              "release",
+              input.provision.worktreePath,
+              error,
+            );
+          }
         }
+        // A FAILED checkpoint deliberately keeps the checkout on disk: the
+        // uncommitted edits it failed to preserve are still there for a human,
+        // and destroying them would be the silent data loss the checkpoint exists
+        // to prevent. `stopAndCheckpoint` surfaces the Git error to the caller.
       } else {
         // Cleanup is best-effort: a repository removed out from under the Daemon
         // must never skip the terminal SQLite transaction or its Friction record.

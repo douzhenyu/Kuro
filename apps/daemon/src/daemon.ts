@@ -1,5 +1,6 @@
 import path from "node:path";
 import { randomBytes } from "node:crypto";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { serve, type ServerType } from "@hono/node-server";
 import type { Hono } from "hono";
 import type {
@@ -34,6 +35,7 @@ import {
   assertValidContextCapTokens,
   assertValidPort,
   canonicalPath,
+  defaultControlTokenPath,
   isPathInside,
   resolveDaemonPaths,
   type DaemonPaths,
@@ -79,6 +81,8 @@ export interface CreateDaemonOptions {
    * handed to a child Harness process.
    */
   controlToken?: string;
+  /** Where the control token is published (default beside the runtime store). */
+  controlTokenPath?: string;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -257,6 +261,9 @@ export class KuroDaemon {
         port: bound.port,
         url: `http://${this.paths.host}:${bound.port}`,
       };
+      // Publish the human control token only once the Daemon actually listens. A
+      // failure to publish is fatal: no trusted local client could authenticate.
+      await this.publishControlToken();
       return this.address;
     } catch (error) {
       // A bind failure after ownership acquisition must release the runtime
@@ -267,6 +274,22 @@ export class KuroDaemon {
       });
       throw error;
     }
+  }
+
+  /**
+   * Writes the control token to `paths.controlTokenPath` with mode `0600`, so a
+   * trusted local client (the Desktop app) can read it. The bytes are `chmod`ed
+   * after creation because `writeFile`'s mode is still masked by the umask.
+   */
+  private async publishControlToken(): Promise<void> {
+    await mkdir(path.dirname(this.paths.controlTokenPath), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(this.paths.controlTokenPath, this.controlToken, {
+      mode: 0o600,
+    });
+    await chmod(this.paths.controlTokenPath, 0o600);
   }
 
   /** The listening base URL, or `null` before the socket is bound. */
@@ -306,6 +329,11 @@ export class KuroDaemon {
     await this.dispatch.settledAll();
     this.leaderChannels.closeAll();
     this.bus.clear();
+    // The published control token is live authority for the running Daemon only:
+    // it must never outlive the process that minted it.
+    await rm(this.paths.controlTokenPath, { force: true }).catch(() => {
+      // Already gone (or never written): nothing to revoke.
+    });
     // Closing the store releases SQLite's exclusive inode lock immediately.
     this.store.close();
   }
@@ -342,7 +370,20 @@ export async function createDaemon(
       options.allowedOrigins !== undefined
         ? options.allowedOrigins.map((origin) => origin.trim()).filter((origin) => origin.length > 0)
         : envPaths.allowedOrigins,
+    // The default token file follows the EFFECTIVE store path, unless the
+    // operator named one explicitly.
+    controlTokenPath: path.resolve(
+      options.controlTokenPath ??
+        (process.env.KURO_CONTROL_TOKEN_FILE?.trim()
+          ? envPaths.controlTokenPath
+          : defaultControlTokenPath(
+              path.resolve(options.stateDbPath ?? envPaths.stateDbPath),
+            )),
+    ),
     ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
+    ...(envPaths.controlToken !== undefined
+      ? { controlToken: envPaths.controlToken }
+      : {}),
   };
 
   // The port is validated before anything touches the disk so an invalid port
@@ -355,12 +396,20 @@ export async function createDaemon(
     paths.homeRepoPath,
     "the Home Repo",
   );
+  // The published control token is live authority, so it may never land inside a
+  // Git-backed knowledge root either.
+  assertRuntimeStoreOutside(
+    paths.controlTokenPath,
+    paths.homeRepoPath,
+    "the Home Repo",
+  );
 
   // The runtime store may never live inside ANY Git repository — the Home Repo,
   // a registered Project, or a business repository Kuro has not been told about
   // yet. SQLite would otherwise create its directory and database file inside
   // Git-tracked knowledge before Project registration could reject the binding.
   await assertRuntimeStoreOutsideRepositories(paths.stateDbPath);
+  await assertRuntimeStoreOutsideRepositories(paths.controlTokenPath);
 
   // The managed worktree root is resolved before SQLite is opened too: it is
   // one of the writable paths an external Skill root must be disjoint from.
@@ -433,8 +482,12 @@ export async function createDaemon(
     });
     const commanderAuth = new CommanderSessionAuth();
     // A fresh cryptographically random control token per Daemon, minted before
-    // anything can listen. It never enters a Harness environment.
-    const controlToken = options.controlToken ?? randomBytes(32).toString("hex");
+    // anything can listen (or an operator-provided one from the environment). It
+    // never enters a Harness environment.
+    const controlToken =
+      options.controlToken ??
+      paths.controlToken ??
+      randomBytes(32).toString("hex");
 
     const projects = await homeRepo.listProjects();
     const worktrees = new WorktreeManager({

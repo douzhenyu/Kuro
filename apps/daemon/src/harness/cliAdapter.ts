@@ -19,6 +19,24 @@ export interface CliHarnessAdapterOptions {
 }
 
 const DEFAULT_ABORT_ESCALATION_MS = 3_000;
+/**
+ * Environment variables that carry HUMAN authority. A Harness child must never
+ * inherit them: the control token authenticates a human (or the Desktop app) to
+ * the permission/message endpoints, and a Harness holding it could approve its
+ * own actions.
+ */
+const CHILD_ENV_SECRETS = [
+  "KURO_CONTROL_TOKEN",
+  "KURO_CONTROL_TOKEN_FILE",
+] as const;
+
+/** A copy of `env` with every human-authority variable removed. */
+function withoutHumanAuthority(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  for (const name of CHILD_ENV_SECRETS) delete sanitized[name];
+  return sanitized;
+}
+
 /** Grace period for a CLI to exit on its own after a terminal JSONL event. */
 const TERMINAL_EXIT_GRACE_MS = 200;
 /**
@@ -108,7 +126,9 @@ export class CliHarnessAdapter implements HarnessAdapter {
     const detached = process.platform !== "win32";
     const child = this.spawnImpl(executable, invocation.args, {
       cwd: request.projectPath,
-      env: sanitizeGitEnv({ ...this.env, ...invocation.env }),
+      env: sanitizeGitEnv(
+        withoutHumanAuthority({ ...this.env, ...invocation.env }),
+      ),
       // stdin is CLOSED for every real CLI. `codex exec`, `claude -p`, and
       // `opencode run` all block at startup waiting for stdin EOF when it is a
       // pipe, and Claude's interactive permission gating runs over HTTP MCP

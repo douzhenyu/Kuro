@@ -8,6 +8,8 @@ console.log(
     `Kuro Daemon listening on ${address.url}`,
     `Home Repo: ${daemon.paths.homeRepoPath}`,
     `Runtime store: ${daemon.paths.stateDbPath}`,
+    // Only the FILE is printed: the token itself must never reach stdout logs.
+    `Control token file: ${daemon.paths.controlTokenPath}`,
     `Harnesses: ${daemon.descriptors
       .map(
         (descriptor) =>

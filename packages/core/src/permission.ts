@@ -497,6 +497,80 @@ function looksPathLike(value: string): boolean {
   );
 }
 
+/** The unshelled argv of one adapter action, and whether it was well formed. */
+export interface ShellActionTokens {
+  /** Unquoted, unescaped argv tokens. */
+  tokens: string[];
+  /**
+   * True when the action cannot be parsed unambiguously (an unclosed quote).
+   * Such an action is never auto-approved: the Daemon cannot prove what it means.
+   */
+  malformed: boolean;
+}
+
+/**
+ * Splits an adapter action into argv tokens WITHOUT running a shell. Single
+ * quotes, double quotes, and backslash escapes are honoured, so
+ * `cat "/etc/passwd"` and `cat '/etc/passwd'` are both seen exactly like
+ * `cat /etc/passwd` — a quoted escape can never hide behind its punctuation.
+ * An unclosed quote is reported as malformed instead of guessed at.
+ */
+export function tokenizeShellAction(action: string): ShellActionTokens {
+  const tokens: string[] = [];
+  let current = "";
+  let started = false;
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (const char of action) {
+    if (escaped) {
+      current += char;
+      started = true;
+      escaped = false;
+      continue;
+    }
+    if (quote === null) {
+      if (char === "\\") {
+        escaped = true;
+        started = true;
+        continue;
+      }
+      if (char === '"' || char === "'") {
+        quote = char;
+        started = true;
+        continue;
+      }
+      if (/\s/.test(char)) {
+        if (started) {
+          tokens.push(current);
+          current = "";
+          started = false;
+        }
+        continue;
+      }
+      current += char;
+      started = true;
+      continue;
+    }
+    if (char === quote) {
+      quote = null;
+      continue;
+    }
+    // A backslash only escapes inside double quotes in a POSIX shell.
+    if (char === "\\" && quote === '"') {
+      escaped = true;
+      continue;
+    }
+    current += char;
+  }
+  if (quote !== null) return { tokens, malformed: true };
+  if (escaped) {
+    // A trailing backslash has no escaped character to bind to.
+    return { tokens, malformed: true };
+  }
+  if (started) tokens.push(current);
+  return { tokens, malformed: false };
+}
+
 /**
  * Every token in an adapter action that can name a filesystem location. This is
  * the one parser shared by the lexical classifier and the Daemon's realpath
@@ -511,8 +585,11 @@ export function harnessActionPathCandidates(
   if (trimmed.length === 0) return [];
   if (kind === "path") return [trimmed];
   if (kind === "network") return [];
-  const tokens =
-    kind === "git" ? ["git", ...trimmed.split(/\s+/)] : trimmed.split(/\s+/);
+  const parsed = tokenizeShellAction(trimmed);
+  // An unparseable action has no trustworthy argv, and the classifier refuses it
+  // outright, so no candidate is invented here.
+  if (parsed.malformed) return [];
+  const tokens = kind === "git" ? ["git", ...parsed.tokens] : parsed.tokens;
   const candidates: string[] = [];
   // The executable (and, for Git, its subcommand) names a program, not a path.
   const executableWords = kind === "git" ? 2 : 1;
@@ -583,8 +660,10 @@ function dangerousCommandReason(command: string): string | null {
 }
 
 /** Reads the first two words of a command, normalized to single spaces. */
-function commandInvocation(command: string): { head: string; tokenCount: number } {
-  const tokens = command.trim().split(/\s+/);
+function commandInvocation(tokens: readonly string[]): {
+  head: string;
+  tokenCount: number;
+} {
   return {
     head: tokens.slice(0, 2).join(" "),
     tokenCount: tokens.length,
@@ -648,6 +727,13 @@ export function classifyHarnessAction(input: {
   }
   const dangerous = dangerousCommandReason(commandText);
   if (dangerous !== null) return explicitAction(dangerous);
+  // Quoting is parsed before any path argument is judged, so `cat "/etc/passwd"`
+  // is checked as `/etc/passwd` rather than as a harmless relative word. An
+  // unclosed quote cannot be verified safely and is never auto-approved.
+  const parsed = tokenizeShellAction(action);
+  if (parsed.malformed) {
+    return explicitAction("Malformed quoting cannot be verified safely");
+  }
 
   if (input.kind === "git") {
     const routine = matchesRoutinePrefix(commandText);
@@ -682,7 +768,7 @@ export function classifyHarnessAction(input: {
     return ROUTINE;
   }
 
-  const invocation = commandInvocation(action);
+  const invocation = commandInvocation(parsed.tokens);
   if (invocation.tokenCount === 0) {
     return explicitAction("An empty command cannot be authorized");
   }

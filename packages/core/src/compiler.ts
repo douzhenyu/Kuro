@@ -159,9 +159,11 @@ export interface CompileMissionContextInput {
   /** Continuity delivery mode; `native_resume` keeps the volatile suffix lean. */
   mode?: MissionResumeMode;
   /**
-   * Undelivered Leader synchronization notices. They are always rendered in the
-   * VOLATILE suffix, including for `native_resume`, so a resumed Leader still
-   * sees an interjection without perturbing the byte-stable static prefix.
+   * Undelivered Leader synchronization notices. They are rendered in the
+   * VOLATILE suffix of a `native_resume` turn only: that turn sends neither the
+   * Mission Brief nor the whole transcript, so this is its only view of a notice.
+   * A `fresh`/`handoff` turn already rebuilds the Brief and canonical turns,
+   * which carry the notice, so rendering it again would duplicate it.
    */
   syncNotices?: readonly string[];
   handoff: {
@@ -267,7 +269,13 @@ export function compileMissionContext(
     volatileSections.push(renderPins(input.pins));
     volatileSections.push(renderTurns(input.recentTurns));
   }
-  volatileSections.push(renderSyncNotices(input.syncNotices));
+  // Only a `native_resume` turn needs the dedicated synchronization section: a
+  // `fresh`/`handoff` turn already renders the durable Mission Brief and the
+  // canonical transcript turns, which contain the very same notice. Rendering it
+  // here as well would print one notice twice in one prompt.
+  if (mode === "native_resume") {
+    volatileSections.push(renderSyncNotices(input.syncNotices));
+  }
   volatileSections.push(renderObjective(input.objective));
 
   const volatileSuffix = volatileSections

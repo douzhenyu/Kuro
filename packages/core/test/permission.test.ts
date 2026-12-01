@@ -93,6 +93,35 @@ test("a read-only Agent may not read outside the isolated worktree either", () =
   ]);
 });
 
+test("quoted and escaped arguments are unquoted before they are checked", () => {
+  for (const command of [
+    'cat "/etc/passwd"',
+    "cat '/etc/passwd'",
+    "cat ../outside",
+    "cat '../outside'",
+    'rg secret "../outside"',
+    "cat /etc/pass\\wd",
+  ]) {
+    const result = classify(command);
+    assert.equal(result.risk, "explicit", command);
+    assert.match(result.reason, /outside the isolated worktree/, command);
+  }
+  // A quoted RELATIVE path is still just a file inside the worktree.
+  assert.equal(classify('cat "my link"').risk, "routine");
+  assert.deepEqual(harnessActionPathCandidates("command", 'cat "/etc/passwd"'), [
+    "/etc/passwd",
+  ]);
+  assert.equal(
+    classify("cat '/etc/passwd", { permissionMode: "read-only" }).risk,
+    "explicit",
+    "an unclosed quote is never auto-approved",
+  );
+  assert.match(
+    classify("cat '/etc/passwd").reason,
+    /Malformed quoting cannot be verified safely/,
+  );
+});
+
 test("paths are routine only inside the isolated worktree", () => {
   assert.equal(isPathInsideWorktree("src/index.ts", WORKTREE), true);
   assert.equal(isPathInsideWorktree("./src/../package.json", WORKTREE), true);
