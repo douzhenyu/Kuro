@@ -280,6 +280,10 @@ export const setHabitLockedInputSchema = z.object({
 });
 export type SetHabitLockedInput = z.infer<typeof setHabitLockedInputSchema>;
 
+/** Locks or unlocks a reusable Agent document against autonomous edits. */
+export const setAgentLockedInputSchema = setHabitLockedInputSchema;
+export type SetAgentLockedInput = z.infer<typeof setAgentLockedInputSchema>;
+
 export const setProjectNoteLockedInputSchema = z.object({
   locked: z.boolean(),
   /** Refuses the toggle when the note changed after the UI read it. */

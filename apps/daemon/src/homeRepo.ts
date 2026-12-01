@@ -25,6 +25,7 @@ import {
   habitFrontmatterSchema,
   parseFrontmatter,
   projectFrontmatterSchema,
+  splitFrontmatter,
   slugifyDocumentId,
   squadFrontmatterSchema,
 } from "@kuro/core";
@@ -32,8 +33,13 @@ import type {
   AgentDefinition,
   AgentFrontmatter,
   AgentInput,
+  DiffLine,
   DuplicateAgentInput,
+  EvolutionDelta,
+  EvolutionTargetDocument,
+  EvolutionTargetKind,
   HabitDocument,
+  HabitFrontmatter,
   HarnessId,
   HomeReposSnapshot,
   ProjectBinding,
@@ -48,6 +54,7 @@ import type {
   UpdateProjectBindingInput,
   UpdateSquadInput,
 } from "@kuro/core";
+import { EvolutionGuardrailError, planEvolutionDelta } from "@kuro/core";
 import { parseDocument, parseMarkdownFrontmatter, serializeDocument } from "./documents.ts";
 import { InvalidDocumentError } from "./documents.ts";
 import {
@@ -64,6 +71,7 @@ import {
   gitPathsChanged,
   gitPathsNotInHead,
   gitRestoreIndexEntries,
+  gitRevert,
   gitRm,
   gitSetAssumeUnchanged,
   gitShowFile,
@@ -379,6 +387,58 @@ function assertAssembledDocument<T>(
   }
 }
 
+/**
+ * Replaces a document's Markdown body, keeping its frontmatter block AND the
+ * blank line(s) after the closing fence byte-for-byte (BOM, fences, YAML text,
+ * line endings). An Evolution may refine knowledge, never the document's
+ * metadata or its layout.
+ *
+ * `body` comes from the document reader, which trims the gap after the fence,
+ * so the exact raw gap is measured here from the shared fence splitter instead
+ * of being assumed.
+ */
+function replaceDocumentBody(raw: string, body: string): string {
+  const split = splitFrontmatter(raw);
+  if (split === null) return body;
+  const bodyStart = raw.length - split.body.length;
+  const gap = split.body.slice(
+    0,
+    split.body.length - split.body.trimStart().length,
+  );
+  return raw.slice(0, bodyStart) + gap + body;
+}
+
+/**
+ * The commit message of one Evolution: the human-readable subject, plus Git
+ * trailers that link the commit to the Mission, the Friction, and the Context
+ * Snapshots it is attributed to (ADR-0005, ADR-0008).
+ */
+function evolutionCommitMessage(
+  input: ApplyEvolutionInput,
+  target: EvolutionTargetDocument,
+): string {
+  const subject = input.title.replace(/\s+/g, " ").trim();
+  const lines = [
+    `evolution(${target.kind}): ${subject}`,
+    "",
+    `Autonomous Evolution ${input.evolutionId} refining ${target.relativePath}.`,
+    "",
+    `Kuro-Evolution-Id: ${input.evolutionId}`,
+    `Kuro-Evolution-Mission: ${input.missionId}`,
+    `Kuro-Evolution-Target: ${target.kind}:${target.id}`,
+    `Kuro-Evolution-Signal: ${input.signal}`,
+  ];
+  if (input.frictionIds.length > 0) {
+    lines.push(`Kuro-Evolution-Friction: ${input.frictionIds.join(",")}`);
+  }
+  if (input.contextSnapshotIds.length > 0) {
+    lines.push(
+      `Kuro-Evolution-Snapshots: ${input.contextSnapshotIds.join(",")}`,
+    );
+  }
+  return lines.join("\n");
+}
+
 export class ProjectPathNotRepositoryError extends Error {
   readonly projectPath: string;
 
@@ -566,6 +626,41 @@ export class DocumentDirtyError extends Error {
   }
 }
 
+/**
+ * One atomic Evolution commit could not be made: the target document is not a
+ * Habit/Agent. Nothing was written.
+ */
+export class EvolutionTargetNotFoundError extends Error {
+  readonly targetKind: EvolutionTargetKind;
+  readonly targetId: string;
+
+  constructor(targetKind: EvolutionTargetKind, targetId: string) {
+    super(`Evolution target ${targetKind} not found in Home Repo: ${targetId}`);
+    this.name = "EvolutionTargetNotFoundError";
+    this.targetKind = targetKind;
+    this.targetId = targetId;
+  }
+}
+
+/**
+ * `git revert` of an Evolution commit could not be applied cleanly, so the Home
+ * Repo was left exactly as it was (the partial revert is aborted) and nothing
+ * in the Evolution Timeline claims a rollback that never happened.
+ */
+export class EvolutionRevertConflictError extends Error {
+  readonly commitHash: string;
+  readonly detail: string;
+
+  constructor(commitHash: string, detail: string) {
+    super(
+      `Could not revert Evolution commit ${commitHash} cleanly: ${detail}`,
+    );
+    this.name = "EvolutionRevertConflictError";
+    this.commitHash = commitHash;
+    this.detail = detail;
+  }
+}
+
 export class ProjectNoteNotFoundError extends Error {
   readonly projectId: string;
   readonly noteId: string;
@@ -632,6 +727,44 @@ export class ProjectSquadInvalidError extends Error {
     this.squadId = squadId;
     this.memberCount = memberCount;
   }
+}
+
+/** One atomic autonomous Evolution commit to apply to the Home Repo. */
+export interface ApplyEvolutionInput {
+  evolutionId: string;
+  missionId: string;
+  targetKind: EvolutionTargetKind;
+  targetId: string;
+  delta: EvolutionDelta;
+  /** Human-readable summary committed as the Git subject. */
+  title: string;
+  signal: string;
+  frictionIds: readonly string[];
+  contextSnapshotIds: readonly string[];
+}
+
+export interface ApplyEvolutionResult {
+  baseCommit: string;
+  commitHash: string;
+  relativePath: string;
+  targetTitle: string;
+  /** The refined Markdown body, without frontmatter. */
+  body: string;
+  diffLines: DiffLine[];
+  tokenDelta: number;
+}
+
+/** One `git revert` of an Evolution commit. */
+export interface RevertEvolutionInput {
+  commitHash: string;
+  relativePath: string;
+  message: string;
+}
+
+export interface RevertEvolutionResult {
+  baseCommit: string;
+  /** The revert commit Git created. */
+  commitHash: string;
 }
 
 export interface RegisterProjectOptions {
@@ -1461,6 +1594,57 @@ export class HomeRepo {
     );
   }
 
+  /**
+   * Applies ONE evidence-backed incremental delta to a Habit or Agent document
+   * and commits exactly that file (ADR-0005). The delta is judged by the shared
+   * `@kuro/core` guardrails before a byte is written, the frontmatter stays
+   * byte-identical, and an uncommitted user edit on the target refuses the
+   * write instead of being swept into Kuro's commit.
+   */
+  async applyEvolution(
+    input: ApplyEvolutionInput,
+  ): Promise<ApplyEvolutionResult> {
+    return this.enqueueWrite(() => this.applyEvolutionUnlocked(input));
+  }
+
+  /** Locks or unlocks a reusable Agent document (same rules as a Habit lock). */
+  async setAgentLocked(
+    agentId: string,
+    locked: boolean,
+    expectedRevision?: string,
+  ): Promise<AgentDefinition> {
+    return this.enqueueWrite(() =>
+      this.setAgentLockedUnlocked(agentId, locked, expectedRevision),
+    );
+  }
+
+  /**
+   * Reverts one Evolution commit with real `git revert`, leaving a traceable
+   * revert commit. The refined document must be clean, and a conflict aborts
+   * the revert so the Home Repo keeps its previous state.
+   */
+  async revertEvolution(
+    input: RevertEvolutionInput,
+  ): Promise<RevertEvolutionResult> {
+    return this.enqueueWrite(async () => {
+      await this.assertPathClean(input.relativePath);
+      const baseCommit = await gitHead(this.path);
+      try {
+        const commitHash = await gitRevert(
+          this.path,
+          input.commitHash,
+          input.message,
+        );
+        return { baseCommit: baseCommit ?? input.commitHash, commitHash };
+      } catch (error) {
+        throw new EvolutionRevertConflictError(
+          input.commitHash,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    });
+  }
+
   private async createAgentUnlocked(input: AgentInput): Promise<AgentDefinition> {
     const agentId = input.id ?? slugifyDocumentId(input.name);
     await this.assertAgentIdAvailable(agentId);
@@ -1680,6 +1864,126 @@ export class HomeRepo {
     await this.transact(
       [{ kind: "delete", relativePath: document.relativePath }],
       `feat: remove Squad "${document.data.name}" from Home Repo`,
+    );
+  }
+
+  /**
+   * Resolves an Evolution target from the Home Repo itself, so the path that
+   * will be written is the document's REAL discovered path (a user may keep a
+   * Habit under `habits/global/` or `habits/scoped/`).
+   */
+  private async readEvolutionTarget(
+    kind: EvolutionTargetKind,
+    id: string,
+  ): Promise<EvolutionTargetDocument | null> {
+    const documents =
+      kind === "habit"
+        ? await this.readDocumentFiles("habits", habitFrontmatterSchema)
+        : await this.readDocumentFiles("agents", agentFrontmatterSchema);
+    const document = documents.find((entry) => entry.data.id === id);
+    if (!document) return null;
+    const title =
+      kind === "habit"
+        ? (document.data as HabitFrontmatter).title
+        : (document.data as AgentFrontmatter).name;
+    return {
+      kind,
+      id,
+      relativePath: document.relativePath,
+      locked: document.data.locked,
+      raw: document.raw,
+      body: document.body,
+      title,
+    };
+  }
+
+  private async applyEvolutionUnlocked(
+    input: ApplyEvolutionInput,
+  ): Promise<ApplyEvolutionResult> {
+    const target = await this.readEvolutionTarget(
+      input.targetKind,
+      input.targetId,
+    );
+    if (!target) {
+      throw new EvolutionTargetNotFoundError(
+        input.targetKind,
+        input.targetId,
+      );
+    }
+    // The target's own uncommitted edits are never swept into an Evolution
+    // commit, and an unrelated dirty file in the Home Repo is not this write's
+    // business.
+    await this.assertPathClean(target.relativePath);
+    // The shared core guardrails run AGAIN here, immediately before the write:
+    // the Daemon never trusts a delta that only passed a caller-side check.
+    const plan = planEvolutionDelta({ target, delta: input.delta });
+    if (!plan.ok) throw new EvolutionGuardrailError(plan.violations);
+
+    const content = replaceDocumentBody(target.raw, plan.body);
+    const filePath = path.join(this.path, ...target.relativePath.split("/"));
+    if (input.targetKind === "habit") {
+      assertAssembledDocument(filePath, content, habitFrontmatterSchema);
+    } else {
+      assertAssembledDocument(filePath, content, agentFrontmatterSchema);
+    }
+
+    const baseCommit = await gitHead(this.path);
+    await this.transact(
+      [{ kind: "write", relativePath: target.relativePath, content }],
+      evolutionCommitMessage(input, target),
+    );
+    const commitHash = await gitHead(this.path);
+    if (commitHash === null || commitHash === baseCommit) {
+      throw new Error(
+        `Evolution commit did not change the Home Repo HEAD (${target.relativePath})`,
+      );
+    }
+    return {
+      baseCommit: baseCommit ?? commitHash,
+      commitHash,
+      relativePath: target.relativePath,
+      targetTitle: target.title,
+      body: plan.body,
+      diffLines: plan.diffLines,
+      tokenDelta: plan.tokenDelta,
+    };
+  }
+
+  private async setAgentLockedUnlocked(
+    agentId: string,
+    locked: boolean,
+    expectedRevision?: string,
+  ): Promise<AgentDefinition> {
+    const documents = await this.readDocumentFiles(
+      "agents",
+      agentFrontmatterSchema,
+    );
+    const document = documents.find((entry) => entry.data.id === agentId);
+    if (!document) throw new AgentNotFoundError(agentId);
+    this.assertRevision(agentId, document.raw, expectedRevision);
+    await this.assertPathClean(document.relativePath);
+    if (document.data.locked === locked) {
+      return toAgentDefinition(
+        document.data,
+        document.body,
+        document.raw,
+        contentRevision(document.raw),
+      );
+    }
+    const content = withLockFlag(document.filePath, document.raw, locked);
+    assertAssembledDocument(document.filePath, content, agentFrontmatterSchema);
+    await this.transact(
+      [{ kind: "write", relativePath: document.relativePath, content }],
+      locked
+        ? `chore: lock Agent "${document.data.name}" in Home Repo`
+        : `chore: unlock Agent "${document.data.name}" in Home Repo`,
+    );
+    const parsed = parseMarkdownFrontmatter(document.filePath, content);
+    return toAgentDefinition(
+      { ...document.data, locked },
+      parsed.body,
+      content,
+      contentRevision(content),
     );
   }
 

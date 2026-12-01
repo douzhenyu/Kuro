@@ -1,0 +1,800 @@
+import { randomUUID } from "node:crypto";
+import {
+  harnessScopedAgentOptions,
+  parseEvolutionReflection,
+  type AgentDefinition,
+  type ContextSnapshotRecord,
+  type EvolutionEvidence,
+  type EvolutionInspection,
+  type EvolutionRecord,
+  type EvolutionReflection,
+  type EvolutionSignal,
+  type EvolutionSnapshotAttribution,
+  type FrictionRecord,
+  type HarnessRunRequest,
+  type MissionAcceptanceRecord,
+  type MissionRecord,
+  type MissionReviewRecord,
+  type HumanInterventionRecord,
+  type ProjectBinding,
+} from "@kuro/core";
+import { EvolutionGuardrailError } from "@kuro/core";
+import type { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
+import { gitShowCommitPatch } from "./git.ts";
+import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
+import type { HarnessAdapterRegistry } from "./harness/registry.ts";
+import type { RuntimeStore } from "./store.ts";
+import { EvolutionNotRevertibleError } from "./store.ts";
+
+/** An Evolution id the Daemon has never committed. */
+export class EvolutionNotFoundError extends Error {
+  readonly evolutionId: string;
+
+  constructor(evolutionId: string) {
+    super(`Evolution not found: ${evolutionId}`);
+    this.name = "EvolutionNotFoundError";
+    this.evolutionId = evolutionId;
+  }
+}
+
+/**
+ * A Friction kind that is CLEAR post-evolution regression evidence: the human
+ * had to step in, or the Reviewer rejected the delivery, while the evolved rule
+ * was in the Context Snapshot in force. `permission_denied` and a failed worker
+ * are deliberately excluded — they say nothing about a refined Habit.
+ */
+const REGRESSION_FRICTION_KINDS: readonly string[] = [
+  "human_intervention",
+  "review_rejected",
+];
+
+/** How many recently applied Evolutions the reflection prompt shows. */
+const RECENT_EVOLUTION_LIMIT = 5;
+
+/** Bound on how much of one document body the prompt embeds. */
+const MAX_PROMPT_BODY_CHARS = 1200;
+
+export interface EvolutionServiceOptions {
+  store: RuntimeStore;
+  homeRepo: HomeRepo;
+  adapters: HarnessAdapterRegistry;
+  /** The Mission bus: a terminal `mission.completed` starts a reflection pass. */
+  missionBus: MissionEventBus;
+  /** The Evolution bus: the Desktop micro-notice and timeline subscribe here. */
+  bus: EvolutionEventBus;
+  idFactory?: () => string;
+  now?: () => Date;
+  /** Wall-clock bound on one reflection turn (default 120s). */
+  reflectionTimeoutMs?: number;
+  /**
+   * Set false to disable post-Mission reflection entirely. Used by an operator
+   * who wants a strictly non-self-modifying Daemon, and by tests that assert a
+   * Mission's own behaviour without a reflection pass.
+   */
+  enabled?: boolean;
+}
+
+/** Why a reflection pass made zero edits, or what it committed. */
+export interface EvolutionReflectionOutcome {
+  missionId: string;
+  status: "applied" | "skipped";
+  evolution: EvolutionRecord | null;
+  reason: string | null;
+}
+
+/** One post-Mission pass: the regressions it rolled back, then its own result. */
+export interface EvolutionReflectionPass {
+  missionId: string;
+  outcome: EvolutionReflectionOutcome;
+  autoReverted: EvolutionRecord[];
+}
+
+export interface RevertEvolutionOptions {
+  /** True when a regression signal, not a human click, caused the rollback. */
+  auto?: boolean;
+  reason: string;
+}
+
+interface ReflectionEvidence {
+  mission: MissionRecord;
+  project: ProjectBinding;
+  agent: AgentDefinition;
+  friction: FrictionRecord[];
+  reviews: MissionReviewRecord[];
+  interventions: HumanInterventionRecord[];
+  acceptance: MissionAcceptanceRecord | null;
+  snapshots: ContextSnapshotRecord[];
+  /** The observed outcome signals, strongest first. */
+  signals: EvolutionSignal[];
+}
+
+/**
+ * Kuro's fast-cadence autonomous evolution (ADR-0005): after a Mission
+ * completes, the model evaluates the persisted `Friction`, the `Context
+ * Snapshot` provenance, and the natural outcome signals, and either makes ZERO
+ * edits or commits ONE atomic incremental delta to a Habit or Agent checklist.
+ *
+ * The Daemon — never the model — owns every write: `@kuro/core` guardrails
+ * reject escalation, guardrail weakening, locked targets, and full-file
+ * rewrites before a byte is written, and `HomeRepo` commits exactly one file.
+ */
+export class EvolutionService {
+  private readonly store: RuntimeStore;
+  private readonly homeRepo: HomeRepo;
+  private readonly adapters: HarnessAdapterRegistry;
+  private readonly missionBus: MissionEventBus;
+  private readonly bus: EvolutionEventBus;
+  private readonly idFactory: () => string;
+  private readonly now: () => Date;
+  private readonly reflectionTimeoutMs: number;
+  private readonly enabled: boolean;
+  private readonly inflight = new Set<Promise<void>>();
+  private readonly controllers = new Set<AbortController>();
+  private unsubscribe: (() => void) | null = null;
+  private shuttingDown = false;
+
+  constructor(options: EvolutionServiceOptions) {
+    this.store = options.store;
+    this.homeRepo = options.homeRepo;
+    this.adapters = options.adapters;
+    this.missionBus = options.missionBus;
+    this.bus = options.bus;
+    this.idFactory = options.idFactory ?? (() => randomUUID());
+    this.now = options.now ?? (() => new Date());
+    this.reflectionTimeoutMs = options.reflectionTimeoutMs ?? 120_000;
+    this.enabled = options.enabled ?? true;
+  }
+
+  /** Subscribes to Mission completion. Called once, when the Daemon boots. */
+  start(): void {
+    if (!this.enabled || this.unsubscribe !== null) return;
+    this.unsubscribe = this.missionBus.subscribeAll((event) => {
+      if (event.type === "mission.completed") this.schedule(event.missionId);
+    });
+  }
+
+  /**
+   * Stops admission and aborts any reflection turn still running, so a
+   * shutting-down Daemon never writes to a closed runtime store.
+   */
+  shutdown(): void {
+    this.shuttingDown = true;
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    for (const controller of this.controllers) controller.abort();
+    this.controllers.clear();
+  }
+
+  /** Waits for every reflection pass already started. */
+  async settledAll(): Promise<void> {
+    await Promise.allSettled([...this.inflight]);
+  }
+
+  /**
+   * Starts the post-Mission pass WITHOUT awaiting it: a Mission's completion
+   * must never wait on (or fail because of) its own reflection. Tests call
+   * `settledAll()` to observe the deterministic result.
+   */
+  schedule(missionId: string): void {
+    if (!this.enabled || this.shuttingDown) return;
+    const run = this.reflect(missionId)
+      .then(() => undefined)
+      .catch(() => undefined);
+    this.inflight.add(run);
+    void run.finally(() => {
+      this.inflight.delete(run);
+    });
+  }
+
+  /** Every Evolution, newest first (the Timeline's read model). */
+  listEvolutions(missionId?: string): EvolutionRecord[] {
+    return this.store.listEvolutions(missionId);
+  }
+
+  /** One Evolution commit with its evidence, attribution, and real Git patch. */
+  async inspectEvolution(evolutionId: string): Promise<EvolutionInspection> {
+    const evolution = this.requireEvolution(evolutionId);
+    const [habits, agents, patch] = await Promise.all([
+      this.homeRepo.listHabits(),
+      this.homeRepo.listAgents(),
+      gitShowCommitPatch(this.homeRepo.path, evolution.commitHash).catch(
+        () => "",
+      ),
+    ]);
+    const target =
+      evolution.targetKind === "habit"
+        ? habits.find((habit) => habit.id === evolution.targetId)
+        : agents.find((agent) => agent.id === evolution.targetId);
+    const friction = evolution.evidence.frictionIds
+      .map((id) => this.store.getFriction(evolution.missionId, id))
+      .filter((record): record is FrictionRecord => record !== null);
+    const snapshots: EvolutionSnapshotAttribution[] =
+      evolution.evidence.contextSnapshotIds
+        .map((id) => this.store.getContextSnapshot(evolution.missionId, id))
+        .filter(
+          (snapshot): snapshot is ContextSnapshotRecord => snapshot !== null,
+        )
+        .map((snapshot) => ({
+          id: snapshot.id,
+          scope: snapshot.scope,
+          homeCommit: snapshot.homeCommit,
+          tokenEstimate: snapshot.tokenEstimate,
+          includedRuleIds: snapshot.includedRuleIds,
+          createdAt: snapshot.createdAt,
+        }));
+    return {
+      evolution,
+      targetLocked: target?.locked ?? false,
+      targetMissing: target === undefined,
+      patch,
+      friction,
+      snapshots,
+    };
+  }
+
+  /**
+   * One post-Mission reflection pass (AC 1, AC 2): roll back any clear
+   * regression first, then decide whether this Mission taught a durable lesson.
+   * A pass with no evidence, no lesson, or a rejected delta writes NOTHING.
+   */
+  async reflect(missionId: string): Promise<EvolutionReflectionPass> {
+    const autoReverted = await this.detectRegressions();
+    const outcome = await this.reflectMission(missionId);
+    return { missionId, outcome, autoReverted };
+  }
+
+  /**
+   * `git revert`s every applied Evolution that a clear later regression signal
+   * invalidated, and marks it `auto-reverted` (AC 5).
+   */
+  async detectRegressions(): Promise<EvolutionRecord[]> {
+    const reverted: EvolutionRecord[] = [];
+    for (const evolution of this.store.listAppliedEvolutions()) {
+      if (this.shuttingDown) break;
+      const evidence = this.findRegressionEvidence(evolution);
+      if (evidence === null) continue;
+      try {
+        reverted.push(
+          await this.revert(evolution.id, {
+            auto: true,
+            reason: `post-evolution regression: ${evidence}`,
+          }),
+        );
+      } catch {
+        // A revert that cannot apply cleanly must not stop the pass, and the
+        // Evolution stays `applied` so a human can inspect the conflict.
+      }
+    }
+    return reverted;
+  }
+
+  /**
+   * One-click `git revert` of an Evolution (AC 4), or the automatic rollback the
+   * regression guardrails trigger (AC 5).
+   */
+  async revert(
+    evolutionId: string,
+    options: RevertEvolutionOptions,
+  ): Promise<EvolutionRecord> {
+    const evolution = this.requireEvolution(evolutionId);
+    if (evolution.status !== "applied") {
+      throw new EvolutionNotRevertibleError(evolutionId, evolution.status);
+    }
+    const result = await this.homeRepo.revertEvolution({
+      commitHash: evolution.commitHash,
+      relativePath: evolution.targetPath,
+      message: revertCommitMessage(evolution, options.reason),
+    });
+    const record = this.store.markEvolutionReverted(evolutionId, {
+      status: options.auto === true ? "auto-reverted" : "reverted",
+      revertCommit: result.commitHash,
+      rollbackReason: options.reason,
+    });
+    this.bus.publish({
+      type: record.status === "auto-reverted" ? "evolution.auto-reverted" : "evolution.reverted",
+      missionId: record.missionId,
+      evolution: record,
+      reason: options.reason,
+      createdAt: this.now().toISOString(),
+    });
+    return record;
+  }
+
+  private requireEvolution(evolutionId: string): EvolutionRecord {
+    const evolution = this.store.getEvolution(evolutionId);
+    if (!evolution) throw new EvolutionNotFoundError(evolutionId);
+    return evolution;
+  }
+
+  /**
+   * Records a pass that made ZERO edits, together with WHY. This is the audit
+   * trail for "nothing durable was learned" and for every guardrail refusal; it
+   * never creates a commit and never mutates the Home Repo.
+   */
+  private publishSkip(
+    missionId: string,
+    reason: string,
+  ): EvolutionReflectionOutcome {
+    this.bus.publish({
+      type: "evolution.skipped",
+      missionId,
+      evolution: null,
+      reason,
+      createdAt: this.now().toISOString(),
+    });
+    return skipped(missionId, reason);
+  }
+
+  private async reflectMission(
+    missionId: string,
+  ): Promise<EvolutionReflectionOutcome> {
+    if (this.shuttingDown) {
+      return this.publishSkip(missionId, "the Daemon is shutting down");
+    }
+    const mission = this.store.getMission(missionId);
+    if (!mission) {
+      return this.publishSkip(missionId, `Mission ${missionId} does not exist`);
+    }
+    if (mission.state !== "completed") {
+      return this.publishSkip(
+        missionId,
+        `Mission ${missionId} is ${mission.state}; only a completed Mission is reflected on`,
+      );
+    }
+    const evidence = await this.gatherEvidence(mission);
+    if (typeof evidence === "string") return this.publishSkip(missionId, evidence);
+
+    const prompt = buildReflectionPrompt({
+      ...evidence,
+      habits: await this.homeRepo.listHabits(),
+      agents: await this.homeRepo.listAgents(),
+      // Recent lessons from THIS Project (including rolled-back ones) so the
+      // model never repeats a lesson the user already withdrew.
+      recentEvolutions: this.store
+        .listEvolutions()
+        .filter((evolution) => evolution.projectId === evidence.mission.projectId),
+    });
+    const answer = await this.askModel(evidence, prompt);
+    if (!answer.ok) return this.publishSkip(missionId, answer.reason);
+
+    const reflection = answer.reflection;
+    if (reflection.lesson === null) {
+      return this.publishSkip(
+        missionId,
+        "the reflection found no durable lesson worth keeping",
+      );
+    }
+    if (reflection.target === null || reflection.delta === null) {
+      return this.publishSkip(
+        missionId,
+        "the reflection named a lesson without an atomic delta to commit",
+      );
+    }
+
+    const signal = pickSignal(reflection.signal, evidence.signals);
+    const id = this.idFactory();
+    try {
+      const applied = await this.homeRepo.applyEvolution({
+        evolutionId: id,
+        missionId,
+        targetKind: reflection.target.kind,
+        targetId: reflection.target.id,
+        delta: reflection.delta,
+        title: (reflection.title ?? reflection.lesson).slice(0, 160),
+        signal,
+        frictionIds: evidence.friction.map((record) => record.id),
+        contextSnapshotIds: evidence.snapshots.map((snapshot) => snapshot.id),
+      });
+      const record = this.store.createEvolution({
+        id,
+        missionId,
+        projectId: mission.projectId,
+        targetKind: reflection.target.kind,
+        targetId: reflection.target.id,
+        targetTitle: applied.targetTitle,
+        targetPath: applied.relativePath,
+        action: "update",
+        title: (reflection.title ?? reflection.lesson).slice(0, 160),
+        signal,
+        rationale: reflection.rationale ?? reflection.lesson,
+        delta: reflection.delta,
+        baseCommit: applied.baseCommit,
+        commitHash: applied.commitHash,
+        evidence: evidenceFor(evidence, reflection, signal),
+        diffLines: applied.diffLines,
+        tokenDelta: applied.tokenDelta,
+      });
+      this.bus.publish({
+        type: "evolution.applied",
+        missionId,
+        evolution: record,
+        reason: null,
+        createdAt: this.now().toISOString(),
+      });
+      return { missionId, status: "applied", evolution: record, reason: null };
+    } catch (error) {
+      if (error instanceof EvolutionGuardrailError) {
+        const codes = error.violations
+          .map((violation) => violation.code)
+          .join(", ");
+        return this.publishSkip(
+          missionId,
+          `code guardrails rejected the proposed evolution: ${codes}`,
+        );
+      }
+      if (error instanceof EvolutionTargetNotFoundError) {
+        return this.publishSkip(missionId, error.message);
+      }
+      return this.publishSkip(
+        missionId,
+        `the evolution could not be committed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  /**
+   * Reads everything the reflection is allowed to reason from. An outcome with
+   * NO natural signal at all is answered here, without spending a Harness turn:
+   * a Mission that produced nothing observable has nothing to learn from.
+   */
+  private async gatherEvidence(
+    mission: MissionRecord,
+  ): Promise<ReflectionEvidence | string> {
+    const agent = await this.homeRepo.findAgent(mission.leaderAgentId);
+    if (!agent) {
+      return `the Mission's Leader Agent ${mission.leaderAgentId} is gone from the Home Repo`;
+    }
+    const project = await this.homeRepo.findProject(mission.projectId);
+    if (!project) {
+      return `the Mission's Project ${mission.projectId} is no longer registered`;
+    }
+    const friction = this.store.listFriction(mission.id);
+    const reviews = this.store.listMissionReviews(mission.id);
+    const interventions = this.store.listHumanInterventions(mission.id);
+    const acceptance = this.store.getMissionAcceptance(mission.id);
+    const signals: EvolutionSignal[] = [];
+    // A live interjection is recorded twice (the intervention row AND its
+    // `human_intervention` Friction), so either one is the human-step-in signal.
+    if (
+      interventions.length > 0 ||
+      friction.some((record) => record.kind === "human_intervention")
+    ) {
+      signals.push("human-intervention");
+    }
+    if (reviews.some((review) => review.verdict === "rejected")) {
+      signals.push("review-rejection");
+    }
+    if (friction.length > 0) signals.push("friction");
+    if (acceptance !== null) signals.push("clean-acceptance");
+    if (signals.length === 0) {
+      return "this Mission produced no Friction, interjection, review verdict, or acceptance to learn from";
+    }
+    return {
+      mission,
+      project,
+      agent,
+      friction,
+      reviews,
+      interventions,
+      acceptance,
+      snapshots: this.store.listContextSnapshots(mission.id),
+      signals,
+    };
+  }
+
+  /**
+   * Runs the reflection turn through the ONE execution seam (`HarnessAdapter`),
+   * read-only, bounded, and never recorded as a Mission turn: it observes the
+   * Mission, it is not part of it.
+   */
+  private async askModel(
+    evidence: ReflectionEvidence,
+    prompt: string,
+  ): Promise<
+    | { ok: true; reflection: EvolutionReflection }
+    | { ok: false; reason: string }
+  > {
+    const adapter = this.adapters.find(evidence.agent.harness);
+    if (!adapter) {
+      return {
+        ok: false,
+        reason: `Harness ${evidence.agent.harness} has no adapter, so the Mission cannot be reflected on`,
+      };
+    }
+    const controller = new AbortController();
+    this.controllers.add(controller);
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, this.reflectionTimeoutMs);
+    timer.unref?.();
+    const request: HarnessRunRequest = {
+      missionId: evidence.mission.id,
+      taskId: null,
+      workerRunId: null,
+      turnId: null,
+      projectId: evidence.project.id,
+      // A reflection only ever READS the Project checkout: the Daemon owns the
+      // only write this pass may cause (the Home Repo commit).
+      projectPath: evidence.project.path,
+      agentId: evidence.agent.id,
+      agentRole: evidence.agent.role,
+      agentInstructions: evidence.agent.instructions,
+      harnessId: evidence.agent.harness,
+      objective:
+        "Reflect on this completed Mission and report at most one durable lesson as a single JSON object.",
+      contextPrompt: prompt,
+      permissionMode: "read-only",
+      ...harnessScopedAgentOptions(evidence.agent, evidence.agent.harness),
+      worktreePreference: evidence.agent.worktreePreference,
+      continuity: {
+        mode: "fresh",
+        nativeSessionId: null,
+        handoffPacketId: null,
+        turnIndex: 1,
+        reason: null,
+      },
+    };
+
+    let output = "";
+    let failure: string | null = null;
+    try {
+      for await (const event of adapter.run(request, controller.signal)) {
+        if (event.type === "output") output += event.text;
+        else if (event.type === "failed") {
+          failure = event.reason;
+          break;
+        } else if (event.type === "completed") break;
+      }
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    } finally {
+      clearTimeout(timer);
+      this.controllers.delete(controller);
+    }
+    if (controller.signal.aborted && !this.shuttingDown) {
+      return { ok: false, reason: "the reflection turn timed out" };
+    }
+    if (this.shuttingDown) {
+      return { ok: false, reason: "the Daemon is shutting down" };
+    }
+    if (failure !== null) {
+      return { ok: false, reason: `the reflection turn failed: ${failure}` };
+    }
+    const parsed = parseEvolutionReflection(output);
+    if (!parsed.ok) return { ok: false, reason: parsed.reason };
+    return { ok: true, reflection: parsed.reflection };
+  }
+
+  /** The clearest regression a later Mission observed while the rule was live. */
+  private findRegressionEvidence(evolution: EvolutionRecord): string | null {
+    const missions = this.store
+      .listMissions(evolution.projectId)
+      .filter(
+        (mission) =>
+          mission.id !== evolution.missionId &&
+          mission.createdAt > evolution.appliedAt,
+      );
+    for (const mission of missions) {
+      const friction = this.store
+        .listFriction(mission.id)
+        .filter((record) => REGRESSION_FRICTION_KINDS.includes(record.kind));
+      if (friction.length === 0) continue;
+      // The rule must actually have been IN FORCE, or the friction says nothing
+      // about this Evolution.
+      const inForce = this.store
+        .listContextSnapshots(mission.id)
+        .some((snapshot) => snapshot.includedRuleIds.includes(evolution.targetId));
+      if (!inForce) continue;
+      const first = friction[0]!;
+      return `Mission ${mission.id} ("${mission.objective}") recorded ${first.kind}: ${first.message}`;
+    }
+    return null;
+  }
+}
+
+function skipped(missionId: string, reason: string): EvolutionReflectionOutcome {
+  return { missionId, status: "skipped", evolution: null, reason };
+}
+
+/**
+ * The model's own `signal` is honored only when the Daemon observed it; a
+ * signal invented by the model is replaced by the strongest observed one, so
+ * an Evolution can never claim evidence the Mission does not contain.
+ */
+function pickSignal(
+  proposed: EvolutionSignal | null,
+  observed: readonly EvolutionSignal[],
+): EvolutionSignal {
+  if (proposed !== null && observed.includes(proposed)) return proposed;
+  return observed[0] ?? "friction";
+}
+
+function evidenceFor(
+  evidence: ReflectionEvidence,
+  reflection: EvolutionReflection,
+  signal: EvolutionSignal,
+): EvolutionEvidence {
+  const lastSnapshot = evidence.snapshots.at(-1) ?? null;
+  const includedRuleIds = [
+    ...new Set(evidence.snapshots.flatMap((snapshot) => snapshot.includedRuleIds)),
+  ].sort();
+  const quote =
+    evidence.interventions[0]?.message ??
+    evidence.friction[0]?.message ??
+    evidence.reviews.find((review) => review.verdict === "rejected")?.summary ??
+    describeOutcome(evidence);
+  return {
+    missionObjective: evidence.mission.objective,
+    outcome: describeOutcome(evidence),
+    signal,
+    harnessId: evidence.agent.harness,
+    frictionIds: evidence.friction.map((record) => record.id),
+    contextSnapshotIds: evidence.snapshots.map((snapshot) => snapshot.id),
+    homeCommit: lastSnapshot?.homeCommit ?? null,
+    includedRuleIds,
+    lesson: reflection.lesson ?? "",
+    quote,
+  };
+}
+
+/** The human-readable Mission outcome an Evolution is attributed to. */
+function describeOutcome(evidence: {
+  acceptance: MissionAcceptanceRecord | null;
+  friction: FrictionRecord[];
+}): string {
+  if (evidence.acceptance !== null) {
+    return `accepted via ${evidence.acceptance.strategy}`;
+  }
+  return `completed with ${evidence.friction.length} friction event(s)`;
+}
+
+/** The revert commit's message: what was withdrawn, and why. */
+function revertCommitMessage(
+  evolution: EvolutionRecord,
+  reason: string,
+): string {
+  return [
+    `revert(evolution): ${evolution.title}`,
+    "",
+    `Reverts Evolution commit ${evolution.commitHash} (${evolution.targetPath}).`,
+    "",
+    `Kuro-Evolution-Id: ${evolution.id}`,
+    `Kuro-Evolution-Revert-Of: ${evolution.commitHash}`,
+    `Kuro-Evolution-Reason: ${reason.replace(/\s+/g, " ").trim()}`,
+  ].join("\n");
+}
+
+/**
+ * The deterministic reflection prompt. Static instructions first, the evidence
+ * last, and the response contract stated once — the same shape the Context
+ * Compiler uses, so a provider prompt cache stays useful across passes.
+ */
+function buildReflectionPrompt(input: {
+  mission: MissionRecord;
+  project: ProjectBinding;
+  agent: AgentDefinition;
+  friction: FrictionRecord[];
+  reviews: MissionReviewRecord[];
+  interventions: HumanInterventionRecord[];
+  acceptance: MissionAcceptanceRecord | null;
+  snapshots: ContextSnapshotRecord[];
+  signals: EvolutionSignal[];
+  habits: readonly { id: string; title: string; locked: boolean; body: string }[];
+  agents: readonly {
+    id: string;
+    name: string;
+    locked: boolean;
+    instructions: string;
+  }[];
+  recentEvolutions: readonly EvolutionRecord[];
+}): string {
+  const lines: string[] = [];
+  lines.push(
+    "You are Kuro's post-Mission reflection step (ADR-0005).",
+    "Decide, from the evidence below ONLY, whether this Mission taught ONE durable lesson worth keeping in the Home Repo.",
+    "Nothing durable means zero edits: that is the normal, expected answer.",
+    "",
+    "## Mission",
+    `- Objective: ${input.mission.objective}`,
+    `- Project: ${input.project.name} (${input.project.id})`,
+    `- Leader Agent: ${input.agent.id} on Harness ${input.agent.harness}`,
+    `- Outcome: ${describeOutcome(input)}`,
+    "",
+    "## Observed signals",
+    `- Signals observed by the Daemon: ${input.signals.join(", ")}`,
+  );
+  if (input.friction.length === 0) {
+    lines.push("- Friction: none");
+  } else {
+    lines.push("- Friction:");
+    for (const record of input.friction) {
+      lines.push(`  - [${record.kind}] ${oneLine(record.message)}`);
+    }
+  }
+  for (const review of input.reviews) {
+    lines.push(
+      `- Review ${review.verdict}: ${oneLine(review.summary)}${review.findings.length > 0 ? ` (findings: ${review.findings.map(oneLine).join("; ")})` : ""}`,
+    );
+  }
+  for (const intervention of input.interventions) {
+    lines.push(
+      `- Human intervention (${intervention.strategy}): ${oneLine(intervention.message)}`,
+    );
+  }
+  if (input.acceptance !== null) {
+    lines.push(
+      `- Human acceptance: ${input.acceptance.strategy}${input.acceptance.note ? ` — ${oneLine(input.acceptance.note)}` : ""}`,
+    );
+  }
+
+  lines.push("", "## Context Snapshot provenance");
+  if (input.snapshots.length === 0) {
+    lines.push("- No Context Snapshot was recorded for this Mission.");
+  } else {
+    for (const snapshot of input.snapshots.slice(-4)) {
+      lines.push(
+        `- ${snapshot.id} (${snapshot.scope}) home=${snapshot.homeCommit ?? "unversioned"} tokens=${snapshot.tokenEstimate} included=[${snapshot.includedRuleIds.join(", ")}] excluded=[${snapshot.excludedRuleIds.join(", ")}]`,
+      );
+    }
+  }
+
+  lines.push(
+    "",
+    "## Documents you may refine (choose AT MOST one; edit it in place)",
+  );
+  for (const habit of input.habits) {
+    lines.push(
+      `- habit:${habit.id} "${habit.title}" locked=${habit.locked}`,
+      indent(truncate(habit.body)),
+    );
+  }
+  for (const agent of input.agents) {
+    lines.push(
+      `- agent:${agent.id} "${agent.name}" locked=${agent.locked}`,
+      indent(truncate(agent.instructions)),
+    );
+  }
+
+  if (input.recentEvolutions.length > 0) {
+    lines.push("", "## Recently recorded evolutions (learn from them; never repeat a reverted lesson)");
+    for (const evolution of input.recentEvolutions.slice(0, RECENT_EVOLUTION_LIMIT)) {
+      lines.push(
+        `- ${evolution.title} — status=${evolution.status} target=${evolution.targetKind}:${evolution.targetId}${evolution.rollbackReason ? ` — rolled back: ${oneLine(evolution.rollbackReason)}` : ""}`,
+      );
+    }
+  }
+
+  lines.push(
+    "",
+    "## Rules (enforced in code; a violation is rejected and NOTHING is written)",
+    "- Refine an EXISTING habit or agent document listed above. Never create a document and never rewrite one.",
+    "- Exactly one delta: `append` a new rule line, `replace` ONE existing rule line, or `remove` ONE existing rule line.",
+    "- `content` is a single line (no line breaks, at most 500 characters). `target` for replace/remove is the exact existing rule text.",
+    "- Never edit a `locked=true` document.",
+    "- Never propose changes to tool permissions, the Harness/model/sandbox boundary, safety guardrails, locks, or frontmatter metadata.",
+    "- If nothing durable emerged, answer exactly {\"lesson\": null}.",
+    "",
+    "## Answer with ONE JSON object and no other text",
+    '{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|friction","title":"<short title>","rationale":"<why, citing the evidence>","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}',
+  );
+  return lines.join("\n");
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function truncate(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_PROMPT_BODY_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_PROMPT_BODY_CHARS)}…`;
+}
+
+function indent(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => `    ${line}`)
+    .join("\n");
+}

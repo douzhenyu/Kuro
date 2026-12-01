@@ -10,6 +10,8 @@ import {
   approveMissionPlanInputSchema,
   duplicateAgentInputSchema,
   editMissionPlanInputSchema,
+  evolutionRevertInputSchema,
+  EvolutionGuardrailError,
   InvalidMissionTransitionError,
   keepMissionBranchInputSchema,
   mergeMissionInputSchema,
@@ -27,6 +29,7 @@ import {
   isTerminalMissionState,
   missionFollowUpInputSchema,
   registerProjectInputSchema,
+  setAgentLockedInputSchema,
   setHabitLockedInputSchema,
   setProjectNoteLockedInputSchema,
   squadInputSchema,
@@ -47,6 +50,7 @@ import {
   AgentNotFoundError,
   DocumentConflictError,
   DocumentDirtyError,
+  EvolutionRevertConflictError,
   ExternalSkillsPathConflictError,
   HabitNotFoundError,
   HomeRepoSymlinkEscapeError,
@@ -93,6 +97,8 @@ import {
   PrimaryMergeConflictError,
   ReviewerPermissionError,
 } from "./commander/errors.ts";
+import { EvolutionNotFoundError, type EvolutionService } from "./evolution.ts";
+import type { EvolutionEventBus } from "./eventBus.ts";
 import type { MissionPlanService } from "./commander/plan.ts";
 import type { ContinuityRunner } from "./continuityRunner.ts";
 import {
@@ -106,7 +112,7 @@ import {
   HarnessUnavailableError,
   UnsupportedSquadError,
 } from "./missionRunner.ts";
-import type { RuntimeStore } from "./store.ts";
+import { EvolutionNotRevertibleError, type RuntimeStore } from "./store.ts";
 import { ExternalLaunchError } from "./externalLauncher.ts";
 import { ExternalPathUnsafeError, type WorkbenchService } from "./workbench.ts";
 
@@ -122,6 +128,10 @@ export interface HttpDependencies {
   interventions: WorkerInterventionService;
   /** Workbench read models and safe external-open actions. */
   workbench: WorkbenchService;
+  /** Post-Mission reflection, the Evolution Timeline, and its rollback. */
+  evolution: EvolutionService;
+  /** Live Evolution events for the Desktop micro-notice. */
+  evolutionBus: EvolutionEventBus;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
@@ -211,6 +221,18 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof HabitNotFoundError) {
       return jsonError(c, 404, "habit_not_found", error.message);
+    }
+    if (error instanceof EvolutionNotFoundError) {
+      return jsonError(c, 404, "evolution_not_found", error.message);
+    }
+    if (error instanceof EvolutionGuardrailError) {
+      return jsonError(c, 409, "evolution_guardrail", error.message);
+    }
+    if (error instanceof EvolutionRevertConflictError) {
+      return jsonError(c, 409, "evolution_revert_conflict", error.message);
+    }
+    if (error instanceof EvolutionNotRevertibleError) {
+      return jsonError(c, 409, "evolution_not_revertible", error.message);
     }
     if (error instanceof ProjectNoteNotFoundError) {
       return jsonError(c, 404, "project_note_not_found", error.message);
@@ -421,6 +443,17 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       parsed.data,
     );
     return c.json({ agent }, 201);
+  });
+
+  app.patch("/api/agents/:agentId/lock", async (c) => {
+    const parsed = await readJson(c, setAgentLockedInputSchema);
+    if (!parsed.ok) return parsed.response;
+    const agent = await deps.homeRepo.setAgentLocked(
+      c.req.param("agentId"),
+      parsed.data.locked,
+      parsed.data.expectedRevision,
+    );
+    return c.json({ agent });
   });
 
   app.get("/api/squads", async (c) => {
@@ -1083,6 +1116,84 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       return c.json(result, 202);
     }),
   );
+
+  // ---------------------------------------------------------------------------
+  // Evolution Timeline (ADR-0005)
+  // ---------------------------------------------------------------------------
+
+  app.get("/api/evolutions", (c) => {
+    return c.json({
+      evolutions: deps.evolution.listEvolutions(
+        c.req.query("missionId") ?? undefined,
+      ),
+    });
+  });
+
+  app.get("/api/evolutions/events", async (c) => {
+    c.header("Cache-Control", "no-cache");
+    c.header("Connection", "keep-alive");
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      let chain: Promise<void> = Promise.resolve();
+      const unsubscribe = deps.evolutionBus.subscribe((event) => {
+        if (closed) return;
+        // Serialize live writes so the client observes one evolution at a time.
+        chain = chain
+          .then(() =>
+            stream.writeSSE({
+              event: "evolution-event",
+              data: JSON.stringify(event),
+            }),
+          )
+          .catch(() => undefined);
+      });
+      stream.onAbort(() => {
+        closed = true;
+        unsubscribe();
+      });
+      try {
+        await stream.writeSSE({
+          event: "evolution-ready",
+          data: JSON.stringify({ status: "ok" as const }),
+        });
+        while (!closed) {
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+        }
+      } catch {
+        // Client disconnected.
+      } finally {
+        closed = true;
+        unsubscribe();
+        await chain.catch(() => undefined);
+      }
+    });
+  });
+
+  app.get("/api/evolutions/:evolutionId", async (c) => {
+    return c.json({
+      inspection: await deps.evolution.inspectEvolution(
+        c.req.param("evolutionId"),
+      ),
+    });
+  });
+
+  // A human decision: one-click `git revert` from the Timeline or the quiet
+  // micro-notice. It mutates only the Home Repo (a real revert commit), which is
+  // the same authorization class as locking a Habit, so it needs no control
+  // token — a Harness never learns this endpoint exists.
+  app.post("/api/evolutions/:evolutionId/revert", async (c) => {
+    const parsed = await readJsonOrDefault(c, evolutionRevertInputSchema, {});
+    if (!parsed.ok) return parsed.response;
+    const evolution = await deps.evolution.revert(
+      c.req.param("evolutionId"),
+      {
+        reason:
+          parsed.data.reason ??
+          "you reverted this evolution from the Evolution Timeline",
+      },
+    );
+    return c.json({ evolution });
+  });
 
   app.get("/api/missions/:missionId/events", async (c) => {
     const missionId = c.req.param("missionId");

@@ -1772,6 +1772,8 @@ test("an illegal Mission transition is reported as 409 Conflict", async (t) => {
     interventions: daemon.interventions,
     workbench: daemon.workbench,
     descriptors: daemon.descriptors,
+    evolution: daemon.evolution,
+    evolutionBus: daemon.evolutionBus,
     bus: daemon.bus,
     stateDbPath: daemon.paths.stateDbPath,
     controlToken: daemon.controlToken,

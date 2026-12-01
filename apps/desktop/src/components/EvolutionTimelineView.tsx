@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import {
   AlertCircle,
@@ -8,58 +8,138 @@ import {
   History,
   Lock,
   LockOpen,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  TrendingDown,
 } from "lucide-react";
-import type { ContextBudget, Evolution, Habit } from "@kuro/core";
+import type {
+  AgentDefinition,
+  EvolutionInspection,
+  EvolutionRecord,
+  HabitDocument,
+} from "@kuro/core";
 import { HARNESSES } from "../data/seed";
 import { cn } from "../lib/cn";
+import type { KuroApiClient } from "../lib/api";
+import {
+  describeEvolutionError,
+  evolutionSignalLabel,
+  evolutionStatusLabel,
+  evolutionTargetLock,
+  evolutionTokenSummary,
+  filterEvolutions,
+  formatEvolutionTime,
+  shortCommit,
+  type EvolutionFilter,
+} from "./evolutionState.ts";
 
 interface EvolutionTimelineViewProps {
-  evolutions: Evolution[];
-  habits: Habit[];
-  budget: ContextBudget;
-  onRevertEvolution: (evolutionId: string) => void;
-  onReapplyEvolution: (evolutionId: string) => void;
-  onToggleHabitLock: (habitId: string) => void;
-  onSimulateAutoRollback: () => void;
+  api: KuroApiClient;
+  evolutions: EvolutionRecord[];
+  habits: HabitDocument[];
+  agents: AgentDefinition[];
+  loading: boolean;
+  error: string | null;
+  /** The commit the quiet micro-notice asked the Timeline to open. */
+  focusedEvolutionId: string | null;
+  /** The Evolution whose rollback or lock toggle is currently in flight. */
+  pendingEvolutionId: string | null;
+  onRefresh: () => void;
+  onRevert: (evolution: EvolutionRecord) => void;
+  onToggleLock: (evolution: EvolutionRecord) => void;
 }
 
+/**
+ * The live Evolution Timeline (ADR-0005): every row is a REAL Home Repo commit,
+ * linked to the Friction and Context Snapshots that caused it, reversible with
+ * one click. There is no approval queue: applied Evolutions are simply listed.
+ */
 export function EvolutionTimelineView({
+  api,
   evolutions,
   habits,
-  budget,
-  onRevertEvolution,
-  onReapplyEvolution,
-  onToggleHabitLock,
-  onSimulateAutoRollback,
+  agents,
+  loading,
+  error,
+  focusedEvolutionId,
+  pendingEvolutionId,
+  onRefresh,
+  onRevert,
+  onToggleLock,
 }: EvolutionTimelineViewProps) {
-  const [filter, setFilter] = useState<"all" | "applied" | "reverted">("all");
-  const filtered = evolutions.filter((e) => {
-    if (filter === "applied") return e.status === "applied";
-    if (filter === "reverted") return e.status === "reverted" || e.status === "auto-reverted";
-    return true;
-  });
-
+  const [filter, setFilter] = useState<EvolutionFilter>("all");
   const [selectedId, setSelectedId] = useState<string>(evolutions[0]?.id ?? "");
-  const selected = filtered.find((e) => e.id === selectedId) ?? filtered[0] ?? null;
+  const [inspection, setInspection] = useState<EvolutionInspection | null>(null);
+  const [inspectionError, setInspectionError] = useState<string | null>(null);
+  const [inspectionLoading, setInspectionLoading] = useState(false);
 
-  const appliedCount = evolutions.filter((e) => e.status === "applied").length;
-  const autoRevertedCount = evolutions.filter((e) => e.status === "auto-reverted").length;
+  // The micro-notice's "Inspect" action focuses one commit, and selecting a row
+  // moves the detail pane with it.
+  useEffect(() => {
+    if (focusedEvolutionId !== null) {
+      setSelectedId(focusedEvolutionId);
+      setFilter("all");
+    }
+  }, [focusedEvolutionId]);
+
+  const filtered = useMemo(
+    () => filterEvolutions(evolutions, filter),
+    [evolutions, filter],
+  );
+  const selected =
+    filtered.find((evolution) => evolution.id === selectedId) ??
+    filtered[0] ??
+    null;
+
+  // The detail pane loads the authoritative commit patch and evidence for the
+  // selected Evolution, so a stale list row can never invent a diff.
+  useEffect(() => {
+    if (selected === null) {
+      setInspection(null);
+      return;
+    }
+    let cancelled = false;
+    setInspectionLoading(true);
+    setInspectionError(null);
+    void api
+      .getEvolution(selected.id)
+      .then((next) => {
+        if (!cancelled) setInspection(next);
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) setInspectionError(describeEvolutionError(cause));
+      })
+      .finally(() => {
+        if (!cancelled) setInspectionLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, selected?.id]);
+
+  const appliedCount = evolutions.filter(
+    (evolution) => evolution.status === "applied",
+  ).length;
+  const autoRevertedCount = evolutions.filter(
+    (evolution) => evolution.status === "auto-reverted",
+  ).length;
   const savedTokens = evolutions
-    .filter((e) => e.status === "applied" && e.gate.tokenDelta < 0)
-    .reduce((sum, e) => sum + Math.abs(e.gate.tokenDelta), 0);
-
-  const linkedHabit = selected?.resultingHabit
-    ? habits.find((h) => h.id === selected.resultingHabit?.id)
-    : undefined;
+    .filter((evolution) => evolution.status === "applied")
+    .reduce(
+      (sum, evolution) => (evolution.tokenDelta < 0 ? sum + -evolution.tokenDelta : sum),
+      0,
+    );
+  const pinnedTokens = habits.reduce(
+    (sum, habit) => sum + Math.ceil(habit.body.length * 0.65),
+    0,
+  );
+  const lock = selected === null ? { found: false, locked: false } : evolutionTargetLock(selected, habits, agents);
+  const pending = selected !== null && pendingEvolutionId === selected.id;
 
   return (
     <main className="flex h-full min-w-0 flex-1 flex-col bg-white">
-      {/* Header */}
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-[#ECECE9] px-6">
         <div className="flex items-center gap-2.5">
           <History className="h-4 w-4 text-[#1D1D1F]" />
@@ -74,20 +154,20 @@ export function EvolutionTimelineView({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={onSimulateAutoRollback}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6E6E3] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#515155] transition-colors hover:bg-[#F5F5F3] hover:text-[#1D1D1F]"
+            onClick={onRefresh}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6E6E3] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#515155] transition-colors hover:bg-[#F5F5F3] hover:text-[#1D1D1F] disabled:opacity-50"
           >
-            <ShieldAlert className="h-3.5 w-3.5 text-[#D97706]" />
-            <span>模拟退化自动回滚</span>
+            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+            <span>刷新</span>
           </button>
           <span className="hidden items-center gap-1 rounded-md border border-[#E8E8E5] bg-[#FAFAFA] px-2 py-1 font-mono text-[11px] text-[#6E6E73] sm:inline-flex">
             <GitCommitHorizontal className="h-3.5 w-3.5 text-[#059669]" />
-            ~/kuro-home (main)
+            Home Repo Git
           </span>
         </div>
       </header>
 
-      {/* Telemetry KPI Strip */}
       <div className="grid shrink-0 grid-cols-2 gap-3 border-b border-[#ECECE9] bg-[#FBFBFB] px-6 py-3 lg:grid-cols-4">
         <KpiCard
           icon={<Sparkles className="h-3.5 w-3.5 text-[#1D1D1F]" />}
@@ -97,15 +177,19 @@ export function EvolutionTimelineView({
         />
         <KpiCard
           icon={<ShieldCheck className="h-3.5 w-3.5 text-[#059669]" />}
-          label="硬预算水位"
-          value={`${budget.totalTokens} / ${budget.capTokens}`}
-          sub={savedTokens > 0 ? `已自动淘汰节省 ${savedTokens} tok` : "超出时自动精简旧规则"}
+          label="规则体积"
+          value={`${pinnedTokens} tok`}
+          sub={
+            savedTokens > 0
+              ? `已自动精简节省 ${savedTokens} tok`
+              : `${habits.length} 条 Habit 正在编译`
+          }
         />
         <KpiCard
-          icon={<TrendingDown className="h-3.5 w-3.5 text-[#2563EB]" />}
-          label="重复纠正趋势"
-          value="-64%"
-          sub="近 7 天跨 Harness 统计"
+          icon={<GitCommitHorizontal className="h-3.5 w-3.5 text-[#2563EB]" />}
+          label="可追溯提交"
+          value={`${evolutions.length} 条`}
+          sub="每条都链接 Friction 证据"
         />
         <KpiCard
           icon={<RotateCcw className="h-3.5 w-3.5 text-[#D97706]" />}
@@ -115,8 +199,14 @@ export function EvolutionTimelineView({
         />
       </div>
 
+      {error !== null && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-[#FECACA] bg-[#FEF2F2] px-6 py-2 text-[12px] text-[#B91C1C]">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1">
-        {/* Left Timeline Stream */}
         <div className="flex w-[310px] shrink-0 flex-col border-r border-[#ECECE9] bg-[#FBFBFB]">
           <div className="flex items-center gap-1 border-b border-[#ECECE9] p-2.5">
             {(
@@ -146,13 +236,13 @@ export function EvolutionTimelineView({
           </div>
 
           <div className="flex-1 space-y-1.5 overflow-y-auto p-2.5">
-            {filtered.map((evo) => {
-              const isSelected = selected?.id === evo.id;
+            {filtered.map((evolution) => {
+              const isSelected = selected?.id === evolution.id;
               return (
                 <button
-                  key={evo.id}
+                  key={evolution.id}
                   type="button"
-                  onClick={() => setSelectedId(evo.id)}
+                  onClick={() => setSelectedId(evolution.id)}
                   className={cn(
                     "w-full rounded-xl border p-3 text-left transition-all",
                     isSelected
@@ -161,53 +251,61 @@ export function EvolutionTimelineView({
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <StatusPill status={evo.status} />
-                    <span className="font-mono text-[10.5px] text-[#86868B]">{evo.commitHash}</span>
+                    <StatusPill status={evolution.status} />
+                    <span className="font-mono text-[10.5px] text-[#86868B]">
+                      {shortCommit(evolution.commitHash)}
+                    </span>
                   </div>
                   <div
                     className={cn(
                       "mt-1.5 text-[12.5px] font-semibold leading-snug",
-                      evo.status === "applied"
+                      evolution.status === "applied"
                         ? "text-[#1D1D1F]"
                         : "text-[#6E6E73] line-through decoration-[#C7C7CC]",
                     )}
                   >
-                    {evo.title}
+                    {evolution.title}
                   </div>
                   <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-[#86868B]">
-                    <span>{evo.appliedAt}</span>
+                    <span>{formatEvolutionTime(evolution.appliedAt)}</span>
                     <span
                       className={cn(
                         "font-mono font-medium tabular-nums",
-                        evo.gate.tokenDelta < 0
+                        evolution.tokenDelta < 0
                           ? "text-[#059669]"
-                          : evo.gate.tokenDelta === 0
-                            ? "text-[#86868B]"
-                            : "text-[#515155]",
+                          : "text-[#86868B]",
                       )}
                     >
-                      {evo.gate.tokenDelta > 0 ? `+${evo.gate.tokenDelta}` : evo.gate.tokenDelta} tok
+                      {evolutionTokenSummary(evolution)}
                     </span>
                   </div>
                 </button>
               );
             })}
+            {filtered.length === 0 && (
+              <p className="px-2 py-6 text-center text-[12px] leading-relaxed text-[#86868B]">
+                {loading
+                  ? "正在读取 Home Repo 进化历史…"
+                  : "还没有任何自主进化：Kuro 只在真的学到东西时才提交。"}
+              </p>
+            )}
           </div>
         </div>
 
-        {/* Right Detail Surface */}
         {selected ? (
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-white">
             <div className="border-b border-[#F0F0ED] px-6 py-4">
               <div className="flex flex-wrap items-center gap-2">
                 <StatusPill status={selected.status} />
                 <span className="rounded-full bg-[#F4F4F2] px-2 py-0.5 text-[10.5px] font-medium text-[#515155]">
-                  {selected.signalLabel}
+                  {evolutionSignalLabel(selected.signal)}
                 </span>
                 <span className="font-mono text-[11px] text-[#86868B]">
-                  commit {selected.commitHash}
+                  commit {shortCommit(selected.commitHash)}
                 </span>
-                <span className="text-[11px] text-[#9A9AA0]">· {selected.appliedAt}</span>
+                <span className="text-[11px] text-[#9A9AA0]">
+                  · {formatEvolutionTime(selected.appliedAt)}
+                </span>
               </div>
               <h2 className="mt-1.5 text-[17px] font-semibold tracking-[-0.015em] text-[#1D1D1F]">
                 {selected.title}
@@ -223,16 +321,16 @@ export function EvolutionTimelineView({
               )}
             </div>
 
-            {/* 3-Column Audit Grid */}
             <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto bg-[#FAFAFA] p-6 xl:grid-cols-3">
-              {/* Col 1: Triggering Friction */}
               <div className="flex flex-col rounded-xl border border-[#E8E8E5] bg-white p-4 shadow-2xs">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
                     <AlertCircle className="h-3.5 w-3.5 text-[#D97706]" />
                     1. 触发摩擦现场
                   </span>
-                  <span className="text-[11px] text-[#86868B]">{selected.evidence.timestamp}</span>
+                  <span className="text-[11px] text-[#86868B]">
+                    {formatEvolutionTime(selected.appliedAt)}
+                  </span>
                 </div>
 
                 <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[12.5px] leading-relaxed text-[#78350F]">
@@ -240,37 +338,41 @@ export function EvolutionTimelineView({
                 </div>
 
                 <div className="mt-3 space-y-2 text-[12px]">
-                  <div className="flex items-center justify-between border-b border-[#F2F2EF] pb-2">
-                    <span className="text-[#86868B]">来源线程</span>
-                    <span className="max-w-[180px] truncate font-medium text-[#1D1D1F]">
-                      {selected.evidence.threadTitle}
-                    </span>
-                  </div>
+                  <EvidenceRow
+                    label="Mission 目标"
+                    value={selected.evidence.missionObjective}
+                  />
+                  <EvidenceRow label="结果" value={selected.evidence.outcome} />
                   <div className="flex items-center justify-between border-b border-[#F2F2EF] pb-2">
                     <span className="text-[#86868B]">观测 Harness</span>
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                        HARNESSES[selected.evidence.harness].bgTintClass,
-                        HARNESSES[selected.evidence.harness].textClass,
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          "h-1.5 w-1.5 rounded-full",
-                          HARNESSES[selected.evidence.harness].dotClass,
-                        )}
-                      />
-                      {HARNESSES[selected.evidence.harness].name}
-                    </span>
+                    <HarnessBadge harnessId={selected.evidence.harnessId} />
                   </div>
+                  <EvidenceRow
+                    label="Friction 证据"
+                    value={
+                      selected.evidence.frictionIds.length === 0
+                        ? "无（基于验收/Review 结果）"
+                        : selected.evidence.frictionIds.join(", ")
+                    }
+                  />
+                  {inspection !== null && inspection.friction.length > 0 && (
+                    <ul className="space-y-1 rounded-lg border border-[#F0F0ED] bg-[#FAFAFA] p-2.5 text-[11.5px] text-[#515155]">
+                      {inspection.friction.map((record) => (
+                        <li key={record.id} className="leading-snug">
+                          <span className="font-mono text-[10.5px] text-[#86868B]">
+                            [{record.kind}]
+                          </span>{" "}
+                          {record.message}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   <p className="pt-1 text-[11.5px] leading-relaxed text-[#6E6E73]">
-                    {selected.evidence.contextNote}
+                    学到的一课：{selected.evidence.lesson}
                   </p>
                 </div>
               </div>
 
-              {/* Col 2: Atomic Git Diff */}
               <div className="flex flex-col rounded-xl border border-[#E8E8E5] bg-white p-4 shadow-2xs">
                 <div className="mb-3 flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
@@ -278,7 +380,7 @@ export function EvolutionTimelineView({
                     2. Home Repo Git Commit
                   </span>
                   <span className="rounded bg-[#F4F4F2] px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-[#515155]">
-                    {selected.action}
+                    {selected.delta.kind}
                   </span>
                 </div>
 
@@ -286,10 +388,10 @@ export function EvolutionTimelineView({
                   {selected.targetPath}
                 </div>
 
-                <div className="flex-1 overflow-x-auto rounded-lg border border-[#ECECE9] bg-[#FCFCFB] p-2.5 font-mono text-[11.5px] leading-relaxed">
-                  {selected.diffLines.map((line, i) => (
+                <div className="rounded-lg border border-[#ECECE9] bg-[#FCFCFB] p-2.5 font-mono text-[11.5px] leading-relaxed">
+                  {selected.diffLines.map((line, index) => (
                     <div
-                      key={i}
+                      key={`${line.type}-${index}`}
                       className={cn(
                         "rounded px-1.5 py-0.5 whitespace-pre-wrap",
                         line.type === "add" && "bg-[#ECFDF5] text-[#065F46]",
@@ -304,73 +406,111 @@ export function EvolutionTimelineView({
                     </div>
                   ))}
                 </div>
+
+                <div className="mt-2 min-h-0 flex-1 overflow-auto rounded-lg border border-[#ECECE9] bg-white p-2.5">
+                  <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-[#9A9AA0]">
+                    git show {shortCommit(selected.commitHash)}
+                  </div>
+                  {inspectionLoading && (
+                    <p className="text-[11.5px] text-[#86868B]">读取真实 diff…</p>
+                  )}
+                  {inspectionError !== null && (
+                    <p className="text-[11.5px] text-[#B91C1C]">{inspectionError}</p>
+                  )}
+                  {inspection !== null && inspection.patch.trim().length > 0 && (
+                    <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed whitespace-pre text-[#3A3A3D]">
+                      {inspection.patch}
+                    </pre>
+                  )}
+                </div>
               </div>
 
-              {/* Col 3: Budget & Regression Telemetry */}
               <div className="flex flex-col rounded-xl border border-[#E8E8E5] bg-white p-4 shadow-2xs">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
                     <ShieldCheck className="h-3.5 w-3.5 text-[#059669]" />
-                    3. 系统不变量与效果追踪
+                    3. 系统不变量与归因
                   </span>
                   <span
                     className={cn(
                       "rounded-full px-2 py-0.5 text-[10.5px] font-semibold",
-                      selected.frictionImpact.status === "regressed"
-                        ? "bg-[#FEF2F2] text-[#B91C1C]"
-                        : "bg-[#ECFDF5] text-[#059669]",
+                      selected.status === "applied"
+                        ? "bg-[#ECFDF5] text-[#059669]"
+                        : "bg-[#FEF2F2] text-[#B91C1C]",
                     )}
                   >
-                    {selected.frictionImpact.status === "regressed"
-                      ? "REVERTED"
-                      : selected.frictionImpact.status === "improved"
-                        ? "VERIFIED"
-                        : "WATCHING"}
+                    {selected.status === "applied" ? "IN FORCE" : "REVERTED"}
                   </span>
                 </div>
 
                 <div className="space-y-2.5 text-[12px]">
                   <GuardRow
-                    title="上线后摩擦率监测"
-                    value={selected.frictionImpact.summary}
-                    ok={selected.frictionImpact.status !== "regressed"}
+                    title="目标文档锁"
+                    value={
+                      !lock.found
+                        ? "文档已不在 Home Repo 中"
+                        : lock.locked
+                          ? "已锁定为铁律，自主进化永不修改"
+                          : "未锁定，Kuro 可继续自主优化"
+                    }
+                    ok={!lock.locked}
                   />
                   <GuardRow
-                    title="硬预算天花板检查"
-                    value={`${selected.gate.budgetAfterTokens} / ${selected.gate.budgetCapTokens} tok（${
-                      selected.gate.tokenDelta < 0
-                        ? `净节省 ${Math.abs(selected.gate.tokenDelta)} tok`
-                        : `+${selected.gate.tokenDelta} tok`
-                    }）`}
+                    title="上下文体积变化"
+                    value={evolutionTokenSummary(selected)}
                     ok
                   />
-                  <GuardRow title="冲突与门禁" value={selected.gate.conflictDetail} ok={selected.gate.conflictStatus === "clean"} />
-                  <GuardRow title="作用域" value={selected.gate.matchedScope} ok />
+                  <GuardRow
+                    title="Context Snapshot 归因"
+                    value={
+                      selected.evidence.contextSnapshotIds.length === 0
+                        ? "无快照（Mission 未编译上下文）"
+                        : `${selected.evidence.contextSnapshotIds
+                            .map((id) => id.slice(0, 8))
+                            .join(", ")} · home ${selected.evidence.homeCommit?.slice(0, 7) ?? "unversioned"}`
+                    }
+                    ok
+                  />
+                  <GuardRow
+                    title="生效规则"
+                    value={
+                      selected.evidence.includedRuleIds.length === 0
+                        ? "该 Mission 没有编译任何规则"
+                        : `包含 ${selected.targetId}，共 ${selected.evidence.includedRuleIds.length} 条规则`
+                    }
+                    ok
+                  />
+                  <GuardRow
+                    title="提交可追溯性"
+                    value={`base ${shortCommit(selected.baseCommit)} → commit ${shortCommit(selected.commitHash)}${selected.revertCommit ? ` → revert ${shortCommit(selected.revertCommit)}` : ""}`}
+                    ok
+                  />
                 </div>
               </div>
             </div>
 
-            {/* Bottom Control Bar: Revert / Lock (Not approval!) */}
             <div className="flex items-center justify-between border-t border-[#ECECE9] bg-white px-6 py-3.5">
               <div className="text-[12px] text-[#6E6E73]">
                 {selected.status === "applied"
-                  ? `该进化已自动生效并同步给全部 4 个 Harness（commit ${selected.commitHash}）。不满意随时一键回滚。`
-                  : `该提交已处于回滚状态，不会再被注入到任何 Harness。`}
+                  ? `该进化已提交到 Home Repo（commit ${shortCommit(selected.commitHash)}）并自动注入全部 Harness。不满意随时一键回滚。`
+                  : "该提交已回滚，不会再被注入到任何 Harness。"}
               </div>
 
               <div className="flex items-center gap-2">
-                {selected.status === "applied" && linkedHabit && (
+                {lock.found && (
                   <button
                     type="button"
-                    onClick={() => onToggleHabitLock(linkedHabit.id)}
+                    disabled={pending}
+                    onClick={() => onToggleLock(selected)}
+                    title={lock.locked ? "Unlock" : "Lock"}
                     className={cn(
-                      "inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[12.5px] font-medium transition-colors",
-                      linkedHabit.locked
+                      "inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[12.5px] font-medium transition-colors disabled:opacity-50",
+                      lock.locked
                         ? "border-[#1D1D1F] bg-[#1D1D1F] text-white"
                         : "border-[#E5E5E2] bg-white text-[#3A3A3D] hover:bg-[#F5F5F3]",
                     )}
                   >
-                    {linkedHabit.locked ? (
+                    {lock.locked ? (
                       <>
                         <Lock className="h-3.5 w-3.5" />
                         <span>已锁定为铁律</span>
@@ -388,22 +528,19 @@ export function EvolutionTimelineView({
                   <motion.button
                     whileTap={{ scale: 0.97 }}
                     type="button"
-                    onClick={() => onRevertEvolution(selected.id)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-[12.5px] font-medium text-[#B91C1C] transition-colors hover:bg-[#FEE2E2]"
+                    disabled={pending}
+                    onClick={() => onRevert(selected)}
+                    title="Undo"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-[12.5px] font-medium text-[#B91C1C] transition-colors hover:bg-[#FEE2E2] disabled:opacity-50"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
-                    <span>一键 Git Revert</span>
+                    <span>{pending ? "正在 git revert…" : "一键 Git Revert"}</span>
                   </motion.button>
                 ) : (
-                  <motion.button
-                    whileTap={{ scale: 0.97 }}
-                    type="button"
-                    onClick={() => onReapplyEvolution(selected.id)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#1D1D1F] px-4 py-2 text-[12.5px] font-medium text-white transition-colors hover:bg-[#3A3A3D]"
-                  >
+                  <span className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E5E2] bg-[#FAFAFA] px-4 py-2 text-[12.5px] font-medium text-[#6E6E73]">
                     <GitCommitHorizontal className="h-4 w-4" />
-                    <span>重新应用该进化</span>
-                  </motion.button>
+                    <span>{evolutionStatusLabel(selected.status)}</span>
+                  </span>
                 )}
               </div>
             </div>
@@ -443,7 +580,40 @@ function KpiCard({
   );
 }
 
-function StatusPill({ status }: { status: Evolution["status"] }) {
+function EvidenceRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-start justify-between gap-3 border-b border-[#F2F2EF] pb-2">
+      <span className="shrink-0 text-[#86868B]">{label}</span>
+      <span className="max-w-[200px] truncate text-right font-medium text-[#1D1D1F]">
+        {value}
+      </span>
+    </div>
+  );
+}
+
+function HarnessBadge({ harnessId }: { harnessId: string | null }) {
+  const info =
+    harnessId !== null && harnessId in HARNESSES
+      ? HARNESSES[harnessId as keyof typeof HARNESSES]
+      : null;
+  if (info === null) {
+    return <span className="text-[11.5px] text-[#86868B]">{harnessId ?? "未知"}</span>;
+  }
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+        info.bgTintClass,
+        info.textClass,
+      )}
+    >
+      <span className={cn("h-1.5 w-1.5 rounded-full", info.dotClass)} />
+      {info.name}
+    </span>
+  );
+}
+
+function StatusPill({ status }: { status: EvolutionRecord["status"] }) {
   if (status === "applied") {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-[#ECFDF5] px-2 py-0.5 text-[10.5px] font-medium text-[#059669]">
@@ -468,11 +638,21 @@ function StatusPill({ status }: { status: Evolution["status"] }) {
   );
 }
 
-function GuardRow({ title, value, ok }: { title: string; value: string; ok: boolean }) {
+function GuardRow({
+  title,
+  value,
+  ok,
+}: {
+  title: string;
+  value: string;
+  ok: boolean;
+}) {
   return (
     <div className="rounded-lg border border-[#F0F0ED] bg-[#FAFAFA] p-2.5">
       <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#515155]">
-        <CheckCircle2 className={cn("h-3.5 w-3.5", ok ? "text-[#059669]" : "text-[#D97706]")} />
+        <CheckCircle2
+          className={cn("h-3.5 w-3.5", ok ? "text-[#059669]" : "text-[#D97706]")}
+        />
         <span>{title}</span>
       </div>
       <p className="mt-1 text-[12px] leading-snug text-[#1D1D1F]">{value}</p>

@@ -6,6 +6,7 @@ export * from "./harness.ts";
 export * from "./permission.ts";
 export * from "./workspace.ts";
 export * from "./mission.ts";
+export * from "./evolution.ts";
 export * from "./commander.ts";
 export * from "./usage.ts";
 export * from "./overlap.ts";

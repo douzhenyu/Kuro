@@ -509,6 +509,70 @@ export async function gitCommitStaged(
   return head;
 }
 
+/**
+ * Reverts one commit in the Home Repo, creating a real revert commit with
+ * Kuro's own identity and every repository hook disabled (a `post-commit` hook
+ * would otherwise run arbitrary code inside the Daemon). `git revert` is used
+ * instead of a hard reset so the user's history keeps BOTH the Evolution and
+ * the fact that it was withdrawn, which is what the Evolution Timeline shows.
+ *
+ * A conflict means the refined document changed after the Evolution landed; the
+ * revert is aborted (`--abort` leaves the branch exactly as it was) and the
+ * failure is surfaced instead of half-applying a rollback.
+ */
+export async function gitRevert(
+  cwd: string,
+  commit: string,
+  message: string,
+): Promise<string> {
+  try {
+    await git(cwd, [
+      ...COMMIT_IDENTITY,
+      "-c",
+      DISABLED_HOOKS_PATH,
+      "revert",
+      "--no-commit",
+      commit,
+    ]);
+    await git(cwd, [
+      ...COMMIT_IDENTITY,
+      "-c",
+      DISABLED_HOOKS_PATH,
+      "commit",
+      "--no-verify",
+      "-m",
+      message,
+    ]);
+  } catch (error) {
+    await git(cwd, ["revert", "--abort"]).catch(() => {
+      // Nothing to abort (the conflict was already cleaned up): the original
+      // failure is the one worth reporting.
+    });
+    throw error;
+  }
+  const head = await gitHead(cwd);
+  if (!head) throw new Error(`git revert did not produce a HEAD in ${cwd}`);
+  return head;
+}
+
+/** The exact unified diff of one commit, with no commit header noise. */
+export async function gitShowCommitPatch(
+  cwd: string,
+  commit: string,
+): Promise<string> {
+  return git(cwd, [
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "show",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--format=",
+    "--patch",
+    commit,
+  ], { trim: false });
+}
+
 export async function gitPathsChanged(
   cwd: string,
   paths: readonly string[],

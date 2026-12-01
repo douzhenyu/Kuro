@@ -21,6 +21,10 @@ import type {
   HumanInterventionOutcome,
   HumanInterventionRecord,
   HumanInterventionStrategy,
+  EvolutionRecord,
+  EvolutionSignal,
+  EvolutionStatus,
+  EvolutionTargetKind,
   InterruptedRecoverySummary,
   PermissionRequestRecord,
   PermissionRequestState,
@@ -171,6 +175,32 @@ interface MissionAcceptanceRow {
   created_at: string;
 }
 
+interface EvolutionRow {
+  id: string;
+  mission_id: string;
+  project_id: string;
+  target_kind: string;
+  target_id: string;
+  target_title: string;
+  target_path: string;
+  action: string;
+  title: string;
+  signal: string;
+  rationale: string;
+  delta: string;
+  base_commit: string;
+  commit_hash: string;
+  status: string;
+  revert_commit: string | null;
+  rollback_reason: string | null;
+  evidence: string;
+  diff_lines: string;
+  token_delta: number;
+  created_at: string;
+  applied_at: string;
+  reverted_at: string | null;
+}
+
 interface MissionBriefRow {
   mission_id: string;
   goal: string;
@@ -300,6 +330,23 @@ export class DaemonAlreadyRunningError extends Error {
     super(`Another Kuro Daemon already owns the runtime store ${stateDbPath}`);
     this.name = "DaemonAlreadyRunningError";
     this.stateDbPath = stateDbPath;
+  }
+}
+
+/**
+ * An Evolution that is not applied (already reverted, or unknown) cannot be
+ * reverted again: two clicks, or a manual revert racing the automatic
+ * regression rollback, must never create a second revert commit.
+ */
+export class EvolutionNotRevertibleError extends Error {
+  readonly evolutionId: string;
+  readonly status: string;
+
+  constructor(evolutionId: string, status: string) {
+    super(`Evolution ${evolutionId} is not applied (status: ${status})`);
+    this.name = "EvolutionNotRevertibleError";
+    this.evolutionId = evolutionId;
+    this.status = status;
   }
 }
 
@@ -514,6 +561,35 @@ export interface CreateContextSnapshotInput {
   contentHash: string;
   staticPrefixHash: string;
   prompt: string;
+}
+
+/** One applied Evolution; every field is proof of the commit it names. */
+export interface CreateEvolutionInput {
+  id: string;
+  missionId: string;
+  projectId: string;
+  targetKind: EvolutionTargetKind;
+  targetId: string;
+  targetTitle: string;
+  targetPath: string;
+  action: "update";
+  title: string;
+  signal: EvolutionSignal;
+  rationale: string;
+  delta: EvolutionRecord["delta"];
+  baseCommit: string;
+  commitHash: string;
+  status?: EvolutionStatus;
+  evidence: EvolutionRecord["evidence"];
+  diffLines: EvolutionRecord["diffLines"];
+  tokenDelta: number;
+}
+
+export interface RevertEvolutionInput {
+  status: Exclude<EvolutionStatus, "applied">;
+  revertCommit: string;
+  rollbackReason: string;
+  revertedAt?: string;
 }
 
 const SCHEMA = `
@@ -759,6 +835,40 @@ CREATE TABLE IF NOT EXISTS permission_requests (
   decided_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS evolutions (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  project_id TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  target_title TEXT NOT NULL,
+  target_path TEXT NOT NULL,
+  action TEXT NOT NULL,
+  title TEXT NOT NULL,
+  signal TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  delta TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  commit_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  revert_commit TEXT,
+  rollback_reason TEXT,
+  evidence TEXT NOT NULL,
+  diff_lines TEXT NOT NULL,
+  token_delta INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  applied_at TEXT NOT NULL,
+  reverted_at TEXT
+);
+
+-- The Evolution Timeline's provenance is append-only: a reverted Evolution keeps
+-- its row (and its commit link) so the audit trail never forgets what happened.
+CREATE TRIGGER IF NOT EXISTS evolutions_no_delete
+BEFORE DELETE ON evolutions
+BEGIN
+  SELECT RAISE(ABORT, 'Evolutions are never deleted');
+END;
+
 CREATE TABLE IF NOT EXISTS mission_acceptances (
   id TEXT PRIMARY KEY,
   mission_id TEXT NOT NULL UNIQUE REFERENCES missions(id),
@@ -794,6 +904,8 @@ CREATE INDEX IF NOT EXISTS idx_context_snapshots_mission ON context_snapshots(mi
 CREATE INDEX IF NOT EXISTS idx_mission_plans_mission ON mission_plans(mission_id, revision);
 CREATE INDEX IF NOT EXISTS idx_mission_reviews_mission ON mission_reviews(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_acceptances_mission ON mission_acceptances(mission_id);
+CREATE INDEX IF NOT EXISTS idx_evolutions_mission ON evolutions(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_evolutions_status ON evolutions(status, applied_at);
 CREATE INDEX IF NOT EXISTS idx_human_interventions_mission ON human_interventions(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_human_interventions_task ON human_interventions(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_permission_requests_mission ON permission_requests(mission_id, created_at);
@@ -1614,6 +1726,115 @@ export class RuntimeStore {
       .prepare("SELECT * FROM mission_acceptances WHERE mission_id = ?")
       .get(missionId) as MissionAcceptanceRow | undefined;
     return row ? toAcceptance(row) : null;
+  }
+
+  /**
+   * Persists one applied Evolution. The row is the Timeline's index into the
+   * real Home Repo commit it names; the commit itself stays authoritative for
+   * the content, and `markEvolutionReverted` is the only mutation it ever takes.
+   */
+  createEvolution(input: CreateEvolutionInput): EvolutionRecord {
+    const timestamp = this.timestamp();
+    this.db
+      .prepare(
+        `INSERT INTO evolutions
+          (id, mission_id, project_id, target_kind, target_id, target_title,
+           target_path, action, title, signal, rationale, delta, base_commit,
+           commit_hash, status, revert_commit, rollback_reason, evidence,
+           diff_lines, token_delta, created_at, applied_at, reverted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.projectId,
+        input.targetKind,
+        input.targetId,
+        input.targetTitle,
+        input.targetPath,
+        input.action,
+        input.title,
+        input.signal,
+        input.rationale,
+        JSON.stringify(input.delta),
+        input.baseCommit,
+        input.commitHash,
+        input.status ?? "applied",
+        null,
+        null,
+        JSON.stringify(input.evidence),
+        JSON.stringify(input.diffLines),
+        input.tokenDelta,
+        timestamp,
+        timestamp,
+        null,
+      );
+    return this.getEvolution(input.id) as EvolutionRecord;
+  }
+
+  getEvolution(evolutionId: string): EvolutionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM evolutions WHERE id = ?")
+      .get(evolutionId) as EvolutionRow | undefined;
+    return row ? toEvolution(row) : null;
+  }
+
+  /** Newest first, so the Timeline renders the most recent evolution on top. */
+  listEvolutions(missionId?: string): EvolutionRecord[] {
+    const rows = (
+      missionId === undefined
+        ? this.db
+            .prepare("SELECT * FROM evolutions ORDER BY applied_at DESC, rowid DESC")
+            .all()
+        : this.db
+            .prepare(
+              "SELECT * FROM evolutions WHERE mission_id = ? ORDER BY applied_at DESC, rowid DESC",
+            )
+            .all(missionId)
+    ) as unknown as EvolutionRow[];
+    return rows.map(toEvolution);
+  }
+
+  /** Every Evolution still in force: the candidates for regression rollback. */
+  listAppliedEvolutions(): EvolutionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM evolutions WHERE status = 'applied' ORDER BY applied_at, rowid",
+      )
+      .all() as unknown as EvolutionRow[];
+    return rows.map(toEvolution);
+  }
+
+  /**
+   * Marks one Evolution withdrawn. Only an APPLIED Evolution may be reverted, so
+   * a second concurrent revert (two clicks, or a manual one racing the automatic
+   * regression rollback) can never create a second revert commit.
+   */
+  markEvolutionReverted(
+    evolutionId: string,
+    input: RevertEvolutionInput,
+  ): EvolutionRecord {
+    const result = this.db
+      .prepare(
+        `UPDATE evolutions
+            SET status = ?, revert_commit = ?, rollback_reason = ?, reverted_at = ?
+          WHERE id = ? AND status = 'applied'`,
+      )
+      .run(
+        input.status,
+        input.revertCommit,
+        input.rollbackReason,
+        input.revertedAt ?? this.timestamp(),
+        evolutionId,
+      );
+    if (Number(result.changes) === 0) {
+      const current = this.getEvolution(evolutionId);
+      throw new EvolutionNotRevertibleError(
+        evolutionId,
+        current?.status ?? "missing",
+      );
+    }
+    return this.getEvolution(evolutionId) as EvolutionRecord;
   }
 
   /** Appends review findings so a rework attempt actually sees them. */
@@ -2527,6 +2748,34 @@ function toIntegration(row: MissionIntegrationRow): MissionIntegrationRecord {
     worktreePath: row.worktree_path,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function toEvolution(row: EvolutionRow): EvolutionRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    projectId: row.project_id,
+    targetKind: row.target_kind as EvolutionTargetKind,
+    targetId: row.target_id,
+    targetTitle: row.target_title,
+    targetPath: row.target_path,
+    action: "update",
+    title: row.title,
+    signal: row.signal as EvolutionSignal,
+    rationale: row.rationale,
+    delta: JSON.parse(row.delta) as EvolutionRecord["delta"],
+    baseCommit: row.base_commit,
+    commitHash: row.commit_hash,
+    status: row.status as EvolutionStatus,
+    revertCommit: row.revert_commit,
+    rollbackReason: row.rollback_reason,
+    evidence: JSON.parse(row.evidence) as EvolutionRecord["evidence"],
+    diffLines: JSON.parse(row.diff_lines) as EvolutionRecord["diffLines"],
+    tokenDelta: row.token_delta,
+    createdAt: row.created_at,
+    appliedAt: row.applied_at,
+    revertedAt: row.reverted_at,
   };
 }
 

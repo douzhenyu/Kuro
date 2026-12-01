@@ -1,49 +1,55 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Sparkles, X } from "lucide-react";
-import {
-  calculateContextBudget,
-  type Evolution,
-  type Habit,
-  type Skill,
+import { AlertCircle, CheckCircle2, Sparkles, X } from "lucide-react";
+import type {
+  AgentDefinition,
+  EvolutionRecord,
+  HabitDocument,
 } from "@kuro/core";
-import {
-  INITIAL_EVOLUTIONS,
-  INITIAL_HABITS,
-  INITIAL_SKILLS,
-} from "./data/seed";
 import { Sidebar, type ActivePage } from "./components/Sidebar";
 import { EvolutionTimelineView } from "./components/EvolutionTimelineView";
+import { describeEvolutionError } from "./components/evolutionState";
 import { HomeRepoView } from "./components/HomeRepoView";
 import { SquadStudioView } from "./components/SquadStudioView";
-import { createKuroApiClient } from "./lib/api";
+import { createKuroApiClient, type KuroApiClient } from "./lib/api";
 import { WorkbenchView } from "./workbench/WorkbenchView";
 import { useWorkbench } from "./workbench/useWorkbench";
 
 interface MicroNotice {
   id: string;
   text: string;
+  tone?: "info" | "success" | "warning";
   onInspect?: () => void;
   onUndo?: () => void;
 }
 
 /**
- * The app shell. The Workbench is live against the local Daemon; the Evolution
- * timeline keeps its Home Repo evolution prototype, which is not part of the
- * Mission control plane.
+ * The app shell. Everything here is live against the local Daemon: the
+ * Workbench, the Home Repo, and the Evolution Timeline all read persisted
+ * state, and a completed Mission that produced an `Evolution` raises the calm,
+ * ignorable bottom micro-notice with `[Inspect]` / `[Undo]`.
  */
-export function App() {
-  const api = useMemo(() => createKuroApiClient(), []);
+export function App({ api: injectedApi }: { api?: KuroApiClient } = {}) {
+  // A test mounts the shell against a live ephemeral Daemon; the app shell
+  // itself always creates the real HTTP client.
+  const api = useMemo(() => injectedApi ?? createKuroApiClient(), [injectedApi]);
   const workbench = useWorkbench(api);
   const { state: workbenchState, actions: workbenchActions } = workbench;
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activePage, setActivePage] = useState<ActivePage>("workbench");
 
-  const [habits, setHabits] = useState<Habit[]>(INITIAL_HABITS);
-  const [skills] = useState<Skill[]>(INITIAL_SKILLS);
-  const [evolutions, setEvolutions] = useState<Evolution[]>(INITIAL_EVOLUTIONS);
-
+  const [habits, setHabits] = useState<HabitDocument[]>([]);
+  const [agents, setAgents] = useState<AgentDefinition[]>([]);
+  const [evolutions, setEvolutions] = useState<EvolutionRecord[]>([]);
+  const [evolutionsLoading, setEvolutionsLoading] = useState(true);
+  const [evolutionsError, setEvolutionsError] = useState<string | null>(null);
+  const [focusedEvolutionId, setFocusedEvolutionId] = useState<string | null>(
+    null,
+  );
+  const [pendingEvolutionId, setPendingEvolutionId] = useState<string | null>(
+    null,
+  );
   const [hasRecentEvolution, setHasRecentEvolution] = useState(false);
   const [notice, setNotice] = useState<MicroNotice | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -59,151 +65,137 @@ export function App() {
     }, durationMs);
   };
 
-  const budget = useMemo(
-    () =>
-      calculateContextBudget({
-        habits,
-        skills,
-        pins: [],
-        brief: {
-          goal: "Home Repo evolution timeline prototype",
-          settledDecisions: [],
-          workspaceState: {
-            branch: "main",
-            modifiedFiles: [],
-            statusSummary: "",
+  const loadEvolutionState = useCallback(async () => {
+    try {
+      const snapshot = await api.getHomeRepo();
+      setHabits(snapshot.habits);
+      setAgents(snapshot.agents);
+      setEvolutions(await api.listEvolutions());
+      setEvolutionsError(null);
+    } catch (cause) {
+      setEvolutionsError(describeEvolutionError(cause));
+    } finally {
+      setEvolutionsLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void loadEvolutionState();
+  }, [loadEvolutionState]);
+
+  const undoEvolution = useCallback(
+    async (evolution: EvolutionRecord, auto = false) => {
+      setPendingEvolutionId(evolution.id);
+      try {
+        const reverted = await api.revertEvolution(
+          evolution.id,
+          auto ? undefined : "你在 Kuro 里一键撤销了该进化",
+        );
+        await loadEvolutionState();
+        showNotice(
+          {
+            text: `已 git revert ${reverted.commitHash.slice(0, 7)}：${reverted.title}`,
+            tone: "success",
           },
-        },
-      }),
-    [habits, skills],
+          4000,
+        );
+      } catch (cause) {
+        showNotice(
+          { text: describeEvolutionError(cause), tone: "warning" },
+          8000,
+        );
+      } finally {
+        setPendingEvolutionId(null);
+      }
+    },
+    [api, loadEvolutionState],
   );
 
-  const appliedEvolutionsCount = evolutions.filter(
-    (evolution) => evolution.status === "applied",
-  ).length;
+  /**
+   * Live Evolution events. Applying an Evolution is intentionally quiet: one
+   * dismissible notice, no modal, no badge that demands attention.
+   */
+  useEffect(() => {
+    return api.streamEvolutionEvents({
+      onEvent: (event) => {
+        void loadEvolutionState();
+        if (event.evolution === null) return;
+        if (event.type === "evolution.applied") {
+          const evolution = event.evolution;
+          setHasRecentEvolution(true);
+          showNotice(
+            {
+              text: `Kuro 自主沉淀：${evolution.title}`,
+              tone: "info",
+              onInspect: () => {
+                setFocusedEvolutionId(evolution.id);
+                setActivePage("evolutions");
+                setHasRecentEvolution(false);
+              },
+              onUndo: () => {
+                void undoEvolution(evolution);
+              },
+            },
+            12_000,
+          );
+          return;
+        }
+        if (event.type === "evolution.auto-reverted") {
+          showNotice(
+            {
+              text: `检测到退化，已自动 git revert：${event.evolution.title}`,
+              tone: "warning",
+            },
+            7_000,
+          );
+        }
+      },
+    });
+  }, [api, loadEvolutionState, undoEvolution]);
 
-  const handleRevertEvolution = (evolutionId: string) => {
-    const target = evolutions.find((evolution) => evolution.id === evolutionId);
-    if (!target || target.status !== "applied") return;
+  const handleRevertEvolution = (evolution: EvolutionRecord) => {
+    void undoEvolution(evolution);
+  };
 
-    setEvolutions((prev) =>
-      prev.map((evolution) =>
-        evolution.id === evolutionId
-          ? {
-              ...evolution,
-              status: "reverted",
-              rollbackReason: "由你手动一键执行 git revert 撤销",
-            }
-          : evolution,
-      ),
-    );
-
-    if (target.action === "prune" && target.prunedHabit) {
-      setHabits((prev) =>
-        prev.some((habit) => habit.id === target.prunedHabit!.id)
-          ? prev
-          : [...prev, { ...target.prunedHabit!, enabled: true }],
+  const handleToggleEvolutionTargetLock = async (evolution: EvolutionRecord) => {
+    setPendingEvolutionId(evolution.id);
+    try {
+      if (evolution.targetKind === "habit") {
+        const habit = habits.find((candidate) => candidate.id === evolution.targetId);
+        if (!habit) return;
+        await api.setHabitLocked(habit.id, !habit.locked, habit.revision);
+        showNotice(
+          {
+            text: habit.locked
+              ? `已解锁「${habit.title}」，交回 Kuro 自动托管`
+              : `已锁定「${habit.title}」为铁律（自主 RSI 永不修改）`,
+            tone: "success",
+          },
+          3500,
+        );
+      } else {
+        const agent = agents.find((candidate) => candidate.id === evolution.targetId);
+        if (!agent) return;
+        await api.setAgentLocked(agent.id, !agent.locked, agent.revision);
+        showNotice(
+          {
+            text: agent.locked
+              ? `已解锁 Agent「${agent.name}」，交回 Kuro 自动托管`
+              : `已锁定 Agent「${agent.name}」，自主 RSI 永不修改`,
+            tone: "success",
+          },
+          3500,
+        );
+      }
+      await loadEvolutionState();
+    } catch (cause) {
+      showNotice(
+        { text: describeEvolutionError(cause), tone: "warning" },
+        8000,
       );
-    } else if (target.resultingHabit) {
-      setHabits((prev) =>
-        prev.filter((habit) => habit.id !== target.resultingHabit!.id),
-      );
+    } finally {
+      setPendingEvolutionId(null);
     }
-
-    showNotice({
-      text: `已 git revert ${target.commitHash}：${target.title}`,
-    }, 3500);
-  };
-
-  const handleReapplyEvolution = (evolutionId: string) => {
-    const target = evolutions.find((evolution) => evolution.id === evolutionId);
-    if (!target || target.status === "applied") return;
-
-    setEvolutions((prev) =>
-      prev.map((evolution) =>
-        evolution.id === evolutionId
-          ? { ...evolution, status: "applied", rollbackReason: undefined }
-          : evolution,
-      ),
-    );
-
-    if (target.action === "prune" && target.prunedHabit) {
-      setHabits((prev) =>
-        prev.filter((habit) => habit.id !== target.prunedHabit!.id),
-      );
-    } else if (target.resultingHabit) {
-      setHabits((prev) =>
-        prev.some((habit) => habit.id === target.resultingHabit!.id)
-          ? prev
-          : [target.resultingHabit!, ...prev],
-      );
-    }
-
-    showNotice({
-      text: `已重新应用进化：${target.title}`,
-    }, 3200);
-  };
-
-  const handleToggleHabitLock = (habitId: string) => {
-    setHabits((prev) =>
-      prev.map((habit) => {
-        if (habit.id !== habitId) return habit;
-        const nextLocked = !habit.locked;
-        showNotice({
-          text: nextLocked
-            ? `已锁定「${habit.title}」为铁律（自主 RSI 永不修改）`
-            : `已解锁「${habit.title}」，交回 Kuro 自动托管`,
-        }, 3000);
-        return { ...habit, locked: nextLocked };
-      }),
-    );
-  };
-
-  const handleSimulateAutoRollback = () => {
-    const commitHash = Math.random().toString(16).slice(2, 9);
-    const simulated: Evolution = {
-      id: `evo-0${evolutions.length + 14}`,
-      title: "强制为每个内部工具函数生成 JSDoc 注释",
-      signal: "mid-turn-interrupt",
-      signalLabel: "自动回滚演练",
-      targetPath: `~/kuro-home/habits/scoped/jsdoc-everywhere-${commitHash}.md`,
-      action: "create",
-      rationale:
-        "后台曾尝试自动沉淀 JSDoc 规范，但上线后 2 个回合内监测到你连续手动删除冗余注释并打断输出，护栏判定为负收益并已自动执行 git revert。",
-      commitHash,
-      appliedAt: "刚刚",
-      evidence: {
-        threadTitle: "Home Repo 自主进化巡检",
-        harness: "claude",
-        timestamp: "刚刚",
-        quote: "监测到上线后人工回改率上升 180%，触发 Auto-Rollback 保护机制",
-        contextNote: "自主进化安全兜底：模型自己犯的错，系统自动回滚，不消耗人类精力",
-      },
-      diffLines: [
-        { type: "del", text: "# 所有函数必须编写完整 JSDoc 参数注释" },
-        { type: "del", text: "哪怕是一行辅助函数也要写 @param 与 @returns。" },
-      ],
-      gate: {
-        conflictStatus: "warning",
-        conflictDetail: "回归监测未通过，已自动回滚该原子提交",
-        tokenDelta: 0,
-        budgetAfterTokens: budget.totalTokens,
-        budgetCapTokens: budget.capTokens,
-        matchedScope: "已自动回滚，零残留污染",
-        occurrences: 2,
-      },
-      frictionImpact: {
-        status: "regressed",
-        summary: `摩擦率上升触发自动保护，已 git revert ${commitHash}`,
-      },
-      rollbackReason: `自动回滚护栏已触发：已恢复 ~/kuro-home 至 commit ${commitHash} 之前状态`,
-      status: "auto-reverted",
-    };
-
-    setEvolutions((prev) => [simulated, ...prev]);
-    showNotice({
-      text: `自动回滚护栏生效：已拦截负收益进化并 git revert ${commitHash}`,
-    }, 4500);
   };
 
   const openMission = (missionId: string, projectId: string) => {
@@ -215,6 +207,10 @@ export function App() {
       await workbenchActions.selectMission(missionId);
     })();
   };
+
+  const appliedEvolutionsCount = evolutions.filter(
+    (evolution) => evolution.status === "applied",
+  ).length;
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-white text-[#1D1D1F]">
@@ -252,13 +248,19 @@ export function App() {
 
       {activePage === "evolutions" && (
         <EvolutionTimelineView
+          api={api}
           evolutions={evolutions}
           habits={habits}
-          budget={budget}
-          onRevertEvolution={handleRevertEvolution}
-          onReapplyEvolution={handleReapplyEvolution}
-          onToggleHabitLock={handleToggleHabitLock}
-          onSimulateAutoRollback={handleSimulateAutoRollback}
+          agents={agents}
+          loading={evolutionsLoading}
+          error={evolutionsError}
+          focusedEvolutionId={focusedEvolutionId}
+          pendingEvolutionId={pendingEvolutionId}
+          onRefresh={() => void loadEvolutionState()}
+          onRevert={handleRevertEvolution}
+          onToggleLock={(evolution) => {
+            void handleToggleEvolutionTargetLock(evolution);
+          }}
         />
       )}
 
@@ -276,11 +278,18 @@ export function App() {
             className="pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2"
           >
             <div className="pointer-events-auto inline-flex items-center gap-2.5 rounded-full border border-[#2C2C2E] bg-[#1D1D1F]/95 py-1.5 pr-2 pl-3.5 text-[12px] text-white shadow-lg backdrop-blur-md">
-              <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#34D399]" />
+              {notice.tone === "warning" ? (
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#FBBF24]" />
+              ) : notice.tone === "success" ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#34D399]" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#34D399]" />
+              )}
               <span className="max-w-[340px] truncate">{notice.text}</span>
               {notice.onInspect && (
                 <button
                   type="button"
+                  title="Inspect"
                   onClick={() => {
                     notice.onInspect?.();
                     setNotice(null);
@@ -293,7 +302,11 @@ export function App() {
               {notice.onUndo && (
                 <button
                   type="button"
-                  onClick={notice.onUndo}
+                  title="Undo"
+                  onClick={() => {
+                    notice.onUndo?.();
+                    setNotice(null);
+                  }}
                   className="rounded-full bg-white/12 px-2 py-0.5 text-[11px] font-medium text-[#FCA5A5] transition-colors hover:bg-white/22"
                 >
                   撤销
@@ -301,6 +314,7 @@ export function App() {
               )}
               <button
                 type="button"
+                title="Dismiss"
                 onClick={() => setNotice(null)}
                 className="rounded-full p-0.5 text-white/50 transition-colors hover:text-white"
               >

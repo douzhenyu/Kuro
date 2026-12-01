@@ -20,7 +20,8 @@ import {
   WorktreeManager,
   defaultWorktreesRoot,
 } from "./commander/worktree.ts";
-import { MissionEventBus } from "./eventBus.ts";
+import { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
+import { EvolutionService } from "./evolution.ts";
 import { gitEnclosingRepository } from "./git.ts";
 import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
 import { LocalHarnessDiscovery } from "./harness/discovery.ts";
@@ -79,6 +80,14 @@ export interface CreateDaemonOptions {
   worktreeSetupTimeoutMs?: number;
   /** Wall-clock bound on plan_submit waiting for a human decision. */
   planApprovalTimeoutMs?: number;
+  /**
+   * Set false to disable the post-Mission reflection pass entirely. It is on by
+   * default: a completed Mission with an observed outcome signal is reflected
+   * on, and only a real lesson produces a Home Repo commit (ADR-0005).
+   */
+  evolutionReflection?: boolean;
+  /** Wall-clock bound on one reflection turn (default 120s). */
+  reflectionTimeoutMs?: number;
   /** Daemon-enforced cap on automatic Reviewer rework attempts. */
   maxReworkAttempts?: number;
   /**
@@ -127,6 +136,8 @@ export class KuroDaemon {
   readonly workbench: WorkbenchService;
   readonly leaderChannels: LeaderInterjectionChannels;
   readonly bus: MissionEventBus;
+  readonly evolutionBus: EvolutionEventBus;
+  readonly evolution: EvolutionService;
   readonly app: Hono;
   readonly descriptors: readonly HarnessDescriptor[];
   readonly adapters: HarnessAdapterRegistry;
@@ -162,6 +173,8 @@ export class KuroDaemon {
     interventions: WorkerInterventionService;
     workbench: WorkbenchService;
     leaderChannels: LeaderInterjectionChannels;
+    evolutionBus: EvolutionEventBus;
+    evolution: EvolutionService;
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
     recovery: InterruptedRecoverySummary;
@@ -184,6 +197,9 @@ export class KuroDaemon {
     this.interventions = params.interventions;
     this.workbench = params.workbench;
     this.leaderChannels = params.leaderChannels;
+    this.bus = params.bus;
+    this.evolutionBus = params.evolutionBus;
+    this.evolution = params.evolution;
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
     this.recovery = params.recovery;
@@ -200,6 +216,8 @@ export class KuroDaemon {
       interventions: this.interventions,
       workbench: this.workbench,
       descriptors: this.descriptors,
+      evolution: this.evolution,
+      evolutionBus: this.evolutionBus,
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
       allowedOrigins: this.paths.allowedOrigins,
@@ -344,7 +362,12 @@ export class KuroDaemon {
     this.dispatch.abortAll();
     await this.dispatch.settledAll();
     this.leaderChannels.closeAll();
+    // A reflection turn still running would write to a closed runtime store, so
+    // it is aborted and drained BEFORE SQLite is released.
+    this.evolution.shutdown();
+    await this.evolution.settledAll();
     this.bus.clear();
+    this.evolutionBus.clear();
     // The published control token is live authority for the running Daemon only:
     // it must never outlive the process that minted it.
     await rm(this.paths.controlTokenPath, { force: true }).catch(() => {
@@ -494,6 +517,7 @@ export async function createDaemon(
     // only read once a Mission can actually start.
     let daemon: KuroDaemon | null = null;
     const bus = new MissionEventBus();
+    const evolutionBus = new EvolutionEventBus();
     const leaderChannels = new LeaderInterjectionChannels();
     const permissions = new PermissionGateService({
       store,
@@ -663,6 +687,26 @@ export async function createDaemon(
     // Continuity runner), so the runner reads it back through this binding.
     runner.attachDelivery(delivery);
 
+    // Post-Mission reflection (ADR-0005) listens to the Mission bus, so every
+    // completion path — a Leader turn, the delivery boundary, or an acceptance
+    // merge — triggers exactly one pass.
+    const evolution = new EvolutionService({
+      store,
+      homeRepo,
+      adapters,
+      missionBus: bus,
+      bus: evolutionBus,
+      idFactory: options.idFactory,
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.evolutionReflection !== undefined
+        ? { enabled: options.evolutionReflection }
+        : {}),
+      ...(options.reflectionTimeoutMs !== undefined
+        ? { reflectionTimeoutMs: options.reflectionTimeoutMs }
+        : {}),
+    });
+    evolution.start();
+
     daemon = new KuroDaemon({
       paths,
       homeRepo,
@@ -681,6 +725,8 @@ export async function createDaemon(
       interventions,
       workbench,
       leaderChannels,
+      evolutionBus,
+      evolution,
       adapters,
       descriptors,
       recovery,

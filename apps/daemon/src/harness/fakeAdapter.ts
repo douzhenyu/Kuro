@@ -20,6 +20,12 @@ export interface FakeHarnessAdapterOptions {
     context: { signal: AbortSignal | undefined },
   ) => void | Promise<void>;
   events?: HarnessStreamEvent[];
+  /**
+   * Per-request event override. A deterministic test scripts a DIFFERENT answer
+   * for the post-Mission reflection turn (a `taskId`/`workerRunId`-less request)
+   * than for the Mission's own Leader or Worker turn.
+   */
+  eventsFor?: (request: HarnessRunRequest) => HarnessStreamEvent[] | undefined;
   /** Simulated latency between structured events, in milliseconds. */
   delayMs?: number;
   version?: string;
@@ -59,6 +65,9 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   readonly descriptor: HarnessDescriptor;
   readonly requests: HarnessRunRequest[] = [];
   private readonly events: HarnessStreamEvent[];
+  private readonly eventsFor:
+    | ((request: HarnessRunRequest) => HarnessStreamEvent[] | undefined)
+    | undefined;
   private readonly delayMs: number;
   private readonly sessionId: string;
   private readonly onRun:
@@ -84,6 +93,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
       },
     );
     this.events = options.events ?? DEFAULT_FAKE_EVENTS;
+    this.eventsFor = options.eventsFor;
     this.delayMs = options.delayMs ?? 0;
     this.sessionId =
       options.sessionId ?? `fake-${this.descriptor.id}-session-1`;
@@ -140,7 +150,8 @@ export class FakeHarnessAdapter implements HarnessAdapter {
       };
     }
 
-    for (const event of this.events) {
+    const scripted = this.eventsFor?.(request) ?? this.events;
+    for (const event of scripted) {
       if (signal?.aborted) {
         throw new Error("Fake Harness Run aborted");
       }
