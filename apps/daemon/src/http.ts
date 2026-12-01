@@ -17,9 +17,11 @@ import {
   missionIntegrateInputSchema,
   missionPolishInputSchema,
   missionVerifyInputSchema,
+  openExternalInputSchema,
   permissionDecisionInputSchema,
   prHandoffInputSchema,
   workerMessageInputSchema,
+  workerRunControlInputSchema,
   rejectMissionPlanInputSchema,
   isTerminalMissionEventType,
   isTerminalMissionState,
@@ -78,6 +80,7 @@ import {
 } from "./commander/permissions.ts";
 import {
   WorkerRunNotInterruptibleError,
+  UnsupportedHarnessCapabilityError,
   type WorkerInterventionService,
 } from "./commander/intervention.ts";
 import {
@@ -104,6 +107,8 @@ import {
   UnsupportedSquadError,
 } from "./missionRunner.ts";
 import type { RuntimeStore } from "./store.ts";
+import { ExternalLaunchError } from "./externalLauncher.ts";
+import { ExternalPathUnsafeError, type WorkbenchService } from "./workbench.ts";
 
 export interface HttpDependencies {
   homeRepo: HomeRepo;
@@ -115,6 +120,8 @@ export interface HttpDependencies {
   commander: CommanderMcpEndpoint;
   permissions: PermissionGateService;
   interventions: WorkerInterventionService;
+  /** Workbench read models and safe external-open actions. */
+  workbench: WorkbenchService;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
@@ -287,6 +294,20 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof WorkerRunNotInterruptibleError) {
       return jsonError(c, 409, "worker_run_not_interruptible", error.message);
+    }
+    if (error instanceof UnsupportedHarnessCapabilityError) {
+      return jsonError(
+        c,
+        409,
+        "unsupported_harness_capability",
+        error.message,
+      );
+    }
+    if (error instanceof ExternalPathUnsafeError) {
+      return jsonError(c, 403, "unsafe_external_path", error.message);
+    }
+    if (error instanceof ExternalLaunchError) {
+      return jsonError(c, 500, "external_launch_failed", error.message);
     }
     if (error instanceof PermissionRequestNotFoundError) {
       return jsonError(c, 404, "permission_request_not_found", error.message);
@@ -596,6 +617,70 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       c.req.raw,
     );
   });
+
+  app.get("/api/projects/:projectId/file-overlaps", async (c) => {
+    const projectId = c.req.param("projectId");
+    const project = await deps.homeRepo.findProject(projectId);
+    if (!project) {
+      return jsonError(
+        c,
+        404,
+        "project_not_found",
+        `Project not found: ${projectId}`,
+      );
+    }
+    return c.json({
+      projectId,
+      overlaps: deps.workbench.projectFileOverlaps(projectId),
+    });
+  });
+
+  app.get("/api/missions/:missionId/token-usage", (c) =>
+    withMission(c, (missionId) =>
+      c.json(deps.workbench.missionTokenUsage(missionId)),
+    ),
+  );
+
+  app.get("/api/missions/:missionId/integration/diff", (c) =>
+    withMission(c, async (missionId) =>
+      c.json(await deps.workbench.integrationDiff(missionId)),
+    ),
+  );
+
+  // The Acceptance Boundary may hand the Integration worktree to a local editor
+  // or terminal. The body names only the target: the path is the Daemon's own.
+  app.post("/api/missions/:missionId/open", (c) => {
+    const unauthorized = requireControl(c);
+    if (unauthorized !== null) return unauthorized;
+    return withMission(c, async (missionId) => {
+      const parsed = await readJson(c, openExternalInputSchema);
+      if (!parsed.ok) return parsed.response;
+      return c.json(
+        await deps.workbench.openExternal(missionId, parsed.data.target),
+      );
+    });
+  });
+
+  // Human pause/cancel of one in-flight Worker Run. Both are control actions:
+  // a Harness-held token can never stop another Agent's attempt.
+  app.post(
+    "/api/missions/:missionId/worker-runs/:workerRunId/control",
+    (c) => {
+      const unauthorized = requireControl(c);
+      if (unauthorized !== null) return unauthorized;
+      return withMission(c, async (missionId) => {
+        const parsed = await readJson(c, workerRunControlInputSchema);
+        if (!parsed.ok) return parsed.response;
+        return c.json(
+          await deps.interventions.control(
+            missionId,
+            c.req.param("workerRunId"),
+            parsed.data,
+          ),
+        );
+      });
+    },
+  );
 
   app.get("/api/missions/:missionId/worker-runs", (c) =>
     withMission(c, (missionId) =>

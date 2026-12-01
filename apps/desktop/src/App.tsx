@@ -2,32 +2,23 @@ import { useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Sparkles, X } from "lucide-react";
 import {
-  buildHandoffPacket,
   calculateContextBudget,
-  detectPinCandidate,
   type Evolution,
   type Habit,
-  type HarnessId,
-  type Pin,
   type Skill,
-  type Thread,
-  type ThreadMessage,
 } from "@kuro/core";
 import {
-  HARNESSES,
   INITIAL_EVOLUTIONS,
   INITIAL_HABITS,
-  INITIAL_PROJECTS,
   INITIAL_SKILLS,
-  INITIAL_THREADS,
 } from "./data/seed";
 import { Sidebar, type ActivePage } from "./components/Sidebar";
-import { ThreadView } from "./components/ThreadView";
-import { LiveBrainPanel } from "./components/LiveBrainPanel";
 import { EvolutionTimelineView } from "./components/EvolutionTimelineView";
 import { HomeRepoView } from "./components/HomeRepoView";
 import { SquadStudioView } from "./components/SquadStudioView";
 import { createKuroApiClient } from "./lib/api";
+import { WorkbenchView } from "./workbench/WorkbenchView";
+import { useWorkbench } from "./workbench/useWorkbench";
 
 interface MicroNotice {
   id: string;
@@ -36,20 +27,23 @@ interface MicroNotice {
   onUndo?: () => void;
 }
 
+/**
+ * The app shell. The Workbench is live against the local Daemon; the Evolution
+ * timeline keeps its Home Repo evolution prototype, which is not part of the
+ * Mission control plane.
+ */
 export function App() {
   const api = useMemo(() => createKuroApiClient(), []);
+  const workbench = useWorkbench(api);
+  const { state: workbenchState, actions: workbenchActions } = workbench;
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  // Calm UI by default: right brain inspector stays closed until the user chooses to inspect
-  const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [activePage, setActivePage] = useState<ActivePage>("workbench");
 
-  const [threads, setThreads] = useState<Thread[]>(INITIAL_THREADS);
-  const [activeThreadId, setActiveThreadId] = useState<string>(INITIAL_THREADS[0]!.id);
   const [habits, setHabits] = useState<Habit[]>(INITIAL_HABITS);
   const [skills] = useState<Skill[]>(INITIAL_SKILLS);
   const [evolutions, setEvolutions] = useState<Evolution[]>(INITIAL_EVOLUTIONS);
 
-  const [isThinking, setIsThinking] = useState(false);
   const [hasRecentEvolution, setHasRecentEvolution] = useState(false);
   const [notice, setNotice] = useState<MicroNotice | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -65,117 +59,55 @@ export function App() {
     }, durationMs);
   };
 
-  const activeThread = useMemo(
-    () => threads.find((t) => t.id === activeThreadId) ?? threads[0]!,
-    [threads, activeThreadId],
-  );
-
   const budget = useMemo(
     () =>
       calculateContextBudget({
         habits,
         skills,
-        pins: activeThread.pins,
-        brief: activeThread.brief,
+        pins: [],
+        brief: {
+          goal: "Home Repo evolution timeline prototype",
+          settledDecisions: [],
+          workspaceState: {
+            branch: "main",
+            modifiedFiles: [],
+            statusSummary: "",
+          },
+        },
       }),
-    [habits, skills, activeThread],
+    [habits, skills],
   );
 
-  const appliedEvolutionsCount = evolutions.filter((e) => e.status === "applied").length;
-
-  const updateActiveThread = (updater: (t: Thread) => Thread) => {
-    setThreads((prev) => prev.map((t) => (t.id === activeThread.id ? updater(t) : t)));
-  };
-
-  const handleCreateThread = () => {
-    const id = `thr-${Date.now()}`;
-    const next: Thread = {
-      id,
-      projectId: INITIAL_PROJECTS[0]!.id,
-      title: `新对话线程 #${threads.length + 1}`,
-      activeHarness: "claude",
-      updatedAt: "刚刚",
-      turnCount: 0,
-      brief: {
-        goal: "等待输入第一条指令后自动生成 Living Thread Brief。",
-        settledDecisions: [],
-        workspaceState: {
-          branch: "main",
-          modifiedFiles: [],
-          statusSummary: "工作区干净，Kuro 已自动路由当前上下文 Habits",
-        },
-      },
-      pins: [],
-      messages: [
-        {
-          id: `msg-welcome-${Date.now()}`,
-          role: "assistant",
-          harness: "claude",
-          timestamp: nowTime(),
-          content:
-            "已自动装配你的 **Home Repo Habits**。直接开始写代码即可——无论何时切换 **Claude / Codex / OpenCode / Pi**，或在对话中纠正我，Kuro 都会在后台静默记忆与进化，不打扰你的心流。",
-        },
-      ],
-    };
-    setThreads((prev) => [next, ...prev]);
-    setActiveThreadId(id);
-    setActivePage("workbench");
-  };
-
-  const handleSwitchHarness = (nextHarness: HarnessId) => {
-    if (nextHarness === activeThread.activeHarness) return;
-    const fromHarness = activeThread.activeHarness;
-    const packet = buildHandoffPacket({
-      id: `hoff-${Date.now()}`,
-      fromHarness,
-      toHarness: nextHarness,
-      brief: activeThread.brief,
-      pins: activeThread.pins,
-      habits,
-      skills,
-      recentTurnsIncluded: Math.min(4, activeThread.messages.length),
-    });
-
-    const handoffMessage: ThreadMessage = {
-      id: `msg-hoff-${Date.now()}`,
-      role: "handoff",
-      timestamp: nowTime(),
-      content: "",
-      handoff: packet,
-    };
-
-    updateActiveThread((t) => ({
-      ...t,
-      activeHarness: nextHarness,
-      updatedAt: "刚刚",
-      messages: [...t.messages, handoffMessage],
-    }));
-
-    showNotice({
-      text: `已静默交接至 ${HARNESSES[nextHarness].name}（${packet.totalTokens} tok）`,
-    }, 3000);
-  };
+  const appliedEvolutionsCount = evolutions.filter(
+    (evolution) => evolution.status === "applied",
+  ).length;
 
   const handleRevertEvolution = (evolutionId: string) => {
-    const target = evolutions.find((e) => e.id === evolutionId);
+    const target = evolutions.find((evolution) => evolution.id === evolutionId);
     if (!target || target.status !== "applied") return;
 
     setEvolutions((prev) =>
-      prev.map((e) =>
-        e.id === evolutionId
-          ? { ...e, status: "reverted", rollbackReason: "由你手动一键执行 git revert 撤销" }
-          : e,
+      prev.map((evolution) =>
+        evolution.id === evolutionId
+          ? {
+              ...evolution,
+              status: "reverted",
+              rollbackReason: "由你手动一键执行 git revert 撤销",
+            }
+          : evolution,
       ),
     );
 
     if (target.action === "prune" && target.prunedHabit) {
       setHabits((prev) =>
-        prev.some((h) => h.id === target.prunedHabit!.id)
+        prev.some((habit) => habit.id === target.prunedHabit!.id)
           ? prev
           : [...prev, { ...target.prunedHabit!, enabled: true }],
       );
     } else if (target.resultingHabit) {
-      setHabits((prev) => prev.filter((h) => h.id !== target.resultingHabit!.id));
+      setHabits((prev) =>
+        prev.filter((habit) => habit.id !== target.resultingHabit!.id),
+      );
     }
 
     showNotice({
@@ -184,20 +116,24 @@ export function App() {
   };
 
   const handleReapplyEvolution = (evolutionId: string) => {
-    const target = evolutions.find((e) => e.id === evolutionId);
+    const target = evolutions.find((evolution) => evolution.id === evolutionId);
     if (!target || target.status === "applied") return;
 
     setEvolutions((prev) =>
-      prev.map((e) =>
-        e.id === evolutionId ? { ...e, status: "applied", rollbackReason: undefined } : e,
+      prev.map((evolution) =>
+        evolution.id === evolutionId
+          ? { ...evolution, status: "applied", rollbackReason: undefined }
+          : evolution,
       ),
     );
 
     if (target.action === "prune" && target.prunedHabit) {
-      setHabits((prev) => prev.filter((h) => h.id !== target.prunedHabit!.id));
+      setHabits((prev) =>
+        prev.filter((habit) => habit.id !== target.prunedHabit!.id),
+      );
     } else if (target.resultingHabit) {
       setHabits((prev) =>
-        prev.some((h) => h.id === target.resultingHabit!.id)
+        prev.some((habit) => habit.id === target.resultingHabit!.id)
           ? prev
           : [target.resultingHabit!, ...prev],
       );
@@ -210,203 +146,17 @@ export function App() {
 
   const handleToggleHabitLock = (habitId: string) => {
     setHabits((prev) =>
-      prev.map((h) => {
-        if (h.id !== habitId) return h;
-        const nextLocked = !h.locked;
+      prev.map((habit) => {
+        if (habit.id !== habitId) return habit;
+        const nextLocked = !habit.locked;
         showNotice({
           text: nextLocked
-            ? `已锁定「${h.title}」为铁律（自主 RSI 永不修改）`
-            : `已解锁「${h.title}」，交回 Kuro 自动托管`,
+            ? `已锁定「${habit.title}」为铁律（自主 RSI 永不修改）`
+            : `已解锁「${habit.title}」，交回 Kuro 自动托管`,
         }, 3000);
-        return { ...h, locked: nextLocked };
+        return { ...habit, locked: nextLocked };
       }),
     );
-  };
-
-  const handleSendMessage = (text: string) => {
-    const msgId = `msg-u-${Date.now()}`;
-    const userMsg: ThreadMessage = {
-      id: msgId,
-      role: "user",
-      timestamp: nowTime(),
-      content: text,
-    };
-
-    // Autonomous-First: silently extract constraint & commit evolution without interrupting the user
-    const candidate = detectPinCandidate(text);
-    let nextPins = activeThread.pins;
-
-    if (candidate) {
-      const pinId = `pin-${Date.now()}`;
-      const evoId = `evo-0${evolutions.length + 14}`;
-      const habitId = `hab-auto-${Date.now().toString().slice(-4)}`;
-      const commitHash = Math.random().toString(16).slice(2, 9);
-      const shortTitle = candidate.length > 28 ? `${candidate.slice(0, 28)}…` : candidate;
-
-      const autoPin: Pin = {
-        id: pinId,
-        text: candidate,
-        createdAt: nowTime(),
-        origin: "auto",
-        sourceMessageId: msgId,
-        evolutionId: evoId,
-      };
-      nextPins = [autoPin, ...activeThread.pins];
-
-      const newHabit: Habit = {
-        id: habitId,
-        title: shortTitle,
-        filePath: `~/kuro-home/habits/scoped/auto-${commitHash}.md`,
-        scope: "scoped",
-        tags: ["auto-rsi", "guardrail"],
-        priority: "high",
-        body: candidate,
-        tokens: 46,
-        enabled: true,
-        locked: false,
-        hits7d: 1,
-        health: "new",
-        source: evoId,
-        lastModifiedBy: "kuro-rsi",
-      };
-
-      const newEvolution: Evolution = {
-        id: evoId,
-        title: `自主沉淀：${shortTitle}`,
-        signal: "repeated-correction",
-        signalLabel: "静默纠偏捕捉",
-        targetPath: newHabit.filePath,
-        action: "create",
-        rationale:
-          "Kuro 从你的最新对话指令中识别到明确的硬约束，已静默锚定为线程 Pin 并原子提交到 ~/kuro-home，无需手动确认。",
-        commitHash,
-        appliedAt: "刚刚",
-        evidence: {
-          threadTitle: activeThread.title,
-          harness: activeThread.activeHarness,
-          timestamp: "刚刚",
-          quote: `“${text}”`,
-          contextNote: "Autonomous-First 静默提取 · 若后续引发摩擦将自动 git revert",
-        },
-        diffLines: [
-          { type: "add", text: "---" },
-          { type: "add", text: "scope: scoped" },
-          { type: "add", text: "priority: high" },
-          { type: "add", text: `source: ${evoId}` },
-          { type: "add", text: "---" },
-          { type: "add", text: `# ${shortTitle}` },
-          { type: "add", text: candidate },
-        ],
-        gate: {
-          conflictStatus: "clean",
-          conflictDetail: "未与现有 Habits 冲突，处于硬预算安全水位内",
-          tokenDelta: 46,
-          budgetAfterTokens: budget.totalTokens + 46,
-          budgetCapTokens: budget.capTokens,
-          matchedScope: "跨全部 4 个 Harness 自动生效",
-          occurrences: 1,
-        },
-        frictionImpact: {
-          status: "monitoring",
-          summary: "刚自动提交，正在监测后续回合摩擦率",
-        },
-        resultingHabit: newHabit,
-        status: "applied",
-      };
-
-      setHabits((prev) => [newHabit, ...prev]);
-      setEvolutions((prev) => [newEvolution, ...prev]);
-      setHasRecentEvolution(true);
-
-      showNotice({
-        text: `Kuro 已静默记住：${shortTitle}`,
-        onInspect: () => {
-          setActivePage("evolutions");
-          setHasRecentEvolution(false);
-        },
-        onUndo: () => {
-          updateActiveThread((t) => ({
-            ...t,
-            pins: t.pins.filter((p) => p.id !== pinId),
-          }));
-          setHabits((prev) => prev.filter((h) => h.id !== habitId));
-          setEvolutions((prev) =>
-            prev.map((e) =>
-              e.id === evoId
-                ? { ...e, status: "reverted", rollbackReason: "已通过底部微提示一键撤销" }
-                : e,
-            ),
-          );
-          setNotice(null);
-        },
-      });
-    }
-
-    const currentHarness = activeThread.activeHarness;
-    const activeHabits = habits.filter((h) => h.enabled);
-
-    updateActiveThread((t) => ({
-      ...t,
-      updatedAt: "刚刚",
-      turnCount: t.turnCount + 1,
-      pins: nextPins,
-      messages: [...t.messages, userMsg],
-    }));
-
-    setIsThinking(true);
-    window.setTimeout(() => {
-      const harnessInfo = HARNESSES[currentHarness];
-      const reply: ThreadMessage = {
-        id: `msg-a-${Date.now()}`,
-        role: "assistant",
-        harness: currentHarness,
-        timestamp: nowTime(),
-        reanchoredPinsCount: nextPins.length,
-        thinkingSteps: [
-          `Kuro 自动装配 ${activeHabits.length} 条相关 Habits（硬预算 ${budget.percent}%）`,
-          `静默重锚 ${nextPins.length} 条线程约束（零截断优先级）`,
-          `通过 ${harnessInfo.protocol} 在工作区 main 分支执行`,
-        ],
-        tools: [
-          {
-            id: `tc-${Date.now()}`,
-            tool: "context",
-            label: "kuro-home (auto-routed)",
-            status: "done",
-            durationMs: 14,
-          },
-        ],
-        content: `收到，我是 **${harnessInfo.name}**。\n\n- **静默接管**：已自动遵循你的 ${activeHabits.length} 条 Home Repo Habits 与本线程 **${nextPins.length} 条锚定约束**${
-          candidate ? `（含刚静默记住的「${candidate.slice(0, 24)}…」）` : ""
-        }。\n- **下一步**：针对你的要求「${text}」，我会直接按约定落地；进入 Sprint 1 接通 ` + "`apps/daemon`" + ` 后，这里会流式输出你本机真实 \`${currentHarness}\` CLI 的执行结果。`,
-      };
-
-      updateActiveThread((t) => ({
-        ...t,
-        messages: [...t.messages, reply],
-      }));
-      setIsThinking(false);
-    }, 620);
-  };
-
-  const handleAddPin = (text: string) => {
-    const newPin: Pin = {
-      id: `pin-${Date.now()}`,
-      text,
-      createdAt: nowTime(),
-      origin: "manual",
-    };
-    updateActiveThread((t) => ({
-      ...t,
-      pins: [newPin, ...t.pins],
-    }));
-  };
-
-  const handleRemovePin = (pinId: string) => {
-    updateActiveThread((t) => ({
-      ...t,
-      pins: t.pins.filter((p) => p.id !== pinId),
-    }));
   };
 
   const handleSimulateAutoRollback = () => {
@@ -423,8 +173,8 @@ export function App() {
       commitHash,
       appliedAt: "刚刚",
       evidence: {
-        threadTitle: activeThread.title,
-        harness: activeThread.activeHarness,
+        threadTitle: "Home Repo 自主进化巡检",
+        harness: "claude",
         timestamp: "刚刚",
         quote: "监测到上线后人工回改率上升 180%，触发 Auto-Rollback 保护机制",
         contextNote: "自主进化安全兜底：模型自己犯的错，系统自动回滚，不消耗人类精力",
@@ -456,59 +206,48 @@ export function App() {
     }, 4500);
   };
 
+  const openMission = (missionId: string, projectId: string) => {
+    setActivePage("workbench");
+    void (async () => {
+      if (workbenchState.selectedProjectId !== projectId) {
+        await workbenchActions.selectProject(projectId);
+      }
+      await workbenchActions.selectMission(missionId);
+    })();
+  };
+
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-white text-[#1D1D1F]">
       <Sidebar
         collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        onToggleCollapse={() => setSidebarCollapsed((value) => !value)}
         activePage={activePage}
         onSelectPage={(page) => {
           setActivePage(page);
           if (page === "evolutions") setHasRecentEvolution(false);
         }}
-        projects={INITIAL_PROJECTS}
-        threads={threads}
-        activeThreadId={activeThread.id}
-        onSelectThread={setActiveThreadId}
-        onCreateThread={handleCreateThread}
+        projects={workbenchState.assets.projects}
+        missions={workbenchState.assets.missions}
+        selectedProjectId={workbenchState.selectedProjectId}
+        selectedMissionId={workbenchState.selectedMissionId}
+        onSelectProject={(projectId) => {
+          setActivePage("workbench");
+          void workbenchActions.selectProject(projectId);
+        }}
+        onSelectMission={openMission}
+        onNewProject={() => {
+          setActivePage("workbench");
+          workbenchActions.openNewProject();
+        }}
         appliedEvolutionsCount={appliedEvolutionsCount}
         hasRecentEvolution={hasRecentEvolution}
         habitsCount={habits.length}
+        connected={workbenchState.assets.connected}
+        homeRepoPath={workbenchState.assets.homeRepoPath}
       />
 
       {activePage === "workbench" && (
-        <>
-          <ThreadView
-            thread={activeThread}
-            habits={habits}
-            skills={skills}
-            budget={budget}
-            rightPanelOpen={rightPanelOpen}
-            onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
-            onSwitchHarness={handleSwitchHarness}
-            onSendMessage={handleSendMessage}
-            isThinking={isThinking}
-          />
-          <AnimatePresence initial={false}>
-            {rightPanelOpen && (
-              <LiveBrainPanel
-                budget={budget}
-                pins={activeThread.pins}
-                habits={habits}
-                skills={skills}
-                brief={activeThread.brief}
-                onClose={() => setRightPanelOpen(false)}
-                onAddPin={handleAddPin}
-                onRemovePin={handleRemovePin}
-                onToggleHabitLock={handleToggleHabitLock}
-                onOpenTimeline={() => {
-                  setActivePage("evolutions");
-                  setHasRecentEvolution(false);
-                }}
-              />
-            )}
-          </AnimatePresence>
-        </>
+        <WorkbenchView controller={workbench} api={api} />
       )}
 
       {activePage === "evolutions" && (
@@ -527,7 +266,6 @@ export function App() {
 
       {activePage === "home-repo" && <HomeRepoView api={api} />}
 
-      {/* Calm, Ignorable Autonomous Micro-Notice (with optional Inspect / Undo) */}
       <AnimatePresence>
         {notice && (
           <motion.div
@@ -574,8 +312,4 @@ export function App() {
       </AnimatePresence>
     </div>
   );
-}
-
-function nowTime() {
-  return new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 }

@@ -1,0 +1,842 @@
+import "./domSetup.ts";
+
+import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { act, createElement, type ReactElement } from "react";
+import { createRoot } from "react-dom/client";
+import test, { type TestContext } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type {
+  HarnessAdapter,
+  HarnessRunRequest,
+  HarnessStreamEvent,
+  MissionDetail,
+  ProjectBinding,
+} from "@kuro/core";
+import { createDaemon } from "../../daemon/src/daemon.ts";
+import { canonicalPath } from "../../daemon/src/paths.ts";
+import { FakeHarnessAdapter } from "../../daemon/src/harness/fakeAdapter.ts";
+import { descriptorFor, specFor } from "../../daemon/src/harness/specs.ts";
+import type {
+  ExternalLauncher,
+  ExternalTarget,
+} from "../../daemon/src/externalLauncher.ts";
+import {
+  gitCommit,
+  makeGitRepository,
+  makeTempDir,
+  postJson,
+  removeDir,
+  runGit,
+} from "../../daemon/test/helpers.ts";
+import { createKuroApiClient, type KuroApiClient } from "../src/lib/api.ts";
+
+// These are live-Daemon integration tests: real HTTP/SSE callbacks resolve
+// between `act` scopes, so React's advisory "not wrapped in act" message is
+// harness noise rather than a product defect. Only that exact message is
+// filtered; every other console error still fails the run visibly.
+const consoleError = console.error.bind(console);
+console.error = (...args: unknown[]) => {
+  if (
+    typeof args[0] === "string" &&
+    args[0].includes("not wrapped in act")
+  ) {
+    return;
+  }
+  consoleError(...args);
+};
+import { useWorkbench } from "../src/workbench/useWorkbench.ts";
+import { WorkbenchView } from "../src/workbench/WorkbenchView.tsx";
+
+// ---------------------------------------------------------------------------
+// Real DOM harness
+// ---------------------------------------------------------------------------
+
+async function mount(element: ReactElement) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(element);
+    // Let the initial live asset load settle inside this act scope instead of
+    // resolving into an un-acted React update a tick later.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+  return {
+    container,
+    async unmount() {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    },
+  };
+}
+
+function settle(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function flush(milliseconds = 10): Promise<void> {
+  await act(async () => {
+    await settle(milliseconds);
+  });
+}
+
+async function waitForDom(
+  predicate: () => boolean,
+  label: string,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await flush(15);
+  }
+  assert.fail(`Timed out waiting for ${label}`);
+}
+
+/**
+ * Runs one Daemon read inside an `act` scope. The Workbench updates from real
+ * HTTP/SSE callbacks, so yielding to the event loop outside `act` would let a
+ * callback resolve in the gap and produce a spurious act warning.
+ */
+async function read<T>(work: () => Promise<T>): Promise<T> {
+  let value!: T;
+  await act(async () => {
+    value = await work();
+  });
+  return value;
+}
+
+/** An act-aware poll for an asynchronous Daemon condition. */
+async function waitForValue<T>(
+  check: () => Promise<T | null | undefined>,
+  label: string,
+  timeoutMs = 15_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await read(check);
+    if (value !== null && value !== undefined) return value;
+    await flush(20);
+  }
+  assert.fail(`Timed out waiting for ${label}`);
+}
+
+async function click(element: HTMLElement | null | undefined): Promise<void> {
+  assert.ok(element, "the clickable element exists");
+  await act(async () => {
+    element.click();
+    // Let the action's first async step settle inside the scope.
+    await settle(25);
+  });
+}
+
+function query(container: HTMLElement, selector: string): HTMLElement | null {
+  return container.querySelector(selector) as HTMLElement | null;
+}
+
+function text(container: HTMLElement): string {
+  return container.textContent ?? "";
+}
+
+async function typeInto(
+  element: HTMLInputElement | HTMLTextAreaElement,
+  value: string,
+): Promise<void> {
+  const prototype =
+    element instanceof window.HTMLTextAreaElement
+      ? window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+  assert.ok(setter, "a native value setter exists");
+  await act(async () => {
+    setter.call(element, value);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+/** The mounted Workbench, exactly as the App composes it. */
+function WorkbenchScreen({ api }: { api: KuroApiClient }) {
+  const controller = useWorkbench(api);
+  return createElement(WorkbenchView, { controller, api });
+}
+
+// ---------------------------------------------------------------------------
+// Daemon fixtures
+// ---------------------------------------------------------------------------
+
+type RunScript = (
+  request: HarnessRunRequest,
+  context: { signal: AbortSignal | undefined },
+) => void | Promise<void>;
+
+interface LeaderTools {
+  call(name: string, args?: Record<string, unknown>): Promise<unknown>;
+}
+
+/** A scripted Leader Session talking to the real Commander MCP endpoint. */
+function leaderScript(
+  body: (tools: LeaderTools, request: HarnessRunRequest) => Promise<void>,
+): RunScript {
+  return async (request) => {
+    const server = request.mcpServers?.[0];
+    assert.ok(server, "a Squad Leader Session receives the Commander endpoint");
+    const client = new Client({ name: "workbench-ui-leader", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: server.headers ?? {} },
+    });
+    await client.connect(transport);
+    try {
+      const tools: LeaderTools = {
+        async call(name, args = {}) {
+          const result = (await client.callTool({
+            name,
+            arguments: args,
+          })) as { content?: { type: string; text?: string }[]; isError?: boolean };
+          const value = result.content?.find((entry) => entry.type === "text")?.text;
+          if (result.isError) throw new Error(value ?? `Commander ${name} failed`);
+          assert.ok(value, `Commander ${name} returns JSON`);
+          return JSON.parse(value) as unknown;
+        },
+      };
+      await body(tools, request);
+    } finally {
+      await client.close().catch(() => {});
+    }
+  };
+}
+
+/**
+ * A Worker Harness that streams output immediately, then performs its scripted
+ * work once the test releases the gate. The script can use the Daemon's real
+ * `permissionGate`, exactly as an interactive CLI does.
+ */
+class GatedCoderAdapter implements HarnessAdapter {
+  readonly descriptor = descriptorFor(specFor("codex"), {
+    installed: true,
+    version: "0.0.0-gated",
+    binaryPath: null,
+  });
+  private readonly gate: Promise<void>;
+  private readonly work: (request: HarnessRunRequest) => Promise<void>;
+
+  constructor(
+    gate: Promise<void>,
+    work: (request: HarnessRunRequest) => Promise<void>,
+  ) {
+    this.gate = gate;
+    this.work = work;
+  }
+
+  async *run(
+    request: HarnessRunRequest,
+    signal?: AbortSignal,
+  ): AsyncIterable<HarnessStreamEvent> {
+    yield { type: "output", text: "Reading src.ts in the isolated worktree…\n" };
+    yield { type: "tool", tool: "read", label: "src.ts", status: "done" };
+    await waitForGate(this.gate, signal);
+    if (signal?.aborted) throw new Error("gated Harness Run aborted");
+    await this.work(request);
+    yield { type: "token_usage", inputTokens: 120, outputTokens: 30 };
+    yield { type: "completed", summary: "Updated src.ts" };
+  }
+}
+
+function waitForGate(
+  gate: Promise<void>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("gated Harness Run aborted"));
+      return;
+    }
+    const onAbort = (): void => reject(new Error("gated Harness Run aborted"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void gate.then(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+async function setup(
+  t: TestContext,
+  options: {
+    leader?: RunScript;
+    coderGate?: Promise<void>;
+    coderRun?: (request: HarnessRunRequest) => Promise<void>;
+  } = {},
+) {
+  const root = await makeTempDir("workbench-ui");
+  const businessRepo = await makeGitRepository(root, "workbench-ui-repo");
+  const worktreesRoot = path.join(root, "worktrees");
+  const launches: { target: ExternalTarget; directory: string }[] = [];
+  const launcher: ExternalLauncher = {
+    async open(target, directory) {
+      launches.push({ target, directory });
+    },
+  };
+  const coderGate = options.coderGate ?? Promise.resolve();
+  const coderRun =
+    options.coderRun ??
+    (async (request: HarnessRunRequest) => {
+      await writeFile(
+        path.join(request.projectPath, "src.ts"),
+        "export const answer = 43;\n",
+        "utf8",
+      );
+    });
+  const daemon = await createDaemon({
+    homeRepoPath: path.join(root, "kuro-home"),
+    stateDbPath: path.join(root, ".kuro", "state.db"),
+    worktreesRoot,
+    port: 0,
+    defaultWorkerTimeoutMs: 20_000,
+    externalLauncher: launcher,
+    adapters: [
+      new FakeHarnessAdapter({
+        id: "claude",
+        delayMs: 5,
+        onRun: options.leader ?? (async () => {}),
+        events: [
+          { type: "output", text: "Dispatch Plan submitted for your approval.\n" },
+          { type: "token_usage", inputTokens: 200, outputTokens: 40 },
+          { type: "completed", summary: "Leader turn settled." },
+        ],
+      }),
+      new GatedCoderAdapter(coderGate, coderRun),
+      new FakeHarnessAdapter({ id: "opencode", onRun: async () => {} }),
+      new FakeHarnessAdapter({ id: "pi", onRun: async () => {} }),
+    ],
+    externalSkillsDirs: [],
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await removeDir(root);
+  });
+  const { url } = await daemon.start();
+  return {
+    daemon,
+    url,
+    root,
+    businessRepo,
+    worktreesRoot,
+    launches,
+    api: createKuroApiClient({
+      baseUrl: url,
+      controlToken: daemon.controlToken,
+    }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------
+
+test("Issue #8 / Spec 1-4: register a Project, start a Squad Mission, approve its plan, and interject in the live Worker drawer", async (t) => {
+  const gate = deferred();
+  const { api, businessRepo, launches } = await setup(t, {
+    coderGate: gate.promise,
+    leader: leaderScript(async (tools) => {
+      const plan = (await tools.call("plan_submit", {
+        summary: "Let the coder update src.ts",
+        dispatches: [
+          {
+            agentId: "coder",
+            objective: "Update src.ts",
+            writeScope: ["src.ts"],
+            estimatedCostTier: "low",
+          },
+        ],
+      })) as { decision: string };
+      if (plan.decision !== "approved") return;
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Update src.ts",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      })) as { workerRunId: string };
+      // Wait until the attempt is terminal (the interjection stops it), so the
+      // Leader turn settles while the test still holds the drawer open.
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const status = (await tools.call("worker_status", {
+          workerRunId: dispatched.workerRunId,
+        })) as { workerRun: { state: string } };
+        if (["completed", "cancelled", "failed", "interrupted", "timed_out"].includes(status.workerRun.state)) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }),
+  });
+
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+
+  // 1. Register the local Git repository as a Project through the dialog.
+  await waitForDom(
+    () => text(view.container).includes("还没有登记 Project"),
+    "the empty Workbench",
+  );
+  const registerFirst = [...view.container.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "登记第一个 Project",
+  ) as HTMLElement | undefined;
+  await click(registerFirst);
+  await waitForDom(
+    () => query(view.container, '[data-testid="new-project-dialog"]') !== null,
+    "the New Project dialog",
+  );
+  await typeInto(
+    query(view.container, 'input[aria-label="Project 名称"]') as HTMLInputElement,
+    "Live Workbench",
+  );
+  await typeInto(
+    query(view.container, 'input[aria-label="本地仓库路径"]') as HTMLInputElement,
+    businessRepo,
+  );
+  await click(query(view.container, '[data-testid="register-project"]'));
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  const projects = await read(() => api.listProjects());
+  assert.equal(projects.length, 1);
+  assert.equal(projects[0]?.mode, "squad");
+  assert.equal(projects[0]?.path, canonicalPath(businessRepo));
+  assert.equal(launches.length, 0);
+
+  // 2. Start a Mission from the live composer.
+  await typeInto(
+    query(view.container, 'textarea[aria-label="Mission 目标"]') as HTMLTextAreaElement,
+    "Ship the live workbench slice",
+  );
+  await click(query(view.container, '[data-testid="start-mission"]'));
+  await waitForDom(
+    () => query(view.container, '[data-testid="mission-stream"]') !== null,
+    "the Mission stream",
+  );
+
+  // 3. The Dispatch Plan card gates execution until the human approves it.
+  await waitForDom(
+    () => query(view.container, '[data-testid="plan-approval"]') !== null,
+    "the Dispatch Plan card",
+  );
+  assert.match(text(view.container), /批准前不会启动任何 Worker Run/);
+  const missions = await read(() => api.listMissions());
+  assert.equal(missions.length, 1);
+  const missionId = missions[0]!.id;
+  await click(query(view.container, '[data-testid="plan-approve"]'));
+  await waitForDom(
+    () => query(view.container, "button[data-worker-run-id]") !== null,
+    "the Squad progress card",
+  );
+
+  // 4. Open the live Worker drawer: streaming output and the diff surface.
+  const row = query(
+    view.container,
+    "button[data-worker-run-id]",
+  ) as HTMLElement;
+  await click(row);
+  await waitForDom(
+    () => query(view.container, '[data-testid="worker-drawer"]') !== null,
+    "the Worker drawer",
+  );
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="worker-output"]')?.textContent?.includes(
+        "Reading src.ts",
+      ) ?? false,
+    "the live Worker output",
+  );
+
+  // 5. Interject live over HTTP; the Daemon records a human intervention.
+  await typeInto(
+    query(
+      view.container,
+      'input[aria-label="向 Worker Run 插话"]',
+    ) as HTMLInputElement,
+    "Only touch src.ts",
+  );
+  await click(query(view.container, '[data-testid="worker-interject"]'));
+  const interventions = await waitForValue(
+    async () => {
+      const recorded = await api.listInterventions(missionId);
+      return recorded.length > 0 ? recorded : null;
+    },
+    "the human intervention to be recorded",
+  );
+  assert.equal(interventions[0]?.message, "Only touch src.ts");
+  assert.equal(interventions[0]?.source, "user");
+  const detail = await read(() => api.getMission(missionId));
+  assert.equal(detail.humanInterventions.length, 1);
+
+  // 6. Release the Worker and verify attempt 2 delivers a ChangeSet diff.
+  gate.resolve();
+  await waitForDom(
+    () =>
+      [...view.container.querySelectorAll("button[data-worker-run-id]")].some(
+        (element) => element.textContent?.includes("第 2 次"),
+      ),
+    "the follow-up Worker Run attempt",
+  );
+  const attempts = [
+    ...view.container.querySelectorAll("button[data-worker-run-id]"),
+  ];
+  await click(attempts[attempts.length - 1] as HTMLElement | undefined);
+  await waitForDom(
+    () => query(view.container, '[data-testid="diff-view"]') !== null,
+    "the Worker Run diff",
+  );
+  assert.match(
+    query(view.container, '[data-testid="diff-view"]')?.textContent ?? "",
+    /answer = 43/,
+  );
+  const withChangeSet = await waitForValue(
+    async () => {
+      const current = await api.getMission(missionId);
+      return current.changeSets.length > 0 ? current : null;
+    },
+    "the follow-up ChangeSet",
+  );
+  assert.deepEqual(withChangeSet.changeSets[0]?.changedFiles, ["src.ts"]);
+});
+
+test("Issue #8 / Spec 6: the Acceptance Boundary renders the integrated diff, opens it externally, and merges safely", async (t) => {
+  const { daemon, api, businessRepo, worktreesRoot, launches } = await setup(t);
+
+  // A real Project, a real Integration branch/worktree, and a Mission already at
+  // its human acceptance boundary.
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Acceptance Project",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+  const integrationPath = path.join(worktreesRoot, "acceptance-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-accept/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 44;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: integrated acceptance change");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+
+  const mission = daemon.store.createMission({
+    id: "mission-accept",
+    projectId: project.body.id,
+    objective: "Deliver the acceptance slice",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  for (const state of ["planning", "executing", "verifying"] as const) {
+    daemon.store.updateMissionState(mission.id, state);
+  }
+  daemon.store.recordMissionIntegration({
+    id: "integration-accept",
+    missionId: mission.id,
+    branch: "kuro/mission-accept/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  daemon.store.updateMissionState(mission.id, "awaiting_acceptance");
+
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await click(query(view.container, "[data-mission-id]"));
+  await waitForDom(
+    () => query(view.container, '[data-testid="acceptance-panel"]') !== null,
+    "the Acceptance Boundary",
+  );
+  await waitForDom(
+    () => query(view.container, '[data-testid="diff-view"]') !== null,
+    "the integrated diff",
+  );
+  assert.match(
+    query(view.container, '[data-testid="diff-view"]')?.textContent ?? "",
+    /answer = 44/,
+  );
+  assert.match(text(view.container), /kuro\/mission-accept\/integration/);
+
+  // Opening externally uses the authoritative Integration worktree path.
+  await click(query(view.container, '[data-testid="acceptance-open-terminal"]'));
+  await waitForDom(() => launches.length === 1, "the external launch");
+  assert.equal(launches[0]?.target, "terminal");
+  assert.match(launches[0]?.directory ?? "", /acceptance-integration$/);
+
+  // Safe merge into the clean primary branch.
+  await click(query(view.container, '[data-testid="acceptance-merge"]'));
+  const merged = await waitForValue(
+    async () => {
+      const current: MissionDetail = await api.getMission(mission.id);
+      return current.mission.state === "completed" ? current : null;
+    },
+    "the merged Mission",
+  );
+  assert.equal(merged.acceptance?.strategy, "merge");
+  assert.equal(merged.acceptance?.primaryBranch, "main");
+  assert.match(
+    await read(() => runGit(businessRepo, ["show", "HEAD:src.ts"])),
+    /answer = 44/,
+  );
+});
+
+test("Issue #8 / Spec 2: a Project can be registered Solo and re-bound to a Squad later", async (t) => {
+  const { api, businessRepo } = await setup(t);
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+
+  await waitForDom(
+    () => text(view.container).includes("还没有登记 Project"),
+    "the empty Workbench",
+  );
+  const registerFirst = [...view.container.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "登记第一个 Project",
+  ) as HTMLElement | undefined;
+  await click(registerFirst);
+  await waitForDom(
+    () => query(view.container, '[data-testid="new-project-dialog"]') !== null,
+    "the New Project dialog",
+  );
+  await typeInto(
+    query(view.container, 'input[aria-label="Project 名称"]') as HTMLInputElement,
+    "Solo Project",
+  );
+  await typeInto(
+    query(view.container, 'input[aria-label="本地仓库路径"]') as HTMLInputElement,
+    businessRepo,
+  );
+  await typeInto(
+    query(view.container, 'input[aria-label="Worktree setup hook"]') as HTMLInputElement,
+    "ln -s ../.env .env",
+  );
+  const soloButton = [...view.container.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "Solo Agent",
+  ) as HTMLElement | undefined;
+  await click(soloButton);
+  const agentSelect = query(
+    view.container,
+    'select[aria-label="选择 Solo Agent"]',
+  ) as HTMLSelectElement | null;
+  assert.ok(agentSelect);
+  await click(query(view.container, '[data-testid="register-project"]'));
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Solo Project overview",
+  );
+
+  const soloProject = (await read(() => api.listProjects()))[0];
+  assert.ok(soloProject);
+  assert.equal(soloProject.mode, "solo");
+  assert.equal(soloProject.setupHook, "ln -s ../.env .env");
+
+  // Re-bind the SAME Project to a reusable Squad.
+  await click(query(view.container, '[data-testid="toggle-rebind"]'));
+  await waitForDom(
+    () => query(view.container, '[data-testid="binding-fields"]') !== null,
+    "the rebind form",
+  );
+  const squadButton = [...view.container.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "Squad",
+  ) as HTMLElement | undefined;
+  await click(squadButton);
+  await click(query(view.container, '[data-testid="save-binding"]'));
+  // The rebind form only closes once the action (and its Home Repo commit) has
+  // fully settled, so the assertion below never races a half-written binding.
+  await waitForDom(
+    () => query(view.container, '[data-testid="save-binding"]') === null,
+    "the rebind to settle",
+  );
+  const rebound = await waitForValue(
+    async () => {
+      const projects: ProjectBinding[] = await api.listProjects();
+      return projects[0]?.mode === "squad" ? projects[0] : null;
+    },
+    "the Project to be re-bound to a Squad",
+  );
+  assert.equal(rebound.id, soloProject.id);
+  assert.equal(rebound.squad, "starter-squad");
+});
+
+test("Issue #8 / Spec 5: cross-Mission overlap warnings and the token/context inspectors read Daemon state", async (t) => {
+  const { daemon, api, businessRepo } = await setup(t);
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Inspector Project",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+
+  const first = daemon.store.createMission({
+    id: "mission-inspect-one",
+    projectId: project.body.id,
+    objective: "Own src.ts",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  daemon.store.createTask({
+    id: "task-inspect-one",
+    missionId: first.id,
+    objective: "Write src.ts",
+    writeScope: ["src.ts"],
+  });
+  const second = daemon.store.createMission({
+    id: "mission-inspect-two",
+    projectId: project.body.id,
+    objective: "Also own src.ts",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  daemon.store.createTask({
+    id: "task-inspect-two",
+    missionId: second.id,
+    objective: "Write src.ts too",
+    writeScope: ["src.ts"],
+  });
+
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await waitForDom(
+    () => query(view.container, '[data-testid="overlap-warning"]') !== null,
+    "the cross-Mission overlap warning",
+  );
+  assert.match(text(view.container), /src\.ts/);
+
+  await click(query(view.container, "[data-mission-id]"));
+  await waitForDom(
+    () => query(view.container, '[data-testid="mission-stream"]') !== null,
+    "the Mission stream",
+  );
+  await click(query(view.container, '[data-testid="inspect-token-usage"]'));
+  await waitForDom(
+    () => query(view.container, '[data-testid="token-usage"]') !== null,
+    "the token usage inspector",
+  );
+  assert.match(text(view.container), /输入 Tokens/);
+  await click(query(view.container, '[data-testid="inspect-context-snapshots"]'));
+  await waitForDom(
+    () =>
+      query(view.container, '[data-testid="mission-inspector"]')?.textContent?.includes(
+        "Context Snapshot",
+      ) ?? false,
+    "the Context Snapshot inspector",
+  );
+  const usage = await read(() => api.getMissionTokenUsage(first.id));
+  assert.deepEqual(usage.total, { inputTokens: 0, outputTokens: 0 });
+});
+
+test("Issue #8 / Spec 5: an independent Permission Gate is answered end-to-end from the live stream", async (t) => {
+  const { daemon, api, businessRepo } = await setup(t, {
+    // The Worker asks the Daemon's real gate before its non-routine action, so
+    // the request is pending in memory exactly like a live CLI's prompt.
+    coderRun: async (request) => {
+      const gate = request.permissionGate;
+      assert.ok(gate, "a writable Worker Run receives the Permission Gate");
+      await gate.authorize({
+        kind: "command",
+        action: "rm -rf /tmp/outside-the-worktree",
+        reason: "The Task asks to clean a host directory",
+      });
+    },
+  });
+  const project = await postJson<ProjectBinding>(`${api.baseUrl}/api/projects`, {
+    name: "Permission Project",
+    path: businessRepo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+  const mission = daemon.store.createMission({
+    id: "mission-permission",
+    projectId: project.body.id,
+    objective: "Ask before touching the host",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  daemon.store.updateMissionState(mission.id, "planning");
+  daemon.store.updateMissionState(mission.id, "executing");
+
+  const view = await mount(createElement(WorkbenchScreen, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="project-overview"]') !== null,
+    "the Project overview",
+  );
+  await click(query(view.container, "[data-mission-id]"));
+  await waitForDom(
+    () => query(view.container, '[data-testid="mission-stream"]') !== null,
+    "the Mission stream",
+  );
+
+  const dispatched = await read(() =>
+    daemon.dispatch.dispatch(mission.id, {
+      objective: "Clean a host directory",
+      acceptanceCriteria: [],
+      writeScope: [],
+      dependsOn: [],
+      agentId: "coder",
+    }),
+  );
+  await waitForDom(
+    () => query(view.container, '[data-testid="permission-prompt"]') !== null,
+    "the Permission Gate card",
+  );
+  assert.match(text(view.container), /rm -rf \/tmp\/outside-the-worktree/);
+
+  await click(query(view.container, '[data-testid="permission-allow"]'));
+  const decided = await waitForValue(
+    async () => {
+      const current = await api.getMission(mission.id);
+      return current.permissionRequests[0]?.state === "allowed" ? current : null;
+    },
+    "the Permission Gate decision",
+  );
+  assert.equal(decided.permissionRequests[0]?.state, "allowed");
+  const settled = await waitForValue(
+    async () => {
+      const run = daemon.store.getWorkerRun(dispatched.workerRunId);
+      return run?.state === "completed" ? run : null;
+    },
+    "the Worker Run to resume after the decision",
+  );
+  assert.equal(settled.state, "completed");
+});

@@ -4,8 +4,8 @@ import {
   changeSetRecordSchema,
   frictionRecordSchema,
   missionAcceptanceRecordSchema,
-  missionDetailSchema,
   missionIntegrationRecordSchema,
+  missionPlanRecordSchema,
   missionRecordSchema,
   missionReviewRecordSchema,
   workerRunRecordSchema,
@@ -15,10 +15,14 @@ import {
   missionAcceptanceResultSchema,
   missionCompleteResultSchema,
   missionIntegrateResultSchema,
+  missionIntegrationDiffSchema,
   missionVerifyResultSchema,
   planSubmitInputSchema,
   workerMessageResultSchema,
+  workerRunControlResultSchema,
 } from "./commander.ts";
+import { projectFileOverlapSchema } from "./overlap.ts";
+import { missionTokenUsageSchema } from "./usage.ts";
 import {
   humanInterventionRecordSchema,
   permissionRequestRecordSchema,
@@ -542,3 +546,76 @@ export const missionPolishInputSchema = z.object({
 export type MissionPolishInput = z.infer<typeof missionPolishInputSchema>;
 
 export const missionAcceptanceResponseSchema = missionAcceptanceResultSchema;
+
+// ---------------------------------------------------------------------------
+// Live Desktop Workbench read models
+// ---------------------------------------------------------------------------
+
+/** The list/detail shape of one Mission's proposed Dispatch Plans. */
+export const missionPlansResponseSchema = z.object({
+  plan: missionPlanRecordSchema.nullable(),
+  plans: z.array(missionPlanRecordSchema),
+});
+
+export type MissionPlansResponse = z.infer<typeof missionPlansResponseSchema>;
+
+/** The Daemon's answer to a human approve/reject/edit plan decision. */
+export const missionPlanTransitionResponseSchema = z.object({
+  mission: missionRecordSchema,
+  plan: missionPlanRecordSchema,
+  /** True when a waiting `plan_submit` call received the decision. */
+  decided: z.boolean(),
+  /** True when the Daemon itself resumed the Leader after a timed-out submit. */
+  resumed: z.boolean(),
+});
+
+export type MissionPlanTransitionResponse = z.infer<
+  typeof missionPlanTransitionResponseSchema
+>;
+
+/** The integrated diff of one Integration Branch (ADR-0010). */
+export const missionIntegrationDiffResponseSchema = missionIntegrationDiffSchema;
+
+/** Per-Mission token usage, summed from persisted Harness events. */
+export const missionTokenUsageResponseSchema = missionTokenUsageSchema;
+
+/** File overlaps across concurrent Missions of one Project. */
+export const projectFileOverlapsResponseSchema = z.object({
+  projectId: z.string().min(1),
+  overlaps: z.array(projectFileOverlapSchema),
+});
+
+export type ProjectFileOverlapsResponse = z.infer<
+  typeof projectFileOverlapsResponseSchema
+>;
+
+/** The human Worker Run control action (pause/cancel). */
+export const workerRunControlResponseSchema = workerRunControlResultSchema;
+
+/** Which external application the Acceptance Boundary may open. */
+export const OPEN_EXTERNAL_TARGETS = ["editor", "terminal"] as const;
+
+export type OpenExternalTarget = (typeof OPEN_EXTERNAL_TARGETS)[number];
+
+export const openExternalTargetSchema = z.enum(OPEN_EXTERNAL_TARGETS);
+
+export const openExternalInputSchema = z.object({
+  target: openExternalTargetSchema,
+});
+
+export type OpenExternalInput = z.infer<typeof openExternalInputSchema>;
+
+export interface OpenExternalResult {
+  missionId: string;
+  target: OpenExternalTarget;
+  /** The authoritative Integration worktree path that was opened. */
+  path: string;
+  launched: boolean;
+}
+
+export const openExternalResultSchema = z.object({
+  missionId: z.string().min(1),
+  target: openExternalTargetSchema,
+  path: z.string().min(1),
+  launched: z.boolean(),
+});

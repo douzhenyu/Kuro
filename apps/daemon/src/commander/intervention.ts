@@ -3,6 +3,7 @@ import {
   isInflightWorkerRunState,
   isTerminalMissionState,
   type HarnessCapabilities,
+  type HarnessId,
   type HarnessInterjection,
   type HumanInterventionRecord,
   type HumanInterventionSource,
@@ -11,6 +12,9 @@ import {
   type MissionRecord,
   type TaskRecord,
   type WorkerMessageResult,
+  type WorkerRunControlAction,
+  type WorkerRunControlInput,
+  type WorkerRunControlResult,
   type WorkerRunRecord,
 } from "@kuro/core";
 import type { MissionEventBus } from "../eventBus.ts";
@@ -30,6 +34,21 @@ export class WorkerRunNotInterruptibleError extends Error {
     this.name = "WorkerRunNotInterruptibleError";
     this.workerRunId = workerRunId;
     this.state = state;
+  }
+}
+
+/** A Harness that cannot honour the requested control action (ADR-0008). */
+export class UnsupportedHarnessCapabilityError extends Error {
+  readonly harnessId: HarnessId;
+  readonly capability: string;
+
+  constructor(harnessId: HarnessId, capability: string) {
+    super(
+      `Harness ${harnessId} does not declare ${capability}; the Daemon refuses to fake it`,
+    );
+    this.name = "UnsupportedHarnessCapabilityError";
+    this.harnessId = harnessId;
+    this.capability = capability;
   }
 }
 
@@ -499,6 +518,73 @@ export class WorkerInterventionService {
       followUp,
     );
     return view.workerRunId;
+  }
+
+  /**
+   * Human control of one in-flight Worker Run (ADR-0012). A `pause` is only
+   * offered when the target Harness declares `gracefulCancel`: the Daemon stops
+   * the attempt at a checkpoint that preserves its worktree, and refuses to
+   * pretend a Harness supports pausing when it does not. A `cancel` stops the
+   * attempt outright.
+   */
+  async control(
+    missionId: string,
+    workerRunId: string,
+    input: WorkerRunControlInput,
+  ): Promise<WorkerRunControlResult> {
+    this.requireMission(missionId);
+    const workerRun = this.store.getWorkerRun(workerRunId);
+    if (!workerRun || workerRun.missionId !== missionId) {
+      throw new WorkerRunNotFoundError(workerRunId);
+    }
+    const adapter = this.adapters.find(workerRun.harnessId);
+    const graceful = adapter?.descriptor.capabilities.gracefulCancel ?? false;
+    const action: WorkerRunControlAction = input.action;
+    if (action === "pause") {
+      if (!graceful) {
+        throw new UnsupportedHarnessCapabilityError(
+          workerRun.harnessId,
+          "gracefulCancel",
+        );
+      }
+      if (!isInflightWorkerRunState(workerRun.state)) {
+        return {
+          action,
+          workerRun: this.dispatch.view(missionId, workerRunId),
+          applied: false,
+          checkpointCommit: null,
+          graceful,
+        };
+      }
+      const checkpointCommit = await this.dispatch.stopAndCheckpoint(
+        missionId,
+        workerRunId,
+        input.reason ?? "paused by the user",
+      );
+      const settled = this.dispatch.view(missionId, workerRunId);
+      return {
+        action,
+        workerRun: settled,
+        // A `pending` attempt that never got an active handle was not stopped by
+        // this call: reporting `applied: true` would claim a pause that never
+        // happened.
+        applied: !isInflightWorkerRunState(settled.state),
+        checkpointCommit,
+        graceful,
+      };
+    }
+    const cancelled = await this.dispatch.cancel(
+      missionId,
+      workerRunId,
+      input.reason ?? "cancelled by the user",
+    );
+    return {
+      action,
+      workerRun: cancelled.workerRun,
+      applied: cancelled.cancelled,
+      checkpointCommit: null,
+      graceful,
+    };
   }
 
   private finish(

@@ -249,6 +249,47 @@ export interface WorkerStatusResult {
   friction: FrictionRecord[];
 }
 
+/**
+ * Human control of one in-flight Worker Run. `pause` degrades to the Harness'
+ * declared `gracefulCancel` (stop at a checkpoint that preserves the attempt's
+ * work); `cancel` stops it outright. Both are Daemon decisions, never a
+ * Harness tool call.
+ */
+export const WORKER_RUN_CONTROL_ACTIONS = ["pause", "cancel"] as const;
+
+export type WorkerRunControlAction =
+  (typeof WORKER_RUN_CONTROL_ACTIONS)[number];
+
+export const workerRunControlActionSchema = z.enum(WORKER_RUN_CONTROL_ACTIONS);
+
+export const workerRunControlInputSchema = z.object({
+  action: workerRunControlActionSchema,
+  reason: z.string().trim().min(1).max(500).optional(),
+});
+
+export type WorkerRunControlInput = z.infer<
+  typeof workerRunControlInputSchema
+>;
+
+export interface WorkerRunControlResult {
+  action: WorkerRunControlAction;
+  workerRun: WorkerRunView;
+  /** True when this call — not a timeout or an earlier abort — stopped the run. */
+  applied: boolean;
+  /** The checkpoint commit a graceful pause preserved, when one was produced. */
+  checkpointCommit: string | null;
+  /** Whether the target Harness declares a graceful stop at all. */
+  graceful: boolean;
+}
+
+export const workerRunControlResultSchema = z.object({
+  action: workerRunControlActionSchema,
+  workerRun: workerRunViewSchema,
+  applied: z.boolean(),
+  checkpointCommit: z.string().min(1).nullable(),
+  graceful: z.boolean(),
+});
+
 export const workerStatusResultSchema = z.object({
   workerRun: workerRunViewSchema,
   changeSet: changeSetRecordSchema.nullable(),
@@ -435,6 +476,29 @@ export const missionCompleteResultSchema = z.object({
   missionId: z.string().min(1),
   missionState: missionStateSchema,
   acceptance: missionAcceptanceViewSchema,
+});
+
+/**
+ * The integrated diff of one Mission's Integration Branch, rendered by the
+ * Desktop acceptance surface. The Daemon produces it from Git so the UI never
+ * re-implements a diff.
+ */
+export interface MissionIntegrationDiff {
+  missionId: string;
+  integrationBranch: string;
+  baseCommit: string;
+  headCommit: string;
+  changedFiles: string[];
+  patch: string;
+}
+
+export const missionIntegrationDiffSchema = z.object({
+  missionId: z.string().min(1),
+  integrationBranch: z.string().min(1),
+  baseCommit: z.string().min(1),
+  headCommit: z.string().min(1),
+  changedFiles: z.array(z.string()),
+  patch: z.string(),
 });
 
 /** What a pull-request handoff prepares when the primary checkout is dirty. */
