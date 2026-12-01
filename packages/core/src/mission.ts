@@ -4,6 +4,14 @@ import {
   harnessIdSchema,
   type AgentPermissionMode,
 } from "./harness.ts";
+import {
+  humanInterventionRecordSchema,
+  permissionRequestRecordSchema,
+} from "./permission.ts";
+import type {
+  HumanInterventionRecord,
+  PermissionRequestRecord,
+} from "./permission.ts";
 
 /**
  * Authoritative control-plane state machine (ADR-0007). The Daemon owns every
@@ -252,6 +260,19 @@ export interface WorkerRunRecord {
   permissionMode: AgentPermissionMode;
   /** The attempt's own closing summary, persisted so status stays historical. */
   summary: string | null;
+  /** Native Harness session handle this attempt produced, for a later resume. */
+  nativeSessionId: string | null;
+  /**
+   * The commit this attempt's ChangeSet diffs from. A follow-up attempt keeps
+   * the original base so its delivery includes BOTH attempts' work.
+   */
+  baseCommit: string | null;
+  /**
+   * True when this attempt's checkpoint could not be committed and its checkout
+   * was deliberately PRESERVED on disk (uncommitted work for a human to recover).
+   * Boot recovery must never sweep such a checkout away.
+   */
+  preservedWorktree: boolean;
   startedAt: string;
   finishedAt: string | null;
   failureReason: string | null;
@@ -270,6 +291,9 @@ export const workerRunRecordSchema = z.object({
   branch: z.string().min(1).nullable().default(null),
   permissionMode: agentPermissionModeSchema.default("read-only"),
   summary: z.string().nullable().default(null),
+  nativeSessionId: z.string().min(1).nullable().default(null),
+  baseCommit: z.string().min(1).nullable().default(null),
+  preservedWorktree: z.boolean().default(false),
   startedAt: z.string().min(1),
   finishedAt: z.string().min(1).nullable(),
   failureReason: z.string().min(1).nullable(),
@@ -320,6 +344,8 @@ export const FRICTION_KINDS = [
   "rework_budget_exhausted",
   "integration_conflict",
   "acceptance_blocked",
+  "human_intervention",
+  "permission_denied",
 ] as const;
 
 export type FrictionKind = (typeof FRICTION_KINDS)[number];
@@ -587,6 +613,11 @@ export const MISSION_EVENT_TYPES = [
   "mission.integrated",
   "mission.accepted",
   "mission.follow_up_requested",
+  "permission.requested",
+  "permission.decided",
+  "human.intervention",
+  "human.intervention.applied",
+  "leader.synchronized",
   "task.created",
   "task.state_changed",
   "worker_run.started",
@@ -635,6 +666,8 @@ export interface MissionDetail {
   reviews: MissionReviewRecord[];
   integration: MissionIntegrationRecord | null;
   acceptance: MissionAcceptanceRecord | null;
+  humanInterventions: HumanInterventionRecord[];
+  permissionRequests: PermissionRequestRecord[];
 }
 
 export const missionDetailSchema = z.object({
@@ -648,6 +681,8 @@ export const missionDetailSchema = z.object({
   reviews: z.array(missionReviewRecordSchema).default([]),
   integration: missionIntegrationRecordSchema.nullable().default(null),
   acceptance: missionAcceptanceRecordSchema.nullable().default(null),
+  humanInterventions: z.array(humanInterventionRecordSchema).default([]),
+  permissionRequests: z.array(permissionRequestRecordSchema).default([]),
 });
 
 export interface InterruptedRecoverySummary {

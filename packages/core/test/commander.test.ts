@@ -26,6 +26,7 @@ test("the Commander MCP surface exposes exactly the Mission-scoped delivery tool
     "worker_dispatch",
     "worker_status",
     "worker_cancel",
+    "worker_message",
     "artifact_inspect",
     "mission_verify",
     "mission_integrate",

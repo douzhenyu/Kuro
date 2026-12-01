@@ -1,5 +1,11 @@
 import { StringDecoder } from "node:string_decoder";
-import type { HarnessId, HarnessStreamEvent } from "@kuro/core";
+import {
+  HARNESS_PERMISSION_KINDS,
+  type HarnessId,
+  type HarnessPermissionKind,
+  type HarnessPermissionRequest,
+  type HarnessStreamEvent,
+} from "@kuro/core";
 
 type JsonObject = Record<string, unknown>;
 
@@ -55,6 +61,13 @@ export function parseHarnessLine(
   const object = asObject(record);
   if (!object) return [{ type: "output", text: `${line}\n` }];
 
+  // A structured mid-turn permission request is protocol-level: the adapter
+  // pauses the stream and asks the Daemon's gate before the CLI continues.
+  if (asString(object.type) === "permission_request") {
+    const request = permissionRequest(object);
+    return request === null ? [] : [{ type: "permission_request", request }];
+  }
+
   switch (id) {
     case "claude":
       return parseClaude(object);
@@ -65,6 +78,27 @@ export function parseHarnessLine(
     case "pi":
       return parsePi(object);
   }
+}
+
+function permissionRequest(
+  record: JsonObject,
+): HarnessPermissionRequest | null {
+  const kind = asString(record.kind);
+  const action = asString(record.action);
+  if (
+    kind === undefined ||
+    action === undefined ||
+    !HARNESS_PERMISSION_KINDS.includes(kind as HarnessPermissionKind)
+  ) {
+    return null;
+  }
+  const operation = asString(record.operation);
+  return {
+    kind: kind as HarnessPermissionKind,
+    action,
+    reason: asString(record.reason) ?? "The Harness requested permission",
+    ...(operation === "read" || operation === "write" ? { operation } : {}),
+  };
 }
 
 function parseClaude(record: JsonObject): HarnessStreamEvent[] {

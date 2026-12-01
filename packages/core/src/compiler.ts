@@ -158,6 +158,14 @@ export interface CompileMissionContextInput {
   recentTurns: ContextTurn[];
   /** Continuity delivery mode; `native_resume` keeps the volatile suffix lean. */
   mode?: MissionResumeMode;
+  /**
+   * Undelivered Leader synchronization notices. They are rendered in the
+   * VOLATILE suffix of a `native_resume` turn only: that turn sends neither the
+   * Mission Brief nor the whole transcript, so this is its only view of a notice.
+   * A `fresh`/`handoff` turn already rebuilds the Brief and canonical turns,
+   * which carry the notice, so rendering it again would duplicate it.
+   */
+  syncNotices?: readonly string[];
   handoff: {
     fromHarness: HarnessId;
     toHarness: HarnessId;
@@ -260,6 +268,13 @@ export function compileMissionContext(
     volatileSections.push(renderBrief(input.brief));
     volatileSections.push(renderPins(input.pins));
     volatileSections.push(renderTurns(input.recentTurns));
+  }
+  // Only a `native_resume` turn needs the dedicated synchronization section: a
+  // `fresh`/`handoff` turn already renders the durable Mission Brief and the
+  // canonical transcript turns, which contain the very same notice. Rendering it
+  // here as well would print one notice twice in one prompt.
+  if (mode === "native_resume") {
+    volatileSections.push(renderSyncNotices(input.syncNotices));
   }
   volatileSections.push(renderObjective(input.objective));
 
@@ -447,4 +462,16 @@ function renderObjective(objective: string): string {
   const trimmed = objective.trim();
   if (!trimmed) return "";
   return ["## Current request", "", trimmed].join("\n");
+}
+
+function renderSyncNotices(notices: readonly string[] | undefined): string {
+  const delivered = (notices ?? [])
+    .map((notice) => notice.trim())
+    .filter((notice) => notice.length > 0);
+  if (delivered.length === 0) return "";
+  return [
+    "## Leader synchronization notices (delivered since the last Leader turn)",
+    "",
+    ...delivered.map((notice) => `- ${notice.replace(/\n/g, "\n  ")}`),
+  ].join("\n");
 }

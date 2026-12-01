@@ -3,6 +3,8 @@ import path from "node:path";
 import {
   COMMANDER_MCP_SERVER_NAME,
   COMMANDER_TOOL_NAMES,
+  PERMISSION_PROMPT_MCP_SERVER_NAME,
+  PERMISSION_PROMPT_TOOL_NAME,
   assertAgentArgsSafe,
   type AgentPermissionMode,
   type AgentWorktreePreference,
@@ -110,6 +112,14 @@ export interface CliInvocationInput {
   worktreePreference?: AgentWorktreePreference;
   /** Mission-scoped Commander MCP endpoints for a Leader Session. */
   mcpServers?: readonly HarnessMcpServer[];
+  /** A scoped MCP endpoint an interactive CLI can call for a permission prompt. */
+  permissionPrompt?: { server: HarnessMcpServer; toolName: string };
+  /**
+   * Daemon-owned paths a Harness process must never READ: the published control
+   * token and the runtime state directory around it. They are denied at the OS
+   * level (Claude's sandbox `denyRead`) and in the Harness's own tool rules.
+   */
+  deniedReadPaths?: readonly string[];
 }
 
 export interface CliInvocation {
@@ -119,25 +129,32 @@ export interface CliInvocation {
 }
 
 /**
- * OpenCode permissions are read from `OPENCODE_PERMISSION` as JSON. A read-only
- * run denies every mutating tool and all shell execution so a Mission can never
- * touch the target business repository.
+ * OpenCode permissions are read from `OPENCODE_PERMISSION`/`OPENCODE_CONFIG_CONTENT`
+ * as JSON. A read-only run denies every mutating tool and all shell execution so
+ * a Mission can never touch the target business repository.
+ *
+ * `bash` is a SCALAR `"deny"`, never a `{ "*": "deny" }` map: OpenCode DEEP-MERGES
+ * user-level and inline config, so an inherited `bash["npm test*"] = "allow"` could
+ * shadow a wildcard entry. A scalar primitive overwrites any inherited object map.
  */
 const OPENCODE_READ_ONLY_PERMISSION = {
   edit: "deny",
-  bash: { "*": "deny" },
+  bash: "deny",
   webfetch: "deny",
   websearch: "deny",
   task: "deny",
   todowrite: "deny",
-  external_directory: { "*": "deny" },
+  // A scalar deny, like `bash`: a deep-merged inherited rule cannot shadow it.
+  external_directory: "deny",
 } as const;
 
 /**
  * A writable Worker Run is already inside a disposable Daemon worktree, so
- * OpenCode may edit files there. Host-authority shell execution, network access,
- * sub-agents, and writes outside the worktree stay denied: Issue #7 introduces
- * explicit command/permission gating before any shell tool is exposed.
+ * OpenCode may edit files there. OpenCode has NO OS-level subprocess sandbox for
+ * `bash`: a permitted script such as `npm test` would run unsandboxed on the
+ * host. Bash is therefore denied entirely (as a scalar, so no inherited rule can
+ * re-enable it); file tools stay allowed inside the worktree and every write
+ * outside it is denied.
  */
 const OPENCODE_WRITABLE_PERMISSION = {
   read: "allow",
@@ -172,11 +189,40 @@ export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 
 /**
  * Tools a writable Worker Run may use inside its disposable Daemon worktree.
- * Shell execution is deliberately absent: a writable worker is confined to
- * workspace file edits until Issue #7 adds explicit command gating, so it can
- * never acquire host authority or hang on an unapproved approval prompt.
+ * Bash is enabled because every invocation is routed to Kuro's
+ * `PermissionGate` through the `--permission-prompt-tool` endpoint below: an
+ * allowlisted in-worktree command is approved immediately, anything else pauses
+ * the run for the user instead of escalating to a terminal prompt.
  */
-export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep";
+export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash";
+
+/**
+ * Claude Code's native OS sandbox for a writable Worker Run, fail-closed. When
+ * the Seatbelt/Bubblewrap sandbox is unavailable the run fails instead of
+ * silently executing routine commands unsandboxed on the host.
+ *
+ * `autoAllowBashIfSandboxed: false` is DELIBERATE: a sandboxed command is not
+ * self-authorizing. Every Bash invocation is routed through the Daemon's HTTP
+ * MCP permission prompt, so the authoritative `PermissionGate` decides (routine
+ * in-worktree commands are approved immediately; `rm -rf`, `git push`, symlink
+ * escapes, and network egress pause for the user). The filesystem/network
+ * allowlists start empty and only grow through that gate, and
+ * `filesystem.disabled: false` makes sure filesystem isolation itself can never
+ * be switched off.
+ */
+export const CLAUDE_WRITABLE_SANDBOX = {
+  enabled: true,
+  failIfUnavailable: true,
+  allowUnsandboxedCommands: false,
+  autoAllowBashIfSandboxed: false,
+  excludedCommands: [],
+  filesystem: { disabled: false, allowWrite: [] },
+  network: {
+    allowedDomains: [],
+    allowAllUnixSockets: false,
+    allowLocalBinding: false,
+  },
+} as const;
 
 /**
  * Every Commander tool a Squad Leader Session may call. They are passed as
@@ -213,11 +259,72 @@ export function commanderMcpConfig(
   });
 }
 
-/** Settings applied on top of user-level settings for a read-only run. */
+/**
+ * Settings applied on top of user-level settings for one Claude run. The
+ * `permissions` lists are pinned EMPTY so an inherited `~/.claude/settings.json`
+ * allow/ask/deny rule can never silently auto-allow a dangerous command or
+ * bypass `--permission-prompt-tool`: only Kuro's gate decides.
+ */
 export function claudeSettingsJson(
-  plansDirectory: string = CLAUDE_PLANS_DIRECTORY,
+  options: {
+    plansDirectory?: string;
+    writable?: boolean;
+    deniedReadPaths?: readonly string[];
+  } = {},
 ): string {
-  return JSON.stringify({ disableAllHooks: true, plansDirectory });
+  const plansDirectory = options.plansDirectory ?? CLAUDE_PLANS_DIRECTORY;
+  const deniedReadPaths = [...new Set(options.deniedReadPaths ?? [])].filter(
+    (entry) => entry.trim().length > 0,
+  );
+  return JSON.stringify({
+    disableAllHooks: true,
+    plansDirectory,
+    // An empty ALLOW/ASK list is an explicit LOCK, not "inherit": user-level
+    // permission rules would otherwise apply before the Daemon's prompt tool is
+    // consulted. `deny` carries Claude's absolute-path rule for the Daemon's own
+    // state directory, so even its built-in Read/Grep/Glob tools cannot read the
+    // control token (`//` is Claude's absolute-path prefix).
+    permissions: {
+      allow: [],
+      ask: [],
+      deny: claudeDeniedReadRules(deniedReadPaths),
+    },
+    ...(options.writable
+      ? {
+          sandbox: {
+            ...CLAUDE_WRITABLE_SANDBOX,
+            filesystem: {
+              ...CLAUDE_WRITABLE_SANDBOX.filesystem,
+              // OS-level (Seatbelt/Bubblewrap) read denial for the same paths:
+              // a Bash command cannot read the token either.
+              denyRead: deniedReadPaths,
+            },
+          },
+        }
+      : {}),
+  });
+}
+
+/**
+ * Claude permission-deny rules for Daemon-owned paths. `//` marks an absolute
+ * path, and the `/**` variant covers every entry below a directory, so the
+ * control token AND the runtime state directory are unreadable to Claude's own
+ * file tools in every mode.
+ */
+export function claudeDeniedReadRules(
+  deniedReadPaths: readonly string[],
+): string[] {
+  const rules: string[] = [];
+  for (const entry of deniedReadPaths) {
+    const target = entry.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+    if (target.length === 0) continue;
+    // Claude Code's `//` prefix denotes an absolute filesystem path, and
+    // `Read(...)` is the canonical rule honored for file reads (and best-effort
+    // for Grep/Glob); emitting `Grep(...)`/`Glob(...)` rules triggers stderr
+    // warnings without adding enforcement.
+    rules.push(`Read(//${target})`, `Read(//${target}/**)`);
+  }
+  return [...new Set(rules)];
 }
 
 /** Prompt for CLIs that have no separate system-prompt flag. */
@@ -258,6 +365,38 @@ export function openCodePermissionEnv(
 }
 
 /**
+ * The inline OpenCode config a run is pinned to. `OPENCODE_CONFIG_CONTENT` is
+ * merged ABOVE user and project config, so pinning the global `permission` AND
+ * both built-in agents' permissions here means no user-level agent definition
+ * (nor a target repository's `opencode.json`) can re-enable `bash`, reach an
+ * external directory, or drop the enforced policy. `tools: { bash: false }`
+ * disables the tool itself, so even an inherited permission rule cannot resurrect
+ * it.
+ */
+export function openCodeConfigContent(
+  env: NodeJS.ProcessEnv = process.env,
+  mode: AgentPermissionMode = "read-only",
+): string {
+  const policy =
+    mode === "workspace-write"
+      ? OPENCODE_WRITABLE_PERMISSION
+      : OPENCODE_READ_ONLY_PERMISSION;
+  return JSON.stringify({
+    permission: policy,
+    agent: {
+      build: {
+        permission: OPENCODE_WRITABLE_PERMISSION,
+        tools: { bash: false },
+      },
+      plan: {
+        permission: OPENCODE_READ_ONLY_PERMISSION,
+        tools: { bash: false },
+      },
+    },
+  });
+}
+
+/**
  * Non-interactive invocation for one single-turn Worker Run. Every Harness is
  * pinned to a mode that matches the requested permission boundary: read-only
  * runs cannot mutate anything, while `workspace-write` runs may only write
@@ -278,8 +417,24 @@ export function cliInvocationFor(
   const modelArgs = input.model ? ["--model", input.model] : [];
   switch (id) {
     case "claude": {
-      const commander = commanderMcpConfig(input.mcpServers);
       const writable = input.permissionMode === "workspace-write";
+      const promptTool = input.permissionPrompt ?? null;
+      const servers = [
+        ...(input.mcpServers ?? []),
+        ...(promptTool ? [promptTool.server] : []),
+      ];
+      const mcpConfig = commanderMcpConfig(servers);
+      const hasCommander = (input.mcpServers ?? []).some(
+        (server) => server.name === COMMANDER_MCP_SERVER_NAME,
+      );
+      const allowedTools = [
+        ...(hasCommander ? [CLAUDE_COMMANDER_TOOLS] : []),
+        ...(promptTool
+          ? [
+              `mcp__${PERMISSION_PROMPT_MCP_SERVER_NAME}__${promptTool.toolName}`,
+            ]
+          : []),
+      ];
       return {
         args: [
           "-p",
@@ -288,35 +443,63 @@ export function cliInvocationFor(
           "stream-json",
           ...modelArgs,
           "--permission-mode",
-          writable ? "acceptEdits" : "plan",
+          // A GATED writable run needs `manual`: `acceptEdits` natively
+          // auto-approves some filesystem commands (`rm`, `mv`, `cp`, `mkdir`)
+          // WITHOUT consulting `--permission-prompt-tool`. `manual` routes every
+          // write and Bash call to Kuro's `PermissionGate` MCP tool, which
+          // auto-approves routine in-worktree actions and pauses for anything
+          // dangerous or out of scope. An ungated writable run keeps
+          // `acceptEdits` (its Bash is denied non-interactively).
+          writable
+            ? promptTool
+              ? "manual"
+              : "acceptEdits"
+            : "plan",
           // Plan mode alone still allows file writes, so the tool allowlist is
           // the actual read-only boundary and no plan-file writer may run. A
           // writable Worker Run is already inside a disposable Daemon worktree.
           "--tools",
           writable ? CLAUDE_WRITABLE_TOOLS : CLAUDE_READ_ONLY_TOOLS,
-          // `--safe-mode` prevents every MCP server from loading, so a Commander
-          // Leader Session instead pins exactly Kuro's server with
-          // `--strict-mcp-config` and pre-approves its tools. Those runs
-          // also skip the blanket MCP deny, which would otherwise block them.
-          ...(commander
+          // An interactive prompt endpoint (or the Commander) is pinned with
+          // `--strict-mcp-config`; every other run disables MCP entirely so a
+          // policy-managed server can never become reachable.
+          ...(mcpConfig
             ? [
                 "--strict-mcp-config",
                 "--mcp-config",
-                commander,
-                "--allowedTools",
-                CLAUDE_COMMANDER_TOOLS,
+                mcpConfig,
+                ...(allowedTools.length > 0
+                  ? ["--allowedTools", allowedTools.join(",")]
+                  : []),
               ]
             : [
                 "--safe-mode",
                 // Belt and braces: deny every MCP tool so a policy-managed
-                // server can never become reachable during a read-only run.
+                // server can never become reachable during the run.
                 "--disallowedTools",
                 CLAUDE_DISALLOWED_TOOLS,
               ]),
+          // A writable run's Bash is governed by the OS sandbox, never by
+          // unisolated `Bash(prefix:*)` wildcards. Without a prompt tool `-p`
+          // must not wait on stdin, so prompting is disabled explicitly.
+          ...(promptTool
+            ? [
+                "--permission-prompts",
+                "host",
+                "--permission-prompt-tool",
+                `mcp__${PERMISSION_PROMPT_MCP_SERVER_NAME}__${promptTool.toolName}`,
+              ]
+            : ["--permission-prompts", "none"]),
           // A user-level `plansDirectory` would let plan-mode writes land in the
-          // business repository; pin it outside and disable all hooks.
+          // business repository; pin it outside, disable all hooks, and (for a
+          // writable run) require Claude's fail-closed OS sandbox.
           "--settings",
-          claudeSettingsJson(),
+          claudeSettingsJson({
+            writable,
+            ...(input.deniedReadPaths
+              ? { deniedReadPaths: input.deniedReadPaths }
+              : {}),
+          }),
           // Keep the run read-only beyond the plan permission mode: no project
           // slash commands/skills. A Harness that declares `sessionResume` keeps
           // its own session files so the next turn can resume natively; the
@@ -326,11 +509,13 @@ export function cliInvocationFor(
             ? ["--resume", input.nativeSessionId]
             : []),
           "--disable-slash-commands",
-          // Only user-level settings may load. `project` and `local` sources
-          // would execute `.claude/settings*.json` startup hooks inside the
-          // target business repository, which a read-only run must never do.
+          // NO settings source is loaded. Claude merges LISTS across sources
+          // instead of overriding them, so `user` would let
+          // `~/.claude/settings.json` inject `permissions.allow`,
+          // `sandbox.excludedCommands`, or `sandbox.filesystem.allowWrite`.
+          // Kuro's `--settings` JSON is therefore the sole settings source.
           "--setting-sources",
-          "user",
+          "",
           "--append-system-prompt",
           input.agentInstructions,
           // Safe Agent-authored flags land just before the prompt, after every
@@ -374,6 +559,10 @@ export function cliInvocationFor(
         ],
         env: {
           OPENCODE_PERMISSION: openCodePermissionEnv(env, input.permissionMode),
+          // A target repository's own `opencode.json` must never override the
+          // enforced permission policy or add agent rules.
+          OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+          OPENCODE_CONFIG_CONTENT: openCodeConfigContent(env, input.permissionMode),
         },
       };
     }

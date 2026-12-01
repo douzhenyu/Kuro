@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -16,7 +17,9 @@ import {
   missionIntegrateInputSchema,
   missionPolishInputSchema,
   missionVerifyInputSchema,
+  permissionDecisionInputSchema,
   prHandoffInputSchema,
+  workerMessageInputSchema,
   rejectMissionPlanInputSchema,
   isTerminalMissionEventType,
   isTerminalMissionState,
@@ -69,6 +72,15 @@ import {
 } from "./commander/dispatch.ts";
 import type { MissionDeliveryService } from "./commander/delivery.ts";
 import {
+  PermissionRequestAlreadyDecidedError,
+  PermissionRequestNotFoundError,
+  type PermissionGateService,
+} from "./commander/permissions.ts";
+import {
+  WorkerRunNotInterruptibleError,
+  type WorkerInterventionService,
+} from "./commander/intervention.ts";
+import {
   IntegrationUnavailableError,
   MissionBusyError,
   MissionPlanNotFoundError,
@@ -101,9 +113,17 @@ export interface HttpDependencies {
   plans: MissionPlanService;
   delivery: MissionDeliveryService;
   commander: CommanderMcpEndpoint;
+  permissions: PermissionGateService;
+  interventions: WorkerInterventionService;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
+  /**
+   * Bearer token a HUMAN caller must present on the control endpoints (permission
+   * decisions and Worker Run messages). A Commander token, a permission-prompt
+   * token, or a missing/malformed header is refused with `401`.
+   */
+  controlToken: string;
   /** Desktop origins trusted for browser-originated calls (default on ports 1420). */
   allowedOrigins?: readonly string[];
 }
@@ -264,6 +284,15 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof WorkerRunNotFoundError) {
       return jsonError(c, 404, "worker_run_not_found", error.message);
+    }
+    if (error instanceof WorkerRunNotInterruptibleError) {
+      return jsonError(c, 409, "worker_run_not_interruptible", error.message);
+    }
+    if (error instanceof PermissionRequestNotFoundError) {
+      return jsonError(c, 404, "permission_request_not_found", error.message);
+    }
+    if (error instanceof PermissionRequestAlreadyDecidedError) {
+      return jsonError(c, 409, "permission_request_decided", error.message);
     }
     if (error instanceof ChangeSetNotFoundError) {
       return jsonError(c, 404, "changeset_not_found", error.message);
@@ -526,10 +555,46 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     return handler(missionId);
   };
 
+  /**
+   * Authenticates a human control call. Only the Daemon's own control token is
+   * accepted, compared in constant time; a Harness-held Commander or permission
+   * -prompt token can never decide an authorization or message a Worker Run.
+   */
+  const requireControl = (c: Context): Response | null => {
+    const header = c.req.header("authorization") ?? null;
+    const match = header === null ? null : /^Bearer\s+(\S+)$/i.exec(header.trim());
+    const presented = match?.[1];
+    const expected = Buffer.from(deps.controlToken, "utf8");
+    const actual =
+      presented === undefined ? null : Buffer.from(presented, "utf8");
+    if (
+      actual === null ||
+      actual.length !== expected.length ||
+      !timingSafeEqual(actual, expected)
+    ) {
+      return jsonError(
+        c,
+        401,
+        "unauthorized",
+        "Human control endpoints require Authorization: Bearer <control token>",
+      );
+    }
+    return null;
+  };
+
   // The Mission-scoped Commander MCP endpoint (ADR-0007). A Leader Session is
   // wired to exactly this path, so every tool call is scoped by the URL.
   app.all(COMMANDER_MCP_PATH, async (c) => {
     return deps.commander.handle(c.req.param("missionId"), c.req.raw);
+  });
+
+  // The per-Worker-Run permission-prompt MCP endpoint. The path token is minted
+  // for exactly one run and released when that run settles.
+  app.all("/mcp/permission-prompts/:token", async (c) => {
+    return deps.permissions.handlePromptRequest(
+      c.req.param("token"),
+      c.req.raw,
+    );
   });
 
   app.get("/api/missions/:missionId/worker-runs", (c) =>
@@ -569,6 +634,65 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       }
       return c.json({ changeSet });
     }),
+  );
+
+  app.post("/api/missions/:missionId/worker-runs/:workerRunId/message", (c) => {
+    const unauthorized = requireControl(c);
+    if (unauthorized !== null) return unauthorized;
+    return withMission(c, async (missionId) => {
+      const parsed = await readJson(c, workerMessageInputSchema);
+      if (!parsed.ok) return parsed.response;
+      if (parsed.data.workerRunId !== c.req.param("workerRunId")) {
+        return jsonError(
+          c,
+          400,
+          "validation_error",
+          "The Worker Run in the body must match the one in the path",
+        );
+      }
+      const result = await deps.interventions.interject(
+        missionId,
+        parsed.data.workerRunId,
+        parsed.data.message,
+      );
+      return c.json(result, 202);
+    });
+  });
+
+  app.get("/api/missions/:missionId/interventions", (c) =>
+    withMission(c, (missionId) =>
+      c.json({
+        interventions: deps.store.listHumanInterventions(missionId),
+      }),
+    ),
+  );
+
+  app.get("/api/missions/:missionId/permission-requests", (c) =>
+    withMission(c, (missionId) => {
+      const workerRunId = c.req.query("workerRunId");
+      return c.json({
+        requests: deps.permissions.list(missionId, workerRunId),
+      });
+    }),
+  );
+
+  app.post(
+    "/api/missions/:missionId/permission-requests/:requestId/decision",
+    (c) => {
+      const unauthorized = requireControl(c);
+      if (unauthorized !== null) return unauthorized;
+      return withMission(c, async (missionId) => {
+        const parsed = await readJson(c, permissionDecisionInputSchema);
+        if (!parsed.ok) return parsed.response;
+        const request = deps.permissions.decide(
+          missionId,
+          c.req.param("requestId"),
+          parsed.data.decision,
+          parsed.data.note ?? null,
+        );
+        return c.json({ request });
+      });
+    },
   );
 
   app.get("/api/missions/:missionId/friction", (c) =>
@@ -1082,7 +1206,7 @@ function eventCursor(after: string | undefined, header: string | undefined): num
 
 function jsonError(
   c: Context,
-  status: 400 | 403 | 404 | 409 | 500 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 500 | 503,
   code: string,
   message: string,
   issues?: ApiErrorBody["error"]["issues"],

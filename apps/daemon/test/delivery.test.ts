@@ -1768,9 +1768,12 @@ test("an illegal Mission transition is reported as 409 Conflict", async (t) => {
     plans: daemon.plans,
     delivery,
     commander: daemon.commander,
+    permissions: daemon.permissions,
+    interventions: daemon.interventions,
     descriptors: daemon.descriptors,
     bus: daemon.bus,
     stateDbPath: daemon.paths.stateDbPath,
+    controlToken: daemon.controlToken,
   });
   const response = await app.request(
     `http://127.0.0.1/api/missions/${mission.id}/complete`,

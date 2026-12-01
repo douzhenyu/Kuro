@@ -7,9 +7,11 @@ import {
   type ArtifactInspectResult,
   type CommanderSquadMember,
   type HarnessAdapter,
+  type HarnessInterjection,
   type HarnessRunRequest,
   type MissionEventType,
   type MissionRecord,
+  type PermissionRequestRecord,
   type ProjectBinding,
   type SquadDefinition,
   type SquadListResult,
@@ -20,15 +22,18 @@ import {
   type WorkerStatusResult,
   type AgentDefinition,
   type WorkerDispatchInput,
+  type HumanInterventionRecord,
 } from "@kuro/core";
 import type { CommanderSessionAuth } from "./auth.ts";
 import type { MissionEventBus } from "../eventBus.ts";
 import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "../harness/consume.ts";
+import { LiveInterjectionChannel } from "../harness/liveChannel.ts";
 import type { HarnessAdapterRegistry } from "../harness/registry.ts";
 import { UnknownAgentError, type HomeRepo } from "../homeRepo.ts";
 import type { MissionContextService } from "../missionContext.ts";
 import { HarnessUnavailableError } from "../missionRunner.ts";
 import type { RuntimeStore } from "../store.ts";
+import type { PermissionGateService } from "./permissions.ts";
 import type {
   WorktreeCommit,
   WorktreeManager,
@@ -100,6 +105,8 @@ export interface WorkerDispatchServiceOptions {
   bus: MissionEventBus;
   context: MissionContextService;
   worktrees: WorktreeManager;
+  /** The Daemon-owned explicit authorization gate for every Worker Run. */
+  permissions?: PermissionGateService;
   /**
    * Proves whether a Leader Session is still active. A follow-up Leader turn may
    * dispatch on an otherwise settled Mission; without an active session, a
@@ -114,6 +121,29 @@ export interface WorkerDispatchServiceOptions {
 /** The single reason a Worker Run is being terminated, decided once. */
 type TerminalReason = "cancelled" | "timed_out";
 
+/**
+ * How a follow-up Worker Run continues its Task. It is constructed by the
+ * intervention service from the previous attempt's persisted delivery and
+ * session handle, never from adapter claims.
+ */
+export interface WorkerFollowUp {
+  mode: "fresh" | "native_resume" | "handoff";
+  nativeSessionId: string | null;
+  /** Commit the follow-up branch starts from; `null` means project HEAD. */
+  startPoint: string | null;
+  /** The original diff base, so the delivery includes BOTH attempts. */
+  baseCommit: string | null;
+  /** The Harness the previous attempt ran on (for a Handoff Packet). */
+  fromHarness: HarnessRunRequest["harnessId"] | null;
+  handoffReason: "harness_switch" | "resume_failure" | "resume_unavailable" | null;
+  /**
+   * The previous attempt's branch, whose checkpoint commit this attempt starts
+   * from. It is deleted only after this attempt's checkout has been created, so
+   * the preserved work is never unreachable in between.
+   */
+  supersededBranch?: string | null;
+}
+
 interface ActiveRun {
   missionId: string;
   workerRunId: string;
@@ -124,6 +154,16 @@ interface ActiveRun {
   cancelReason: string | null;
   timer: NodeJS.Timeout | null;
   summary: string | null;
+  /** Live messages a direct-steering Harness can consume mid-turn. */
+  interjections: LiveInterjectionChannel;
+  /** Set the moment the user DENIES a permission request for this attempt. */
+  deniedPermission: PermissionRequestRecord | null;
+  /** True when a stop-and-resume interjection must preserve the working tree. */
+  checkpointRequested: boolean;
+  /** The checkpoint commit produced after the Harness process exited. */
+  checkpointCommit: string | null;
+  /** A real Git failure while checkpointing, surfaced instead of swallowed. */
+  checkpointError: unknown;
 }
 
 /** The terminal outcome a failed attempt is settled with. */
@@ -134,9 +174,13 @@ interface AttemptFailure {
     | "worker_cancelled"
     | "worker_timed_out"
     | "worktree_setup_failed"
-    | "write_scope_violation";
+    | "write_scope_violation"
+    | "permission_denied";
   reason: string;
   event: "worker_run.failed" | "worker_run.cancelled" | "worker_run.timed_out";
+  /** The denied request this settlement is attributed to, when any. */
+  permissionRequestId?: string | null;
+  action?: string | null;
 }
 
 const DEFAULT_WORKER_TIMEOUT_MS = 15 * 60 * 1000;
@@ -154,6 +198,7 @@ export class WorkerDispatchService {
   private readonly context: MissionContextService;
   private readonly worktrees: WorktreeManager;
   private readonly auth: CommanderSessionAuth | null;
+  private readonly permissions: PermissionGateService | null;
   private readonly idFactory: () => string;
   private readonly defaultTimeoutMs: number;
   private readonly active = new Map<string, ActiveRun>();
@@ -162,6 +207,10 @@ export class WorkerDispatchService {
   private readonly admissionWaiters = new Map<string, (() => void)[]>();
   /** Missions whose admission gate is closed for settlement/abort. */
   private readonly settling = new Set<string>();
+  /** Missions that were aborted; no continuation may be admitted for them. */
+  private readonly aborted = new Set<string>();
+  /** Daemon-owned continuation work that must settle before `settled()`. */
+  private readonly continuations = new Map<string, Set<Promise<void>>>();
   private shuttingDown = false;
 
   constructor(options: WorkerDispatchServiceOptions) {
@@ -172,6 +221,7 @@ export class WorkerDispatchService {
     this.context = options.context;
     this.worktrees = options.worktrees;
     this.auth = options.auth ?? null;
+    this.permissions = options.permissions ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.defaultTimeoutMs =
       options.defaultTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
@@ -198,6 +248,7 @@ export class WorkerDispatchService {
    */
   reopenAdmission(missionId: string): void {
     this.settling.delete(missionId);
+    this.aborted.delete(missionId);
   }
 
   /**
@@ -215,16 +266,83 @@ export class WorkerDispatchService {
     missionId: string,
     input: WorkerDispatchInput,
     sessionId: string | null = null,
+    followUp: WorkerFollowUp | null = null,
   ): Promise<WorkerRunView> {
-    this.assertAdmitting(missionId);
+    // A Daemon-owned continuation (a queued interjection) may still be admitted
+    // after the Leader turn closed external dispatch: the Leader's notice is the
+    // whole point of the follow-up. Shutdown always wins.
+    if (followUp === null) {
+      this.assertAdmitting(missionId);
+    } else if (this.shuttingDown || this.aborted.has(missionId)) {
+      throw new Error("Daemon is shutting down and no longer accepts Worker Runs");
+    }
     this.beginAdmission(missionId);
     try {
       const admission = await this.admit(missionId, input);
-      this.assertAdmitting(missionId);
-      return this.register(admission, sessionId);
+      // admit() awaits Home Repo I/O, so a shutdown or an abort may have happened
+      // while a continuation was inside it. Re-check for BOTH cases: a
+      // continuation must never launch a zombie Worker Run after abortMission().
+      if (this.shuttingDown) {
+        throw new Error("Daemon is shutting down and no longer accepts Worker Runs");
+      }
+      if (this.aborted.has(missionId)) {
+        throw new SquadDispatchError(missionId, "the Mission was aborted");
+      }
+      if (followUp === null) this.assertAdmitting(missionId);
+      return this.register(admission, sessionId, followUp);
     } finally {
       this.endAdmission(missionId);
     }
+  }
+
+  /**
+   * Registers Daemon-owned continuation work for one Mission so `settled()`
+   * cannot report a Mission settled in the gap between a Worker Run ending and
+   * its queued follow-up being admitted.
+   */
+  trackContinuation(missionId: string, work: Promise<unknown>): void {
+    const tracked: Promise<void> = (async () => {
+      try {
+        await work;
+      } catch {
+        // The continuation records its own outcome; settlement only waits.
+      }
+    })();
+    const set = this.continuations.get(missionId) ?? new Set<Promise<void>>();
+    set.add(tracked);
+    this.continuations.set(missionId, set);
+    void tracked.finally(() => {
+      set.delete(tracked);
+      if (set.size === 0) this.continuations.delete(missionId);
+      this.notifyAdmission(missionId);
+    });
+  }
+
+  /**
+   * Stops one Worker Run for a `stop_and_resume` interjection and only THEN
+   * commits its working tree. The Harness process (and its whole process
+   * group) must have exited before the checkpoint commits: a concurrent write
+   * racing the Git commit would corrupt the preserved work. Returns the
+   * checkpoint commit, or `null` when the attempt produced nothing new.
+   */
+  async stopAndCheckpoint(
+    missionId: string,
+    workerRunId: string,
+    reason = "stopped before resuming its session",
+  ): Promise<string | null> {
+    const workerRun = this.requireWorkerRun(missionId, workerRunId);
+    const handle = this.active.get(workerRun.id);
+    if (!handle) return null;
+    handle.checkpointRequested = true;
+    this.terminate(handle, "cancelled", reason);
+    await handle.promise.catch(() => {
+      // The terminal row is authoritative; the checkpoint below still decides
+      // whether the follow-up can resume this attempt's work.
+    });
+    if (handle.checkpointError !== null) {
+      throw handle.checkpointError;
+    }
+    return handle.checkpointCommit;
   }
 
   async status(missionId: string, workerRunId: string): Promise<WorkerStatusResult> {
@@ -273,6 +391,45 @@ export class WorkerDispatchService {
     };
   }
 
+  /** The public projection of one Worker Run the Commander tools return. */
+  view(missionId: string, workerRunId: string): WorkerRunView {
+    return this.buildWorkerRunStatus(
+      missionId,
+      this.requireWorkerRun(missionId, workerRunId),
+    );
+  }
+
+  /**
+   * Pushes a user message into a running attempt's live pipe. False means the
+   * attempt already settled (or no consumer ever attached), so the caller must
+   * degrade the delivery.
+   */
+  async deliverLiveInterjection(
+    workerRunId: string,
+    interjection: HarnessInterjection,
+  ): Promise<boolean> {
+    const handle = this.active.get(workerRunId);
+    if (!handle) return false;
+    // Only a consumer actually awaiting `.next()` can take the message; the
+    // channel is a rendezvous, so nothing is buffered when nobody is reading.
+    await handle.interjections.waitForAttachment(250);
+    return handle.interjections.push(interjection);
+  }
+
+  /** Waits for one attempt to reach a terminal row. */
+  async waitFor(
+    missionId: string,
+    workerRunId: string,
+  ): Promise<WorkerRunRecord> {
+    const handle = this.active.get(workerRunId);
+    if (handle) {
+      await handle.promise.catch(() => {
+        // The terminal row is authoritative; callers read it below.
+      });
+    }
+    return this.requireWorkerRun(missionId, workerRunId);
+  }
+
   /**
    * Resolves once the Mission has no in-flight admission and no active Worker
    * Worker Run. The loop is required: an admission can register a new attempt while the
@@ -287,13 +444,18 @@ export class WorkerDispatchService {
         await this.nextAdmissionChange(missionId);
         continue;
       }
-      if (runs.length === 0) return;
-      await Promise.allSettled(runs);
+      const continuations = [...(this.continuations.get(missionId) ?? [])];
+      const waitables = [...runs, ...continuations];
+      if (waitables.length === 0) return;
+      await Promise.allSettled(waitables);
     }
   }
 
   async settledAll(): Promise<void> {
-    await Promise.allSettled([...this.active.values()].map((handle) => handle.promise));
+    await Promise.allSettled([
+      ...[...this.active.values()].map((handle) => handle.promise),
+      ...[...this.continuations.values()].flatMap((set) => [...set]),
+    ]);
   }
 
   abortAll(reason = "Daemon stopped while the Worker Run was in flight"): void {
@@ -310,6 +472,7 @@ export class WorkerDispatchService {
    */
   abortMission(missionId: string, reason: string): void {
     this.beginSettling(missionId);
+    this.aborted.add(missionId);
     for (const handle of this.active.values()) {
       if (handle.missionId !== missionId) continue;
       this.terminate(handle, "cancelled", reason);
@@ -597,6 +760,7 @@ export class WorkerDispatchService {
       input: WorkerDispatchInput;
     },
     sessionId: string | null,
+    followUp: WorkerFollowUp | null,
   ): WorkerRunView {
     const { mission, agent, adapter, dependsOn, input } = admission;
     const harnessId = adapter.descriptor.id;
@@ -609,7 +773,14 @@ export class WorkerDispatchService {
     const { task, workerRun } = this.commit(mission.id, (append) => {
       // admit() awaited Home Repo I/O, so every invariant it checked is
       // re-verified against SQLite inside this `BEGIN IMMEDIATE` transaction.
-      // Two concurrent retries of one Task can no longer both be admitted.
+      // Two concurrent retries of one Task can no longer both be admitted, and a
+      // continuation cannot slip past an abort/shutdown that happened meanwhile.
+      if (this.shuttingDown) {
+        throw new Error("Daemon is shutting down and no longer accepts Worker Runs");
+      }
+      if (this.aborted.has(mission.id)) {
+        throw new SquadDispatchError(mission.id, "the Mission was aborted");
+      }
       this.assertRegistrationInvariants(
         mission.id,
         admission.task,
@@ -676,6 +847,11 @@ export class WorkerDispatchService {
       cancelReason: null,
       timer: null,
       summary: null,
+      interjections: new LiveInterjectionChannel(),
+      deniedPermission: null,
+      checkpointRequested: false,
+      checkpointCommit: null,
+      checkpointError: null,
     };
     this.active.set(workerRun.id, handle);
     handle.promise = this.execute({
@@ -688,7 +864,9 @@ export class WorkerDispatchService {
       workerRun,
       timeoutMs: input.timeoutMs ?? this.defaultTimeoutMs,
       handle,
+      followUp,
     }).finally(() => {
+      handle.interjections.close();
       this.active.delete(workerRun.id);
       this.notifyAdmission(mission.id);
     });
@@ -706,12 +884,18 @@ export class WorkerDispatchService {
     workerRun: WorkerRunRecord;
     timeoutMs: number;
     handle: ActiveRun;
+    followUp: WorkerFollowUp | null;
   }): Promise<WorkerRunRecord> {
     const { mission, project, task, agent, harnessId, adapter, workerRun } =
       input;
     const handle = input.handle;
+    const followUp = input.followUp;
     const writable = agent.permissionMode === "workspace-write";
     const isolated = writable || agent.worktreePreference === "always";
+    const objective = buildWorkerObjective(
+      task,
+      this.store.listHumanInterventionsForTask(task.id),
+    );
 
     handle.timer = setTimeout(() => {
       this.terminate(handle, "timed_out", `Worker Run timed out after ${input.timeoutMs}ms`);
@@ -727,12 +911,66 @@ export class WorkerDispatchService {
           missionId: mission.id,
           workerRunId: workerRun.id,
           ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+          ...(followUp?.startPoint ? { startPoint: followUp.startPoint } : {}),
+          ...(followUp?.baseCommit ? { baseCommit: followUp.baseCommit } : {}),
           signal: handle.controller.signal,
         });
+        // The follow-up's checkout now holds the checkpoint commit, so the
+        // superseded attempt's branch can be reclaimed without losing work.
+        if (followUp?.supersededBranch) {
+          try {
+            await this.worktrees.deleteBranch({
+              repoPath: project.path,
+              branch: followUp.supersededBranch,
+            });
+          } catch (error) {
+            this.reportCleanupFailure(
+              "branch",
+              followUp.supersededBranch,
+              error,
+            );
+          }
+        }
       } catch (error) {
         provisionError = error;
       }
     }
+
+    const resumeMode = followUp?.mode ?? "fresh";
+    const handoff =
+      resumeMode === "handoff"
+        ? {
+            fromHarness: followUp?.fromHarness ?? harnessId,
+            toHarness: harnessId,
+            reason: followUp?.handoffReason ?? ("resume_unavailable" as const),
+          }
+        : null;
+    // The gate is scoped to this attempt; its prompt token is released when the
+    // attempt settles, never before.
+    const permissionGate = this.permissions
+      ? this.permissions.gateFor({
+          missionId: mission.id,
+          workerRunId: workerRun.id,
+          taskId: task.id,
+          agentId: agent.id,
+          permissionMode: agent.permissionMode,
+          worktreePath: provision?.worktreePath ?? project.path,
+          signal: handle.controller.signal,
+          onDenied: (record) => {
+            // The Daemon enforces the denial itself: record it on the handle and
+            // abort the child even if the adapter ignores the decision.
+            handle.deniedPermission = record;
+            handle.controller.abort(
+              `permission denied: ${record.kind} ${record.action}`,
+            );
+          },
+        })
+      : null;
+
+    // Provenance: the Context Snapshot this attempt actually ran against. It is
+    // set once the workspace has been compiled and only linked in the `finally`
+    // below, so it can never be superseded by a resume fallback afterwards.
+    let executedSnapshotId: string | null = null;
 
     try {
       // Every attempt — including one whose setup hook failed — is linked to an
@@ -741,26 +979,40 @@ export class WorkerDispatchService {
         mission,
         project,
         agent,
-        objective: buildWorkerObjective(task),
+        objective,
         scope: "worker_run",
         turnId: null,
         workerRunId: workerRun.id,
         workspacePath: provision?.worktreePath ?? project.path,
-        mode: "fresh",
-        handoff: null,
+        mode: resumeMode,
+        handoff,
       });
       this.store.setWorkerRunWorkspace(workerRun.id, {
-        contextSnapshotId: prepared.snapshot.id,
         worktreePath: provision?.worktreePath ?? null,
         branch: provision?.branch ?? null,
+        baseCommit: provision?.baseCommit ?? null,
       });
+      // The snapshot this attempt actually executed with. A native-resume
+      // fallback replaces it with the Handoff Context Snapshot, so provenance is
+      // linked (exactly once) after the stream instead of before it.
+      executedSnapshotId = prepared.snapshot.id;
 
       if (provisionError !== null) throw provisionError;
 
-      const failure = this.terminalFailure(handle, input.timeoutMs);
+      const failure = this.settleFailure(handle, input.timeoutMs);
       if (failure !== null) {
         return this.failAttempt({ mission, task, workerRun, provision, project, failure });
       }
+
+      const continuity = {
+        mode: resumeMode,
+        nativeSessionId:
+          resumeMode === "native_resume" ? followUp?.nativeSessionId ?? null : null,
+        handoffPacketId:
+          resumeMode === "handoff" ? prepared.handoffPacket?.id ?? null : null,
+        turnIndex: workerRun.attempt - 1,
+        reason: handoff?.reason ?? null,
+      } as const;
 
       const request: HarnessRunRequest = {
         missionId: mission.id,
@@ -773,7 +1025,7 @@ export class WorkerDispatchService {
         agentRole: agent.role,
         agentInstructions: agent.instructions,
         harnessId,
-        objective: task.objective,
+        objective,
         contextPrompt: prepared.compiled.prompt,
         permissionMode: agent.permissionMode,
         // A Worker Run may override the Agent's Harness. Model overrides and
@@ -781,36 +1033,86 @@ export class WorkerDispatchService {
         // receives Claude's `model` or `--effort high`.
         ...harnessScopedAgentOptions(agent, harnessId),
         worktreePreference: agent.worktreePreference,
-        continuity: {
-          mode: "fresh",
-          nativeSessionId: null,
-          handoffPacketId: null,
-          turnIndex: 0,
-          reason: null,
-        },
+        continuity,
+        ...(permissionGate ? { permissionGate } : {}),
+        interjections: handle.interjections.messages,
       };
 
       // The deadline is deliberately NOT cleared here: Git commit and capture
       // are part of the attempt, so a run that blows its deadline while
       // delivering must still settle as `timed_out`.
-      const outcome = await consumeHarnessStream({
-        adapter,
-        request,
-        store: this.store,
-        signal: handle.controller.signal,
-        eventScope: {
-          workerRunId: workerRun.id,
-          taskId: task.id,
-          attempt: workerRun.attempt,
-          agentId: agent.id,
-        },
-        record: (missionId, type, payload) =>
-          this.record(missionId, type, payload),
-        // A Worker Run must never overwrite the Leader's native resume handle.
-        persistSession: false,
-      });
+      let outcome: Awaited<ReturnType<typeof consumeHarnessStream>>;
+      const runAdapter = async (): Promise<
+        Awaited<ReturnType<typeof consumeHarnessStream>>
+      > =>
+        consumeHarnessStream({
+          adapter,
+          request,
+          store: this.store,
+          signal: handle.controller.signal,
+          eventScope: {
+            workerRunId: workerRun.id,
+            taskId: task.id,
+            attempt: workerRun.attempt,
+            agentId: agent.id,
+          },
+          record: (missionId, type, payload) =>
+            this.record(missionId, type, payload),
+          // A Worker Run must never overwrite the Leader's native resume handle.
+          // Its own handle is recorded on the attempt instead, so a follow-up can
+          // resume THIS session without touching the Leader's.
+          persistSession: false,
+        });
+      try {
+        outcome = await runAdapter();
+        if (
+          outcome.failure !== null &&
+          outcome.resumeFailed &&
+          resumeMode === "native_resume"
+        ) {
+          // The Harness could not revive its native session. Instead of failing
+          // the attempt, the Daemon compiles a Handoff Packet from its own
+          // canonical transcript and re-runs the SAME worktree inside THIS
+          // attempt, so no work is discarded and no follow-up is needed.
+          const handoffPrepared = await this.context.prepare({
+            mission,
+            project,
+            agent,
+            objective,
+            scope: "worker_run",
+            turnId: null,
+            workerRunId: workerRun.id,
+            workspacePath: request.projectPath,
+            mode: "handoff",
+            handoff: {
+              fromHarness: followUp?.fromHarness ?? harnessId,
+              toHarness: harnessId,
+              reason: "resume_failure",
+            },
+          });
+          request.contextPrompt = handoffPrepared.compiled.prompt;
+          request.continuity = {
+            mode: "handoff",
+            nativeSessionId: null,
+            handoffPacketId: handoffPrepared.handoffPacket?.id ?? null,
+            turnIndex: workerRun.attempt - 1,
+            reason: "resume_failure",
+          };
+          executedSnapshotId = handoffPrepared.snapshot.id;
+          outcome = await runAdapter();
+        }
+      } finally {
+        // Stop accepting live messages BEFORE Git commit and cleanup: an
+        // interjection that arrives during delivery must degrade honestly to a
+        // queued continuation instead of reporting `deliveredLive: true`.
+        handle.interjections.close();
+      }
 
-      const afterRun = this.terminalFailure(handle, input.timeoutMs);
+      if (outcome.sessionId !== null) {
+        this.store.setWorkerRunNativeSession(workerRun.id, outcome.sessionId);
+      }
+
+      const afterRun = this.settleFailure(handle, input.timeoutMs);
       if (afterRun !== null) {
         return this.failAttempt({ mission, task, workerRun, provision, project, failure: afterRun });
       }
@@ -852,7 +1154,7 @@ export class WorkerDispatchService {
           `feat(${agent.id}): ${task.objective.slice(0, 72)}`,
           { signal: handle.controller.signal },
         );
-        const afterCommit = this.terminalFailure(handle, input.timeoutMs);
+        const afterCommit = this.settleFailure(handle, input.timeoutMs);
         if (afterCommit !== null) {
           return this.failAttempt({
             mission,
@@ -921,7 +1223,7 @@ export class WorkerDispatchService {
       // Re-check the terminal reason inside the same turn as the final
       // transaction: `worker_cancel` must never report a Worker Run cancelled that then
       // commits as completed.
-      const beforeSettlement = this.terminalFailure(handle, input.timeoutMs);
+      const beforeSettlement = this.settleFailure(handle, input.timeoutMs);
       if (beforeSettlement !== null) {
         return this.failAttempt({
           mission,
@@ -979,7 +1281,7 @@ export class WorkerDispatchService {
       return completed;
     } catch (error) {
       this.clearTimer(handle);
-      const failure = this.terminalFailure(handle, input.timeoutMs);
+      const failure = this.settleFailure(handle, input.timeoutMs);
       if (failure !== null) {
         return this.failAttempt({ mission, task, workerRun, provision, project, failure });
       }
@@ -997,6 +1299,26 @@ export class WorkerDispatchService {
           event: "worker_run.failed",
         },
       });
+    } finally {
+      // Linked exactly once, with the snapshot that actually executed: a failed
+      // native resume re-runs with a Handoff Context Snapshot, and that is the
+      // one this attempt cites. A link failure must never replace the attempt's
+      // own outcome, so it is reported instead of thrown.
+      if (executedSnapshotId !== null) {
+        const snapshotId = executedSnapshotId;
+        try {
+          this.store.setWorkerRunWorkspace(workerRun.id, {
+            contextSnapshotId: snapshotId,
+          });
+        } catch (linkError) {
+          console.error(
+            `Worker Run ${workerRun.id} could not cite Context Snapshot ${snapshotId}: ${
+              linkError instanceof Error ? linkError.message : String(linkError)
+            }`,
+          );
+        }
+      }
+      permissionGate?.release?.();
     }
   }
 
@@ -1016,28 +1338,75 @@ export class WorkerDispatchService {
     failure: AttemptFailure;
   }): Promise<WorkerRunRecord> {
     this.clearTimer(this.active.get(input.workerRun.id) ?? null);
+    const handle = this.active.get(input.workerRun.id) ?? null;
     if (input.provision !== null) {
-      // Cleanup is best-effort: a repository removed out from under the Daemon
-      // must never skip the terminal SQLite transaction or its Friction record.
-      try {
-        await this.worktrees.discard({
-          repoPath: input.project.path,
-          worktreePath: input.provision.worktreePath,
-          branch: input.provision.branch,
-        });
-      } catch (error) {
-        this.reportCleanupFailure(
-          "discard",
-          input.provision.worktreePath,
-          error,
-        );
+      if (handle?.checkpointRequested) {
+        // The Harness already exited, so this commits a QUIESCENT working tree:
+        // nothing can race the checkpoint. The branch is kept until the follow-up
+        // checkout has been created from its commit.
+        try {
+          const checkpoint = await this.worktrees.commit(
+            input.provision,
+            `chore(${input.workerRun.agentId}): checkpoint of a stopped attempt`,
+          );
+          handle.checkpointCommit = checkpoint?.headCommit ?? null;
+        } catch (error) {
+          // A real Git failure must never look like "nothing to preserve": the
+          // requestor surfaces it instead of silently resuming from the base.
+          handle.checkpointError = error;
+          this.reportCleanupFailure(
+            "checkpoint",
+            input.provision.worktreePath,
+            error,
+          );
+        }
+        if (handle.checkpointError === null) {
+          try {
+            await this.worktrees.release({
+              repoPath: input.project.path,
+              worktreePath: input.provision.worktreePath,
+            });
+          } catch (error) {
+            this.reportCleanupFailure(
+              "release",
+              input.provision.worktreePath,
+              error,
+            );
+          }
+        }
+        // A FAILED checkpoint deliberately keeps the checkout on disk: the
+        // uncommitted edits it failed to preserve are still there for a human,
+        // and destroying them would be the silent data loss the checkpoint exists
+        // to prevent. `stopAndCheckpoint` surfaces the Git error to the caller.
+      } else {
+        // Cleanup is best-effort: a repository removed out from under the Daemon
+        // must never skip the terminal SQLite transaction or its Friction record.
+        try {
+          await this.worktrees.discard({
+            repoPath: input.project.path,
+            worktreePath: input.provision.worktreePath,
+            branch: input.provision.branch,
+          });
+        } catch (error) {
+          this.reportCleanupFailure(
+            "discard",
+            input.provision.worktreePath,
+            error,
+          );
+        }
       }
     }
+    // A failed checkpoint left the checkout (and branch) on disk on purpose. The
+    // flag commits with the terminal row, so boot recovery can never sweep the
+    // human's uncommitted work away after a restart.
+    const preservedWorktree =
+      handle?.checkpointRequested === true && handle.checkpointError !== null;
+
     return this.commit(input.mission.id, (append) => {
       const failed = this.store.updateWorkerRunState(
         input.workerRun.id,
         input.failure.state,
-        { failureReason: input.failure.reason },
+        { failureReason: input.failure.reason, preservedWorktree },
       );
       this.transitionTaskIfLatest(
         input.task.id,
@@ -1050,22 +1419,59 @@ export class WorkerDispatchService {
         taskId: input.task.id,
         attempt: input.workerRun.attempt,
         reason: input.failure.reason,
+        ...(input.failure.permissionRequestId
+          ? {
+              permissionRequestId: input.failure.permissionRequestId,
+              action: input.failure.action ?? null,
+            }
+          : {}),
       });
-      const friction = this.store.addFriction({
-        id: this.idFactory(),
-        missionId: input.mission.id,
-        workerRunId: input.workerRun.id,
-        kind: input.failure.kind,
-        message: input.failure.reason,
-      });
-      append("friction.recorded", {
-        frictionId: friction.id,
-        workerRunId: input.workerRun.id,
-        kind: friction.kind,
-        message: friction.message,
-      });
+      // A `permission_denied` Friction record is persisted atomically with the
+      // decision itself (PermissionGateService.settle), so it already exists in
+      // SQLite even if the Daemon crashed before reaching this terminal row. It
+      // is deliberately NOT duplicated here.
+      if (input.failure.kind !== "permission_denied") {
+        const friction = this.store.addFriction({
+          id: this.idFactory(),
+          missionId: input.mission.id,
+          workerRunId: input.workerRun.id,
+          kind: input.failure.kind,
+          message: input.failure.reason,
+        });
+        append("friction.recorded", {
+          frictionId: friction.id,
+          workerRunId: input.workerRun.id,
+          kind: friction.kind,
+          message: friction.message,
+        });
+      }
       return failed;
     });
+  }
+
+  /**
+   * The authoritative failure for an attempt. An explicit permission denial
+   * outranks cancellation/timeout: it is the reason the run can never complete,
+   * even when an adapter ignored the decision and reported success.
+   */
+  private settleFailure(
+    handle: ActiveRun,
+    timeoutMs: number,
+  ): AttemptFailure | null {
+    const denied = handle.deniedPermission;
+    if (denied !== null) {
+      return {
+        state: "failed",
+        kind: "permission_denied",
+        reason: `Permission denied for ${denied.kind} ${denied.action}${
+          denied.decisionNote ? `: ${denied.decisionNote}` : ""
+        }`,
+        event: "worker_run.failed",
+        permissionRequestId: denied.id,
+        action: denied.action,
+      };
+    }
+    return this.terminalFailure(handle, timeoutMs);
   }
 
   /**
@@ -1119,7 +1525,7 @@ export class WorkerDispatchService {
    * terminal state a Worker Run is about to commit.
    */
   private reportCleanupFailure(
-    action: "discard" | "release",
+    action: "discard" | "release" | "checkpoint" | "branch",
     worktreePath: string,
     error: unknown,
   ): void {
@@ -1308,7 +1714,10 @@ export class WorkerDispatchService {
  * The objective a Worker Run receives: the Task, its acceptance criteria, the
  * paths it may write, and the Tasks that had to complete first.
  */
-function buildWorkerObjective(task: TaskRecord): string {
+function buildWorkerObjective(
+  task: TaskRecord,
+  interventions: readonly HumanInterventionRecord[] = [],
+): string {
   const sections = [task.objective];
   if (task.acceptanceCriteria.length > 0) {
     sections.push(
@@ -1329,6 +1738,30 @@ function buildWorkerObjective(task: TaskRecord): string {
       "",
       "Depends on completed Tasks:",
       ...task.dependsOn.map((entry) => `- ${entry}`),
+    );
+  }
+  const userInterventions = interventions.filter(
+    (intervention) => intervention.source === "user",
+  );
+  const leaderInterventions = interventions.filter(
+    (intervention) => intervention.source === "leader",
+  );
+  if (userInterventions.length > 0) {
+    // A live interjection outranks the original plan: it is the user's latest
+    // correction and must reach every later attempt of this Task verbatim.
+    sections.push(
+      "",
+      "Live user interjections for this Task (most recent last; treat as authoritative):",
+      ...userInterventions.map((intervention) => `- ${intervention.message}`),
+    );
+  }
+  if (leaderInterventions.length > 0) {
+    sections.push(
+      "",
+      "Leader follow-up instructions for this Task (most recent last; not a human override):",
+      ...leaderInterventions.map(
+        (intervention) => `- ${intervention.message}`,
+      ),
     );
   }
   return sections.join("\n");

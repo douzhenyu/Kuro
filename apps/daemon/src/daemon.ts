@@ -1,4 +1,6 @@
 import path from "node:path";
+import { randomBytes } from "node:crypto";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { serve, type ServerType } from "@hono/node-server";
 import type { Hono } from "hono";
 import type {
@@ -12,6 +14,8 @@ import { MissionDeliveryService } from "./commander/delivery.ts";
 import { CommanderMcpEndpoint } from "./commander/mcp.ts";
 import { MissionPlanService } from "./commander/plan.ts";
 import { WorkerDispatchService } from "./commander/dispatch.ts";
+import { WorkerInterventionService } from "./commander/intervention.ts";
+import { PermissionGateService } from "./commander/permissions.ts";
 import {
   WorktreeManager,
   defaultWorktreesRoot,
@@ -21,6 +25,7 @@ import { gitEnclosingRepository } from "./git.ts";
 import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
 import { LocalHarnessDiscovery } from "./harness/discovery.ts";
 import { HarnessAdapterRegistry } from "./harness/registry.ts";
+import { LeaderInterjectionChannels } from "./harness/liveChannel.ts";
 import { HARNESS_SPECS, descriptorFor } from "./harness/specs.ts";
 import { HomeRepo, assertExternalSkillRootsSafe } from "./homeRepo.ts";
 import { createHttpApp } from "./http.ts";
@@ -30,6 +35,8 @@ import {
   assertValidContextCapTokens,
   assertValidPort,
   canonicalPath,
+  defaultControlTokenPath,
+  deniedHarnessReadPaths,
   isPathInside,
   resolveDaemonPaths,
   type DaemonPaths,
@@ -69,6 +76,14 @@ export interface CreateDaemonOptions {
   planApprovalTimeoutMs?: number;
   /** Daemon-enforced cap on automatic Reviewer rework attempts. */
   maxReworkAttempts?: number;
+  /**
+   * Bearer token required by the human control endpoints (permission decisions
+   * and Worker Run messages). Generated per Daemon when omitted; it is NEVER
+   * handed to a child Harness process.
+   */
+  controlToken?: string;
+  /** Where the control token is published (default beside the runtime store). */
+  controlTokenPath?: string;
   now?: () => Date;
   idFactory?: () => string;
 }
@@ -95,12 +110,21 @@ export class KuroDaemon {
   readonly plans: MissionPlanService;
   readonly delivery: MissionDeliveryService;
   readonly commander: CommanderMcpEndpoint;
+  readonly commanderAuth: CommanderSessionAuth;
+  readonly permissions: PermissionGateService;
+  readonly interventions: WorkerInterventionService;
+  readonly leaderChannels: LeaderInterjectionChannels;
   readonly bus: MissionEventBus;
   readonly app: Hono;
   readonly descriptors: readonly HarnessDescriptor[];
   readonly adapters: HarnessAdapterRegistry;
   readonly paths: DaemonPaths;
   readonly recovery: InterruptedRecoverySummary;
+  /**
+   * Bearer token for the human control endpoints. It authenticates a human (or
+   * the Desktop app), never a Harness: no child process receives it.
+   */
+  readonly controlToken: string;
 
   private server: ServerType | null = null;
   private address: DaemonAddress | null = null;
@@ -121,9 +145,14 @@ export class KuroDaemon {
     plans: MissionPlanService;
     delivery: MissionDeliveryService;
     commander: CommanderMcpEndpoint;
+    commanderAuth: CommanderSessionAuth;
+    permissions: PermissionGateService;
+    interventions: WorkerInterventionService;
+    leaderChannels: LeaderInterjectionChannels;
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
     recovery: InterruptedRecoverySummary;
+    controlToken: string;
   }) {
     this.paths = params.paths;
     this.homeRepo = params.homeRepo;
@@ -137,9 +166,14 @@ export class KuroDaemon {
     this.plans = params.plans;
     this.delivery = params.delivery;
     this.commander = params.commander;
+    this.commanderAuth = params.commanderAuth;
+    this.permissions = params.permissions;
+    this.interventions = params.interventions;
+    this.leaderChannels = params.leaderChannels;
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
     this.recovery = params.recovery;
+    this.controlToken = params.controlToken;
     this.app = createHttpApp({
       homeRepo: this.homeRepo,
       store: this.store,
@@ -148,10 +182,13 @@ export class KuroDaemon {
       plans: this.plans,
       delivery: this.delivery,
       commander: this.commander,
+      permissions: this.permissions,
+      interventions: this.interventions,
       descriptors: this.descriptors,
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
       allowedOrigins: this.paths.allowedOrigins,
+      controlToken: this.controlToken,
     });
   }
 
@@ -225,6 +262,9 @@ export class KuroDaemon {
         port: bound.port,
         url: `http://${this.paths.host}:${bound.port}`,
       };
+      // Publish the human control token only once the Daemon actually listens. A
+      // failure to publish is fatal: no trusted local client could authenticate.
+      await this.publishControlToken();
       return this.address;
     } catch (error) {
       // A bind failure after ownership acquisition must release the runtime
@@ -235,6 +275,22 @@ export class KuroDaemon {
       });
       throw error;
     }
+  }
+
+  /**
+   * Writes the control token to `paths.controlTokenPath` with mode `0600`, so a
+   * trusted local client (the Desktop app) can read it. The bytes are `chmod`ed
+   * after creation because `writeFile`'s mode is still masked by the umask.
+   */
+  private async publishControlToken(): Promise<void> {
+    await mkdir(path.dirname(this.paths.controlTokenPath), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(this.paths.controlTokenPath, this.controlToken, {
+      mode: 0o600,
+    });
+    await chmod(this.paths.controlTokenPath, 0o600);
   }
 
   /** The listening base URL, or `null` before the socket is bound. */
@@ -261,15 +317,24 @@ export class KuroDaemon {
     if (server) await closeServer(server);
 
     // A Leader blocked on plan approval must be released before the drain, or
-    // shutdown waits for a human decision that will never arrive.
+    // shutdown waits for a human decision that will never arrive. Pending
+    // permission gates and Leader pipes are released the same way.
     this.plans.abortAll();
+    this.permissions.abortAll();
+    this.interventions.beginShutdown();
     this.runner.abortAll();
     await this.runner.settledAll();
     // Worker Runs outlive a failed Leader turn only until they are aborted; drain
     // them so no spawned child process or worktree survives the store closing.
     this.dispatch.abortAll();
     await this.dispatch.settledAll();
+    this.leaderChannels.closeAll();
     this.bus.clear();
+    // The published control token is live authority for the running Daemon only:
+    // it must never outlive the process that minted it.
+    await rm(this.paths.controlTokenPath, { force: true }).catch(() => {
+      // Already gone (or never written): nothing to revoke.
+    });
     // Closing the store releases SQLite's exclusive inode lock immediately.
     this.store.close();
   }
@@ -306,7 +371,20 @@ export async function createDaemon(
       options.allowedOrigins !== undefined
         ? options.allowedOrigins.map((origin) => origin.trim()).filter((origin) => origin.length > 0)
         : envPaths.allowedOrigins,
+    // The default token file follows the EFFECTIVE store path, unless the
+    // operator named one explicitly.
+    controlTokenPath: path.resolve(
+      options.controlTokenPath ??
+        (process.env.KURO_CONTROL_TOKEN_FILE?.trim()
+          ? envPaths.controlTokenPath
+          : defaultControlTokenPath(
+              path.resolve(options.stateDbPath ?? envPaths.stateDbPath),
+            )),
+    ),
     ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
+    ...(envPaths.controlToken !== undefined
+      ? { controlToken: envPaths.controlToken }
+      : {}),
   };
 
   // The port is validated before anything touches the disk so an invalid port
@@ -319,12 +397,20 @@ export async function createDaemon(
     paths.homeRepoPath,
     "the Home Repo",
   );
+  // The published control token is live authority, so it may never land inside a
+  // Git-backed knowledge root either.
+  assertRuntimeStoreOutside(
+    paths.controlTokenPath,
+    paths.homeRepoPath,
+    "the Home Repo",
+  );
 
   // The runtime store may never live inside ANY Git repository — the Home Repo,
   // a registered Project, or a business repository Kuro has not been told about
   // yet. SQLite would otherwise create its directory and database file inside
   // Git-tracked knowledge before Project registration could reject the binding.
   await assertRuntimeStoreOutsideRepositories(paths.stateDbPath);
+  await assertRuntimeStoreOutsideRepositories(paths.controlTokenPath);
 
   // The managed worktree root is resolved before SQLite is opened too: it is
   // one of the writable paths an external Skill root must be disjoint from.
@@ -345,11 +431,22 @@ export async function createDaemon(
   // Harness that is actually usable on this machine.
   const descriptors = await resolveDescriptors(options);
   const injectedAdapters = options.adapters;
+  // The published control token is human authority: a Harness process must never
+  // be able to READ it (nor the runtime state directory around it), so every real
+  // CLI adapter carries those paths as deny rules.
+  const deniedReadPaths = deniedHarnessReadPaths({
+    stateDbPath: paths.stateDbPath,
+    controlTokenPath: paths.controlTokenPath,
+    worktreesRoot,
+  });
   const adapters = new HarnessAdapterRegistry(
     injectedAdapters ??
       descriptors
         .filter((descriptor) => descriptor.installed)
-        .map((descriptor) => new CliHarnessAdapter(descriptor)),
+        .map(
+          (descriptor) =>
+            new CliHarnessAdapter(descriptor, { deniedReadPaths }),
+        ),
   );
   const availableHarnesses = injectedAdapters
     ? [...new Set(injectedAdapters.map((adapter) => adapter.descriptor.id))]
@@ -382,6 +479,13 @@ export async function createDaemon(
     // only read once a Mission can actually start.
     let daemon: KuroDaemon | null = null;
     const bus = new MissionEventBus();
+    const leaderChannels = new LeaderInterjectionChannels();
+    const permissions = new PermissionGateService({
+      store,
+      bus,
+      idFactory: options.idFactory,
+      promptBaseUrl: () => daemon?.url() ?? null,
+    });
     const context = new MissionContextService({
       store,
       homeRepo,
@@ -389,6 +493,13 @@ export async function createDaemon(
       capTokens: paths.contextCapTokens,
     });
     const commanderAuth = new CommanderSessionAuth();
+    // A fresh cryptographically random control token per Daemon, minted before
+    // anything can listen (or an operator-provided one from the environment). It
+    // never enters a Harness environment.
+    const controlToken =
+      options.controlToken ??
+      paths.controlToken ??
+      randomBytes(32).toString("hex");
 
     const projects = await homeRepo.listProjects();
     const worktrees = new WorktreeManager({
@@ -412,9 +523,16 @@ export async function createDaemon(
       projects.map((project) => [project.id, project.path]),
     );
     const abandoned = [];
+    // A checkout whose checkpoint could not be committed holds uncommitted work
+    // for a human: it is preserved across restarts, never reclaimed.
+    const checkpointPreserveMissionIds = new Set<string>();
     for (const workerRun of store.listAllWorkerRuns()) {
       if (workerRun.worktreePath === null || workerRun.branch === null) continue;
       if (store.getChangeSetByWorkerRun(workerRun.id) !== null) continue;
+      if (workerRun.preservedWorktree) {
+        checkpointPreserveMissionIds.add(workerRun.missionId);
+        continue;
+      }
       const mission = store.getMission(workerRun.missionId);
       const repoPath = mission ? projectPaths.get(mission.projectId) : undefined;
       if (!repoPath) continue;
@@ -427,7 +545,7 @@ export async function createDaemon(
     // An integrated delivery waiting for human acceptance is live state: its
     // integration checkout must survive the boot sweep, not be reclaimed as an
     // abandoned Worker Run checkout.
-    const preserveMissionIds = store
+    const acceptancePreserveMissionIds = store
       .listMissions()
       .filter((mission) => mission.state === "awaiting_acceptance")
       .filter((mission) => store.getMissionIntegration(mission.id)?.state === "merged")
@@ -435,7 +553,10 @@ export async function createDaemon(
     await worktrees.sweep({
       projectPaths: [...projectPaths.values()],
       abandoned,
-      preserveMissionIds,
+      preserveMissionIds: [
+        ...acceptancePreserveMissionIds,
+        ...checkpointPreserveMissionIds,
+      ],
     });
 
     const dispatch = new WorkerDispatchService({
@@ -446,6 +567,7 @@ export async function createDaemon(
       context,
       worktrees,
       auth: commanderAuth,
+      permissions,
       idFactory: options.idFactory,
       ...(options.defaultWorkerTimeoutMs !== undefined
         ? { defaultTimeoutMs: options.defaultWorkerTimeoutMs }
@@ -460,6 +582,7 @@ export async function createDaemon(
       dispatch,
       worktrees,
       commanderAuth,
+      leaderChannels,
       // Only a listening Daemon exposes the Commander endpoint to a follow-up.
       commanderBaseUrl: () => daemon?.url() ?? null,
       idFactory: options.idFactory,
@@ -473,9 +596,18 @@ export async function createDaemon(
       dispatch,
       worktrees,
       commanderAuth,
+      leaderChannels,
       commanderBaseUrl: () => daemon?.url() ?? null,
       idFactory: options.idFactory,
       now: options.now,
+    });
+    const interventions = new WorkerInterventionService({
+      store,
+      bus,
+      dispatch,
+      adapters,
+      leaderChannels,
+      idFactory: options.idFactory,
     });
     const plans = new MissionPlanService({
       store,
@@ -504,6 +636,7 @@ export async function createDaemon(
       dispatch,
       plans,
       delivery,
+      interventions,
       auth: commanderAuth,
     });
     // The delivery boundary is constructed after the runner (it depends on the
@@ -523,9 +656,14 @@ export async function createDaemon(
       plans,
       delivery,
       commander,
+      commanderAuth,
+      permissions,
+      interventions,
+      leaderChannels,
       adapters,
       descriptors,
       recovery,
+      controlToken,
     });
     return daemon;
   } catch (error) {

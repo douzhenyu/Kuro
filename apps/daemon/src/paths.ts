@@ -14,6 +14,14 @@ export interface DaemonPaths {
   externalSkillsDirs: string[];
   /** Browser origins trusted to call the Daemon (Desktop app only). */
   allowedOrigins: string[];
+  /**
+   * Where `start()` publishes the human control token (mode `0600`). It lives
+   * beside the runtime store so a trusted local client (the Desktop app) can read
+   * it without the token ever entering a Harness environment.
+   */
+  controlTokenPath: string;
+  /** A control token forced by `KURO_CONTROL_TOKEN`; minted per Daemon otherwise. */
+  controlToken?: string;
 }
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
@@ -56,6 +64,49 @@ export class RuntimeStoreIsolationError extends Error {
   }
 }
 
+/** The default control-token file, always beside the runtime store. */
+export function defaultControlTokenPath(stateDbPath: string): string {
+  return path.join(path.dirname(stateDbPath), "control.token");
+}
+
+/**
+ * The Daemon-owned paths a Harness process must never READ (ADR-0012): the human
+ * control token, the runtime store and its SQLite sidecars, and — when it does
+ * not contain the worktrees root — their whole directory.
+ *
+ * The exception matters: the DEFAULT worktrees root lives at
+ * `<state dir>/worktrees/worktrees-<store>-<hash>`, so denying the state
+ * directory outright would make a Worker Run's own checkout unreadable (and its
+ * sandbox could not open a single file in the worktree). The token file itself is
+ * therefore ALWAYS denied, and the directory joins the list only when no
+ * worktree can live inside it.
+ */
+export function deniedHarnessReadPaths(input: {
+  stateDbPath: string;
+  controlTokenPath: string;
+  worktreesRoot: string;
+}): string[] {
+  const denied = new Set<string>([
+    input.controlTokenPath,
+    input.stateDbPath,
+    `${input.stateDbPath}-wal`,
+    `${input.stateDbPath}-shm`,
+    `${input.stateDbPath}-journal`,
+  ]);
+  for (const directory of [
+    path.dirname(input.stateDbPath),
+    path.dirname(input.controlTokenPath),
+  ]) {
+    const canonicalDirectory = canonicalPath(directory);
+    const canonicalWorktrees = canonicalPath(input.worktreesRoot);
+    const containsWorktrees =
+      canonicalWorktrees === canonicalDirectory ||
+      isPathInside(canonicalWorktrees, canonicalDirectory);
+    if (!containsWorktrees) denied.add(directory);
+  }
+  return [...denied];
+}
+
 /**
  * Resolves Kuro's two storage roots (ADR-0009):
  * - Home Repo: human-readable Git-backed knowledge, default `~/kuro-home`.
@@ -75,6 +126,10 @@ export function resolveDaemonPaths(
     env.KURO_CONTEXT_CAP_TOKENS,
     "KURO_CONTEXT_CAP_TOKENS",
   );
+  const controlTokenPath = path.resolve(
+    env.KURO_CONTROL_TOKEN_FILE?.trim() || defaultControlTokenPath(stateDbPath),
+  );
+  const controlToken = env.KURO_CONTROL_TOKEN?.trim() || undefined;
   return {
     homeRepoPath,
     stateDbPath,
@@ -82,7 +137,9 @@ export function resolveDaemonPaths(
     port,
     externalSkillsDirs: parseExternalSkillsDirs(env.KURO_EXTERNAL_SKILLS_DIRS),
     allowedOrigins: parseAllowedOrigins(env.KURO_ALLOWED_ORIGINS),
+    controlTokenPath,
     ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
+    ...(controlToken !== undefined ? { controlToken } : {}),
   };
 }
 

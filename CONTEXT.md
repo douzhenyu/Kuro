@@ -52,6 +52,14 @@ _Avoid_: Dirty folder, raw diff
 A Leader's concise proposal for complex multi-Agent work naming assigned Agents, write scopes, and estimated cost tiers, which the user must approve, reject, or edit before any Worker Run starts.
 _Avoid_: Prompt outline, auto-approved todo list
 
+**Permission Gate**:
+The Daemon-owned authorization boundary that auto-approves routine in-worktree actions and pauses a Worker Run for an explicit user allow/deny when an action escapes the worktree or can mutate host state, independently of Dispatch Plan approval.
+_Avoid_: CLI permission prompt, auto-approved sandbox bypass
+
+**Human Intervention**:
+An interruption of a running Worker Run recorded with its author's `source`: a `user` message injected live over HTTP (written as a user transcript turn and recorded as `Friction`) or a Leader-originated follow-up sent through Commander `worker_message` (recorded as Leader-originated, never as a human override, and never Friction). Both are degraded to the strongest strategy the Harness declares it supports and synchronized into the Mission's Leader Session so sibling Tasks can be reassessed.
+_Avoid_: Prompt edit, silent steering
+
 **Integration Branch**:
 The isolated Mission branch (`kuro/<mission-id>/integration`) into which every current ChangeSet is merged for Reviewer audit and human acceptance.
 _Avoid_: Main branch, shared staging folder

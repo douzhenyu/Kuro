@@ -5,6 +5,7 @@ import type {
   HarnessRunRequest,
   HarnessStreamEvent,
 } from "@kuro/core";
+import { PERMISSION_PROMPT_TOOL_NAME } from "@kuro/core";
 import { sanitizeGitEnv } from "../git.ts";
 import { createProcessGroupController } from "../processGroup.ts";
 import { JsonlLineBuffer, parseHarnessLine } from "./events.ts";
@@ -15,9 +16,32 @@ export interface CliHarnessAdapterOptions {
   env?: NodeJS.ProcessEnv;
   /** Grace period between `SIGTERM` and repeated `SIGKILL` on cancellation. */
   abortEscalationMs?: number;
+  /**
+   * Daemon-owned paths a Harness must never READ (the control token and the
+   * runtime state directory). They become the Harness's own deny rules.
+   */
+  deniedReadPaths?: readonly string[];
 }
 
 const DEFAULT_ABORT_ESCALATION_MS = 3_000;
+/**
+ * Environment variables that carry HUMAN authority. A Harness child must never
+ * inherit them: the control token authenticates a human (or the Desktop app) to
+ * the permission/message endpoints, and a Harness holding it could approve its
+ * own actions.
+ */
+const CHILD_ENV_SECRETS = [
+  "KURO_CONTROL_TOKEN",
+  "KURO_CONTROL_TOKEN_FILE",
+] as const;
+
+/** A copy of `env` with every human-authority variable removed. */
+function withoutHumanAuthority(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  for (const name of CHILD_ENV_SECRETS) delete sanitized[name];
+  return sanitized;
+}
+
 /** Grace period for a CLI to exit on its own after a terminal JSONL event. */
 const TERMINAL_EXIT_GRACE_MS = 200;
 /**
@@ -46,6 +70,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
   private readonly spawnImpl: typeof spawn;
   private readonly env: NodeJS.ProcessEnv;
   private readonly abortEscalationMs: number;
+  private readonly deniedReadPaths: readonly string[];
 
   constructor(
     descriptor: HarnessDescriptor,
@@ -56,6 +81,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
     this.env = options.env ?? process.env;
     this.abortEscalationMs =
       options.abortEscalationMs ?? DEFAULT_ABORT_ESCALATION_MS;
+    this.deniedReadPaths = options.deniedReadPaths ?? [];
   }
 
   async *run(
@@ -87,6 +113,19 @@ export class CliHarnessAdapter implements HarnessAdapter {
         args: request.args,
         worktreePreference: request.worktreePreference,
         mcpServers: request.mcpServers,
+        ...(this.deniedReadPaths.length > 0
+          ? { deniedReadPaths: this.deniedReadPaths }
+          : {}),
+        ...(request.permissionGate?.promptServer
+          ? {
+              permissionPrompt: {
+                server: request.permissionGate.promptServer,
+                toolName:
+                  request.permissionGate.promptToolName ??
+                  PERMISSION_PROMPT_TOOL_NAME,
+              },
+            }
+          : {}),
       },
       this.env,
     );
@@ -97,7 +136,13 @@ export class CliHarnessAdapter implements HarnessAdapter {
     const detached = process.platform !== "win32";
     const child = this.spawnImpl(executable, invocation.args, {
       cwd: request.projectPath,
-      env: sanitizeGitEnv({ ...this.env, ...invocation.env }),
+      env: sanitizeGitEnv(
+        withoutHumanAuthority({ ...this.env, ...invocation.env }),
+      ),
+      // stdin is CLOSED for every real CLI. `codex exec`, `claude -p`, and
+      // `opencode run` all block at startup waiting for stdin EOF when it is a
+      // pipe, and Claude's interactive permission gating runs over HTTP MCP
+      // (`--permission-prompt-tool`) instead of stdin.
       stdio: ["ignore", "pipe", "pipe"],
       detached,
     });
@@ -264,11 +309,45 @@ export class CliHarnessAdapter implements HarnessAdapter {
 
     // Terminal events are captured here instead of yielded so the caller never
     // observes `completed`/`failed` while the CLI might still be running.
-    const consume = function* (
+    const consume = async function* (
       lines: string[],
-    ): Generator<HarnessStreamEvent, HarnessStreamEvent | null> {
+    ): AsyncGenerator<HarnessStreamEvent, HarnessStreamEvent | null> {
       for (const line of lines) {
         for (const event of parseHarnessLine(harnessId, line)) {
+          if (event.type === "permission_request") {
+            const gate = request.permissionGate;
+            if (!gate) {
+              return {
+                type: "failed",
+                reason: `Harness ${harnessId} requested permission but no permission gate is configured`,
+              };
+            }
+            // Pause stream processing until the Daemon's authoritative gate
+            // answers. Real CLIs reach that gate over HTTP MCP
+            // (`--permission-prompt-tool`); a structured JSONL request is
+            // answered here, but the decision is NEVER written to stdin: the
+            // child's stdin is closed, so an adapter cannot rely on it.
+            const outcome = await gate.authorize(event.request);
+            if (outcome.decision === "allow") {
+              yield {
+                type: "tool",
+                tool: "permission",
+                label: `allow ${event.request.kind}: ${event.request.action}`,
+                status: "done",
+              };
+              continue;
+            }
+            // A denied action ends the run: the child is terminated even if it
+            // ignored the decision.
+            aborted = true;
+            terminate();
+            return {
+              type: "failed",
+              reason:
+                outcome.note ??
+                `Permission denied for ${event.request.kind} ${event.request.action}`,
+            };
+          }
           if (event.type === "session_started") sawSessionStarted = true;
           if (event.type === "output") {
             sawOutput = true;

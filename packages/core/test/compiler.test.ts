@@ -184,6 +184,57 @@ test("native_resume keeps the static prefix byte-stable while omitting redundant
   assert.ok(!resumed.prompt.includes("## Mission brief"));
 });
 
+test("a synchronization notice is rendered once: only a native_resume turn needs the volatile section", () => {
+  const notice =
+    "[Leader synchronization] Human intervention in Worker Run run-1: use the helper";
+  // `fresh` and `handoff` rebuild the Mission Brief + transcript, which already
+  // carry the notice, so the dedicated section must not duplicate it.
+  for (const mode of ["fresh", "handoff"] as const) {
+    const compiled = compileMissionContext(
+      input({
+        mode,
+        syncNotices: [notice],
+        brief: {
+          goal: "Ship the endpoint",
+          settledDecisions: [notice],
+          workspaceState: {
+            branch: "main",
+            modifiedFiles: [],
+            statusSummary: "clean",
+          },
+        },
+        recentTurns: [{ id: "turn-1", role: "user", content: notice }],
+        handoff:
+          mode === "handoff"
+            ? {
+                fromHarness: "claude",
+                toHarness: "claude",
+                reason: "resume_unavailable",
+              }
+            : null,
+      }),
+    );
+    assert.match(
+      compiled.volatileSuffix,
+      /use the helper/,
+      `${mode} still reconstructs the notice from the Brief/transcript`,
+    );
+    assert.doesNotMatch(
+      compiled.volatileSuffix,
+      /Leader synchronization notices/,
+      `${mode} must not add the dedicated section twice`,
+    );
+  }
+
+  // `native_resume` sends neither the Brief nor the transcript, so its volatile
+  // suffix is the only place the notice can reach the Leader.
+  const native = compileMissionContext(
+    input({ mode: "native_resume", syncNotices: [notice] }),
+  );
+  assert.match(native.volatileSuffix, /Leader synchronization notices/);
+  assert.match(native.volatileSuffix, /use the helper/);
+});
+
 test("handoff mode renders included active Habit bodies and excludes budget-evicted Habits", () => {
   const evictedBody = "E".repeat(300);
   const compiled = compileMissionContext(

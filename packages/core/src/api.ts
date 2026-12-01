@@ -17,7 +17,12 @@ import {
   missionIntegrateResultSchema,
   missionVerifyResultSchema,
   planSubmitInputSchema,
+  workerMessageResultSchema,
 } from "./commander.ts";
+import {
+  humanInterventionRecordSchema,
+  permissionRequestRecordSchema,
+} from "./permission.ts";
 import {
   contextSnapshotRecordSchema,
   handoffPacketRecordSchema,
@@ -417,6 +422,30 @@ export const missionWorkerRunsResponseSchema = z.object({
 
 export const missionFrictionResponseSchema = z.object({
   friction: z.array(frictionRecordSchema),
+});
+
+export const missionInterventionsResponseSchema = z.object({
+  interventions: z.array(humanInterventionRecordSchema),
+});
+
+export const workerMessageResponseSchema = workerMessageResultSchema;
+
+/** The user's answer to one explicit authorization request. */
+export const permissionDecisionInputSchema = z.object({
+  decision: z.enum(["allow", "deny"]),
+  note: z.string().trim().min(1).max(2000).optional(),
+});
+
+export type PermissionDecisionInput = z.infer<
+  typeof permissionDecisionInputSchema
+>;
+
+export const missionPermissionRequestsResponseSchema = z.object({
+  requests: z.array(permissionRequestRecordSchema),
+});
+
+export const missionPermissionRequestResponseSchema = z.object({
+  request: permissionRequestRecordSchema,
 });
 
 export interface ApiErrorBody {

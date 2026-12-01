@@ -1,5 +1,6 @@
 import type {
   HarnessAdapter,
+  HarnessCapabilities,
   HarnessDescriptor,
   HarnessId,
   HarnessRunRequest,
@@ -31,6 +32,11 @@ export interface FakeHarnessAdapterOptions {
   resumeFailureOnce?: boolean;
   /** Custom failure reason used when `resumeFailureOnce` triggers. */
   resumeFailureReason?: string;
+  /**
+   * Overrides the declared capability subset. Tests use it to drive every
+   * live-interjection degradation path deterministically.
+   */
+  capabilities?: Partial<HarnessCapabilities>;
 }
 
 export const DEFAULT_FAKE_EVENTS: HarnessStreamEvent[] = [
@@ -66,11 +72,17 @@ export class FakeHarnessAdapter implements HarnessAdapter {
 
   constructor(options: FakeHarnessAdapterOptions = {}) {
     const spec = specFor(options.id ?? "claude");
-    this.descriptor = descriptorFor(spec, {
-      installed: true,
-      version: options.version ?? "0.0.0-fake",
-      binaryPath: null,
-    });
+    this.descriptor = descriptorFor(
+      {
+        ...spec,
+        capabilities: { ...spec.capabilities, ...options.capabilities },
+      },
+      {
+        installed: true,
+        version: options.version ?? "0.0.0-fake",
+        binaryPath: null,
+      },
+    );
     this.events = options.events ?? DEFAULT_FAKE_EVENTS;
     this.delayMs = options.delayMs ?? 0;
     this.sessionId =

@@ -26,6 +26,7 @@ interface SpawnCall {
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     detached?: boolean;
+    stdio?: readonly string[];
   };
 }
 
@@ -65,6 +66,7 @@ function fakeSpawn(options: FakeSpawnOptions = {}) {
       cwd?: string;
       env?: NodeJS.ProcessEnv;
       detached?: boolean;
+      stdio?: readonly string[];
     },
   ): ChildProcess => {
     const child = new EventEmitter() as FakeChild;
@@ -259,11 +261,12 @@ test("Claude Code runs read-only stream-json with Agent instructions and parses 
     "--strict-mcp-config must not be passed so enterprise managed MCP config cannot abort startup",
   );
   assert.ok(call.args.includes("--disable-slash-commands"));
-  // `project` and `local` setting sources can run startup hooks that write into
-  // the target business repository, so only user-level settings may load.
+  // NO setting source may load. Claude merges LISTS across sources instead of
+  // overriding them, so `user` would let `~/.claude/settings.json` inject
+  // permissions or sandbox allowlists; Kuro's `--settings` is the only source.
   const settingSourcesIndex = call.args.indexOf("--setting-sources");
   assert.ok(settingSourcesIndex > 0);
-  assert.equal(call.args[settingSourcesIndex + 1], "user");
+  assert.equal(call.args[settingSourcesIndex + 1], "");
   // Plan mode is not enough on its own: restrict Claude to read-only tools so
   // no Write/Edit/NotebookEdit/Bash (or plan-file writer) can reach the target
   // business repository.
@@ -465,7 +468,7 @@ test("OpenCode runs in plan mode with a read-only permission env and parses JSON
   ) as Record<string, unknown>;
   assert.equal(permission.read, "allow");
   assert.equal(permission.edit, "deny");
-  assert.deepEqual(permission.bash, { "*": "deny" });
+  assert.equal(permission.bash, "deny");
   assert.equal(permission.webfetch, "deny");
   assert.equal(permission.todowrite, "deny");
 });
@@ -842,12 +845,48 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.equal(claudeArgs[claudeArgs.indexOf("--permission-mode") + 1], "acceptEdits");
   assert.equal(
     claudeArgs[claudeArgs.indexOf("--tools") + 1],
-    "Read,Edit,Write,Glob,Grep",
-    "a writable Claude worker is confined to workspace file edits",
+    "Read,Edit,Write,Glob,Grep,Bash",
+    "a writable Claude worker may edit and run sandboxed shell commands",
   );
-  assert.ok(
-    !(claudeArgs[claudeArgs.indexOf("--tools") + 1] ?? "").includes("Bash"),
-    "no host-authority shell tool is exposed to a writable worker",
+  assert.equal(
+    claudeArgs[claudeArgs.indexOf("--permission-prompts") + 1],
+    "none",
+    "without a prompt tool, -p must never wait on stdin",
+  );
+  assert.equal(
+    claudeArgs.includes("--allowedTools"),
+    false,
+    "writable Claude must not rely on unisolated Bash(prefix:*) wildcards",
+  );
+  const settingsIndex = claudeArgs.indexOf("--settings");
+  assert.ok(settingsIndex > 0);
+  const writableSettings = JSON.parse(claudeArgs[settingsIndex + 1] ?? "{}") as {
+    sandbox?: Record<string, unknown>;
+    permissions?: Record<string, unknown>;
+  };
+  assert.deepEqual(
+    writableSettings.sandbox,
+    {
+      enabled: true,
+      failIfUnavailable: true,
+      allowUnsandboxedCommands: false,
+      // Bash is never self-authorizing just because it is sandboxed: every
+      // invocation is routed to the Daemon's HTTP MCP permission prompt.
+      autoAllowBashIfSandboxed: false,
+      excludedCommands: [],
+      filesystem: { disabled: false, allowWrite: [], denyRead: [] },
+      network: {
+        allowedDomains: [],
+        allowAllUnixSockets: false,
+        allowLocalBinding: false,
+      },
+    },
+    "a writable Claude run is fail-closed and never auto-approves Bash natively",
+  );
+  assert.deepEqual(
+    writableSettings.permissions,
+    { allow: [], ask: [], deny: [] },
+    "inherited user permission rules cannot auto-allow or bypass the prompt tool",
   );
 
   const claudeReadOnly = fakeSpawn({
@@ -906,9 +945,28 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.equal(
     writablePermission.bash,
     "deny",
-    "a writable OpenCode worker must not run host shell commands",
+    "a scalar deny cannot be shadowed by an inherited bash rule map",
   );
   assert.equal(writablePermission.external_directory, "deny");
+  assert.equal(
+    opencodeCall.options.env?.OPENCODE_DISABLE_PROJECT_CONFIG,
+    "true",
+    "a target repository's opencode.json must never override the policy",
+  );
+  const inlineConfig = JSON.parse(
+    opencodeCall.options.env?.OPENCODE_CONFIG_CONTENT ?? "{}",
+  ) as {
+    permission?: Record<string, unknown>;
+    agent?: Record<
+      string,
+      { permission?: Record<string, unknown>; tools?: Record<string, unknown> }
+    >;
+  };
+  assert.equal(inlineConfig.permission?.bash, "deny");
+  assert.equal(inlineConfig.agent?.build?.permission?.bash, "deny");
+  assert.equal(inlineConfig.agent?.plan?.permission?.bash, "deny");
+  assert.deepEqual(inlineConfig.agent?.build?.tools, { bash: false });
+  assert.deepEqual(inlineConfig.agent?.plan?.tools, { bash: false });
 
   const opencodeReadOnly = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
   await collect(adapterFor("opencode", opencodeReadOnly.spawnImpl), {
@@ -925,6 +983,11 @@ test("every Harness switches between read-only and workspace-write invocations h
     opencodeReadOnlyCall.options.env?.OPENCODE_PERMISSION ?? "{}",
   ) as Record<string, unknown>;
   assert.equal(readOnlyPermission.edit, "deny");
+  assert.equal(
+    readOnlyPermission.external_directory,
+    "deny",
+    "a scalar deny cannot be shadowed by an inherited external_directory map",
+  );
 
   const piWritable = fakeSpawn({ stdout: lines({ type: "message_update" }) });
   await assert.rejects(
@@ -949,6 +1012,135 @@ test("every Harness switches between read-only and workspace-write invocations h
     piReadOnlyCall.args[piReadOnlyCall.args.indexOf("--tools") + 1],
     "read,grep,find,ls",
   );
+});
+
+test("the Daemon's state directory and control token are denied to every Claude run", async () => {
+  const deniedReadPaths = ["/tmp/kuro-state/control.token", "/tmp/kuro-state"];
+  for (const mode of ["read-only", "workspace-write"] as const) {
+    const fake = fakeSpawn({
+      stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
+    });
+    const adapter = new CliHarnessAdapter(
+      descriptorFor(specFor("claude"), {
+        installed: true,
+        version: "1.0.0",
+        binaryPath: "/fake/claude",
+      }),
+      {
+        spawn: fake.spawnImpl,
+        env: { PATH: "/fake/bin" },
+        deniedReadPaths,
+      },
+    );
+    await collect(adapter, { ...requestFor("claude"), permissionMode: mode });
+
+    const args = fake.calls[0]?.args ?? [];
+    const settings = JSON.parse(
+      args[args.indexOf("--settings") + 1] ?? "{}",
+    ) as {
+      permissions?: { deny?: string[] };
+      sandbox?: { filesystem?: { denyRead?: string[] } };
+    };
+    for (const denied of deniedReadPaths) {
+      const normalized = denied.replace(/^\/+/, "");
+      for (const rule of [
+        `Read(//${normalized})`,
+        `Read(//${normalized}/**)`,
+      ]) {
+        assert.ok(
+          settings.permissions?.deny?.includes(rule),
+          `${mode} must deny ${rule}`,
+        );
+      }
+      assert.ok(
+        !settings.permissions?.deny?.some(
+          (rule) => rule.startsWith("Grep(") || rule.startsWith("Glob("),
+        ),
+        `${mode} should not emit dead Grep/Glob path rules`,
+      );
+      assert.ok(
+        !settings.permissions?.deny?.some((rule) => rule.includes("///")),
+        `${mode} must emit canonical // absolute-path rules`,
+      );
+    }
+    if (mode === "workspace-write") {
+      assert.deepEqual(
+        settings.sandbox?.filesystem?.denyRead,
+        deniedReadPaths,
+        "the OS sandbox denies reads of the state dir and control token",
+      );
+    }
+  }
+});
+
+test("a writable Claude run wires the Daemon's OS sandbox permission prompt", async () => {
+  const fake = fakeSpawn({
+    stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
+  });
+  const promptServer = {
+    name: "kuro-permission-gate",
+    url: "http://127.0.0.1:4317/mcp/permission-prompts/token-1",
+    headers: { Authorization: "Bearer token-1" },
+  };
+  await collect(adapterFor("claude", fake.spawnImpl), {
+    ...requestFor("claude"),
+    permissionMode: "workspace-write",
+    permissionGate: {
+      authorize: async () => ({
+        decision: "allow",
+        requestId: null,
+        note: null,
+        autoApproved: true,
+      }),
+      promptServer,
+      promptToolName: "permission_prompt",
+    },
+  });
+  const args = fake.calls[0]?.args ?? [];
+  assert.equal(
+    args[args.indexOf("--permission-mode") + 1],
+    "manual",
+    "a gated writable run routes EVERY write and Bash call to the prompt tool",
+  );
+  assert.equal(
+    args[args.indexOf("--permission-prompts") + 1],
+    "host",
+    "the prompt tool must be answered by the Daemon, not stdin",
+  );
+  assert.equal(
+    args[args.indexOf("--permission-prompt-tool") + 1],
+    "mcp__kuro-permission-gate__permission_prompt",
+  );
+  assert.ok(args.includes("--strict-mcp-config"));
+  const config = JSON.parse(args[args.indexOf("--mcp-config") + 1] ?? "{}") as {
+    mcpServers: Record<string, { type: string; url: string }>;
+  };
+  assert.deepEqual(config.mcpServers["kuro-permission-gate"], {
+    type: "http",
+    url: promptServer.url,
+    headers: { Authorization: "Bearer token-1" },
+  });
+  const allowed = (args[args.indexOf("--allowedTools") + 1] ?? "").split(",");
+  assert.ok(allowed.includes("mcp__kuro-permission-gate__permission_prompt"));
+  // Every real CLI is spawned with stdin CLOSED: `codex exec`, `claude -p`, and
+  // `opencode run` block at startup on an open stdin pipe, and the permission
+  // answer travels over HTTP MCP instead.
+  assert.deepEqual(fake.calls[0]?.options.stdio, ["ignore", "pipe", "pipe"]);
+});
+
+test("no Harness is ever spawned with an open stdin pipe", async () => {
+  for (const id of ["claude", "codex", "opencode", "pi"] as const) {
+    const fake = fakeSpawn({ stdout: lines({ type: "turn.completed" }) });
+    await collect(adapterFor(id, fake.spawnImpl), {
+      ...requestFor(id),
+      permissionMode: "read-only",
+    });
+    assert.deepEqual(
+      fake.calls[0]?.options.stdio,
+      ["ignore", "pipe", "pipe"],
+      `${id} must never wait on stdin`,
+    );
+  }
 });
 
 test("a Claude Leader Session receives an authenticated Commander --mcp-config and pre-approved tools", async () => {
@@ -997,6 +1189,7 @@ test("a Claude Leader Session receives an authenticated Commander --mcp-config a
       "mcp__kuro-commander__worker_dispatch",
       "mcp__kuro-commander__worker_status",
       "mcp__kuro-commander__worker_cancel",
+      "mcp__kuro-commander__worker_message",
       "mcp__kuro-commander__artifact_inspect",
       "mcp__kuro-commander__mission_verify",
       "mcp__kuro-commander__mission_integrate",
@@ -1021,6 +1214,8 @@ test("a Harness child process never inherits Git repository locators and owns it
         GIT_WORK_TREE: "/somewhere/else",
         GIT_CONFIG_COUNT: "1",
         KURO_KEEP_ME: "yes",
+        KURO_CONTROL_TOKEN: "human-authority-token",
+        KURO_CONTROL_TOKEN_FILE: "/tmp/control.token",
       },
     },
   );
@@ -1032,6 +1227,10 @@ test("a Harness child process never inherits Git repository locators and owns it
   assert.equal(call.options.env?.GIT_WORK_TREE, undefined);
   assert.equal(call.options.env?.GIT_CONFIG_COUNT, undefined);
   assert.equal(call.options.env?.KURO_KEEP_ME, "yes");
+  // A Harness must never hold human authority: the control token (and its file)
+  // authenticate a human to the permission/message endpoints.
+  assert.equal(call.options.env?.KURO_CONTROL_TOKEN, undefined);
+  assert.equal(call.options.env?.KURO_CONTROL_TOKEN_FILE, undefined);
   if (process.platform !== "win32") {
     assert.equal(
       call.options.detached,

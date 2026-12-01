@@ -356,6 +356,7 @@ test("a Squad Leader Session discovers and calls the Zod-validated Commander too
     "squad_list",
     "worker_cancel",
     "worker_dispatch",
+    "worker_message",
     "worker_status",
   ]);
   assert.equal(observed.squad?.missionId, mission.id);
