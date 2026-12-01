@@ -421,6 +421,15 @@ export class WorkerDispatchService {
         `it is ${mission.state} and cannot accept new Worker Runs`,
       );
     }
+    // Work is only admitted while the Mission is executing. A plan awaiting
+    // approval, a Reviewer audit, and the human acceptance boundary are all
+    // explicit gates: no Worker Run may slip past them.
+    if (!isTerminalMissionState(mission.state) && mission.state !== "executing") {
+      throw new SquadDispatchError(
+        missionId,
+        `it is ${mission.state}; Worker Runs are admitted only while executing`,
+      );
+    }
     if (mission.mode !== "squad") {
       throw new SquadDispatchError(missionId, "only Squad Missions delegate");
     }
@@ -524,6 +533,12 @@ export class WorkerDispatchService {
       throw new SquadDispatchError(
         missionId,
         `it is ${mission.state} and cannot accept new Worker Runs`,
+      );
+    }
+    if (!isTerminalMissionState(mission.state) && mission.state !== "executing") {
+      throw new SquadDispatchError(
+        missionId,
+        `it is ${mission.state}; Worker Runs are admitted only while executing`,
       );
     }
 

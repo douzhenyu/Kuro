@@ -218,6 +218,9 @@ test("Spec #3: model, args, and a read-only `always` worktree preference reach a
     squadId: "starter-squad",
     leaderAgentId: "solo-engineer",
   });
+  // Worker Runs are only admitted while the Mission is executing.
+  daemon.store.updateMissionState(mission.id, "planning");
+  daemon.store.updateMissionState(mission.id, "executing");
 
   await daemon.dispatch.dispatch(mission.id, {
     objective: "Review the change",

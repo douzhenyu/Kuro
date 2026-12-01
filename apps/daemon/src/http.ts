@@ -6,7 +6,18 @@ import type { z } from "zod";
 import {
   addMissionPinInputSchema,
   agentInputSchema,
+  approveMissionPlanInputSchema,
   duplicateAgentInputSchema,
+  editMissionPlanInputSchema,
+  InvalidMissionTransitionError,
+  keepMissionBranchInputSchema,
+  mergeMissionInputSchema,
+  missionCompleteInputSchema,
+  missionIntegrateInputSchema,
+  missionPolishInputSchema,
+  missionVerifyInputSchema,
+  prHandoffInputSchema,
+  rejectMissionPlanInputSchema,
   isTerminalMissionEventType,
   isTerminalMissionState,
   missionFollowUpInputSchema,
@@ -56,6 +67,18 @@ import {
   CommanderScopeError,
   WorkerRunNotFoundError,
 } from "./commander/dispatch.ts";
+import type { MissionDeliveryService } from "./commander/delivery.ts";
+import {
+  IntegrationUnavailableError,
+  MissionBusyError,
+  MissionPlanNotFoundError,
+  MissionStateError,
+  PlanValidationError,
+  PrimaryCheckoutDirtyError,
+  PrimaryMergeConflictError,
+  ReviewerPermissionError,
+} from "./commander/errors.ts";
+import type { MissionPlanService } from "./commander/plan.ts";
 import type { ContinuityRunner } from "./continuityRunner.ts";
 import {
   MissionInFlightError,
@@ -75,6 +98,8 @@ export interface HttpDependencies {
   store: RuntimeStore;
   runner: MissionRunner;
   continuity: ContinuityRunner;
+  plans: MissionPlanService;
+  delivery: MissionDeliveryService;
   commander: CommanderMcpEndpoint;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
@@ -204,6 +229,35 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof UnknownSquadError) {
       return jsonError(c, 400, "unknown_squad", error.message);
+    }
+    if (error instanceof MissionStateError) {
+      return jsonError(c, 409, "invalid_mission_state", error.message);
+    }
+    // A state machine rejection raised by the store (never by a route) is still
+    // the caller's conflict, not an internal error.
+    if (error instanceof InvalidMissionTransitionError) {
+      return jsonError(c, 409, "invalid_mission_transition", error.message);
+    }
+    if (error instanceof MissionBusyError) {
+      return jsonError(c, 409, "mission_busy", error.message);
+    }
+    if (error instanceof MissionPlanNotFoundError) {
+      return jsonError(c, 409, "plan_not_found", error.message);
+    }
+    if (error instanceof ReviewerPermissionError) {
+      return jsonError(c, 400, "reviewer_not_read_only", error.message);
+    }
+    if (error instanceof PlanValidationError) {
+      return jsonError(c, 400, "invalid_plan", error.message);
+    }
+    if (error instanceof IntegrationUnavailableError) {
+      return jsonError(c, 409, "integration_unavailable", error.message);
+    }
+    if (error instanceof PrimaryCheckoutDirtyError) {
+      return jsonError(c, 409, "primary_checkout_dirty", error.message);
+    }
+    if (error instanceof PrimaryMergeConflictError) {
+      return jsonError(c, 409, "primary_merge_conflict", error.message);
     }
     if (error instanceof CommanderScopeError) {
       return jsonError(c, 403, "commander_scope_violation", error.message);
@@ -624,6 +678,180 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         );
       }
       return c.json({ snapshot });
+    }),
+  );
+
+  // ---------------------------------------------------------------------------
+  // Plan approval boundary. The Leader proposes; the user decides.
+  // ---------------------------------------------------------------------------
+
+  app.get("/api/missions/:missionId/plans", (c) =>
+    withMission(c, (missionId) =>
+      c.json({
+        plan: deps.store.latestMissionPlan(missionId),
+        plans: deps.store.listMissionPlans(missionId),
+      }),
+    ),
+  );
+
+  // Singular alias for clients that address the pending plan directly.
+  app.get("/api/missions/:missionId/plan", (c) =>
+    withMission(c, (missionId) =>
+      c.json({
+        plan: deps.store.latestMissionPlan(missionId),
+        plans: deps.store.listMissionPlans(missionId),
+      }),
+    ),
+  );
+
+  app.post("/api/missions/:missionId/plan/approve", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJsonOrDefault(c, approveMissionPlanInputSchema, {});
+      if (!parsed.ok) return parsed.response;
+      const result = deps.plans.approve(missionId, parsed.data.note);
+      // A plan approved after its blocking plan_submit call timed out has no
+      // waiting Leader, so the Daemon resumes the Leader Session itself.
+      const resumed = result.decided
+        ? false
+        : deps.runner.resumePlanDecision(missionId);
+      return c.json({
+        mission: result.mission,
+        plan: result.plan,
+        decided: result.decided,
+        resumed,
+      });
+    }),
+  );
+
+  app.post("/api/missions/:missionId/plan/reject", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJsonOrDefault(c, rejectMissionPlanInputSchema, {});
+      if (!parsed.ok) return parsed.response;
+      const result = deps.plans.reject(missionId, parsed.data.reason);
+      // A rejection that arrives after plan_submit timed out still has to reach
+      // the Leader, which must revise and resubmit through plan_submit.
+      const resumed = result.decided
+        ? false
+        : deps.runner.resumePlanDecision(missionId);
+      return c.json({
+        mission: result.mission,
+        plan: result.plan,
+        decided: result.decided,
+        resumed,
+      });
+    }),
+  );
+
+  const editPlan = (c: Context) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJson(c, editMissionPlanInputSchema);
+      if (!parsed.ok) return parsed.response;
+      const result = await deps.plans.edit(missionId, parsed.data);
+      // An edit that arrives after plan_submit timed out still has to reach the
+      // Leader, which reviews the revision and resubmits it.
+      const resumed = result.decided
+        ? false
+        : deps.runner.resumePlanDecision(missionId);
+      return c.json({
+        mission: result.mission,
+        plan: result.plan,
+        decided: result.decided,
+        resumed,
+      });
+    });
+  app.put("/api/missions/:missionId/plan", editPlan);
+  // POST is accepted too, so a simple form client can edit without PUT.
+  app.post("/api/missions/:missionId/plan", editPlan);
+
+  // ---------------------------------------------------------------------------
+  // Review, integration, and the final acceptance boundary.
+  // ---------------------------------------------------------------------------
+
+  app.get("/api/missions/:missionId/reviews", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ reviews: deps.store.listMissionReviews(missionId) }),
+    ),
+  );
+
+  app.post("/api/missions/:missionId/verify", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJson(c, missionVerifyInputSchema);
+      if (!parsed.ok) return parsed.response;
+      return c.json(await deps.delivery.verify(missionId, parsed.data));
+    }),
+  );
+
+  app.get("/api/missions/:missionId/integration", (c) =>
+    withMission(c, (missionId) =>
+      c.json({ integration: deps.store.getMissionIntegration(missionId) }),
+    ),
+  );
+
+  app.post("/api/missions/:missionId/integrate", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJsonOrDefault(c, missionIntegrateInputSchema, {});
+      if (!parsed.ok) return parsed.response;
+      return c.json(await deps.delivery.integrate(missionId, parsed.data));
+    }),
+  );
+
+  app.post("/api/missions/:missionId/complete", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJsonOrDefault(c, missionCompleteInputSchema, {});
+      if (!parsed.ok) return parsed.response;
+      return c.json(await deps.delivery.complete(missionId, parsed.data));
+    }),
+  );
+
+  app.get("/api/missions/:missionId/acceptance", (c) =>
+    withMission(c, async (missionId) =>
+      c.json(await deps.delivery.acceptance(missionId)),
+    ),
+  );
+
+  app.post("/api/missions/:missionId/acceptance/merge", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJsonOrDefault(c, mergeMissionInputSchema, {});
+      if (!parsed.ok) return parsed.response;
+      return c.json(
+        await deps.delivery.accept(missionId, "merge", {
+          ...(parsed.data.message ? { message: parsed.data.message } : {}),
+        }),
+      );
+    }),
+  );
+
+  app.post("/api/missions/:missionId/acceptance/keep-branch", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJsonOrDefault(c, keepMissionBranchInputSchema, {});
+      if (!parsed.ok) return parsed.response;
+      return c.json(
+        await deps.delivery.accept(missionId, "keep_branch", {
+          ...(parsed.data.note ? { note: parsed.data.note } : {}),
+        }),
+      );
+    }),
+  );
+
+  app.post("/api/missions/:missionId/acceptance/pr-handoff", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJsonOrDefault(c, prHandoffInputSchema, {});
+      if (!parsed.ok) return parsed.response;
+      return c.json(
+        await deps.delivery.accept(missionId, "pr_handoff", {
+          ...(parsed.data.title ? { title: parsed.data.title } : {}),
+          ...(parsed.data.body ? { body: parsed.data.body } : {}),
+        }),
+      );
+    }),
+  );
+
+  app.post("/api/missions/:missionId/acceptance/polish", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJson(c, missionPolishInputSchema);
+      if (!parsed.ok) return parsed.response;
+      const result = await deps.delivery.polish(missionId, parsed.data);
+      return c.json(result, 202);
     }),
   );
 

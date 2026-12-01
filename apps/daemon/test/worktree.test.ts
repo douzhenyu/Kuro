@@ -234,6 +234,54 @@ test("git worktree add never runs the target repository's checkout hooks", async
   });
 });
 
+test("sweep preserves the integration checkout of a Mission awaiting acceptance", async (t) => {
+  const root = await makeTempDir("worktree-integration-keep");
+  t.after(() => removeDir(root));
+  const repo = await makeGitRepository(root, "business-repo");
+  const manager = new WorktreeManager({ root: path.join(root, "worktrees") });
+  await manager.ensureManagedRoot();
+
+  const baseCommit = await runGit(repo, ["rev-parse", "HEAD"]);
+  const integration = await manager.provisionIntegration({
+    repoPath: repo,
+    missionId: "mission-waiting",
+    baseCommit,
+  });
+  const abandoned = await manager.provision({
+    repoPath: repo,
+    missionId: "mission-gone",
+    workerRunId: "worker-run-gone",
+  });
+
+  await manager.sweep({
+    projectPaths: [repo],
+    preserveMissionIds: ["mission-waiting"],
+  });
+
+  assert.equal(
+    await exists(integration.worktreePath),
+    true,
+    "a delivery at the acceptance boundary must survive the boot sweep",
+  );
+  assert.equal(await exists(abandoned.worktreePath), false);
+  assert.equal(
+    await runGit(integration.worktreePath, ["symbolic-ref", "--short", "HEAD"]),
+    integration.branch,
+  );
+
+  await manager.releaseIntegration({
+    repoPath: repo,
+    missionId: "mission-waiting",
+    deleteBranch: true,
+  });
+  assert.equal(await exists(integration.worktreePath), false);
+  assert.deepEqual(
+    (await gitBranches(repo)).filter((branch) => branch.startsWith("kuro/")),
+    ["kuro/mission-gone/worker-run-gone"],
+    "releasing the integration deletes only its own branch",
+  );
+});
+
 test("sweep reclaims an abandoned Worker Run's checkout and branch, and leaves user worktrees alone", async (t) => {
   const root = await makeTempDir("worktree-abandoned");
   t.after(() => removeDir(root));

@@ -179,7 +179,7 @@ export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep";
 
 /**
- * The five Commander tools a Squad Leader Session may call. They are passed as
+ * Every Commander tool a Squad Leader Session may call. They are passed as
  * `--allowedTools` so the Leader can discover and invoke the Commander without
  * an interactive approval prompt.
  */
@@ -296,7 +296,7 @@ export function cliInvocationFor(
           writable ? CLAUDE_WRITABLE_TOOLS : CLAUDE_READ_ONLY_TOOLS,
           // `--safe-mode` prevents every MCP server from loading, so a Commander
           // Leader Session instead pins exactly Kuro's server with
-          // `--strict-mcp-config` and pre-approves its five tools. Those runs
+          // `--strict-mcp-config` and pre-approves its tools. Those runs
           // also skip the blanket MCP deny, which would otherwise block them.
           ...(commander
             ? [

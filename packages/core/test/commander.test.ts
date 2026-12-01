@@ -5,20 +5,31 @@ import {
   artifactInspectInputSchema,
   changeSetRecordSchema,
   frictionRecordSchema,
+  missionCompleteInputSchema,
   missionDetailSchema,
+  missionIntegrateInputSchema,
+  missionPlanRecordSchema,
+  missionReviewRecordSchema,
+  missionVerifyInputSchema,
+  planSubmitInputSchema,
+  planSubmitResultSchema,
   squadListResultSchema,
   workerDispatchInputSchema,
   workerRunViewSchema,
   workerStatusInputSchema,
 } from "../src/index.ts";
 
-test("the Commander MCP surface exposes exactly the five Mission-scoped tools", () => {
+test("the Commander MCP surface exposes exactly the Mission-scoped delivery tools", () => {
   assert.deepEqual([...COMMANDER_TOOL_NAMES], [
     "squad_list",
+    "plan_submit",
     "worker_dispatch",
     "worker_status",
     "worker_cancel",
     "artifact_inspect",
+    "mission_verify",
+    "mission_integrate",
+    "mission_complete",
   ]);
 });
 
@@ -189,4 +200,120 @@ test("Commander result contracts accept the persisted Worker Run, ChangeSet, and
   });
   assert.equal(detail.changeSets.length, 1);
   assert.equal(detail.friction.length, 1);
+});
+
+test("plan_submit validates a multi-Agent dispatch plan with write scopes and cost tiers", () => {
+  const plan = planSubmitInputSchema.parse({
+    summary: "Split the delivery between two specialists",
+    dispatches: [
+      {
+        agentId: "coder",
+        objective: "Implement the endpoint",
+        writeScope: ["src/api.ts"],
+        estimatedCostTier: "medium",
+      },
+      {
+        agentId: "code-reviewer",
+        objective: "Audit the change",
+        estimatedCostTier: "low",
+      },
+    ],
+  });
+  assert.equal(plan.dispatches.length, 2);
+  assert.deepEqual(plan.dispatches[0]?.writeScope, ["src/api.ts"]);
+  assert.equal(plan.dispatches[0]?.estimatedCostTier, "medium");
+  assert.deepEqual(plan.dispatches[1]?.writeScope, []);
+  assert.equal(plan.dispatches[1]?.estimatedCostTier, "low");
+
+  // A plan must propose at least one dispatch and a non-blank summary.
+  assert.equal(planSubmitInputSchema.safeParse({ summary: "x", dispatches: [] }).success, false);
+  assert.equal(planSubmitInputSchema.safeParse({ summary: " ", dispatches: [] }).success, false);
+  assert.equal(
+    planSubmitInputSchema.safeParse({
+      summary: "Bad tier",
+      dispatches: [{ agentId: "coder", objective: "Do it", estimatedCostTier: "free" }],
+    }).success,
+    false,
+  );
+});
+
+test("mission_verify and mission_integrate validate their control-plane inputs", () => {
+  const review = missionVerifyInputSchema.parse({
+    verdict: "rejected",
+    summary: "The endpoint is unauthenticated",
+    findings: ["Add an auth guard", "Cover the guard with a test"],
+    changeSetId: "change-1",
+    reviewerWorkerRunId: "run-reviewer",
+  });
+  assert.equal(review.integrated, false);
+  assert.equal(review.findings.length, 2);
+
+  const integrated = missionVerifyInputSchema.parse({
+    verdict: "approved",
+    summary: "Integrated delivery looks correct",
+    integrated: true,
+  });
+  assert.equal(integrated.integrated, true);
+
+  assert.equal(
+    missionVerifyInputSchema.safeParse({ verdict: "maybe", summary: "x" }).success,
+    false,
+  );
+  // One audit target only: a ChangeSet or the integrated delivery.
+  assert.equal(
+    missionVerifyInputSchema.safeParse({
+      verdict: "approved",
+      summary: "x",
+      changeSetId: "change-1",
+      integrated: true,
+    }).success,
+    false,
+  );
+
+  assert.equal(missionIntegrateInputSchema.safeParse({}).success, true);
+  assert.equal(missionIntegrateInputSchema.safeParse({ note: " " }).success, false);
+  assert.equal(missionCompleteInputSchema.safeParse({}).success, true);
+  assert.equal(missionCompleteInputSchema.safeParse({ summary: "Done" }).success, true);
+});
+
+test("plan, review, integration, and acceptance contracts round-trip through Zod", () => {
+  const now = new Date().toISOString();
+  const plan = missionPlanRecordSchema.parse({
+    id: "plan-1",
+    missionId: "mission-1",
+    revision: 1,
+    summary: "Dispatch two Agents",
+    dispatches: [
+      { agentId: "coder", objective: "Implement", estimatedCostTier: "medium" },
+    ],
+    state: "pending",
+    decisionNote: null,
+    createdAt: now,
+    decidedAt: null,
+  });
+  assert.equal(plan.dispatches[0]?.writeScope.length, 0);
+  assert.equal(plan.state, "pending");
+
+  const result = planSubmitResultSchema.parse({
+    missionId: "mission-1",
+    missionState: "awaiting_approval",
+    decision: "pending",
+    plan,
+    note: null,
+  });
+  assert.equal(result.decision, "pending");
+
+  const review = missionReviewRecordSchema.parse({
+    id: "review-1",
+    missionId: "mission-1",
+    changeSetId: null,
+    integrated: true,
+    verdict: "approved",
+    summary: "Looks good",
+    findings: [],
+    reviewerWorkerRunId: "run-1",
+    reworkTaskId: null,
+    createdAt: now,
+  });
+  assert.equal(review.integrated, true);
 });

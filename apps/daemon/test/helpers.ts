@@ -308,3 +308,15 @@ export function assertMissionSequence(events: MissionEvent[]): void {
     previous = event.sequence;
   }
 }
+
+export async function putJson<T>(
+  url: string,
+  body: unknown,
+): Promise<{ status: number; body: T }> {
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: (await response.json()) as T };
+}

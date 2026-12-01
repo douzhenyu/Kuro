@@ -3,10 +3,21 @@ import { harnessDescriptorSchema, harnessIdSchema } from "./harness.ts";
 import {
   changeSetRecordSchema,
   frictionRecordSchema,
+  missionAcceptanceRecordSchema,
   missionDetailSchema,
+  missionIntegrationRecordSchema,
   missionRecordSchema,
+  missionReviewRecordSchema,
   workerRunRecordSchema,
 } from "./mission.ts";
+import {
+  missionAcceptanceViewSchema,
+  missionAcceptanceResultSchema,
+  missionCompleteResultSchema,
+  missionIntegrateResultSchema,
+  missionVerifyResultSchema,
+  planSubmitInputSchema,
+} from "./commander.ts";
 import {
   contextSnapshotRecordSchema,
   handoffPacketRecordSchema,
@@ -425,3 +436,80 @@ export const apiErrorSchema = z.object({
       .optional(),
   }),
 });
+
+/**
+ * Human decisions on a proposed dispatch plan. Approving starts execution;
+ * rejecting or editing returns the Mission to planning so the Leader can
+ * revise (or abandon) the plan without ever starting work the user refused.
+ */
+export const approveMissionPlanInputSchema = z.object({
+  note: z.string().trim().min(1).max(2000).optional(),
+});
+
+export type ApproveMissionPlanInput = z.infer<
+  typeof approveMissionPlanInputSchema
+>;
+
+export const rejectMissionPlanInputSchema = z.object({
+  reason: z.string().trim().min(1).max(2000).optional(),
+});
+
+export type RejectMissionPlanInput = z.infer<
+  typeof rejectMissionPlanInputSchema
+>;
+
+/** Editing replaces the pending plan with the user's revision. */
+export const editMissionPlanInputSchema = planSubmitInputSchema;
+
+export type EditMissionPlanInput = z.infer<typeof editMissionPlanInputSchema>;
+
+export const missionReviewsResponseSchema = z.object({
+  reviews: z.array(missionReviewRecordSchema),
+});
+
+export const missionIntegrationResponseSchema = z.object({
+  integration: missionIntegrationRecordSchema.nullable(),
+});
+
+export const missionIntegrateResponseSchema = missionIntegrateResultSchema;
+
+export const missionVerifyResponseSchema = missionVerifyResultSchema;
+
+export const missionCompleteResponseSchema = missionCompleteResultSchema;
+
+export const missionAcceptanceViewResponseSchema = missionAcceptanceViewSchema;
+
+export const missionAcceptanceRecordResponseSchema = z.object({
+  acceptance: missionAcceptanceRecordSchema,
+});
+
+export const mergeMissionInputSchema = z.object({
+  /** Merge commit message; a default is generated when omitted. */
+  message: z.string().trim().min(1).max(2000).optional(),
+});
+
+export type MergeMissionInput = z.infer<typeof mergeMissionInputSchema>;
+
+export const keepMissionBranchInputSchema = z.object({
+  note: z.string().trim().min(1).max(2000).optional(),
+});
+
+export type KeepMissionBranchInput = z.infer<
+  typeof keepMissionBranchInputSchema
+>;
+
+export const prHandoffInputSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  body: z.string().trim().max(10_000).optional(),
+});
+
+export type PrHandoffInput = z.infer<typeof prHandoffInputSchema>;
+
+export const missionPolishInputSchema = z.object({
+  message: z.string().trim().min(1).max(4000),
+  harnessId: harnessIdSchema.optional(),
+});
+
+export type MissionPolishInput = z.infer<typeof missionPolishInputSchema>;
+
+export const missionAcceptanceResponseSchema = missionAcceptanceResultSchema;

@@ -993,10 +993,14 @@ test("a Claude Leader Session receives an authenticated Commander --mcp-config a
     (call.args[allowedIndex + 1] ?? "").split(","),
     [
       "mcp__kuro-commander__squad_list",
+      "mcp__kuro-commander__plan_submit",
       "mcp__kuro-commander__worker_dispatch",
       "mcp__kuro-commander__worker_status",
       "mcp__kuro-commander__worker_cancel",
       "mcp__kuro-commander__artifact_inspect",
+      "mcp__kuro-commander__mission_verify",
+      "mcp__kuro-commander__mission_integrate",
+      "mcp__kuro-commander__mission_complete",
     ],
   );
 });

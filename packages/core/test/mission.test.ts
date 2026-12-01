@@ -5,6 +5,7 @@ import {
   agentInputSchema,
   assertMissionTransition,
   canTransitionMission,
+  isInflightMissionState,
   isSoloSquad,
   isTerminalMissionEventType,
   missionDetailSchema,
@@ -35,6 +36,35 @@ test("the Mission state machine only allows the authoritative lifecycle transiti
   assert.doesNotThrow(() =>
     assertMissionTransition("executing", "completed"),
   );
+});
+
+test("the plan approval, review, and acceptance lifecycle is enforced by the state machine", () => {
+  // A proposed multi-Agent plan waits for the human.
+  assert.equal(canTransitionMission("planning", "awaiting_approval"), true);
+  // Approve starts execution; reject or edit returns to planning.
+  assert.equal(canTransitionMission("awaiting_approval", "executing"), true);
+  assert.equal(canTransitionMission("awaiting_approval", "planning"), true);
+  assert.equal(canTransitionMission("awaiting_approval", "completed"), false);
+  // A Leader Session is already `executing` when it proposes a plan.
+  assert.equal(canTransitionMission("executing", "awaiting_approval"), true);
+
+  // The bounded Reviewer rework loop is verifying <-> executing.
+  assert.equal(canTransitionMission("executing", "verifying"), true);
+  assert.equal(canTransitionMission("verifying", "executing"), true);
+  assert.equal(canTransitionMission("verifying", "awaiting_acceptance"), true);
+  assert.equal(canTransitionMission("verifying", "completed"), false);
+
+  // Only the human acceptance boundary may complete an integrated delivery.
+  assert.equal(canTransitionMission("awaiting_acceptance", "completed"), true);
+  assert.equal(canTransitionMission("awaiting_acceptance", "executing"), true);
+  assert.equal(canTransitionMission("awaiting_acceptance", "planning"), false);
+  assert.equal(canTransitionMission("completed", "awaiting_acceptance"), false);
+
+  // Waiting states are durable, not in-flight: a restart during approval or
+  // acceptance must not silently interrupt the human's decision.
+  assert.equal(isInflightMissionState("awaiting_approval"), false);
+  assert.equal(isInflightMissionState("verifying"), false);
+  assert.equal(isInflightMissionState("awaiting_acceptance"), false);
 });
 
 test("Home Repo Agent, Squad, Project, and Habit frontmatter validate with defaults", () => {

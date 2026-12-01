@@ -349,6 +349,10 @@ test("a Squad Leader Session discovers and calls the Zod-validated Commander too
 
   assert.deepEqual(observed.toolNames, [
     "artifact_inspect",
+    "mission_complete",
+    "mission_integrate",
+    "mission_verify",
+    "plan_submit",
     "squad_list",
     "worker_cancel",
     "worker_dispatch",

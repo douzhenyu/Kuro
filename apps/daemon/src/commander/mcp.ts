@@ -4,13 +4,19 @@ import {
   COMMANDER_MCP_SERVER_NAME,
   isTerminalMissionState,
   artifactInspectInputSchema,
+  missionCompleteInputSchema,
+  missionIntegrateInputSchema,
+  missionVerifyInputSchema,
+  planSubmitInputSchema,
   workerCancelInputSchema,
   workerDispatchInputSchema,
   workerStatusInputSchema,
 } from "@kuro/core";
 import type { RuntimeStore } from "../store.ts";
 import type { CommanderSessionAuth } from "./auth.ts";
+import type { MissionDeliveryService } from "./delivery.ts";
 import type { WorkerDispatchService } from "./dispatch.ts";
+import type { MissionPlanService } from "./plan.ts";
 
 /** The Mission-scoped path every Commander tool call is addressed to. */
 export const COMMANDER_MCP_PATH_PREFIX = "/mcp/missions";
@@ -68,7 +74,7 @@ function jsonRpcError(status: number, code: number, message: string): Response {
 
 /**
  * The Mission-scoped Commander MCP surface (ADR-0007, ADR-0010): a real
- * `@modelcontextprotocol/sdk` server whose five Zod-validated tools can only
+ * `@modelcontextprotocol/sdk` server whose Zod-validated tools can only
  * ever act on the Mission named in the request path. The transport is stateless,
  * so every request is answered without holding a per-Mission session open.
  *
@@ -80,15 +86,21 @@ function jsonRpcError(status: number, code: number, message: string): Response {
 export class CommanderMcpEndpoint {
   private readonly store: RuntimeStore;
   private readonly dispatch: WorkerDispatchService;
+  private readonly plans: MissionPlanService;
+  private readonly delivery: MissionDeliveryService;
   private readonly auth: CommanderSessionAuth;
 
   constructor(deps: {
     store: RuntimeStore;
     dispatch: WorkerDispatchService;
+    plans: MissionPlanService;
+    delivery: MissionDeliveryService;
     auth: CommanderSessionAuth;
   }) {
     this.store = deps.store;
     this.dispatch = deps.dispatch;
+    this.plans = deps.plans;
+    this.delivery = deps.delivery;
     this.auth = deps.auth;
   }
 
@@ -189,6 +201,22 @@ export class CommanderMcpEndpoint {
     );
 
     server.registerTool(
+      "plan_submit",
+      {
+        title: "Submit a dispatch plan for approval",
+        description:
+          "Proposes a concise multi-Agent dispatch plan (assigned Agents, write scopes, estimated cost tiers) for complex work. The Mission moves to awaiting_approval and this call waits until the user approves, rejects, or edits it. Only an approved plan may be executed; a rejection or edit returns the Mission to planning.",
+        inputSchema: planSubmitInputSchema.shape,
+      },
+      async (args) => {
+        requireActiveSession();
+        const input = planSubmitInputSchema.parse(args);
+        const result = await this.plans.submit(missionId, input);
+        return toolResult(result);
+      },
+    );
+
+    server.registerTool(
       "worker_dispatch",
       {
         title: "Dispatch a Worker Run",
@@ -253,6 +281,54 @@ export class CommanderMcpEndpoint {
         // The schema itself requires changeSetId, workerRunId, or taskId.
         const input = artifactInspectInputSchema.parse(args);
         const result = this.dispatch.inspect(missionId, input);
+        return toolResult(result);
+      },
+    );
+
+    server.registerTool(
+      "mission_verify",
+      {
+        title: "Record a Reviewer verdict",
+        description:
+          "Records a read-only Reviewer audit of one ChangeSet or the integrated delivery. A rejection records structured Friction and (within the Daemon-enforced rework budget) starts a new Worker Run rework attempt for the audited Task; once the budget is spent the Mission moves to acceptance instead of looping.",
+        inputSchema: missionVerifyInputSchema.shape,
+      },
+      async (args) => {
+        requireActiveSession();
+        const input = missionVerifyInputSchema.parse(args);
+        const result = await this.delivery.verify(missionId, input, sessionId);
+        return toolResult(result);
+      },
+    );
+
+    server.registerTool(
+      "mission_integrate",
+      {
+        title: "Integrate the Mission ChangeSets",
+        description:
+          "Merges every ChangeSet of this Mission into the isolated integration branch kuro/<mission-id>/integration. File-scope overlaps are refused before Git runs and a real Git conflict is aborted cleanly, returning conflict details and leaving no stale branch. Cross-Mission file overlaps are returned as warnings.",
+        inputSchema: missionIntegrateInputSchema.shape,
+      },
+      async (args) => {
+        requireActiveSession();
+        const input = missionIntegrateInputSchema.parse(args);
+        const result = await this.delivery.integrate(missionId, input);
+        return toolResult(result);
+      },
+    );
+
+    server.registerTool(
+      "mission_complete",
+      {
+        title: "Complete the delivery for acceptance",
+        description:
+          "Moves a verified delivery to awaiting_acceptance so the user can open the integration worktree, merge into a clean primary branch, keep the branch, or hand off a pull request. Refuses while a Worker Run is in flight, a Task is unfinished, or no merged integration exists.",
+        inputSchema: missionCompleteInputSchema.shape,
+      },
+      async (args) => {
+        requireActiveSession();
+        const input = missionCompleteInputSchema.parse(args);
+        const result = await this.delivery.complete(missionId, input);
         return toolResult(result);
       },
     );

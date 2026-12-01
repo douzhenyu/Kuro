@@ -120,10 +120,16 @@ export class ContinuityRunner {
   async followUp(
     missionId: string,
     input: MissionFollowUpInput,
+    options: { allowExecuting?: boolean } = {},
   ): Promise<MissionTurnResult> {
     const mission = this.store.getMission(missionId);
     if (!mission) throw new MissionNotFoundError(missionId);
-    if (isInflightMissionState(mission.state)) {
+    // A polish request re-enters execution inside a Mission already at the
+    // acceptance boundary; that internal caller may run the turn while the
+    // Mission is `executing` because the Daemon itself made the transition.
+    const polishing =
+      options.allowExecuting === true && mission.state === "executing";
+    if (isInflightMissionState(mission.state) && !polishing) {
       throw new MissionInFlightError(missionId);
     }
     if (this.active.has(missionId)) {

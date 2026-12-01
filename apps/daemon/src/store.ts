@@ -19,7 +19,13 @@ import type {
   HandoffReason,
   HarnessId,
   InterruptedRecoverySummary,
+  AcceptanceStrategy,
+  MissionAcceptanceRecord,
   MissionBriefRecord,
+  MissionIntegrationRecord,
+  MissionPlanDispatch,
+  MissionPlanRecord,
+  MissionReviewRecord,
   MissionPinRecord,
   MissionResumeMode,
   MissionTurnRecord,
@@ -100,6 +106,58 @@ interface FrictionRow {
   worker_run_id: string | null;
   kind: string;
   message: string;
+  created_at: string;
+}
+
+interface MissionPlanRow {
+  id: string;
+  mission_id: string;
+  revision: number;
+  summary: string;
+  dispatches: string;
+  state: string;
+  decision_note: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+interface MissionReviewRow {
+  id: string;
+  mission_id: string;
+  change_set_id: string | null;
+  integrated: number;
+  verdict: string;
+  summary: string;
+  findings: string;
+  reviewer_worker_run_id: string | null;
+  rework_task_id: string | null;
+  created_at: string;
+}
+
+interface MissionIntegrationRow {
+  id: string;
+  mission_id: string;
+  branch: string;
+  base_commit: string;
+  head_commit: string;
+  state: string;
+  merged_change_set_ids: string;
+  changed_files: string;
+  conflicts: string;
+  cross_mission_overlaps: string;
+  worktree_path: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface MissionAcceptanceRow {
+  id: string;
+  mission_id: string;
+  strategy: string;
+  branch: string;
+  primary_branch: string | null;
+  merge_commit: string | null;
+  note: string | null;
   created_at: string;
 }
 
@@ -257,6 +315,61 @@ export interface AddFrictionInput {
   workerRunId: string | null;
   kind: FrictionKind;
   message: string;
+}
+
+export interface CreateMissionPlanInput {
+  id: string;
+  missionId: string;
+  revision: number;
+  summary: string;
+  dispatches: MissionPlanDispatch[];
+}
+
+export interface MissionPlanDecision {
+  state: "pending" | "approved" | "rejected" | "superseded";
+  note?: string | null;
+}
+
+export interface ReviseMissionPlanInput {
+  summary: string;
+  dispatches: MissionPlanDispatch[];
+  note?: string | null;
+}
+
+export interface CreateMissionReviewInput {
+  id: string;
+  missionId: string;
+  changeSetId: string | null;
+  integrated: boolean;
+  verdict: "approved" | "rejected";
+  summary: string;
+  findings: string[];
+  reviewerWorkerRunId: string | null;
+  reworkTaskId: string | null;
+}
+
+export interface RecordMissionIntegrationInput {
+  id: string;
+  missionId: string;
+  branch: string;
+  baseCommit: string;
+  headCommit: string;
+  state: MissionIntegrationRecord["state"];
+  mergedChangeSetIds: string[];
+  changedFiles: string[];
+  conflicts: MissionIntegrationRecord["conflicts"];
+  crossMissionOverlaps: MissionIntegrationRecord["crossMissionOverlaps"];
+  worktreePath: string | null;
+}
+
+export interface RecordMissionAcceptanceInput {
+  id: string;
+  missionId: string;
+  strategy: AcceptanceStrategy;
+  branch: string;
+  primaryBranch: string | null;
+  commit: string | null;
+  note: string | null;
 }
 
 export interface AppendEventInput {
@@ -491,6 +604,59 @@ BEGIN
   SELECT RAISE(ABORT, 'Context Snapshots are immutable');
 END;
 
+CREATE TABLE IF NOT EXISTS mission_plans (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  revision INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  dispatches TEXT NOT NULL,
+  state TEXT NOT NULL,
+  decision_note TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  UNIQUE (mission_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS mission_reviews (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  change_set_id TEXT,
+  integrated INTEGER NOT NULL DEFAULT 0,
+  verdict TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  findings TEXT NOT NULL,
+  reviewer_worker_run_id TEXT,
+  rework_task_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mission_integrations (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL UNIQUE REFERENCES missions(id),
+  branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  head_commit TEXT NOT NULL,
+  state TEXT NOT NULL,
+  merged_change_set_ids TEXT NOT NULL,
+  changed_files TEXT NOT NULL,
+  conflicts TEXT NOT NULL,
+  cross_mission_overlaps TEXT NOT NULL,
+  worktree_path TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mission_acceptances (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL UNIQUE REFERENCES missions(id),
+  strategy TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  primary_branch TEXT,
+  merge_commit TEXT,
+  note TEXT,
+  created_at TEXT NOT NULL
+);
+
 `;
 
 /**
@@ -510,6 +676,9 @@ CREATE INDEX IF NOT EXISTS idx_mission_pins_mission ON mission_pins(mission_id, 
 CREATE INDEX IF NOT EXISTS idx_mission_turns_mission ON mission_turns(mission_id, turn_index);
 CREATE INDEX IF NOT EXISTS idx_handoff_packets_mission ON handoff_packets(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_context_snapshots_mission ON context_snapshots(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mission_plans_mission ON mission_plans(mission_id, revision);
+CREATE INDEX IF NOT EXISTS idx_mission_reviews_mission ON mission_reviews(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mission_acceptances_mission ON mission_acceptances(mission_id);
 
 -- A Worker Run's Context Snapshot is provenance: it is written once, at
 -- admission, and may never be replaced by a later attempt's compilation.
@@ -1039,6 +1208,268 @@ export class RuntimeStore {
     return rows.map(toEvent);
   }
 
+  createMissionPlan(input: CreateMissionPlanInput): MissionPlanRecord {
+    this.db
+      .prepare(
+        `INSERT INTO mission_plans
+          (id, mission_id, revision, summary, dispatches, state, decision_note,
+           created_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.revision,
+        input.summary,
+        JSON.stringify(input.dispatches),
+        this.timestamp(),
+      );
+    return this.getMissionPlan(input.missionId, input.id) as MissionPlanRecord;
+  }
+
+  getMissionPlan(missionId: string, planId: string): MissionPlanRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM mission_plans WHERE mission_id = ? AND id = ?")
+      .get(missionId, planId) as MissionPlanRow | undefined;
+    return row ? toPlan(row) : null;
+  }
+
+  listMissionPlans(missionId: string): MissionPlanRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM mission_plans WHERE mission_id = ? ORDER BY revision, rowid",
+      )
+      .all(missionId) as unknown as MissionPlanRow[];
+    return rows.map(toPlan);
+  }
+
+  /** The plan the approval boundary is currently acting on, if any. */
+  latestMissionPlan(missionId: string): MissionPlanRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM mission_plans WHERE mission_id = ? ORDER BY revision DESC, rowid DESC LIMIT 1",
+      )
+      .get(missionId) as MissionPlanRow | undefined;
+    return row ? toPlan(row) : null;
+  }
+
+  decideMissionPlan(
+    missionId: string,
+    planId: string,
+    decision: MissionPlanDecision,
+  ): MissionPlanRecord {
+    const current = this.getMissionPlan(missionId, planId);
+    if (!current) throw new Error(`Mission plan not found: ${planId}`);
+    this.db
+      .prepare(
+        `UPDATE mission_plans
+            SET state = ?, decision_note = ?, decided_at = ?
+          WHERE mission_id = ? AND id = ?`,
+      )
+      .run(
+        decision.state,
+        decision.note ?? current.decisionNote,
+        this.timestamp(),
+        missionId,
+        planId,
+      );
+    return this.getMissionPlan(missionId, planId) as MissionPlanRecord;
+  }
+
+  /** Replaces a pending plan's content with the user's revision. */
+  reviseMissionPlan(
+    missionId: string,
+    planId: string,
+    revision: ReviseMissionPlanInput,
+  ): MissionPlanRecord {
+    return this.withTransaction(() => {
+      const current = this.getMissionPlan(missionId, planId);
+      if (!current) throw new Error(`Mission plan not found: ${planId}`);
+      this.db
+        .prepare(
+          `UPDATE mission_plans
+              SET summary = ?, dispatches = ?, state = 'superseded',
+                  decision_note = ?, decided_at = ?
+            WHERE mission_id = ? AND id = ?`,
+        )
+        .run(
+          revision.summary,
+          JSON.stringify(revision.dispatches),
+          revision.note ?? "edited by the user",
+          this.timestamp(),
+          missionId,
+          planId,
+        );
+      return this.getMissionPlan(missionId, planId) as MissionPlanRecord;
+    });
+  }
+
+  createMissionReview(input: CreateMissionReviewInput): MissionReviewRecord {
+    this.db
+      .prepare(
+        `INSERT INTO mission_reviews
+          (id, mission_id, change_set_id, integrated, verdict, summary,
+           findings, reviewer_worker_run_id, rework_task_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.changeSetId,
+        input.integrated ? 1 : 0,
+        input.verdict,
+        input.summary,
+        JSON.stringify(input.findings),
+        input.reviewerWorkerRunId,
+        input.reworkTaskId,
+        this.timestamp(),
+      );
+    return this.getMissionReview(input.missionId, input.id) as MissionReviewRecord;
+  }
+
+  getMissionReview(
+    missionId: string,
+    reviewId: string,
+  ): MissionReviewRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM mission_reviews WHERE mission_id = ? AND id = ?")
+      .get(missionId, reviewId) as MissionReviewRow | undefined;
+    return row ? toReview(row) : null;
+  }
+
+  listMissionReviews(missionId: string): MissionReviewRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM mission_reviews WHERE mission_id = ? ORDER BY created_at, rowid",
+      )
+      .all(missionId) as unknown as MissionReviewRow[];
+    return rows.map(toReview);
+  }
+
+  /**
+   * Rejections recorded so far. The Daemon owns the rework budget: it never
+   * trusts a Harness to stop asking for another attempt on its own.
+   */
+  countMissionRejections(missionId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS total FROM mission_reviews WHERE mission_id = ? AND verdict = 'rejected'",
+      )
+      .get(missionId) as { total: number };
+    return row.total;
+  }
+
+  /** Upserts the Mission's single integration attempt; a retry replaces it. */
+  recordMissionIntegration(
+    input: RecordMissionIntegrationInput,
+  ): MissionIntegrationRecord {
+    const timestamp = this.timestamp();
+    this.db
+      .prepare(
+        `INSERT INTO mission_integrations
+          (id, mission_id, branch, base_commit, head_commit, state,
+           merged_change_set_ids, changed_files, conflicts,
+           cross_mission_overlaps, worktree_path, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (mission_id) DO UPDATE SET
+           id = excluded.id,
+           branch = excluded.branch,
+           base_commit = excluded.base_commit,
+           head_commit = excluded.head_commit,
+           state = excluded.state,
+           merged_change_set_ids = excluded.merged_change_set_ids,
+           changed_files = excluded.changed_files,
+           conflicts = excluded.conflicts,
+           cross_mission_overlaps = excluded.cross_mission_overlaps,
+           worktree_path = excluded.worktree_path,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.branch,
+        input.baseCommit,
+        input.headCommit,
+        input.state,
+        JSON.stringify(input.mergedChangeSetIds),
+        JSON.stringify(input.changedFiles),
+        JSON.stringify(input.conflicts),
+        JSON.stringify(input.crossMissionOverlaps),
+        input.worktreePath,
+        timestamp,
+        timestamp,
+      );
+    return this.getMissionIntegration(input.missionId) as MissionIntegrationRecord;
+  }
+
+  /** Drops the checkout pointer once acceptance removed the integration tree. */
+  clearMissionIntegrationWorktree(missionId: string): void {
+    this.db
+      .prepare(
+        "UPDATE mission_integrations SET worktree_path = NULL, updated_at = ? WHERE mission_id = ?",
+      )
+      .run(this.timestamp(), missionId);
+  }
+
+  getMissionIntegration(missionId: string): MissionIntegrationRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM mission_integrations WHERE mission_id = ?")
+      .get(missionId) as MissionIntegrationRow | undefined;
+    return row ? toIntegration(row) : null;
+  }
+
+  recordMissionAcceptance(
+    input: RecordMissionAcceptanceInput,
+  ): MissionAcceptanceRecord {
+    this.db
+      .prepare(
+        `INSERT INTO mission_acceptances
+          (id, mission_id, strategy, branch, primary_branch, merge_commit, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (mission_id) DO UPDATE SET
+           id = excluded.id,
+           strategy = excluded.strategy,
+           branch = excluded.branch,
+           primary_branch = excluded.primary_branch,
+           merge_commit = excluded.merge_commit,
+           note = excluded.note,
+           created_at = excluded.created_at`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.strategy,
+        input.branch,
+        input.primaryBranch,
+        input.commit,
+        input.note,
+        this.timestamp(),
+      );
+    return this.getMissionAcceptance(input.missionId) as MissionAcceptanceRecord;
+  }
+
+  getMissionAcceptance(missionId: string): MissionAcceptanceRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM mission_acceptances WHERE mission_id = ?")
+      .get(missionId) as MissionAcceptanceRow | undefined;
+    return row ? toAcceptance(row) : null;
+  }
+
+  /** Appends review findings so a rework attempt actually sees them. */
+  setTaskAcceptanceCriteria(
+    taskId: string,
+    acceptanceCriteria: string[],
+  ): TaskRecord {
+    this.db
+      .prepare(
+        "UPDATE tasks SET acceptance_criteria = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(JSON.stringify(acceptanceCriteria), this.timestamp(), taskId);
+    const task = this.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    return task;
+  }
+
   getMissionDetail(missionId: string): MissionDetail | null {
     const mission = this.getMission(missionId);
     if (!mission) return null;
@@ -1049,6 +1480,10 @@ export class RuntimeStore {
       changeSets: this.listChangeSets(missionId),
       friction: this.listFriction(missionId),
       events: this.listEvents(missionId),
+      plans: this.listMissionPlans(missionId),
+      reviews: this.listMissionReviews(missionId),
+      integration: this.getMissionIntegration(missionId),
+      acceptance: this.getMissionAcceptance(missionId),
     };
   }
 
@@ -1602,6 +2037,70 @@ function toFriction(row: FrictionRow): FrictionRecord {
     workerRunId: row.worker_run_id,
     kind: row.kind as FrictionKind,
     message: row.message,
+    createdAt: row.created_at,
+  };
+}
+
+function toPlan(row: MissionPlanRow): MissionPlanRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    revision: row.revision,
+    summary: row.summary,
+    dispatches: JSON.parse(row.dispatches) as MissionPlanDispatch[],
+    state: row.state as MissionPlanRecord["state"],
+    decisionNote: row.decision_note,
+    createdAt: row.created_at,
+    decidedAt: row.decided_at,
+  };
+}
+
+function toReview(row: MissionReviewRow): MissionReviewRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    changeSetId: row.change_set_id,
+    integrated: row.integrated === 1,
+    verdict: row.verdict as MissionReviewRecord["verdict"],
+    summary: row.summary,
+    findings: JSON.parse(row.findings) as string[],
+    reviewerWorkerRunId: row.reviewer_worker_run_id,
+    reworkTaskId: row.rework_task_id,
+    createdAt: row.created_at,
+  };
+}
+
+function toIntegration(row: MissionIntegrationRow): MissionIntegrationRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    branch: row.branch,
+    baseCommit: row.base_commit,
+    headCommit: row.head_commit,
+    state: row.state as MissionIntegrationRecord["state"],
+    mergedChangeSetIds: JSON.parse(row.merged_change_set_ids) as string[],
+    changedFiles: JSON.parse(row.changed_files) as string[],
+    conflicts: JSON.parse(
+      row.conflicts,
+    ) as MissionIntegrationRecord["conflicts"],
+    crossMissionOverlaps: JSON.parse(
+      row.cross_mission_overlaps,
+    ) as MissionIntegrationRecord["crossMissionOverlaps"],
+    worktreePath: row.worktree_path,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toAcceptance(row: MissionAcceptanceRow): MissionAcceptanceRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    strategy: row.strategy as MissionAcceptanceRecord["strategy"],
+    branch: row.branch,
+    primaryBranch: row.primary_branch,
+    commit: row.merge_commit,
+    note: row.note,
     createdAt: row.created_at,
   };
 }
