@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  harnessScopedAgentOptions,
   isInflightMissionState,
   isInflightTaskState,
   isInflightWorkerRunState,
@@ -20,6 +21,7 @@ import {
 import type { CommanderSessionAuth } from "./commander/auth.ts";
 import { commanderMcpUrl } from "./commander/mcp.ts";
 import type { WorkerDispatchService } from "./commander/dispatch.ts";
+import type { WorktreeManager } from "./commander/worktree.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "./harness/consume.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
@@ -80,6 +82,8 @@ export interface MissionRunnerOptions {
   commanderBaseUrl?: () => string | null;
   /** Mints and revokes the per-Leader-Session Commander bearer token. */
   commanderAuth?: CommanderSessionAuth;
+  /** Provisions the disposable read-only checkout of an `always` Agent. */
+  worktrees?: WorktreeManager;
   idFactory?: () => string;
   now?: () => Date;
 }
@@ -116,6 +120,7 @@ export class MissionRunner {
   private readonly dispatch: WorkerDispatchService | null;
   private readonly commanderBaseUrl: () => string | null;
   private readonly commanderAuth: CommanderSessionAuth | null;
+  private readonly worktrees: WorktreeManager | null;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
   private readonly executions = new Map<string, Promise<void>>();
@@ -131,6 +136,7 @@ export class MissionRunner {
     this.dispatch = options.dispatch ?? null;
     this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
     this.commanderAuth = options.commanderAuth ?? null;
+    this.worktrees = options.worktrees ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date());
   }
@@ -217,7 +223,24 @@ export class MissionRunner {
             `Project ${project.id} is bound to Squad ${squad.id} with no subordinate members; bind a Solo Agent instead`,
           );
         }
-        await this.executeSquad(created, project, agent, squad, controller.signal);
+        // An `always` Leader Session gets a disposable DETACHED read-only
+        // checkout through the one shared helper (never a branch, never a
+        // ChangeSet); the helper always removes it again.
+        await this.runWithReadOnlyWorkspace(
+          created,
+          project,
+          agent,
+          `leader-session-${this.idFactory()}`,
+          (workspacePath) =>
+            this.executeSquad(
+              created,
+              project,
+              agent,
+              squad,
+              controller.signal,
+              workspacePath,
+            ),
+        );
         return;
       }
       if (squad.members.length > 0) {
@@ -255,76 +278,93 @@ export class MissionRunner {
         harnessId: agent.harness,
       });
 
-      // The canonical transcript exists before the Harness is invoked, so even
-      // a broken run leaves an inspectable user turn behind.
-      const userTurn = this.store.appendMissionTurn({
-        id: this.idFactory(),
-        missionId: created.id,
-        role: "user",
-        content: created.objective,
-        harnessId: agent.harness,
-        resumeMode: "fresh",
-      });
-      userTurnId = userTurn.id;
-      this.context.extractPins(created, created.objective, userTurn.id);
-
-      const prepared = await this.context.prepare({
-        mission: created,
+      // An `always` Agent runs this turn in a disposable DETACHED read-only
+      // checkout, even when the turn itself never writes: the Project's own
+      // checkout is then never even readable by the Harness. Nothing is
+      // committed here, so no ChangeSet is produced and the shared helper
+      // removes the checkout afterwards.
+      await this.runWithReadOnlyWorkspace(
+        created,
         project,
         agent,
-        objective: created.objective,
-        scope: "worker_run",
-        turnId: userTurn.id,
-        workerRunId: workerRun.id,
-        mode: "fresh",
-        handoff: null,
-        excludeTurnId: userTurn.id,
-      });
-      contextSnapshotId = prepared.snapshot.id;
-      this.store.setWorkerRunWorkspace(workerRun.id, { contextSnapshotId });
-      this.store.updateMissionTurnContinuity(userTurn.id, {
-        resumeMode: "fresh",
-        nativeSessionId: null,
-        handoffPacketId: null,
-        contextSnapshotId,
-      });
+        workerRun.id,
+        async (projectPath) => {
+          // The canonical transcript exists before the Harness is invoked, so even
+          // a broken run leaves an inspectable user turn behind.
+          const userTurn = this.store.appendMissionTurn({
+            id: this.idFactory(),
+            missionId: created.id,
+            role: "user",
+            content: created.objective,
+            harnessId: agent.harness,
+            resumeMode: "fresh",
+          });
+          userTurnId = userTurn.id;
+          this.context.extractPins(created, created.objective, userTurn.id);
 
-      const request: HarnessRunRequest = {
-        missionId: created.id,
-        taskId: task.id,
-        workerRunId: workerRun.id,
-        turnId: userTurn.id,
-        projectId: project.id,
-        projectPath: project.path,
-        agentId: agent.id,
-        agentRole: agent.role,
-        agentInstructions: agent.instructions,
-        harnessId: agent.harness,
-        objective: created.objective,
-        contextPrompt: prepared.compiled.prompt,
-        // A Solo Mission is a single read-only turn (Ticket #2): writable work
-        // only ever happens through a Commander-dispatched worktree.
-        permissionMode: "read-only",
-        continuity: {
-          mode: "fresh",
-          nativeSessionId: null,
-          handoffPacketId: null,
-          turnIndex: userTurn.turnIndex,
-          reason: null,
+          const prepared = await this.context.prepare({
+            mission: created,
+            project,
+            agent,
+            objective: created.objective,
+            scope: "worker_run",
+            turnId: userTurn.id,
+            workerRunId: workerRun.id,
+            mode: "fresh",
+            handoff: null,
+            excludeTurnId: userTurn.id,
+            workspacePath: projectPath,
+          });
+          contextSnapshotId = prepared.snapshot.id;
+          this.store.setWorkerRunWorkspace(workerRun.id, { contextSnapshotId });
+          this.store.updateMissionTurnContinuity(userTurn.id, {
+            resumeMode: "fresh",
+            nativeSessionId: null,
+            handoffPacketId: null,
+            contextSnapshotId,
+          });
+
+          const request: HarnessRunRequest = {
+            missionId: created.id,
+            taskId: task.id,
+            workerRunId: workerRun.id,
+            turnId: userTurn.id,
+            projectId: project.id,
+            projectPath,
+            agentId: agent.id,
+            agentRole: agent.role,
+            agentInstructions: agent.instructions,
+            harnessId: agent.harness,
+            objective: created.objective,
+            contextPrompt: prepared.compiled.prompt,
+            // A Solo Mission is a single read-only turn (Ticket #2): writable work
+            // only ever happens through a Commander-dispatched worktree.
+            permissionMode: "read-only",
+            ...harnessScopedAgentOptions(agent, agent.harness),
+            worktreePreference: agent.worktreePreference,
+            continuity: {
+              mode: "fresh",
+              nativeSessionId: null,
+              handoffPacketId: null,
+              turnIndex: userTurn.turnIndex,
+              reason: null,
+            },
+          };
+
+          const result = await this.consume(adapter, request, controller.signal);
+          this.store.appendMissionTurn({
+            id: this.idFactory(),
+            missionId: created.id,
+            role: "assistant",
+            content:
+              result.output.trim() || result.summary || EMPTY_HARNESS_OUTPUT,
+            harnessId: agent.harness,
+            nativeSessionId: result.sessionId,
+            resumeMode: "fresh",
+            contextSnapshotId,
+          });
         },
-      };
-
-      const result = await this.consume(adapter, request, controller.signal);
-      this.store.appendMissionTurn({
-        id: this.idFactory(),
-        missionId: created.id,
-        role: "assistant",
-        content: result.output.trim() || result.summary || EMPTY_HARNESS_OUTPUT,
-        harnessId: agent.harness,
-        nativeSessionId: result.sessionId,
-        resumeMode: "fresh",
-        contextSnapshotId,
-      });
+      );
     } catch (error) {
       if (userTurnId !== null) {
         const message = error instanceof Error ? error.message : String(error);
@@ -349,6 +389,33 @@ export class MissionRunner {
   }
 
   /**
+   * Runs one turn in the shared read-only checkout when the Agent asks for
+   * `always` isolation, or directly in the Project checkout otherwise. The
+   * checkout is DETACHED (zero branches) and `withReadOnlyWorktree` always
+   * removes it again, including on failure and abort.
+   */
+  private async runWithReadOnlyWorkspace<T>(
+    mission: MissionRecord,
+    project: ProjectBinding,
+    agent: AgentDefinition,
+    runId: string,
+    run: (workspacePath: string) => Promise<T>,
+  ): Promise<T> {
+    if (agent.worktreePreference !== "always" || this.worktrees === null) {
+      return run(project.path);
+    }
+    return this.worktrees.withReadOnlyWorktree(
+      {
+        repoPath: project.path,
+        missionId: mission.id,
+        workerRunId: runId,
+        ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+      },
+      (provision) => run(provision.worktreePath),
+    );
+  }
+
+  /**
    * Runs one isolated Squad Leader Session (ADR-0006, ADR-0007). The Leader gets
    * the Mission-scoped Commander MCP endpoint and dispatches every Task through
    * it; the Daemon waits for the dispatched Worker Runs before settling.
@@ -359,6 +426,7 @@ export class MissionRunner {
     leader: AgentDefinition,
     squad: SquadDefinition,
     signal: AbortSignal,
+    workspacePath: string,
   ): Promise<void> {
     if (!this.dispatch) {
       throw new MissionExecutionError(
@@ -408,6 +476,7 @@ export class MissionRunner {
       mode: "fresh",
       handoff: null,
       excludeTurnId: userTurn.id,
+      workspacePath,
     });
     this.store.updateMissionTurnContinuity(userTurn.id, {
       resumeMode: "fresh",
@@ -429,7 +498,7 @@ export class MissionRunner {
         workerRunId: null,
         turnId: userTurn.id,
         projectId: project.id,
-        projectPath: project.path,
+        projectPath: workspacePath,
         agentId: leader.id,
         agentRole: leader.role,
         agentInstructions: leader.instructions,
@@ -439,6 +508,8 @@ export class MissionRunner {
         // The Leader decides and dispatches; it never writes the business
         // repository directly, so its own session stays read-only.
         permissionMode: "read-only",
+        ...harnessScopedAgentOptions(leader, leader.harness),
+        worktreePreference: leader.worktreePreference,
         mcpServers: [
           {
             name: "kuro-commander",

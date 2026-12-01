@@ -155,8 +155,8 @@ test("a non-loopback Origin cannot register a Project or mutate API state", asyn
     "a rejected cross-origin request must write nothing",
   );
 
-  // A browser on the local machine (a local dev UI) is a trusted caller.
-  const loopback = await register("http://localhost:5173");
+  // The Desktop app's own dev origin is a trusted caller.
+  const loopback = await register("http://localhost:1420");
   assert.equal(loopback.status, 201);
   const created = (await loopback.json()) as { id: string };
   assert.equal(
@@ -372,4 +372,179 @@ test("concurrent start() calls share one bound listener", async (t) => {
 
   await daemon.stop();
   await assert.rejects(fetch(`${first.url}/health`));
+});
+
+test("a non-loopback Host header is rejected for DNS-rebinding defence while the Desktop origins stay trusted", async (t) => {
+  const { url } = await setup(t);
+  const { hostname, port } = new URL(url);
+
+  // `fetch` derives Host from the URL, so a raw request is required to forge it
+  // exactly as a rebound browser page would.
+  const rawRequest = async (
+    requestPath: string,
+    headers: Record<string, string>,
+  ): Promise<{ status: number; allowOrigin: string | null; body: string }> => {
+    const { request } = await import("node:http");
+    return new Promise((resolve, reject) => {
+      const req = request(
+        {
+          host: hostname,
+          port: Number(port),
+          path: requestPath,
+          method: "GET",
+          headers,
+        },
+        (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk) => {
+            body += chunk;
+          });
+          response.on("end", () =>
+            resolve({
+              status: response.statusCode ?? 0,
+              allowOrigin: (response.headers["access-control-allow-origin"] as
+                | string
+                | undefined) ?? null,
+              body,
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  };
+
+  const rebound = await rawRequest("/api/agents", {
+    host: "evil.example:4311",
+  });
+  assert.equal(rebound.status, 403);
+  assert.equal(
+    (JSON.parse(rebound.body) as { error: { code: string } }).error.code,
+    "forbidden_host",
+  );
+
+  const reboundHealth = await rawRequest("/health", {
+    host: "evil.example:4311",
+  });
+  assert.equal(reboundHealth.status, 403);
+
+  const loopbackHost = await rawRequest("/health", {
+    host: `127.0.0.1:${port}`,
+  });
+  assert.equal(loopbackHost.status, 200);
+
+  // A hostile page on an unrelated loopback port is still not the Desktop app.
+  const unrelatedLoopback = await rawRequest("/api/agents", {
+    host: `127.0.0.1:${port}`,
+    origin: "http://localhost:9999",
+  });
+  assert.equal(unrelatedLoopback.status, 403);
+  assert.equal(
+    (JSON.parse(unrelatedLoopback.body) as { error: { code: string } }).error.code,
+    "forbidden_origin",
+  );
+  assert.equal(
+    unrelatedLoopback.allowOrigin,
+    null,
+    "a rejected Origin must never receive an allow header",
+  );
+
+  const desktop = await rawRequest("/api/agents", {
+    host: `127.0.0.1:${port}`,
+    origin: "http://localhost:1420",
+  });
+  assert.equal(desktop.status, 200);
+  assert.equal(desktop.allowOrigin, "http://localhost:1420");
+
+  const tauri = await rawRequest("/api/agents", {
+    host: `127.0.0.1:${port}`,
+    origin: "tauri://localhost",
+  });
+  assert.equal(tauri.status, 200);
+  assert.equal(tauri.allowOrigin, "tauri://localhost");
+});
+
+test("P2/S3: every IPv4 loopback Host (127.0.0.0/8) is accepted, a foreign Host is refused", async (t) => {
+  const root = await makeTempDir("loopback-host");
+  t.after(() => removeDir(root));
+  const daemon = await createDaemon({
+    homeRepoPath: path.join(root, "kuro-home"),
+    stateDbPath: path.join(root, ".kuro", "state.db"),
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  t.after(() => daemon.stop());
+  const address = await daemon.start();
+  // The listener binds 127.0.0.1 here (127.0.0.2 is not assigned on every
+  // host), and the forged `Host` header names a different loopback address.
+  const live = await fetch(`${address.url}/health`);
+  assert.equal(live.status, 200);
+  assert.equal(((await live.json()) as { status: string }).status, "ok");
+
+  const rawRequest = async (
+    requestPath: string,
+    host: string,
+  ): Promise<{ status: number; body: string }> => {
+    const { request } = await import("node:http");
+    return new Promise((resolve, reject) => {
+      const req = request(
+        {
+          host: "127.0.0.1",
+          port: address.port,
+          path: requestPath,
+          method: "GET",
+          headers: { host },
+        },
+        (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk) => {
+            body += chunk;
+          });
+          response.on("end", () =>
+            resolve({ status: response.statusCode ?? 0, body }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  };
+
+  for (const host of [
+    `127.0.0.2:${address.port}`,
+    `127.0.0.3:${address.port}`,
+    "127.1.2.3",
+    "localhost",
+  ]) {
+    assert.equal((await rawRequest("/health", host)).status, 200, host);
+  }
+  assert.equal(
+    (await rawRequest("/api/home-repo", `127.0.0.2:${address.port}`)).status,
+    200,
+  );
+  // The Commander MCP surface is behind the same guard: a loopback Host reaches
+  // its own routing (404 for an unknown Mission), never `403 forbidden_host`.
+  const mcp = await rawRequest(
+    "/mcp/missions/does-not-exist",
+    `127.0.0.2:${address.port}`,
+  );
+  assert.equal(mcp.status, 404);
+  assert.doesNotMatch(mcp.body, /forbidden_host/);
+
+  for (const host of [
+    `evil.example:${address.port}`,
+    "128.0.0.1",
+    "127.999.0.1",
+    "127.0.0.2.example.com",
+  ]) {
+    const response = await rawRequest("/health", host);
+    assert.equal(response.status, 403, host);
+    assert.equal(
+      (JSON.parse(response.body) as { error: { code: string } }).error.code,
+      "forbidden_host",
+    );
+  }
 });

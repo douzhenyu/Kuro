@@ -3,7 +3,9 @@ import path from "node:path";
 import {
   COMMANDER_MCP_SERVER_NAME,
   COMMANDER_TOOL_NAMES,
+  assertAgentArgsSafe,
   type AgentPermissionMode,
+  type AgentWorktreePreference,
   type HarnessCapabilities,
   type HarnessDescriptor,
   type HarnessMcpServer,
@@ -100,6 +102,12 @@ export interface CliInvocationInput {
   sessionResume?: boolean;
   /** The Agent's permission boundary for a writable worktree run. */
   permissionMode?: AgentPermissionMode;
+  /** Optional Agent model override (`--model` where the CLI supports it). */
+  model?: string;
+  /** Extra Agent-authored arguments, validated against reserved safety flags. */
+  args?: readonly string[];
+  /** The Agent's worktree isolation preference (ADR-0007). */
+  worktreePreference?: AgentWorktreePreference;
   /** Mission-scoped Commander MCP endpoints for a Leader Session. */
   mcpServers?: readonly HarnessMcpServer[];
 }
@@ -261,6 +269,13 @@ export function cliInvocationFor(
   env: NodeJS.ProcessEnv = process.env,
 ): CliInvocation {
   const prompt = input.prompt ?? promptWithRoleAndInstructions(input);
+  // Re-validated here, not only at the Zod boundary: an Agent document saved
+  // under an older rule set must still be unable to widen its own sandbox,
+  // permission mode, MCP servers, hooks, settings, or tool allowlist, and an
+  // empty/unknown entry is rejected rather than silently dropped.
+  assertAgentArgsSafe(id, input.args);
+  const extraArgs = [...(input.args ?? [])];
+  const modelArgs = input.model ? ["--model", input.model] : [];
   switch (id) {
     case "claude": {
       const commander = commanderMcpConfig(input.mcpServers);
@@ -271,6 +286,7 @@ export function cliInvocationFor(
           "--verbose",
           "--output-format",
           "stream-json",
+          ...modelArgs,
           "--permission-mode",
           writable ? "acceptEdits" : "plan",
           // Plan mode alone still allows file writes, so the tool allowlist is
@@ -317,6 +333,9 @@ export function cliInvocationFor(
           "user",
           "--append-system-prompt",
           input.agentInstructions,
+          // Safe Agent-authored flags land just before the prompt, after every
+          // flag Kuro owns, so they can only tune behaviour, never the policy.
+          ...extraArgs,
           input.prompt ?? input.objective,
         ],
         env: {},
@@ -326,11 +345,13 @@ export function cliInvocationFor(
       return {
         args: [
           "exec",
+          ...modelArgs,
           "--sandbox",
           input.permissionMode === "workspace-write"
             ? "workspace-write"
             : "read-only",
           "--json",
+          ...extraArgs,
           prompt,
         ],
         env: {},
@@ -347,6 +368,8 @@ export function cliInvocationFor(
           "json",
           "--agent",
           writable ? "build" : "plan",
+          ...modelArgs,
+          ...extraArgs,
           prompt,
         ],
         env: {
@@ -372,8 +395,10 @@ export function cliInvocationFor(
           "--no-skills",
           "--tools",
           "read,grep,find,ls",
+          ...modelArgs,
           "--append-system-prompt",
           input.agentInstructions,
+          ...extraArgs,
           input.prompt ?? input.objective,
         ],
         env: {},

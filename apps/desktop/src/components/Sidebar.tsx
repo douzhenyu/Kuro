@@ -8,12 +8,17 @@ import {
   PanelLeftOpen,
   Pin,
   Plus,
+  Users,
 } from "lucide-react";
 import type { Project, Thread } from "@kuro/core";
 import { HARNESSES } from "../data/seed";
 import { cn } from "../lib/cn";
 
-export type ActivePage = "workbench" | "evolutions" | "home-repo";
+export type ActivePage =
+  | "workbench"
+  | "evolutions"
+  | "squad-studio"
+  | "home-repo";
 
 interface SidebarProps {
   collapsed: boolean;
@@ -70,6 +75,13 @@ export function Sidebar({
             pulse={hasRecentEvolution}
           >
             <History className="h-4 w-4" />
+          </IconNavButton>
+          <IconNavButton
+            active={activePage === "squad-studio"}
+            onClick={() => onSelectPage("squad-studio")}
+            title="Squad Studio"
+          >
+            <Users className="h-4 w-4" />
           </IconNavButton>
           <IconNavButton
             active={activePage === "home-repo"}
@@ -137,6 +149,17 @@ export function Sidebar({
                 <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" title="刚完成静默进化" />
               )}
               <span>{appliedEvolutionsCount} 生效</span>
+            </span>
+          }
+        />
+        <NavItem
+          active={activePage === "squad-studio"}
+          onClick={() => onSelectPage("squad-studio")}
+          icon={<Users className="h-3.5 w-3.5" />}
+          label="Squad Studio"
+          rightSlot={
+            <span className="rounded-md bg-[#EFEFEC] px-1.5 py-0.5 text-[10px] font-medium text-[#6E6E73]">
+              Agents · Squads
             </span>
           }
         />

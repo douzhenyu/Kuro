@@ -14,13 +14,19 @@ import {
   missionPinRecordSchema,
   missionTurnRecordSchema,
 } from "./continuity.ts";
+import { agentArgsError } from "./harness.ts";
 import {
   agentFrontmatterSchema,
+  agentWorktreePreferenceSchema,
+  documentIdSchema,
   habitFrontmatterSchema,
   projectFrontmatterSchema,
+  projectNoteDocumentSchema,
+  skillDocumentSchema,
   squadFrontmatterSchema,
 } from "./workspace.ts";
 import type { HarnessDescriptor } from "./harness.ts";
+import type { HarnessId } from "./domain.ts";
 import type { MissionRecord } from "./mission.ts";
 import type { ProjectBinding } from "./workspace.ts";
 
@@ -44,6 +50,35 @@ export const registerProjectInputSchema = z.object({
 });
 
 export type RegisterProjectInput = z.infer<typeof registerProjectInputSchema>;
+
+/**
+ * Re-binds an existing Project to a different Squad or Solo Agent and may
+ * replace (or clear) its worktree setup hook. At least one field is required;
+ * a blank patch would only mean "touch the document".
+ */
+export const updateProjectBindingInputSchema = z
+  .object({
+    squadId: documentIdSchema.optional(),
+    agentId: documentIdSchema.optional(),
+    setupHook: z.string().trim().min(1).max(4000).nullable().optional(),
+  })
+  .refine(
+    (input) =>
+      input.squadId !== undefined ||
+      input.agentId !== undefined ||
+      input.setupHook !== undefined,
+    {
+      message: "Name a Squad or an Agent (or set setupHook) to rebind the Project",
+    },
+  )
+  .refine((input) => !(input.squadId !== undefined && input.agentId !== undefined), {
+    message: "Choose either a Squad or a Solo Agent, not both",
+    path: ["squadId"],
+  });
+
+export type UpdateProjectBindingInput = z.infer<
+  typeof updateProjectBindingInputSchema
+>;
 
 export const startMissionInputSchema = z.object({
   projectId: z.string().trim().min(1),
@@ -85,25 +120,202 @@ export const projectBindingSchema = z.object({
 export const habitDocumentSchema = z.object({
   ...habitFrontmatterSchema.shape,
   body: z.string(),
+  rawMarkdown: z.string().optional(),
+  revision: z.string().min(1),
 });
 
 export const agentDefinitionSchema = z.object({
   ...agentFrontmatterSchema.shape,
   instructions: z.string(),
+  rawMarkdown: z.string().optional(),
+  revision: z.string().min(1),
 });
 
 export const squadDefinitionSchema = z.object({
   ...squadFrontmatterSchema.shape,
   body: z.string(),
+  rawMarkdown: z.string().optional(),
+  revision: z.string().min(1),
+});
+
+/** ADR-0007: a writable Agent may not opt out of worktree isolation. */
+function worktreeIsSafe(agent: {
+  permissionMode: "read-only" | "workspace-write";
+  worktreePreference: "auto" | "always" | "never";
+}): boolean {
+  return !(
+    agent.permissionMode === "workspace-write" &&
+    agent.worktreePreference === "never"
+  );
+}
+
+/**
+ * Agent `args` are checked against the strict per-Harness tuning allowlist. An
+ * empty entry is NOT silently dropped: it is a validation error, so the UI, the
+ * HTTP API, and the CLI builder all agree on exactly which tokens are sent.
+ */
+function refineAgentArgs<T extends { harness: HarnessId; args: string[] }>(
+  schema: z.ZodType<T>,
+): z.ZodType<T> {
+  return schema.superRefine((agent, context) => {
+    const error = agentArgsError(agent.harness, agent.args);
+    if (error !== null) {
+      context.addIssue({ code: "custom", message: error, path: ["args"] });
+    }
+  }) as z.ZodType<T>;
+}
+
+const WORKTREE_SAFETY_MESSAGE =
+  "A workspace-write Agent must use a Daemon-managed worktree; worktreePreference \"never\" is refused (ADR-0007)";
+
+const agentInputShape = z.object({
+  id: documentIdSchema.optional(),
+  name: z.string().trim().min(1).max(120),
+  role: z.string().trim().min(1).max(400),
+  harness: harnessIdSchema,
+  skills: z
+    .array(z.string().trim().min(1))
+    .default([])
+    .transform((skills) => [...new Set(skills)]),
+  permissionMode: agentFrontmatterSchema.shape.permissionMode.default("read-only"),
+  locked: z.boolean().default(false),
+  model: z.string().trim().min(1).max(200).optional(),
+  args: z.array(z.string()).default([]),
+  worktreePreference: agentWorktreePreferenceSchema.default("auto"),
+  instructions: z.string().trim().min(1).max(20_000),
+});
+
+/** The fields required to create or fully replace a reusable Agent document. */
+export const agentInputSchema = refineAgentArgs(agentInputShape).refine(
+  worktreeIsSafe,
+  {
+    message: WORKTREE_SAFETY_MESSAGE,
+    path: ["worktreePreference"],
+  },
+);
+
+export type AgentInput = z.infer<typeof agentInputSchema>;
+
+export const updateAgentInputSchema = refineAgentArgs(
+  agentInputShape.omit({ id: true }).extend({
+    /** Rejects the write when the on-disk document no longer matches. */
+    expectedRevision: z.string().trim().min(1).optional(),
+  }),
+).refine(worktreeIsSafe, {
+  message: WORKTREE_SAFETY_MESSAGE,
+  path: ["worktreePreference"],
+});
+export type UpdateAgentInput = z.infer<typeof updateAgentInputSchema>;
+
+export const duplicateAgentInputSchema = z.object({
+  id: documentIdSchema.optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+});
+
+export type DuplicateAgentInput = z.infer<typeof duplicateAgentInputSchema>;
+
+const squadInputShape = z.object({
+  id: documentIdSchema.optional(),
+  name: z.string().trim().min(1).max(120),
+  leader: documentIdSchema,
+  members: z
+    .array(documentIdSchema)
+    .default([])
+    .transform((members) => [...new Set(members)]),
+  description: z.string().trim().max(2000).default(""),
+  /** Optional Markdown body; a plain description body is generated when omitted. */
+  body: z.string().max(20_000).optional(),
+});
+
+function leaderIsNotMember() {
+  return {
+    message: "A Squad Leader cannot also be a subordinate member",
+    path: ["members"],
+  };
+}
+
+export const squadInputSchema = squadInputShape.refine(
+  (squad) => !squad.members.includes(squad.leader),
+  leaderIsNotMember(),
+);
+
+export type SquadInput = z.infer<typeof squadInputSchema>;
+
+export const updateSquadInputSchema = squadInputShape
+  .omit({ id: true })
+  .extend({
+    /** Rejects the write when the on-disk document no longer matches. */
+    expectedRevision: z.string().trim().min(1).optional(),
+  })
+  .refine(
+    (squad) => !squad.members.includes(squad.leader),
+    leaderIsNotMember(),
+  );
+export type UpdateSquadInput = z.infer<typeof updateSquadInputSchema>;
+
+export const setHabitLockedInputSchema = z.object({
+  locked: z.boolean(),
+  /** Refuses the toggle when the Habit changed after the UI read it. */
+  expectedRevision: z.string().trim().min(1).optional(),
+});
+export type SetHabitLockedInput = z.infer<typeof setHabitLockedInputSchema>;
+
+export const setProjectNoteLockedInputSchema = z.object({
+  locked: z.boolean(),
+  /** Refuses the toggle when the note changed after the UI read it. */
+  expectedRevision: z.string().trim().min(1).optional(),
+});
+export type SetProjectNoteLockedInput = z.infer<
+  typeof setProjectNoteLockedInputSchema
+>;
+
+export const agentListResponseSchema = z.object({
+  agents: z.array(agentDefinitionSchema),
+});
+
+export const agentResponseSchema = z.object({ agent: agentDefinitionSchema });
+
+export const squadListResponseSchema = z.object({
+  squads: z.array(squadDefinitionSchema),
+});
+
+export const squadResponseSchema = z.object({ squad: squadDefinitionSchema });
+
+export const habitListResponseSchema = z.object({
+  habits: z.array(habitDocumentSchema),
+});
+
+export const habitResponseSchema = z.object({ habit: habitDocumentSchema });
+
+export const skillListResponseSchema = z.object({
+  skills: z.array(skillDocumentSchema),
+  externalSkillsDirs: z.array(z.string()),
+  externalSkillCount: z.number().int().nonnegative(),
+});
+
+export const projectNotesResponseSchema = z.object({
+  notes: z.array(projectNoteDocumentSchema),
+});
+
+export const removedResponseSchema = z.object({ removed: z.literal(true) });
+
+export const projectSnapshotSchema = z.object({
+  ...projectFrontmatterSchema.shape,
+  body: z.string(),
+  rawMarkdown: z.string().optional(),
+  notes: z.array(projectNoteDocumentSchema),
 });
 
 export const homeRepoSnapshotSchema = z.object({
   homeRepoPath: z.string(),
   headCommit: z.string().nullable(),
+  externalSkillsDirs: z.array(z.string()),
+  externalSkillCount: z.number().int().nonnegative(),
   habits: z.array(habitDocumentSchema),
+  skills: z.array(skillDocumentSchema),
   agents: z.array(agentDefinitionSchema),
   squads: z.array(squadDefinitionSchema),
-  projects: z.array(projectBindingSchema),
+  projects: z.array(projectSnapshotSchema),
 });
 
 export interface HealthResponse {

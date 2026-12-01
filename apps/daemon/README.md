@@ -20,6 +20,7 @@ Defaults:
 | Bind host | `127.0.0.1` | `KURO_HOST` |
 | Port | `4317` | `KURO_PORT` (0 = ephemeral) |
 | Context Budget | `4000` tokens | `KURO_CONTEXT_CAP_TOKENS` |
+| External Skills (read-only) | `~/.agents/skills` | `KURO_EXTERNAL_SKILLS_DIRS` (path-delimiter separated) |
 
 The runtime store may not live inside the Home Repo, inside a registered Project
 repository, or inside **any** other Git repository Kuro has not been told about
@@ -73,10 +74,18 @@ fallback). Existing Agent documents are never rewritten.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | Liveness plus Home Repo commit and runtime store paths |
-| GET | `/api/home-repo` | Parsed Habits, Agents, Squads, and Project bindings |
+| GET | `/api/home-repo` | Live Home Repo snapshot: Habits, merged Skills, Agents, Squads, Project notes, paths, and HEAD |
+| GET/POST | `/api/agents` | List or create a reusable Agent (`model`, `args`, `worktreePreference`, …) |
+| GET/PUT/DELETE | `/api/agents/:id` | Read, replace, or delete one Agent (409 when referenced by a Squad or Project) |
+| POST | `/api/agents/:id/duplicate` | Duplicate an Agent under a new id/name |
+| GET/POST | `/api/squads` | List or create a reusable Squad (one Leader, 0..N members) |
+| GET/PUT/DELETE | `/api/squads/:id` | Read, replace, or delete one Squad (409 when bound to a Project) |
+| GET/PATCH | `/api/habits/:id` | Read (via `/api/habits`) or lock/unlock a Habit |
+| GET | `/api/skills` | Merged Home Repo + read-only external Skills with override precedence |
 | GET | `/api/harnesses` | Discovered Harnesses with versions and `HarnessCapabilities` |
 | GET/POST | `/api/projects` | List or register a local Git repository as a Project (Solo Agent or Squad, optional worktree `setupHook`) |
 | GET | `/api/projects/:id` | Read one Project binding |
+| GET | `/api/projects/:id/notes` | Markdown notes stored beside a Project binding in the Home Repo |
 | GET/POST | `/api/missions` | List or start a Solo or Squad Mission |
 | GET | `/api/missions/:id` | Persisted Mission, Tasks, Worker Runs, ChangeSets, Friction, and events |
 | ALL | `/mcp/missions/:id` | Mission-scoped Commander MCP endpoint (`squad_list`, `worker_dispatch`, `worker_status`, `worker_cancel`, `artifact_inspect`) |
@@ -95,12 +104,22 @@ fallback). Existing Agent documents are never rewritten.
 | GET | `/api/missions/:id/events` | SSE replay + live structured events |
 
 All request bodies are validated with Zod. `404`/`400`/`409` responses use a consistent
-`{ error: { code, message, issues? } }` shape. Every mutating `/api/*` request
-(`POST`/`PUT`/`PATCH`/`DELETE`) that carries an `Origin` header must come from a
-loopback origin (`http://localhost[:port]`, `http://127.0.0.1[:port]`, or
-`http://[::1][:port]`); anything else is rejected with `403 forbidden_origin`
-before Zod parsing. Requests without `Origin` (the desktop app, CLI clients,
-tests) are unaffected.
+`{ error: { code, message, issues? } }` shape. Every request must carry a **loopback**
+`Host` header — any `127.0.0.0/8` address (not only `127.0.0.1`), `localhost`, or
+`[::1]`, with an optional valid port — otherwise it is rejected with
+`403 forbidden_host` for DNS-rebinding defence. A browser request that carries an
+`Origin` header must come from the explicit Desktop allowlist
+(`http://localhost:1420`, `http://127.0.0.1:1420`, `http://[::1]:1420`, the Tauri
+origins, and anything added through `KURO_ALLOWED_ORIGINS`); anything else is
+rejected with `403 forbidden_origin`. An allowed origin receives CORS headers and
+an `OPTIONS` preflight, so the Vite dev UI can talk to the Daemon directly.
+Requests without `Origin` (the desktop app, CLI clients, tests) are unaffected.
+
+Agent, Squad, and Habit mutations are serialized through one Home Repo write
+queue. Each mutation writes one document atomically and commits **only that
+path**, so unrelated user edits — staged or not — are never swept into a Kuro
+commit. Deleting an Agent referenced by a Squad or Project, or a Squad bound to a
+Project, fails with `409` instead of leaving a dangling binding.
 
 A Project's `setupHook` runs inside the disposable worktree with the Daemon's own
 local developer privileges. Registering one is therefore a trusted-loopback

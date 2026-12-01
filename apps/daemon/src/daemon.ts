@@ -20,7 +20,7 @@ import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
 import { LocalHarnessDiscovery } from "./harness/discovery.ts";
 import { HarnessAdapterRegistry } from "./harness/registry.ts";
 import { HARNESS_SPECS, descriptorFor } from "./harness/specs.ts";
-import { HomeRepo } from "./homeRepo.ts";
+import { HomeRepo, assertExternalSkillRootsSafe } from "./homeRepo.ts";
 import { createHttpApp } from "./http.ts";
 import { MissionContextService } from "./missionContext.ts";
 import { DaemonShuttingDownError, MissionRunner } from "./missionRunner.ts";
@@ -53,6 +53,10 @@ export interface CreateDaemonOptions {
   discovery?: HarnessDiscovery;
   /** Runtime Context Budget cap in tokens passed to the Context Compiler. */
   contextCapTokens?: number;
+  /** Read-only external Skill roots (default `KURO_EXTERNAL_SKILLS_DIRS`). */
+  externalSkillsDirs?: readonly string[];
+  /** Browser origins trusted to call the Daemon (default `KURO_ALLOWED_ORIGINS`). */
+  allowedOrigins?: readonly string[];
   /** Daemon-owned root for writable Worker Run worktrees. */
   worktreesRoot?: string;
   /** Wall-clock bound for a Worker Run that omits its own `timeoutMs`. */
@@ -133,6 +137,7 @@ export class KuroDaemon {
       descriptors: this.descriptors,
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
+      allowedOrigins: this.paths.allowedOrigins,
     });
   }
 
@@ -276,6 +281,14 @@ export async function createDaemon(
     stateDbPath: path.resolve(options.stateDbPath ?? envPaths.stateDbPath),
     host: options.host ?? envPaths.host,
     port: options.port ?? envPaths.port,
+    externalSkillsDirs:
+      options.externalSkillsDirs !== undefined
+        ? options.externalSkillsDirs.map((directory) => path.resolve(directory))
+        : envPaths.externalSkillsDirs,
+    allowedOrigins:
+      options.allowedOrigins !== undefined
+        ? options.allowedOrigins.map((origin) => origin.trim()).filter((origin) => origin.length > 0)
+        : envPaths.allowedOrigins,
     ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
   };
 
@@ -296,6 +309,21 @@ export async function createDaemon(
   // Git-tracked knowledge before Project registration could reject the binding.
   await assertRuntimeStoreOutsideRepositories(paths.stateDbPath);
 
+  // The managed worktree root is resolved before SQLite is opened too: it is
+  // one of the writable paths an external Skill root must be disjoint from.
+  const worktreesRoot =
+    options.worktreesRoot ?? defaultWorktreesRoot(paths.stateDbPath);
+
+  // A read-only Skill root that overlaps a writable Daemon path is refused
+  // BEFORE the runtime store is opened: a boot that can never be valid must not
+  // create or lock a SQLite database (or a worktree root) first.
+  assertExternalSkillRootsSafe({
+    externalSkillsDirs: paths.externalSkillsDirs,
+    homeRepoPath: paths.homeRepoPath,
+    stateDbPath: paths.stateDbPath,
+    worktreesRoot,
+  });
+
   // Discovery runs before Home Repo seeding so starter Agents can bind to a
   // Harness that is actually usable on this machine.
   const descriptors = await resolveDescriptors(options);
@@ -312,9 +340,13 @@ export async function createDaemon(
         .filter((descriptor) => descriptor.installed)
         .map((descriptor) => descriptor.id);
 
+  // The managed worktree root was resolved before the Home Repo was opened so an
+  // external Skill root enclosing it is refused before `init()` writes a file.
   const homeRepo = new HomeRepo({
     path: paths.homeRepoPath,
     stateDbPath: paths.stateDbPath,
+    externalSkillsDirs: paths.externalSkillsDirs,
+    worktreesRoot,
     now: options.now,
     idFactory: options.idFactory,
   });
@@ -343,7 +375,7 @@ export async function createDaemon(
 
     const projects = await homeRepo.listProjects();
     const worktrees = new WorktreeManager({
-      root: options.worktreesRoot ?? defaultWorktreesRoot(paths.stateDbPath),
+      root: worktreesRoot,
       owner: paths.stateDbPath,
       ...(options.worktreeSetupTimeoutMs !== undefined
         ? { setupTimeoutMs: options.worktreeSetupTimeoutMs }
@@ -400,6 +432,7 @@ export async function createDaemon(
       bus,
       context,
       dispatch,
+      worktrees,
       commanderAuth,
       // Only a listening Daemon exposes the Commander endpoint to a follow-up.
       commanderBaseUrl: () => daemon?.url() ?? null,
@@ -412,6 +445,7 @@ export async function createDaemon(
       bus,
       context,
       dispatch,
+      worktrees,
       commanderAuth,
       commanderBaseUrl: () => daemon?.url() ?? null,
       idFactory: options.idFactory,

@@ -110,6 +110,12 @@ export interface WorktreeProvision {
    * into the Worker Run's ChangeSet.
    */
   setupArtifacts: readonly WorktreeArtifact[];
+  /**
+   * True for a disposable detached read-only checkout. It has NO branch
+   * (`branch` is an empty string), is never committed, and is removed instead
+   * of released when its turn finishes.
+   */
+  readOnly?: boolean;
 }
 
 export interface WorktreeCommit {
@@ -377,6 +383,104 @@ export class WorktreeManager {
       baseCommit,
       setupArtifacts,
     };
+  }
+
+  /**
+   * Creates a disposable DETACHED read-only checkout for one Leader/Agent turn.
+   * `git worktree add --detach` creates ZERO branches in the target business
+   * repository, so a read-only turn can never leak a ref even if the Daemon is
+   * killed before cleanup.
+   */
+  async provisionReadOnly(input: {
+    repoPath: string;
+    missionId: string;
+    workerRunId: string;
+    setupHook?: string;
+    signal?: AbortSignal;
+  }): Promise<WorktreeProvision> {
+    const worktreePath = this.worktreePathFor(input.missionId, input.workerRunId);
+    const repoRoot = await this.assertRepositoryIdentity(input.repoPath);
+    this.assertSafeRoot([repoRoot]);
+    await this.assertProvisionableWorktreePath(worktreePath, repoRoot);
+    await this.ensureManagedRoot();
+
+    const baseCommit = await gitHead(repoRoot);
+    if (baseCommit === null) {
+      throw new Error(
+        `Project repository has no HEAD commit to detach a worktree from: ${repoRoot}`,
+      );
+    }
+
+    await mkdir(path.dirname(worktreePath), { recursive: true });
+    // A reused id (restored runtime store) must never inherit a half-cleaned
+    // checkout from an interrupted boot.
+    await this.removeCheckoutPath(repoRoot, worktreePath);
+    try {
+      await git(repoRoot, [
+        "-c",
+        SUPPRESS_REPOSITORY_HOOKS,
+        "worktree",
+        "add",
+        "--detach",
+        "--force",
+        worktreePath,
+        baseCommit,
+      ]);
+    } catch (error) {
+      await this.removeCheckoutPath(repoRoot, worktreePath);
+      throw error;
+    }
+
+    let setupArtifacts: readonly WorktreeArtifact[] = [];
+    if (input.setupHook) {
+      try {
+        await this.runSetupHook(worktreePath, input.setupHook, input.signal);
+        setupArtifacts = await this.snapshotWorkingTree(worktreePath);
+      } catch (error) {
+        await this.release({ repoPath: repoRoot, worktreePath }).catch(() => {
+          // The hook's own failure is authoritative.
+        });
+        throw error;
+      }
+    }
+
+    return {
+      repoPath: repoRoot,
+      worktreePath,
+      branch: "",
+      baseCommit,
+      setupArtifacts,
+      readOnly: true,
+    };
+  }
+
+  /**
+   * The ONE read-only checkout helper shared by the Mission and Continuity
+   * runners. It provisions a detached checkout, runs the turn, and ALWAYS
+   * removes the checkout and its Git registration again — even when the turn
+   * throws or is aborted.
+   */
+  async withReadOnlyWorktree<T>(
+    input: {
+      repoPath: string;
+      missionId: string;
+      workerRunId: string;
+      setupHook?: string;
+      signal?: AbortSignal;
+    },
+    run: (provision: WorktreeProvision) => Promise<T>,
+  ): Promise<T> {
+    const provision = await this.provisionReadOnly(input);
+    try {
+      return await run(provision);
+    } finally {
+      await this.release({
+        repoPath: provision.repoPath,
+        worktreePath: provision.worktreePath,
+      }).catch(() => {
+        // Cleanup is best effort: the turn's own outcome is authoritative.
+      });
+    }
   }
 
   /**
@@ -744,6 +848,20 @@ export class WorktreeManager {
       await this.deleteBranchIfPresent(repoRoot, abandoned.branch);
     }
 
+    await this.sweepAbandoned();
+  }
+
+  /**
+   * Boot-time recovery for checkouts a crash (`SIGKILL`) left behind. A leftover
+   * directory may still be REGISTERED as a Git worktree in the target business
+   * repository; deleting it without unregistering leaves a stale
+   * `git worktree list` entry forever. Every nested `.git` FILE is therefore
+   * resolved to ITS OWN registration directory and unregistered before the
+   * directory itself is deleted. Only that one registration is ever removed:
+   * `git worktree prune` would also drop a developer's temporarily offline
+   * worktrees, which are none of Kuro's business.
+   */
+  async sweepAbandoned(): Promise<void> {
     const entries = await readdir(this.root, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.name === WORKTREES_ROOT_MARKER) continue;
@@ -751,9 +869,50 @@ export class WorktreeManager {
       // A symlinked ancestor could otherwise redirect this recursive delete
       // outside the verified root.
       this.assertManagedContainment(target);
+      await this.pruneRegisteredWorktrees(target);
       await rm(target, {
         recursive: true,
         force: true,
+      });
+    }
+  }
+
+  /**
+   * Finds `.git` FILES below `target` and unregisters each checkout by removing
+   * only its own registration directory. This works for a standard
+   * `<repo>/.git/worktrees/<name>` layout AND for a repository initialized with
+   * `--separate-git-dir`, because the registration is located from the
+   * checkout's own `gitdir:` pointer rather than from a guessed repository
+   * root.
+   */
+  private async pruneRegisteredWorktrees(target: string): Promise<void> {
+    const checkouts: string[] = [];
+    const collect = async (directory: string, depth: number): Promise<void> => {
+      if (depth > 6) return;
+      let entries;
+      try {
+        entries = await readdir(directory, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name === ".git" && entry.isFile()) {
+          checkouts.push(directory);
+          continue;
+        }
+        // `.git` directories and symlinked directories are never followed: a
+        // nested repository's metadata is not a worktree registration, and a
+        // symlink could point outside the verified root.
+        if (entry.isDirectory() && entry.name !== ".git") {
+          await collect(path.join(directory, entry.name), depth + 1);
+        }
+      }
+    };
+    await collect(target, 0);
+    for (const checkout of checkouts) {
+      await removeWorktreeRegistration(checkout).catch(() => {
+        // A `.git` file not owned by a worktree registration is left alone; the
+        // directory removal below still reclaims the checkout.
       });
     }
   }
@@ -847,9 +1006,9 @@ export class WorktreeManager {
   }
 
   /**
-   * Removes one managed checkout and its Git registration. `git worktree prune`
-   * is never used: it would also drop unrelated registrations inside the user's
-   * repository.
+   * Removes one managed checkout and ITS OWN Git registration. Repo-wide
+   * `git worktree prune` is never used: it would unregister every worktree the
+   * developer happens to have offline, not just Kuro's checkout.
    */
   private async removeCheckoutPath(
     repoRoot: string,
@@ -859,14 +1018,18 @@ export class WorktreeManager {
     // physically inside it before touching Git or deleting files.
     await this.assertManagedRoot();
     this.assertManagedContainment(worktreePath);
-    await git(repoRoot, [
-      "worktree",
-      "remove",
-      "--force",
-      worktreePath,
-    ]).catch(() => {
-      // Already released by an interrupted cleanup: nothing left to remove.
-    });
+    try {
+      // `worktree remove --force` removes ONLY this checkout and its specific
+      // registration.
+      await git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+    } catch {
+      // The checkout directory was already missing or corrupted. Unregister
+      // exactly this checkout by deleting the registration whose `gitdir`
+      // points back at it; no other registration is ever touched.
+      await removeWorktreeRegistration(worktreePath).catch(() => {
+        // An unreadable pointer leaves nothing provably Kuro's to remove.
+      });
+    }
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {
       // Best effort; the branch is what carries the delivery.
     });
@@ -1096,4 +1259,53 @@ async function fingerprintDirectory(directory: string): Promise<string> {
     }
   }
   return hash.digest("hex");
+}
+
+/** File contents as UTF-8, or `null` when it cannot be read. */
+async function readFileOrNull(target: string): Promise<string | null> {
+  try {
+    return await readFile(target, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Unregisters exactly ONE checkout, without any repo-wide Git command.
+ *
+ * A checkout's `.git` FILE names its per-worktree admin directory
+ * (`<commonGitDir>/worktrees/<name>`). That directory holds a `gitdir` file
+ * pointing back at `<checkout>/.git`; the back-pointer is what proves the
+ * registration belongs to this checkout, and only then is the admin directory
+ * removed. A repository initialized with `--separate-git-dir` works identically
+ * because `<commonGitDir>` is never guessed.
+ *
+ * Repo-wide `git worktree prune` is deliberately never run: with
+ * `gc.worktreePruneExpire=now` (a legitimate developer setting) it would
+ * unregister the developer's own temporarily offline worktrees.
+ */
+async function removeWorktreeRegistration(
+  worktreePath: string,
+): Promise<void> {
+  const gitFile = path.join(worktreePath, ".git");
+  const gitDirectory = await worktreeGitDirectory(gitFile);
+  if (gitDirectory === null) return;
+  // Only a per-worktree admin directory is Kuro's to remove. A submodule
+  // checkout (`gitdir: ../.git/modules/<name>`) and any other shape are left
+  // alone.
+  if (path.basename(path.dirname(gitDirectory)) !== "worktrees") return;
+  const backPointer = await readFileOrNull(path.join(gitDirectory, "gitdir"));
+  if (backPointer === null) return;
+  const registeredCheckout = path.resolve(gitDirectory, backPointer.trim());
+  if (canonicalPath(registeredCheckout) !== canonicalPath(gitFile)) return;
+  await rm(gitDirectory, { recursive: true, force: true });
+}
+
+/** Resolves a checkout `.git` file's `gitdir:` pointer, or `null`. */
+async function worktreeGitDirectory(gitFile: string): Promise<string | null> {
+  const content = await readFileOrNull(gitFile);
+  if (content === null) return null;
+  const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+  if (!match?.[1]) return null;
+  return path.resolve(path.dirname(gitFile), match[1]);
 }

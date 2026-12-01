@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  harnessScopedAgentOptions,
   isInflightWorkerRunState,
   isTerminalMissionState,
   type ArtifactInspectInput,
@@ -10,6 +11,7 @@ import {
   type MissionEventType,
   type MissionRecord,
   type ProjectBinding,
+  type SquadDefinition,
   type SquadListResult,
   type TaskRecord,
   type WorkerCancelResult,
@@ -343,7 +345,7 @@ export class WorkerDispatchService {
   async squadList(missionId: string): Promise<SquadListResult> {
     const mission = this.requireMission(missionId);
     const project = await this.homeRepo.requireProject(mission.projectId);
-    const squad = await this.homeRepo.findSquad(mission.squadId);
+    const squad = await this.resolveMissionSquad(mission, project);
     if (!squad) throw new Error(`Unknown Squad in Home Repo: ${mission.squadId}`);
 
     const agentIds = [...new Set([squad.leader, ...squad.members])];
@@ -370,6 +372,23 @@ export class WorkerDispatchService {
       leaderAgentId: squad.leader,
       members,
     };
+  }
+
+  /**
+   * The Squad a Mission actually delegates through. A Mission keeps the
+   * `squadId` it started with; if that Squad was deleted after the Project was
+   * rebound, the Project's current Squad is the live Commander surface. A
+   * Project rebound to Solo has none, so dispatch is refused honestly.
+   */
+  private async resolveMissionSquad(
+    mission: MissionRecord,
+    project: ProjectBinding,
+  ): Promise<SquadDefinition | null> {
+    const original = await this.homeRepo.findSquad(mission.squadId);
+    if (original) return original;
+    return project.mode === "squad"
+      ? await this.homeRepo.findSquad(project.squad)
+      : null;
   }
 
   /**
@@ -406,7 +425,7 @@ export class WorkerDispatchService {
       throw new SquadDispatchError(missionId, "only Squad Missions delegate");
     }
     const project = await this.homeRepo.requireProject(mission.projectId);
-    const squad = await this.homeRepo.findSquad(mission.squadId);
+    const squad = await this.resolveMissionSquad(mission, project);
     if (!squad) {
       throw new SquadDispatchError(
         missionId,
@@ -567,6 +586,10 @@ export class WorkerDispatchService {
     const { mission, agent, adapter, dependsOn, input } = admission;
     const harnessId = adapter.descriptor.id;
     const writable = agent.permissionMode === "workspace-write";
+    // A read-only Agent may still ask for guaranteed isolation (`always`): the
+    // Daemon then provisions a disposable worktree for it too, so its reads and
+    // any accidental writes are confined away from the Project checkout.
+    const isolated = writable || agent.worktreePreference === "always";
 
     const { task, workerRun } = this.commit(mission.id, (append) => {
       // admit() awaited Home Repo I/O, so every invariant it checked is
@@ -610,7 +633,7 @@ export class WorkerDispatchService {
         attempt,
         permissionMode: agent.permissionMode,
       });
-      if (writable) {
+      if (isolated) {
         // Persist the deterministic checkout and branch BEFORE Git creates
         // either of them: a crash during the setup hook must still leave enough
         // evidence for the next boot to reclaim the registration and branch.
@@ -673,6 +696,7 @@ export class WorkerDispatchService {
       input;
     const handle = input.handle;
     const writable = agent.permissionMode === "workspace-write";
+    const isolated = writable || agent.worktreePreference === "always";
 
     handle.timer = setTimeout(() => {
       this.terminate(handle, "timed_out", `Worker Run timed out after ${input.timeoutMs}ms`);
@@ -681,7 +705,7 @@ export class WorkerDispatchService {
 
     let provision: WorktreeProvision | null = null;
     let provisionError: unknown = null;
-    if (writable) {
+    if (isolated) {
       try {
         provision = await this.worktrees.provision({
           repoPath: project.path,
@@ -737,6 +761,11 @@ export class WorkerDispatchService {
         objective: task.objective,
         contextPrompt: prepared.compiled.prompt,
         permissionMode: agent.permissionMode,
+        // A Worker Run may override the Agent's Harness. Model overrides and
+        // tuning flags belong to the BOUND Harness only, so a Codex run never
+        // receives Claude's `model` or `--effort high`.
+        ...harnessScopedAgentOptions(agent, harnessId),
+        worktreePreference: agent.worktreePreference,
         continuity: {
           mode: "fresh",
           nativeSessionId: null,
@@ -800,7 +829,7 @@ export class WorkerDispatchService {
         diffStat: WorktreeCommit["diffStat"];
         patch: string;
       } | null = null;
-      if (provision !== null) {
+      if (provision !== null && writable) {
         // Cancellation and timeout stay live through commit and capture, and
         // abort any blocked Git subprocess immediately via `signal`.
         const commit = await this.worktrees.commit(
@@ -859,6 +888,18 @@ export class WorkerDispatchService {
           });
         } catch (error) {
           this.reportCleanupFailure("release", provision.worktreePath, error);
+        }
+      } else if (provision !== null) {
+        // A read-only `always` run delivers nothing: its disposable checkout and
+        // branch are removed so no ChangeSet and no leftover ref survive.
+        try {
+          await this.worktrees.discard({
+            repoPath: project.path,
+            worktreePath: provision.worktreePath,
+            branch: provision.branch,
+          });
+        } catch (error) {
+          this.reportCleanupFailure("discard", provision.worktreePath, error);
         }
       }
 

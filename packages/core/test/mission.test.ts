@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   agentFrontmatterSchema,
+  agentInputSchema,
   assertMissionTransition,
   canTransitionMission,
   isSoloSquad,
@@ -10,6 +11,7 @@ import {
   projectFrontmatterSchema,
   registerProjectInputSchema,
   squadFrontmatterSchema,
+  squadInputSchema,
 } from "../src/index.ts";
 
 test("the Mission state machine only allows the authoritative lifecycle transitions", () => {
@@ -44,6 +46,9 @@ test("Home Repo Agent, Squad, Project, and Habit frontmatter validate with defau
   });
   assert.deepEqual(agent.skills, []);
   assert.equal(agent.locked, false);
+  assert.equal(agent.model, undefined);
+  assert.deepEqual(agent.args, []);
+  assert.equal(agent.worktreePreference, "auto");
 
   const squad = squadFrontmatterSchema.parse({
     id: "starter-squad",
@@ -90,6 +95,38 @@ test("Home Repo Agent, Squad, Project, and Habit frontmatter validate with defau
     members: [],
   });
   assert.equal(isSoloSquad(solo), true);
+});
+
+test("Agent and Squad inputs apply defaults, deduplicate members, and reject a Leader member", () => {
+  const agent = agentInputSchema.parse({
+    name: "Review Agent",
+    role: "Reviews diffs",
+    harness: "codex",
+    instructions: "Review the diff.",
+    skills: ["review", "review", "tdd"],
+  });
+  assert.deepEqual(agent.skills, ["review", "tdd"]);
+  assert.equal(agent.permissionMode, "read-only");
+  assert.equal(agent.worktreePreference, "auto");
+  assert.deepEqual(agent.args, []);
+  assert.equal(agent.locked, false);
+
+  const squad = squadInputSchema.parse({
+    name: "Review Squad",
+    leader: "review-agent",
+    members: ["coder", "coder"],
+  });
+  assert.deepEqual(squad.members, ["coder"]);
+  assert.equal(squad.description, "");
+
+  assert.equal(
+    squadInputSchema.safeParse({
+      name: "Bad Squad",
+      leader: "review-agent",
+      members: ["review-agent"],
+    }).success,
+    false,
+  );
 });
 
 test("HTTP input schemas reject malformed Project and Mission requests", () => {

@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import {
   MAX_RECENT_CONTEXT_TURNS,
   compileMissionContext,
@@ -20,11 +18,11 @@ import {
   type MissionRecord,
   type MissionResumeMode,
   type ProjectBinding,
+  type SkillDocument,
   type ThreadBrief,
 } from "@kuro/core";
 import { gitWorkspaceState } from "./git.ts";
 import type { HomeRepo } from "./homeRepo.ts";
-import { isPathInside } from "./paths.ts";
 import type { RuntimeStore } from "./store.ts";
 
 export interface MissionContextServiceOptions {
@@ -144,6 +142,13 @@ export class MissionContextService {
       this.homeRepo.listHabits(),
       gitWorkspaceState(input.workspacePath ?? input.project.path),
     ]);
+    // An Agent with no attached Skills never needs the merged Home Repo +
+    // external Skill pool, so discovery (which reads every external root) is not
+    // run at all. A broken external root therefore cannot fail such a Mission.
+    const availableSkills =
+      input.agent.skills.length === 0
+        ? []
+        : await this.homeRepo.listSkills();
     const existingBrief = this.ensureBrief(input.mission);
     const brief = this.store.upsertMissionBrief({
       missionId: existingBrief.missionId,
@@ -178,11 +183,11 @@ export class MissionContextService {
       }))
       .sort((a, b) => a.id.localeCompare(b.id));
 
-    const skills = await Promise.all(
-      [...input.agent.skills]
-        .sort()
-        .map((id) => resolveSkill(this.homeRepo.path, id, homeCommit)),
-    );
+    const skills = [...input.agent.skills]
+      .sort()
+      .map((reference) =>
+        resolveSkill(availableSkills, reference, homeCommit),
+      );
 
     const compiled = compileMissionContext({
       missionId: input.mission.id,
@@ -250,36 +255,56 @@ export class MissionContextService {
 }
 
 /**
- * Loads an attached Skill from the Home Repo when present (`skills/<id>/SKILL.md`
- * or `skills/<id>.md`), deriving a deterministic per-skill version hash from
- * its bytes. Missing skill files fall back to the Home Repo commit without
- * failing the turn.
+ * The folder (`review/SKILL.md` → `review`) or file (`review.md` → `review`)
+ * stem a legacy Agent binding may name instead of the declared Skill name.
  */
-async function resolveSkill(
-  homeRepoPath: string,
-  id: string,
+function skillStem(skill: SkillDocument): string {
+  const parts = skill.relativePath.split("/");
+  const last = parts[parts.length - 1] ?? "";
+  if (last === "SKILL.md") return parts[parts.length - 2] ?? skill.id;
+  return last.replace(/\.md$/, "");
+}
+
+/**
+ * Resolves one attached Skill reference against the merged Skill pool.
+ *
+ * An Agent may name a Skill by its document `id` or its declared `name`, and
+ * the pool already applies Home Repo precedence over read-only external Skills.
+ * The resolved body is injected into the compiled context and its version is
+ * derived deterministically from the bytes: `<homeCommitPrefix>:<hash>` for a
+ * Home Repo Skill (it is committed knowledge) and `external:<hash>` for a
+ * read-only external one (there is no Home Repo commit to anchor it to).
+ */
+function resolveSkill(
+  availableSkills: readonly SkillDocument[],
+  reference: string,
   homeCommit: string | null,
-): Promise<ContextSkill> {
-  const candidates = [
-    path.resolve(homeRepoPath, "skills", id, "SKILL.md"),
-    path.resolve(homeRepoPath, "skills", `${id}.md`),
-  ];
-  for (const candidate of candidates) {
-    if (!isPathInside(candidate, homeRepoPath)) continue;
-    try {
-      const content = await readFile(candidate, "utf8");
-      const digest = stableHash(content);
-      const version = homeCommit
-        ? `${homeCommit.slice(0, 12)}:${digest}`
-        : digest;
-      return { id, name: id, version, content };
-    } catch {
-      // Try the next convention; missing files fall back to metadata only.
-    }
+): ContextSkill {
+  // Strict precedence: the declared name first (the merged pool already lets a
+  // Home Repo Skill shadow an external one of the same name), then the document
+  // id, then the legacy directory/file stem a hand-written binding may use.
+  const skill =
+    availableSkills.find((candidate) => candidate.name === reference) ??
+    availableSkills.find((candidate) => candidate.id === reference) ??
+    availableSkills.find((candidate) => skillStem(candidate) === reference);
+  if (!skill) {
+    return {
+      id: reference,
+      name: reference,
+      version: homeCommit ?? "unversioned",
+    };
   }
+  const digest = stableHash(skill.rawMarkdown);
+  const version =
+    skill.origin === "home-repo"
+      ? homeCommit
+        ? `${homeCommit.slice(0, 12)}:${digest}`
+        : digest
+      : `external:${digest}`;
   return {
-    id,
-    name: id,
-    version: homeCommit ?? "unversioned",
+    id: skill.id,
+    name: skill.name,
+    version,
+    content: skill.body,
   };
 }

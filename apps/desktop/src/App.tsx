@@ -18,7 +18,6 @@ import {
   INITIAL_EVOLUTIONS,
   INITIAL_HABITS,
   INITIAL_PROJECTS,
-  INITIAL_PROJECT_NOTES,
   INITIAL_SKILLS,
   INITIAL_THREADS,
 } from "./data/seed";
@@ -27,6 +26,8 @@ import { ThreadView } from "./components/ThreadView";
 import { LiveBrainPanel } from "./components/LiveBrainPanel";
 import { EvolutionTimelineView } from "./components/EvolutionTimelineView";
 import { HomeRepoView } from "./components/HomeRepoView";
+import { SquadStudioView } from "./components/SquadStudioView";
+import { createKuroApiClient } from "./lib/api";
 
 interface MicroNotice {
   id: string;
@@ -36,6 +37,7 @@ interface MicroNotice {
 }
 
 export function App() {
+  const api = useMemo(() => createKuroApiClient(), []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   // Calm UI by default: right brain inspector stays closed until the user chooses to inspect
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
@@ -521,14 +523,9 @@ export function App() {
         />
       )}
 
-      {activePage === "home-repo" && (
-        <HomeRepoView
-          habits={habits}
-          skills={skills}
-          projectNotes={INITIAL_PROJECT_NOTES}
-          onToggleHabitLock={handleToggleHabitLock}
-        />
-      )}
+      {activePage === "squad-studio" && <SquadStudioView api={api} />}
+
+      {activePage === "home-repo" && <HomeRepoView api={api} />}
 
       {/* Calm, Ignorable Autonomous Micro-Notice (with optional Inspect / Undo) */}
       <AnimatePresence>

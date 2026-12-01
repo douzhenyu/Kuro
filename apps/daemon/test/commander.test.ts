@@ -961,7 +961,7 @@ test("the Commander endpoint rejects missing, wrong, non-loopback, and post-revo
       ).status;
       seen.statuses.loopbackOrigin = (
         await commanderRequest(server.url, seen.token, {
-          origin: "http://localhost:5173",
+          origin: "http://localhost:1420",
         })
       ).status;
       seen.statuses.valid = (
@@ -989,7 +989,7 @@ test("the Commander endpoint rejects missing, wrong, non-loopback, and post-revo
   assert.equal(
     seen.statuses.loopbackOrigin,
     200,
-    "a loopback Origin is allowed",
+    "the Desktop dev origin is allowed",
   );
   assert.equal(seen.statuses.valid, 200);
 

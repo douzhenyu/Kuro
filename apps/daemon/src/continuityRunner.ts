@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
+  harnessScopedAgentOptions,
   isInflightMissionState,
+  isSoloSquad,
   type AgentDefinition,
   type HandoffReason,
   type HarnessAdapter,
@@ -14,6 +16,7 @@ import {
   type MissionTurnRecord,
   type MissionTurnResult,
   type ProjectBinding,
+  type SquadDefinition,
 } from "@kuro/core";
 import type {
   CommanderSession,
@@ -21,6 +24,7 @@ import type {
 } from "./commander/auth.ts";
 import { commanderMcpUrl } from "./commander/mcp.ts";
 import type { WorkerDispatchService } from "./commander/dispatch.ts";
+import type { WorktreeManager } from "./commander/worktree.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import {
   EMPTY_HARNESS_OUTPUT,
@@ -77,6 +81,8 @@ export interface ContinuityRunnerOptions {
   commanderBaseUrl?: () => string | null;
   /** Settles Worker Runs a Squad follow-up turn dispatched. */
   dispatch?: WorkerDispatchService;
+  /** Provisions the disposable read-only checkout of an `always` Leader. */
+  worktrees?: WorktreeManager;
   idFactory?: () => string;
 }
 
@@ -94,6 +100,7 @@ export class ContinuityRunner {
   private readonly commanderAuth: CommanderSessionAuth | null;
   private readonly commanderBaseUrl: () => string | null;
   private readonly workerDispatch: WorkerDispatchService | null;
+  private readonly worktrees: WorktreeManager | null;
   private readonly idFactory: () => string;
   private readonly active = new Set<string>();
 
@@ -106,6 +113,7 @@ export class ContinuityRunner {
     this.commanderAuth = options.commanderAuth ?? null;
     this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
     this.workerDispatch = options.dispatch ?? null;
+    this.worktrees = options.worktrees ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
   }
 
@@ -134,8 +142,37 @@ export class ContinuityRunner {
     input: MissionFollowUpInput,
   ): Promise<MissionTurnResult> {
     const project = await this.homeRepo.requireProject(mission.projectId);
-    const agent = await this.homeRepo.findAgent(mission.leaderAgentId);
-    if (!agent) throw new UnknownAgentError(mission.leaderAgentId);
+    // Resolve the Squad and the Leader as ONE coherent pair. The Mission keeps
+    // the Squad it started with; only when that Squad was deleted does the
+    // Project's CURRENT binding become authoritative for BOTH. Taking the old
+    // Leader and the new Squad separately could pair a Leader with a Squad it
+    // is not even the leader of (or dispatch itself as a subordinate).
+    const missionSquad =
+      mission.mode === "squad"
+        ? await this.homeRepo.findSquad(mission.squadId)
+        : null;
+    let squad: SquadDefinition | null = null;
+    let leaderAgentId = mission.leaderAgentId;
+    if (mission.mode === "squad") {
+      if (missionSquad !== null) {
+        squad = missionSquad;
+        leaderAgentId = missionSquad.leader;
+      } else if (project.mode === "squad") {
+        const boundSquad = await this.homeRepo.findSquad(project.squad);
+        squad = boundSquad;
+        leaderAgentId = boundSquad?.leader ?? project.leader;
+      } else {
+        // A Project rebound to Solo has no Commander surface: the follow-up is
+        // a plain Solo turn through the Project's current Leader.
+        leaderAgentId = project.leader;
+      }
+    }
+    // A same-Squad Leader that was deleted falls back to the Project's current
+    // Leader, which is always a real Agent for a valid binding.
+    const agent =
+      (await this.homeRepo.findAgent(leaderAgentId)) ??
+      (await this.homeRepo.findAgent(project.leader));
+    if (!agent) throw new UnknownAgentError(leaderAgentId);
 
     // Resolve continuity before appending the user turn: that turn is part of
     // the current request, not evidence about the previous Harness.
@@ -147,9 +184,12 @@ export class ContinuityRunner {
     if (!adapter) throw new HarnessUnavailableError(targetHarness);
     // A Squad follow-up turn is another Leader Session: a Harness that cannot
     // host the Commander MCP tools would run with no way to delegate, so the
-    // switch is refused instead of silently starting a dead-end turn.
+    // switch is refused instead of silently starting a dead-end turn. A Squad
+    // whose last member was removed is SOLO again (ADR-0006): it needs no
+    // Commander surface at all, so a Harness without MCP tools may run it.
     if (
-      mission.mode === "squad" &&
+      squad !== null &&
+      !isSoloSquad(squad) &&
       !adapter.descriptor.capabilities.mcpTools
     ) {
       throw new HarnessUnavailableError(
@@ -176,36 +216,71 @@ export class ContinuityRunner {
     // A Squad follow-up turn is another Leader Session: it needs its own
     // authenticated Commander handle, and the Daemon must wait for whatever it
     // dispatches before the turn is considered complete.
-    const squad =
-      mission.mode === "squad"
-        ? await this.homeRepo.findSquad(mission.squadId)
-        : null;
-    const commander = this.openCommanderSession(mission, squad);
-    try {
-      return await this.runTurn(
-        mission,
-        project,
-        agent,
-        input,
-        targetHarness,
-        adapter,
-        resolved,
-        commander,
-      );
-    } finally {
-      if (commander) this.commanderAuth?.revoke(commander);
+    // An `always` Leader runs the turn in the ONE shared disposable DETACHED
+    // read-only checkout helper; it is never committed, so it can never become
+    // a ChangeSet, and it is always removed again.
+    return this.runWithReadOnlyWorkspace(
+      mission,
+      project,
+      agent,
+      `leader-turn-${this.idFactory()}`,
+      async (workspacePath) => {
+        const commander = this.openCommanderSession(mission, squad);
+        try {
+          return await this.runTurn(
+            mission,
+            project,
+            agent,
+            input,
+            targetHarness,
+            adapter,
+            resolved,
+            commander,
+            workspacePath,
+          );
+        } finally {
+          if (commander) this.commanderAuth?.revoke(commander);
+        }
+      },
+    );
+  }
+
+  /**
+   * Runs the turn in the shared read-only checkout when the Agent asks for
+   * `always` isolation, or in the Project checkout otherwise.
+   */
+  private async runWithReadOnlyWorkspace<T>(
+    mission: MissionRecord,
+    project: ProjectBinding,
+    agent: AgentDefinition,
+    runId: string,
+    run: (workspacePath: string) => Promise<T>,
+  ): Promise<T> {
+    if (agent.worktreePreference !== "always" || this.worktrees === null) {
+      return run(project.path);
     }
+    return this.worktrees.withReadOnlyWorktree(
+      {
+        repoPath: project.path,
+        missionId: mission.id,
+        workerRunId: runId,
+        ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+      },
+      (provision) => run(provision.worktreePath),
+    );
   }
 
   /**
    * Mints the Commander token for a Squad follow-up Leader turn. A Solo Mission
-   * has no Commander surface, so it never gets one.
+   * — including a Squad whose last member was removed — has no Commander
+   * surface, so it never gets one.
    */
   private openCommanderSession(
     mission: MissionRecord,
     squad: { members: readonly string[] } | null,
   ): CommanderSession | null {
     if (mission.mode !== "squad" || squad === null) return null;
+    if (squad.members.length === 0) return null;
     if (!this.commanderAuth) return null;
     if (!this.commanderBaseUrl()) return null;
     return this.commanderAuth.mint(mission.id);
@@ -220,6 +295,7 @@ export class ContinuityRunner {
     adapter: HarnessAdapter,
     resolved: ReturnType<typeof resolveMode>,
     commander: CommanderSession | null,
+    workspacePath: string | null,
   ): Promise<MissionTurnResult> {
     if (commander !== null) this.workerDispatch?.reopenAdmission(mission.id);
     const baseUrl = this.commanderBaseUrl();
@@ -257,6 +333,7 @@ export class ContinuityRunner {
       mode: resolved.mode,
       handoff: resolved.handoff,
       excludeTurnId: userTurn.id,
+      workspacePath: workspacePath ?? project.path,
     });
 
     let request = this.buildRequest(
@@ -276,6 +353,7 @@ export class ContinuityRunner {
         reason: resolved.handoff?.reason ?? null,
       },
       mcpServers,
+      workspacePath,
     );
 
     let attempt = await this.dispatch(adapter, request, userTurn);
@@ -309,6 +387,7 @@ export class ContinuityRunner {
         mode: finalMode,
         handoff,
         excludeTurnId: userTurn.id,
+        workspacePath: workspacePath ?? project.path,
       });
       request = this.buildRequest(
         mission,
@@ -326,6 +405,7 @@ export class ContinuityRunner {
           reason: handoff.reason,
         },
         mcpServers,
+        workspacePath,
       );
       attempt = await this.dispatch(adapter, request, userTurn);
     }
@@ -390,6 +470,7 @@ export class ContinuityRunner {
     contextPrompt: string,
     continuity: HarnessContinuity,
     mcpServers?: readonly HarnessMcpServer[],
+    workspacePath?: string | null,
   ): HarnessRunRequest {
     return {
       missionId: mission.id,
@@ -397,7 +478,7 @@ export class ContinuityRunner {
       workerRunId: null,
       turnId: turn.id,
       projectId: project.id,
-      projectPath: project.path,
+      projectPath: workspacePath ?? project.path,
       agentId: agent.id,
       agentRole: agent.role,
       agentInstructions: agent.instructions,
@@ -406,6 +487,10 @@ export class ContinuityRunner {
       contextPrompt,
       // A Leader turn decides and delegates; it never writes the repository.
       permissionMode: "read-only",
+      // Model and args are Harness-specific: a switched target Harness must
+      // never inherit the bound Harness's flags.
+      ...harnessScopedAgentOptions(agent, harnessId),
+      worktreePreference: agent.worktreePreference,
       continuity,
       ...(mcpServers ? { mcpServers } : {}),
     };
