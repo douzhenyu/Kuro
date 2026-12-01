@@ -57,7 +57,7 @@ The Daemon-owned authorization boundary that auto-approves routine in-worktree a
 _Avoid_: CLI permission prompt, auto-approved sandbox bypass
 
 **Human Intervention**:
-A user message injected live into a running Worker Run, recorded as Friction, degraded to the strongest strategy the Harness declares it supports, and synchronized into the Mission's Leader Session so sibling Tasks can be reassessed.
+An interruption of a running Worker Run recorded with its author's `source`: a `user` message injected live over HTTP (written as a user transcript turn and recorded as `Friction`) or a Leader-originated follow-up sent through Commander `worker_message` (recorded as Leader-originated, never as a human override, and never Friction). Both are degraded to the strongest strategy the Harness declares it supports and synchronized into the Mission's Leader Session so sibling Tasks can be reassessed.
 _Avoid_: Prompt edit, silent steering
 
 **Integration Branch**:

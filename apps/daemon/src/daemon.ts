@@ -36,6 +36,7 @@ import {
   assertValidPort,
   canonicalPath,
   defaultControlTokenPath,
+  deniedHarnessReadPaths,
   isPathInside,
   resolveDaemonPaths,
   type DaemonPaths,
@@ -430,11 +431,22 @@ export async function createDaemon(
   // Harness that is actually usable on this machine.
   const descriptors = await resolveDescriptors(options);
   const injectedAdapters = options.adapters;
+  // The published control token is human authority: a Harness process must never
+  // be able to READ it (nor the runtime state directory around it), so every real
+  // CLI adapter carries those paths as deny rules.
+  const deniedReadPaths = deniedHarnessReadPaths({
+    stateDbPath: paths.stateDbPath,
+    controlTokenPath: paths.controlTokenPath,
+    worktreesRoot,
+  });
   const adapters = new HarnessAdapterRegistry(
     injectedAdapters ??
       descriptors
         .filter((descriptor) => descriptor.installed)
-        .map((descriptor) => new CliHarnessAdapter(descriptor)),
+        .map(
+          (descriptor) =>
+            new CliHarnessAdapter(descriptor, { deniedReadPaths }),
+        ),
   );
   const availableHarnesses = injectedAdapters
     ? [...new Set(injectedAdapters.map((adapter) => adapter.descriptor.id))]
@@ -511,9 +523,16 @@ export async function createDaemon(
       projects.map((project) => [project.id, project.path]),
     );
     const abandoned = [];
+    // A checkout whose checkpoint could not be committed holds uncommitted work
+    // for a human: it is preserved across restarts, never reclaimed.
+    const preservedMissionIds = new Set<string>();
     for (const workerRun of store.listAllWorkerRuns()) {
       if (workerRun.worktreePath === null || workerRun.branch === null) continue;
       if (store.getChangeSetByWorkerRun(workerRun.id) !== null) continue;
+      if (workerRun.preservedWorktree) {
+        preservedMissionIds.add(workerRun.missionId);
+        continue;
+      }
       const mission = store.getMission(workerRun.missionId);
       const repoPath = mission ? projectPaths.get(mission.projectId) : undefined;
       if (!repoPath) continue;
@@ -534,7 +553,7 @@ export async function createDaemon(
     await worktrees.sweep({
       projectPaths: [...projectPaths.values()],
       abandoned,
-      preserveMissionIds,
+      preserveMissionIds: [...preserveMissionIds, ...preservedMissionIds],
     });
 
     const dispatch = new WorkerDispatchService({

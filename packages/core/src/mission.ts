@@ -267,6 +267,12 @@ export interface WorkerRunRecord {
    * the original base so its delivery includes BOTH attempts' work.
    */
   baseCommit: string | null;
+  /**
+   * True when this attempt's checkpoint could not be committed and its checkout
+   * was deliberately PRESERVED on disk (uncommitted work for a human to recover).
+   * Boot recovery must never sweep such a checkout away.
+   */
+  preservedWorktree: boolean;
   startedAt: string;
   finishedAt: string | null;
   failureReason: string | null;
@@ -287,6 +293,7 @@ export const workerRunRecordSchema = z.object({
   summary: z.string().nullable().default(null),
   nativeSessionId: z.string().min(1).nullable().default(null),
   baseCommit: z.string().min(1).nullable().default(null),
+  preservedWorktree: z.boolean().default(false),
   startedAt: z.string().min(1),
   finishedAt: z.string().min(1).nullable(),
   failureReason: z.string().min(1).nullable(),

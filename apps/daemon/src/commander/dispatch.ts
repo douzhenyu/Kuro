@@ -1396,11 +1396,17 @@ export class WorkerDispatchService {
         }
       }
     }
+    // A failed checkpoint left the checkout (and branch) on disk on purpose. The
+    // flag commits with the terminal row, so boot recovery can never sweep the
+    // human's uncommitted work away after a restart.
+    const preservedWorktree =
+      handle?.checkpointRequested === true && handle.checkpointError !== null;
+
     return this.commit(input.mission.id, (append) => {
       const failed = this.store.updateWorkerRunState(
         input.workerRun.id,
         input.failure.state,
-        { failureReason: input.failure.reason },
+        { failureReason: input.failure.reason, preservedWorktree },
       );
       this.transitionTaskIfLatest(
         input.task.id,

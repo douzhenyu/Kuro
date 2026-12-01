@@ -874,7 +874,7 @@ test("every Harness switches between read-only and workspace-write invocations h
       // invocation is routed to the Daemon's HTTP MCP permission prompt.
       autoAllowBashIfSandboxed: false,
       excludedCommands: [],
-      filesystem: { disabled: false, allowWrite: [] },
+      filesystem: { disabled: false, allowWrite: [], denyRead: [] },
       network: {
         allowedDomains: [],
         allowAllUnixSockets: false,
@@ -983,6 +983,11 @@ test("every Harness switches between read-only and workspace-write invocations h
     opencodeReadOnlyCall.options.env?.OPENCODE_PERMISSION ?? "{}",
   ) as Record<string, unknown>;
   assert.equal(readOnlyPermission.edit, "deny");
+  assert.equal(
+    readOnlyPermission.external_directory,
+    "deny",
+    "a scalar deny cannot be shadowed by an inherited external_directory map",
+  );
 
   const piWritable = fakeSpawn({ stdout: lines({ type: "message_update" }) });
   await assert.rejects(
@@ -1007,6 +1012,56 @@ test("every Harness switches between read-only and workspace-write invocations h
     piReadOnlyCall.args[piReadOnlyCall.args.indexOf("--tools") + 1],
     "read,grep,find,ls",
   );
+});
+
+test("the Daemon's state directory and control token are denied to every Claude run", async () => {
+  const deniedReadPaths = ["/tmp/kuro-state/control.token", "/tmp/kuro-state"];
+  for (const mode of ["read-only", "workspace-write"] as const) {
+    const fake = fakeSpawn({
+      stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
+    });
+    const adapter = new CliHarnessAdapter(
+      descriptorFor(specFor("claude"), {
+        installed: true,
+        version: "1.0.0",
+        binaryPath: "/fake/claude",
+      }),
+      {
+        spawn: fake.spawnImpl,
+        env: { PATH: "/fake/bin" },
+        deniedReadPaths,
+      },
+    );
+    await collect(adapter, { ...requestFor("claude"), permissionMode: mode });
+
+    const args = fake.calls[0]?.args ?? [];
+    const settings = JSON.parse(
+      args[args.indexOf("--settings") + 1] ?? "{}",
+    ) as {
+      permissions?: { deny?: string[] };
+      sandbox?: { filesystem?: { denyRead?: string[] } };
+    };
+    for (const denied of deniedReadPaths) {
+      for (const rule of [
+        `Read(//${denied})`,
+        `Read(//${denied}/**)`,
+        `Grep(//${denied}/**)`,
+        `Glob(//${denied}/**)`,
+      ]) {
+        assert.ok(
+          settings.permissions?.deny?.includes(rule),
+          `${mode} must deny ${rule}`,
+        );
+      }
+    }
+    if (mode === "workspace-write") {
+      assert.deepEqual(
+        settings.sandbox?.filesystem?.denyRead,
+        deniedReadPaths,
+        "the OS sandbox denies reads of the state dir and control token",
+      );
+    }
+  }
 });
 
 test("a writable Claude run wires the Daemon's OS sandbox permission prompt", async () => {

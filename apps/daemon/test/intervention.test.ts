@@ -2291,3 +2291,104 @@ test("the control token file is 0600, authenticates a local client, and is remov
   await daemon.stop();
   await assert.rejects(() => stat(tokenPath), /ENOENT/);
 });
+
+test("a checkpoint-failed worktree is durably preserved across a Daemon restart", async (t) => {
+  const { daemon, root, projectId } = await setup(t, {
+    codexCapabilities: {
+      liveInterjection: false,
+      sessionResume: false,
+      gracefulCancel: true,
+    },
+    codex: async (request, { signal }) => {
+      await writeFile(
+        path.join(request.projectPath, "uncommitted.txt"),
+        "recover me\n",
+      );
+      await new Promise<void>((resolve) => {
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+  });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Preserve a worktree across restart",
+    "mission-preserved-worktree",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Keep my work");
+  const worktreePath = daemon.store.getWorkerRun(workerRunId)?.worktreePath ?? "";
+  await waitFor(
+    async () => {
+      try {
+        await stat(path.join(worktreePath, "uncommitted.txt"));
+        return true;
+      } catch {
+        return null;
+      }
+    },
+    { label: "the attempt's uncommitted work" },
+  );
+
+  const originalCommit = daemon.worktrees.commit.bind(daemon.worktrees);
+  const patched = daemon.worktrees as unknown as {
+    commit: typeof originalCommit;
+  };
+  patched.commit = async (
+    provision: Parameters<typeof originalCommit>[0],
+    message: string,
+    options: Parameters<typeof originalCommit>[2] = {},
+  ) => {
+    if (message.includes("checkpoint")) {
+      throw new Error("simulated git failure while checkpointing");
+    }
+    return originalCommit(provision, message, options);
+  };
+  await assert.rejects(
+    () => daemon.interventions.interject(mission.id, workerRunId, "Stop and redo"),
+    /Could not checkpoint Worker Run/,
+  );
+  patched.commit = originalCommit;
+  assert.equal(
+    daemon.store.getWorkerRun(workerRunId)?.preservedWorktree,
+    true,
+    "the preserved checkout is durably flagged on the Worker Run",
+  );
+
+  // Stop the Daemon and boot a SECOND one over the exact same runtime store: its
+  // boot recovery + worktree sweep must not reclaim the preserved checkout.
+  await daemon.stop();
+  const restarted = await createDaemon({
+    homeRepoPath: daemon.paths.homeRepoPath,
+    stateDbPath: daemon.paths.stateDbPath,
+    worktreesRoot: path.join(root, "worktrees"),
+    port: 0,
+    adapters: [
+      new FakeHarnessAdapter({ id: "claude" }),
+      new FakeHarnessAdapter({ id: "codex" }),
+      new FakeHarnessAdapter({ id: "opencode" }),
+    ],
+    externalSkillsDirs: [],
+  });
+  t.after(async () => {
+    await restarted.stop();
+  });
+
+  assert.equal(
+    restarted.store.getWorkerRun(workerRunId)?.preservedWorktree,
+    true,
+    "the flag survives the restart",
+  );
+  assert.equal(
+    await stat(worktreePath).then(
+      (stats) => stats.isDirectory(),
+      () => false,
+    ),
+    true,
+    "boot recovery must not delete a preserved checkout",
+  );
+  assert.equal(
+    await readFile(path.join(worktreePath, "uncommitted.txt"), "utf8"),
+    "recover me\n",
+    "the uncommitted work is still on disk after the restart",
+  );
+});

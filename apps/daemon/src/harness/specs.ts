@@ -114,6 +114,12 @@ export interface CliInvocationInput {
   mcpServers?: readonly HarnessMcpServer[];
   /** A scoped MCP endpoint an interactive CLI can call for a permission prompt. */
   permissionPrompt?: { server: HarnessMcpServer; toolName: string };
+  /**
+   * Daemon-owned paths a Harness process must never READ: the published control
+   * token and the runtime state directory around it. They are denied at the OS
+   * level (Claude's sandbox `denyRead`) and in the Harness's own tool rules.
+   */
+  deniedReadPaths?: readonly string[];
 }
 
 export interface CliInvocation {
@@ -138,7 +144,8 @@ const OPENCODE_READ_ONLY_PERMISSION = {
   websearch: "deny",
   task: "deny",
   todowrite: "deny",
-  external_directory: { "*": "deny" },
+  // A scalar deny, like `bash`: a deep-merged inherited rule cannot shadow it.
+  external_directory: "deny",
 } as const;
 
 /**
@@ -259,17 +266,67 @@ export function commanderMcpConfig(
  * bypass `--permission-prompt-tool`: only Kuro's gate decides.
  */
 export function claudeSettingsJson(
-  options: { plansDirectory?: string; writable?: boolean } = {},
+  options: {
+    plansDirectory?: string;
+    writable?: boolean;
+    deniedReadPaths?: readonly string[];
+  } = {},
 ): string {
   const plansDirectory = options.plansDirectory ?? CLAUDE_PLANS_DIRECTORY;
+  const deniedReadPaths = [...new Set(options.deniedReadPaths ?? [])].filter(
+    (entry) => entry.trim().length > 0,
+  );
   return JSON.stringify({
     disableAllHooks: true,
     plansDirectory,
-    // An empty list is an explicit LOCK, not "inherit": user-level permission
-    // rules would otherwise apply before the Daemon's prompt tool is consulted.
-    permissions: { allow: [], ask: [], deny: [] },
-    ...(options.writable ? { sandbox: CLAUDE_WRITABLE_SANDBOX } : {}),
+    // An empty ALLOW/ASK list is an explicit LOCK, not "inherit": user-level
+    // permission rules would otherwise apply before the Daemon's prompt tool is
+    // consulted. `deny` carries Claude's absolute-path rule for the Daemon's own
+    // state directory, so even its built-in Read/Grep/Glob tools cannot read the
+    // control token (`//` is Claude's absolute-path prefix).
+    permissions: {
+      allow: [],
+      ask: [],
+      deny: claudeDeniedReadRules(deniedReadPaths),
+    },
+    ...(options.writable
+      ? {
+          sandbox: {
+            ...CLAUDE_WRITABLE_SANDBOX,
+            filesystem: {
+              ...CLAUDE_WRITABLE_SANDBOX.filesystem,
+              // OS-level (Seatbelt/Bubblewrap) read denial for the same paths:
+              // a Bash command cannot read the token either.
+              denyRead: deniedReadPaths,
+            },
+          },
+        }
+      : {}),
   });
+}
+
+/**
+ * Claude permission-deny rules for Daemon-owned paths. `//` marks an absolute
+ * path, and the `/**` variant covers every entry below a directory, so the
+ * control token AND the runtime state directory are unreadable to Claude's own
+ * file tools in every mode.
+ */
+export function claudeDeniedReadRules(
+  deniedReadPaths: readonly string[],
+): string[] {
+  const rules: string[] = [];
+  for (const entry of deniedReadPaths) {
+    const target = entry.trim().replace(/\/+$/, "");
+    if (target.length === 0) continue;
+    rules.push(
+      `Read(//${target})`,
+      `Read(//${target}/**)`,
+      `Grep(//${target})`,
+      `Grep(//${target}/**)`,
+      `Glob(//${target}/**)`,
+    );
+  }
+  return [...new Set(rules)];
 }
 
 /** Prompt for CLIs that have no separate system-prompt flag. */
@@ -439,7 +496,12 @@ export function cliInvocationFor(
           // business repository; pin it outside, disable all hooks, and (for a
           // writable run) require Claude's fail-closed OS sandbox.
           "--settings",
-          claudeSettingsJson({ writable }),
+          claudeSettingsJson({
+            writable,
+            ...(input.deniedReadPaths
+              ? { deniedReadPaths: input.deniedReadPaths }
+              : {}),
+          }),
           // Keep the run read-only beyond the plan permission mode: no project
           // slash commands/skills. A Harness that declares `sessionResume` keeps
           // its own session files so the next turn can resume natively; the

@@ -7,6 +7,8 @@ import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   canonicalPath,
+  defaultControlTokenPath,
+  deniedHarnessReadPaths,
   isPathInside,
   resolveDaemonPaths,
 } from "../src/paths.ts";
@@ -110,4 +112,37 @@ test("canonicalPath resolves existing symlinks and preserves missing suffixes", 
     canonicalPath(path.join(alias, "not", "created", "file.db")),
     path.join(canonicalPath(real), "not", "created", "file.db"),
   );
+});
+
+test("Harness read denial always covers the control token and store, and the state dir only when safe", () => {
+  const stateDirectory = "/srv/kuro-state";
+  const stateDbPath = path.join(stateDirectory, "state.db");
+  const controlTokenPath = defaultControlTokenPath(stateDbPath);
+
+  // The default layout puts the worktrees root INSIDE the state directory: denying
+  // that directory would deny a Worker Run's own checkout, so only the files are
+  // denied.
+  const nested = deniedHarnessReadPaths({
+    stateDbPath,
+    controlTokenPath,
+    worktreesRoot: path.join(stateDirectory, "worktrees", "worktrees-state-abc"),
+  });
+  assert.ok(nested.includes(controlTokenPath));
+  assert.ok(nested.includes(stateDbPath));
+  assert.ok(nested.includes(`${stateDbPath}-wal`));
+  assert.equal(
+    nested.includes(stateDirectory),
+    false,
+    "the state directory contains the worktrees root and must stay readable",
+  );
+
+  // With an external worktrees root the whole state directory is denied too.
+  const external = deniedHarnessReadPaths({
+    stateDbPath,
+    controlTokenPath,
+    worktreesRoot: "/var/lib/kuro-worktrees",
+  });
+  assert.ok(external.includes(controlTokenPath));
+  assert.ok(external.includes(stateDbPath));
+  assert.ok(external.includes(stateDirectory));
 });

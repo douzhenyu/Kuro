@@ -88,6 +88,7 @@ interface WorkerRunRow {
   summary: string | null;
   native_session_id: string | null;
   base_commit: string | null;
+  preserved_worktree: number;
   started_at: string;
   finished_at: string | null;
   failure_reason: string | null;
@@ -552,6 +553,7 @@ CREATE TABLE IF NOT EXISTS worker_runs (
   summary TEXT,
   native_session_id TEXT,
   base_commit TEXT,
+  preserved_worktree INTEGER NOT NULL DEFAULT 0,
   started_at TEXT NOT NULL,
   finished_at TEXT,
   failure_reason TEXT
@@ -848,6 +850,7 @@ const COLUMN_MIGRATIONS: readonly {
   { table: "worker_runs", column: "summary", definition: "TEXT" },
   { table: "worker_runs", column: "native_session_id", definition: "TEXT" },
   { table: "worker_runs", column: "base_commit", definition: "TEXT" },
+  { table: "worker_runs", column: "preserved_worktree", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "human_interventions", column: "source", definition: "TEXT NOT NULL DEFAULT 'user'" },
   { table: "human_interventions", column: "leader_sync_delivered", definition: "INTEGER NOT NULL DEFAULT 0" },
 ];
@@ -1279,13 +1282,23 @@ export class RuntimeStore {
   updateWorkerRunState(
     workerRunId: string,
     state: WorkerRunState,
-    options: { failureReason?: string | null; summary?: string | null } = {},
+    options: {
+      failureReason?: string | null;
+      summary?: string | null;
+      /**
+       * Marks a checkout that was deliberately PRESERVED on disk because its
+       * checkpoint could not be committed. Terminal + durably flagged in the SAME
+       * transaction, so boot recovery can never sweep a human's uncommitted work.
+       */
+      preservedWorktree?: boolean;
+    } = {},
   ): WorkerRunRecord {
     this.db
       .prepare(
         `UPDATE worker_runs
             SET state = ?, finished_at = ?, failure_reason = ?,
-                summary = COALESCE(?, summary)
+                summary = COALESCE(?, summary),
+                preserved_worktree = COALESCE(?, preserved_worktree)
           WHERE id = ?`,
       )
       .run(
@@ -1293,6 +1306,11 @@ export class RuntimeStore {
         state === "running" || state === "pending" ? null : this.timestamp(),
         options.failureReason ?? null,
         options.summary ?? null,
+        options.preservedWorktree === undefined
+          ? null
+          : options.preservedWorktree
+            ? 1
+            : 0,
         workerRunId,
       );
     const workerRun = this.getWorkerRun(workerRunId);
@@ -2413,6 +2431,7 @@ function toWorkerRun(row: WorkerRunRow): WorkerRunRecord {
     summary: row.summary,
     nativeSessionId: row.native_session_id,
     baseCommit: row.base_commit,
+    preservedWorktree: row.preserved_worktree === 1,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
     failureReason: row.failure_reason,

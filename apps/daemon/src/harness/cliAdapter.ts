@@ -16,6 +16,11 @@ export interface CliHarnessAdapterOptions {
   env?: NodeJS.ProcessEnv;
   /** Grace period between `SIGTERM` and repeated `SIGKILL` on cancellation. */
   abortEscalationMs?: number;
+  /**
+   * Daemon-owned paths a Harness must never READ (the control token and the
+   * runtime state directory). They become the Harness's own deny rules.
+   */
+  deniedReadPaths?: readonly string[];
 }
 
 const DEFAULT_ABORT_ESCALATION_MS = 3_000;
@@ -65,6 +70,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
   private readonly spawnImpl: typeof spawn;
   private readonly env: NodeJS.ProcessEnv;
   private readonly abortEscalationMs: number;
+  private readonly deniedReadPaths: readonly string[];
 
   constructor(
     descriptor: HarnessDescriptor,
@@ -75,6 +81,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
     this.env = options.env ?? process.env;
     this.abortEscalationMs =
       options.abortEscalationMs ?? DEFAULT_ABORT_ESCALATION_MS;
+    this.deniedReadPaths = options.deniedReadPaths ?? [];
   }
 
   async *run(
@@ -106,6 +113,9 @@ export class CliHarnessAdapter implements HarnessAdapter {
         args: request.args,
         worktreePreference: request.worktreePreference,
         mcpServers: request.mcpServers,
+        ...(this.deniedReadPaths.length > 0
+          ? { deniedReadPaths: this.deniedReadPaths }
+          : {}),
         ...(request.permissionGate?.promptServer
           ? {
               permissionPrompt: {
