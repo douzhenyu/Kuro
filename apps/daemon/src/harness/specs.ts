@@ -316,15 +316,13 @@ export function claudeDeniedReadRules(
 ): string[] {
   const rules: string[] = [];
   for (const entry of deniedReadPaths) {
-    const target = entry.trim().replace(/\/+$/, "");
+    const target = entry.trim().replace(/^\/+/, "").replace(/\/+$/, "");
     if (target.length === 0) continue;
-    rules.push(
-      `Read(//${target})`,
-      `Read(//${target}/**)`,
-      `Grep(//${target})`,
-      `Grep(//${target}/**)`,
-      `Glob(//${target}/**)`,
-    );
+    // Claude Code's `//` prefix denotes an absolute filesystem path, and
+    // `Read(...)` is the canonical rule honored for file reads (and best-effort
+    // for Grep/Glob); emitting `Grep(...)`/`Glob(...)` rules triggers stderr
+    // warnings without adding enforcement.
+    rules.push(`Read(//${target})`, `Read(//${target}/**)`);
   }
   return [...new Set(rules)];
 }

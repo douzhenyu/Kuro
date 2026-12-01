@@ -1042,17 +1042,26 @@ test("the Daemon's state directory and control token are denied to every Claude 
       sandbox?: { filesystem?: { denyRead?: string[] } };
     };
     for (const denied of deniedReadPaths) {
+      const normalized = denied.replace(/^\/+/, "");
       for (const rule of [
-        `Read(//${denied})`,
-        `Read(//${denied}/**)`,
-        `Grep(//${denied}/**)`,
-        `Glob(//${denied}/**)`,
+        `Read(//${normalized})`,
+        `Read(//${normalized}/**)`,
       ]) {
         assert.ok(
           settings.permissions?.deny?.includes(rule),
           `${mode} must deny ${rule}`,
         );
       }
+      assert.ok(
+        !settings.permissions?.deny?.some(
+          (rule) => rule.startsWith("Grep(") || rule.startsWith("Glob("),
+        ),
+        `${mode} should not emit dead Grep/Glob path rules`,
+      );
+      assert.ok(
+        !settings.permissions?.deny?.some((rule) => rule.includes("///")),
+        `${mode} must emit canonical // absolute-path rules`,
+      );
     }
     if (mode === "workspace-write") {
       assert.deepEqual(

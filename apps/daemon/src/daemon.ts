@@ -525,12 +525,12 @@ export async function createDaemon(
     const abandoned = [];
     // A checkout whose checkpoint could not be committed holds uncommitted work
     // for a human: it is preserved across restarts, never reclaimed.
-    const preservedMissionIds = new Set<string>();
+    const checkpointPreserveMissionIds = new Set<string>();
     for (const workerRun of store.listAllWorkerRuns()) {
       if (workerRun.worktreePath === null || workerRun.branch === null) continue;
       if (store.getChangeSetByWorkerRun(workerRun.id) !== null) continue;
       if (workerRun.preservedWorktree) {
-        preservedMissionIds.add(workerRun.missionId);
+        checkpointPreserveMissionIds.add(workerRun.missionId);
         continue;
       }
       const mission = store.getMission(workerRun.missionId);
@@ -545,7 +545,7 @@ export async function createDaemon(
     // An integrated delivery waiting for human acceptance is live state: its
     // integration checkout must survive the boot sweep, not be reclaimed as an
     // abandoned Worker Run checkout.
-    const preserveMissionIds = store
+    const acceptancePreserveMissionIds = store
       .listMissions()
       .filter((mission) => mission.state === "awaiting_acceptance")
       .filter((mission) => store.getMissionIntegration(mission.id)?.state === "merged")
@@ -553,7 +553,10 @@ export async function createDaemon(
     await worktrees.sweep({
       projectPaths: [...projectPaths.values()],
       abandoned,
-      preserveMissionIds: [...preserveMissionIds, ...preservedMissionIds],
+      preserveMissionIds: [
+        ...acceptancePreserveMissionIds,
+        ...checkpointPreserveMissionIds,
+      ],
     });
 
     const dispatch = new WorkerDispatchService({
