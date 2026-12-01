@@ -15,9 +15,127 @@ const METADATA_ONLY_MARKERS = [
   "rename to",
   "copy from",
   "copy to",
-  "deleted file mode",
-  "new file mode",
 ];
+
+/**
+ * Decodes a Git C-quoted path ("...") including `\"`, `\\`, control escapes,
+ * and octal UTF-8 byte escapes, then strips a leading `a/`/`b/` diff prefix.
+ */
+export function normalizeDiffPath(raw: string): string {
+  let value = raw.trim();
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = decodeCQuoted(value.slice(1, -1));
+  }
+  if (value.startsWith("a/") || value.startsWith("b/")) {
+    value = value.slice(2);
+  }
+  return value;
+}
+
+function decodeCQuoted(body: string): string {
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (let index = 0; index < body.length; index += 1) {
+    const character = body[index]!;
+    if (character !== "\\") {
+      bytes.push(...encoder.encode(character));
+      continue;
+    }
+    const next = body[index + 1];
+    if (next === undefined) {
+      bytes.push(0x5c);
+      break;
+    }
+    index += 1;
+    switch (next) {
+      case "\\":
+        bytes.push(0x5c);
+        break;
+      case '"':
+        bytes.push(0x22);
+        break;
+      case "t":
+        bytes.push(0x09);
+        break;
+      case "n":
+        bytes.push(0x0a);
+        break;
+      case "r":
+        bytes.push(0x0d);
+        break;
+      case "b":
+        bytes.push(0x08);
+        break;
+      case "f":
+        bytes.push(0x0c);
+        break;
+      case "v":
+        bytes.push(0x0b);
+        break;
+      default:
+        if (/[0-7]/.test(next)) {
+          let octal = next;
+          while (
+            octal.length < 3 &&
+            /[0-7]/.test(body[index + 1] ?? "")
+          ) {
+            index += 1;
+            octal += body[index]!;
+          }
+          bytes.push(Number.parseInt(octal, 8) & 0xff);
+        } else {
+          bytes.push(...encoder.encode(next));
+        }
+    }
+  }
+  return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+}
+
+function readQuotedToken(
+  text: string,
+  start: number,
+): { token: string; end: number } | null {
+  if (text[start] !== '"') return null;
+  let index = start + 1;
+  while (index < text.length) {
+    if (text[index] === "\\") {
+      index += 2;
+      continue;
+    }
+    if (text[index] === '"') {
+      return { token: text.slice(start, index + 1), end: index + 1 };
+    }
+    index += 1;
+  }
+  return null;
+}
+
+/** Paths from a `diff --git` header, quoted or unquoted, as a coverage fallback. */
+export function diffHeaderPaths(block: string): string[] {
+  const line = block.split("\n")[0] ?? "";
+  if (!line.startsWith("diff --git ")) return [];
+  const rest = line.slice("diff --git ".length);
+  const tokens: string[] = [];
+  if (rest.startsWith('"')) {
+    let cursor = 0;
+    while (tokens.length < 2) {
+      while (rest[cursor] === " ") cursor += 1;
+      const quoted = readQuotedToken(rest, cursor);
+      if (quoted === null) break;
+      tokens.push(quoted.token);
+      cursor = quoted.end;
+    }
+  } else {
+    // Git emits unquoted `a/path b/path`; split at the last ` b/` delimiter.
+    const split = rest.lastIndexOf(" b/");
+    if (split !== -1) {
+      tokens.push(rest.slice(0, split), rest.slice(split + 1));
+    }
+  }
+  return tokens
+    .map(normalizeDiffPath)
+    .filter((path) => path.length > 0 && path !== "/dev/null");
+}
 
 function diffBlocks(patch: string): string[] {
   const blocks: string[][] = [];
@@ -121,6 +239,12 @@ export function inspectPatch(
       .slice(1)
       .filter((line) => line.trim().length > 0);
     const hasHunkHeader = body.some((line) => line.startsWith("@@"));
+    const hasFileMarkers = body.some(
+      (line) => line.startsWith("--- ") || line.startsWith("+++ "),
+    );
+    const emptyBlob =
+      /^index (?:0{7}|[0-9a-f]{40,64})\.\.e69de29[0-9a-f]*$/m.test(block) ||
+      /^index e69de29[0-9a-f]*\.\.(?:0{7}|[0-9a-f]{40,64})$/m.test(block);
     if (file.hunks.length === 0) {
       if (hasHunkHeader) {
         return {
@@ -131,7 +255,21 @@ export function inspectPatch(
       if (body.length === 0) {
         return { ok: false, error: "diff 文件块只有头部，内容被截断。" };
       }
-      if (!body.some((line) => METADATA_ONLY_MARKERS.some((m) => line.includes(m)))) {
+      if (hasFileMarkers) {
+        // A non-empty new/deleted/modified file must carry hunks; only an empty
+        // blob (e69de29) legitimately has none.
+        if (!emptyBlob) {
+          return {
+            ok: false,
+            error: "diff 文件块缺少 hunk（非空交付被截断）。",
+          };
+        }
+      } else if (
+        !emptyBlob &&
+        !body.some((line) =>
+          METADATA_ONLY_MARKERS.some((marker) => line.includes(marker)),
+        )
+      ) {
         return {
           ok: false,
           error: "diff 文件块缺少 hunk，也没有可识别的元数据（可能被截断）。",
@@ -163,12 +301,14 @@ export function inspectPatch(
   if (expectedFiles !== undefined && expectedFiles.length > 0) {
     const covered = new Set<string>();
     for (const file of files) {
-      if (file.oldPath !== "" && file.oldPath !== "/dev/null") {
-        covered.add(file.oldPath);
+      for (const raw of [file.oldPath, file.newPath]) {
+        if (raw === "" || raw === "/dev/null") continue;
+        covered.add(normalizeDiffPath(raw));
       }
-      if (file.newPath !== "" && file.newPath !== "/dev/null") {
-        covered.add(file.newPath);
-      }
+    }
+    // Quoted/spaced paths may defeat the parser; the headers are authoritative.
+    for (const block of blocks) {
+      for (const path of diffHeaderPaths(block)) covered.add(path);
     }
     const missing = expectedFiles.find((path) => !covered.has(path));
     if (missing !== undefined) {

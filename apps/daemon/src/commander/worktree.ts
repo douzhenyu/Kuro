@@ -17,6 +17,7 @@ import {
   git,
   gitCommitStaged,
   gitEnvironment,
+  gitExitCode,
   gitHead,
   gitTopLevel,
   parseGitPorcelainZ,
@@ -329,7 +330,7 @@ export class WorktreeManager {
     const worktreePath = this.integrationWorktreePathFor(input.missionId);
     const branch = this.integrationBranchFor(input.missionId);
     await this.removeCheckoutPath(repoRoot, worktreePath);
-    const worktreeRemoved = !(await this.pathExists(worktreePath));
+    const worktreeRemoved = !(await pathExists(worktreePath));
     if (!input.deleteBranch) {
       return { worktreeRemoved, branchDeleted: false };
     }
@@ -1208,15 +1209,9 @@ export class WorktreeManager {
     ]).catch(() => {
       // The branch did not exist (first attempt) or is already gone.
     });
-    // Honest result: the ref may still exist (checked out elsewhere, or the
-    // deletion was refused), in which case branchDeleted is false.
-    return git(repoPath, [
-      "rev-parse",
-      "--verify",
-      `refs/heads/${branch}^{commit}`,
-    ])
-      .then(() => false)
-      .catch(() => true);
+    // Honest result: only `show-ref` exit 1 (genuinely absent) is success. A
+    // still-present ref, permission error, or repository failure is false.
+    return branchIsAbsent(repoPath, branch);
   }
 
   /**
@@ -1240,25 +1235,13 @@ export class WorktreeManager {
       ]);
       return true;
     } catch (error) {
-      const current = await git(repoPath, [
-        "rev-parse",
-        "--verify",
-        `refs/heads/${branch}^{commit}`,
-      ]).catch(() => null);
+      const absent = await branchIsAbsent(repoPath, branch);
       // Already deleted: the desired end state holds. A moved branch is kept,
       // and the caller reports branchDeleted: false.
-      if (current === null) return true;
+      if (absent) return true;
       void error;
       return false;
     }
-  }
-
-  /** True when the path still has any filesystem entry (including a symlink). */
-  private async pathExists(target: string): Promise<boolean> {
-    return lstat(target).then(
-      () => true,
-      () => false,
-    );
   }
 
   /**
@@ -1525,4 +1508,33 @@ async function worktreeGitDirectory(gitFile: string): Promise<string | null> {
   const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
   if (!match?.[1]) return null;
   return path.resolve(path.dirname(gitFile), match[1]);
+}
+
+/**
+ * True when the path has any filesystem entry. Only a genuinely absent path
+ * (ENOENT/ENOTDIR) is false; a permission or I/O failure returns true so the
+ * caller never falsely reports a worktree as removed.
+ */
+export async function pathExists(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return !(code === "ENOENT" || code === "ENOTDIR");
+  }
+}
+
+/** True only when `show-ref --verify` reports the branch genuinely absent. */
+async function branchIsAbsent(
+  repoPath: string,
+  branch: string,
+): Promise<boolean> {
+  const code = await gitExitCode(repoPath, [
+    "show-ref",
+    "--verify",
+    "--quiet",
+    `refs/heads/${branch}`,
+  ]).catch(() => null);
+  return code === 1;
 }

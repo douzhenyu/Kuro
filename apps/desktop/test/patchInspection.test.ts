@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
-import { inspectPatch } from "../src/workbench/patchInspection.ts";
+import {
+  runGit,
+  gitCommit,
+  makeGitRepository,
+  makeTempDir,
+  removeDir,
+} from "../../daemon/test/helpers.ts";
+import {
+  inspectPatch,
+  normalizeDiffPath,
+} from "../src/workbench/patchInspection.ts";
 
 const VALID = [
   "diff --git a/src.ts b/src.ts",
@@ -148,4 +160,101 @@ test("inspectPatch fails when expected files are not all covered", () => {
     ["old.ts", "new.ts"],
   );
   assert.equal(renamed.ok, true, JSON.stringify(renamed));
+});
+
+test("normalizeDiffPath decodes C-quoted UTF-8 and strips diff prefixes", () => {
+  const chinese =
+    '"a/\\346\\226\\207\\346\\241\\243/\\350\\257\\264\\346\\230\\216.md"';
+  assert.equal(normalizeDiffPath(chinese), "文档/说明.md");
+  assert.equal(normalizeDiffPath('"a/quote\\"name.ts"'), 'quote"name.ts');
+  assert.equal(normalizeDiffPath('"b/dir/my file.ts"'), "dir/my file.ts");
+  assert.equal(normalizeDiffPath("a/plain.ts"), "plain.ts");
+});
+
+test("inspectPatch covers paths with spaces, Unicode, and quotes", () => {
+  const spacePatch = [
+    'diff --git "a/dir/my file.ts" "b/dir/my file.ts"',
+    '--- "a/dir/my file.ts"',
+    '+++ "b/dir/my file.ts"',
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  assert.equal(
+    inspectPatch(spacePatch, ["dir/my file.ts"]).ok,
+    true,
+  );
+
+  const unicodePatch = [
+    "diff --git a/文档/说明.md b/文档/说明.md",
+    "--- a/文档/说明.md",
+    "+++ b/文档/说明.md",
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  assert.equal(inspectPatch(unicodePatch, ["文档/说明.md"]).ok, true);
+
+  const quotePatch = [
+    'diff --git "a/quote\\"name.ts" "b/quote\\"name.ts"',
+    '--- "a/quote\\"name.ts"',
+    '+++ "b/quote\\"name.ts"',
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  assert.equal(inspectPatch(quotePatch, ['quote"name.ts']).ok, true);
+});
+
+test("inspectPatch distinguishes an empty new file from a truncated one", () => {
+  const empty = inspectPatch(
+    [
+      "diff --git a/empty.txt b/empty.txt",
+      "new file mode 100644",
+      "index 0000000..e69de29",
+      "",
+    ].join("\n"),
+    ["empty.txt"],
+  );
+  assert.equal(empty.ok, true, JSON.stringify(empty));
+
+  const truncated = inspectPatch(
+    [
+      "diff --git a/truncated.ts b/truncated.ts",
+      "new file mode 100644",
+      "index 1111111..2222222",
+      "--- /dev/null",
+      "+++ b/truncated.ts",
+      "",
+    ].join("\n"),
+    ["truncated.ts"],
+  );
+  assert.equal(truncated.ok, false);
+});
+
+test("inspectPatch matches real Git diffs for space, Unicode, and quote filenames", async (t) => {
+  const root = await makeTempDir("patch-real-paths");
+  t.after(() => removeDir(root));
+  const repo = await makeGitRepository(root, "patch-paths");
+  const files = ["dir/my file.ts", "文档/说明.md", 'quote"name.ts'];
+  for (const file of files) {
+    await mkdir(path.dirname(path.join(repo, file)), { recursive: true });
+    await writeFile(path.join(repo, file), "before\n", "utf8");
+  }
+  await runGit(repo, ["add", "--all"]);
+  await gitCommit(repo, "test: add oddly named files");
+  for (const file of files) {
+    await writeFile(path.join(repo, file), "after\n", "utf8");
+  }
+  const patch = await runGit(repo, [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+  ]);
+  const inspection = inspectPatch(patch, files);
+  assert.equal(inspection.ok, true, JSON.stringify(inspection));
+  if (inspection.ok) assert.ok(inspection.files.length >= files.length);
 });

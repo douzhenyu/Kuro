@@ -1891,3 +1891,41 @@ test("untracked reads verify the opened inode after a parent/file swap", async (
   assert.match(stable, /\+SWAPPED/);
 });
 
+
+test("pathExists fails closed on non-ENOENT errors", async (t) => {
+  const { pathExists } = await import("../src/commander/worktree.ts");
+  const { chmod, mkdir: makeDir } = await import("node:fs/promises");
+  const root = await makeTempDir("path-exists");
+  t.after(async () => {
+    await chmod(path.join(root, "sub"), 0o755).catch(() => {});
+    await removeDir(root);
+  });
+  const sub = path.join(root, "sub");
+  await makeDir(sub);
+  assert.equal(await pathExists(path.join(sub, "missing")), false);
+  await writeFile(path.join(root, "plain-file"), "x", "utf8");
+  assert.equal(
+    await pathExists(path.join(root, "plain-file", "child")),
+    false,
+    "ENOTDIR is genuinely absent",
+  );
+  await chmod(sub, 0o000);
+  assert.equal(
+    await pathExists(path.join(sub, "missing")),
+    true,
+    "a permission error must not be reported as a removed path",
+  );
+});
+
+test("safeReadConfigArgs disables quotePath and every configured filter", async () => {
+  const { safeReadConfigArgs } = await import("../src/git.ts");
+  const root = await makeTempDir("safe-read-args");
+  const repo = await makeGitRepository(root, "safe-read-repo");
+  await runGit(repo, ["config", "filter.evil.clean", "cat"]);
+  const args = await safeReadConfigArgs(repo);
+  assert.ok(args.includes("core.quotePath=false"));
+  assert.ok(args.includes("core.fsmonitor=false"));
+  assert.ok(args.includes("core.untrackedCache=false"));
+  assert.ok(args.includes("filter.evil.clean="));
+  assert.ok(args.includes("filter.evil.required=false"));
+});

@@ -148,6 +148,9 @@ export async function safeReadConfigArgs(cwd: string): Promise<string[]> {
     `core.hooksPath=${devNull}`,
     "-c",
     "diff.external=",
+    // Emit UTF-8 paths unquoted so review/coverage matching sees the real name.
+    "-c",
+    "core.quotePath=false",
   ];
   for (const name of [...filters].sort()) {
     for (const attribute of ["clean", "process", "smudge"]) {
@@ -185,6 +188,32 @@ const COMMIT_IDENTITY = [
  * it.
  */
 const DISABLED_HOOKS_PATH = `core.hooksPath=${devNull}`;
+
+/**
+ * Runs Git and returns its exit code, throwing only when the process could not
+ * be started or reported no code. Used for ref-existence probes where exit 1 is
+ * a normal "the ref is absent" answer and any other code is a real failure.
+ */
+export async function gitExitCode(
+  cwd: string,
+  args: readonly string[],
+  options: GitOptions = {},
+): Promise<number> {
+  try {
+    await execFileAsync("git", [...args], {
+      cwd,
+      maxBuffer: 10 * 1024 * 1024,
+      env: gitEnvironment(),
+      signal: options.signal,
+      killSignal: "SIGKILL",
+    });
+    return 0;
+  } catch (error) {
+    const exitCode = readExitCode(error);
+    if (exitCode !== null) return exitCode;
+    throw new GitCommandError(args, cwd, readStderr(error), error);
+  }
+}
 
 export async function gitInit(cwd: string): Promise<void> {
   await git(cwd, ["init", "--initial-branch=main"]);
