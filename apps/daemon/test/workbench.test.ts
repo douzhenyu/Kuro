@@ -1983,10 +1983,10 @@ test("the integration diff emits unquoted UTF-8 paths for non-ASCII filenames", 
   assert.doesNotMatch(diff.patch, /\\346/, "paths are not octal-quoted");
 });
 
-test("an unreadable branch ref is never reported as deleted", async (t) => {
+test("an unreadable ref parent directory never reports the branch as deleted", async (t) => {
   const { daemon, businessRepo } = await setup(t);
   const { chmod } = await import("node:fs/promises");
-  const missionId = "mission-unreadable-ref";
+  const missionId = "mission-unreadable-parent";
   const branch = daemon.worktrees.integrationBranchFor(missionId);
   const worktreePath = daemon.worktrees.integrationWorktreePathFor(missionId);
   await runGit(businessRepo, [
@@ -1997,6 +1997,7 @@ test("an unreadable branch ref is never reported as deleted", async (t) => {
     worktreePath,
     "HEAD",
   ]);
+  const headCommit = await runGit(worktreePath, ["rev-parse", "HEAD"]);
   const refPath = path.join(
     businessRepo,
     ".git",
@@ -2004,18 +2005,92 @@ test("an unreadable branch ref is never reported as deleted", async (t) => {
     "heads",
     ...branch.split("/"),
   );
-  await chmod(refPath, 0o000);
-  t.after(() => chmod(refPath, 0o644).catch(() => {}));
+  const parentDir = path.dirname(refPath);
+  t.after(() => chmod(parentDir, 0o755).catch(() => {}));
+  await chmod(parentDir, 0o000);
 
-  const released = await daemon.worktrees.releaseIntegration({
-    repoPath: businessRepo,
-    missionId,
-    deleteBranch: true,
-  });
-  assert.equal(released.worktreeRemoved, true);
+  try {
+    const pinned = await daemon.worktrees.releaseIntegration({
+      repoPath: businessRepo,
+      missionId,
+      deleteBranch: true,
+      expectedHeadCommit: headCommit,
+    });
+    assert.equal(pinned.worktreeRemoved, true);
+    assert.equal(
+      pinned.branchDeleted,
+      false,
+      "an unreadable ref parent is not a deleted ref (pinned)",
+    );
+    const unpinned = await daemon.worktrees.releaseIntegration({
+      repoPath: businessRepo,
+      missionId,
+      deleteBranch: true,
+    });
+    assert.equal(unpinned.worktreeRemoved, true);
+    assert.equal(
+      unpinned.branchDeleted,
+      false,
+      "an unreadable ref parent is not a deleted ref (branch -D)",
+    );
+  } finally {
+    await chmod(parentDir, 0o755);
+  }
+
   assert.equal(
-    released.branchDeleted,
-    false,
-    "an unreadable ref is not a deleted ref",
+    await runGit(businessRepo, [
+      "rev-parse",
+      "--verify",
+      `refs/heads/${branch}`,
+    ]),
+    headCommit,
+    "the branch still exists after restoring permissions",
   );
+});
+test("integrationDiff pins a/b prefixes even when the repo disables them", async (t) => {
+  const { daemon, url, businessRepo, worktreesRoot } = await setup(t);
+  const project = await registerProject(url, businessRepo);
+  await runGit(businessRepo, ["config", "diff.noprefix", "true"]);
+  await runGit(businessRepo, ["config", "diff.mnemonicPrefix", "true"]);
+  const mission = daemon.store.createMission({
+    id: "mission-prefix-pin",
+    projectId: project.id,
+    objective: "Pin diff prefixes",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  const integrationPath = path.join(worktreesRoot, "prefix-integration");
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-prefix-pin/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(path.join(integrationPath, "empty"), "", "utf8");
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: add an empty file");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+  daemon.store.recordMissionIntegration({
+    id: "integration-prefix-pin",
+    missionId: mission.id,
+    branch: "kuro/mission-prefix-pin/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["empty"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  const diff = await daemon.workbench.integrationDiff(mission.id);
+  assert.match(diff.patch, /diff --git a\/empty b\/empty/);
+  const { inspectPatch } = await import(
+    "../../desktop/src/workbench/patchInspection.ts"
+  );
+  assert.equal(inspectPatch(diff.patch, ["empty"]).ok, true);
 });

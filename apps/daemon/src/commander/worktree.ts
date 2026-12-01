@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
+  access,
   lstat,
   mkdir,
   readFile,
@@ -1200,17 +1202,17 @@ export class WorktreeManager {
     repoPath: string,
     branch: string,
   ): Promise<boolean> {
-    await git(repoPath, [
+    const deletion = await gitProbe(repoPath, [
       "-c",
       `core.hooksPath=${devNull}`,
       "branch",
       "-D",
       branch,
-    ]).catch(() => {
-      // The branch did not exist (first attempt) or is already gone.
-    });
-    // Honest result: only `show-ref` exit 1 (genuinely absent) is success. A
-    // still-present ref, permission error, or repository failure is false.
+    ]).catch(() => null);
+    // A successful deletion needs no existence guesswork.
+    if (deletion !== null && deletion.code === 0) return true;
+    // Honest result: only a clean absence probe is success. A still-present
+    // ref, permission error, or repository failure is false.
     return branchIsAbsent(repoPath, branch);
   }
 
@@ -1526,10 +1528,62 @@ export async function pathExists(target: string): Promise<boolean> {
 }
 
 /**
- * True only when `for-each-ref` answers cleanly with NO ref. `show-ref --quiet`
- * exits 1 for both a missing ref and an unreadable/corrupt one, so it cannot
- * distinguish absence from a permission failure; a non-zero exit or any stderr
- * output fails closed.
+ * Resolves the common Git directory (`.git` for a normal repository, the common
+ * dir for a linked worktree). Returns null when Git cannot answer.
+ */
+async function gitCommonDirectory(repoPath: string): Promise<string | null> {
+  const common = await git(repoPath, [
+    "rev-parse",
+    "--git-common-dir",
+  ]).catch(() => null);
+  if (common === null || common.trim() === "") return null;
+  return canonicalPath(
+    path.isAbsolute(common) ? common : path.join(repoPath, common),
+  );
+}
+
+/**
+ * Walks every segment of `refs/heads/<branch>`. Only a clean ENOENT means the
+ * ref path is absent; an unreadable parent directory (EACCES/EPERM) or any
+ * other I/O error fails closed. A loose ref file found while `for-each-ref`
+ * reported nothing is also treated as an inconsistent, non-absent state.
+ */
+async function refPathIsAbsent(
+  commonDir: string,
+  branch: string,
+): Promise<boolean> {
+  let current = commonDir;
+  const segments = ["refs", "heads", ...branch.split("/")];
+  for (const [index, segment] of segments.entries()) {
+    current = path.join(current, segment);
+    const isLast = index === segments.length - 1;
+    let info;
+    try {
+      info = await lstat(current);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return true;
+      return false;
+    }
+    if (isLast) {
+      // The probe said the ref is absent, but a loose entry exists here.
+      return false;
+    }
+    if (!info.isDirectory()) return false;
+    try {
+      await access(current, fsConstants.R_OK | fsConstants.X_OK);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True only when `for-each-ref` answers cleanly with NO ref AND the ref path's
+ * parent directories plus packed-refs are all readable. `show-ref --quiet` exits
+ * 1 for both a missing ref and an unreadable/corrupt one, so it cannot
+ * distinguish absence from a permission failure.
  */
 async function branchIsAbsent(
   repoPath: string,
@@ -1541,9 +1595,23 @@ async function branchIsAbsent(
     `refs/heads/${branch}`,
   ]).catch(() => null);
   if (result === null) return false;
-  return (
-    result.code === 0 &&
-    result.stderr.trim() === "" &&
-    result.stdout.trim() === ""
-  );
+  if (
+    result.code !== 0 ||
+    result.stderr.trim() !== "" ||
+    result.stdout.trim() !== ""
+  ) {
+    return false;
+  }
+  const commonDir = await gitCommonDirectory(repoPath);
+  if (commonDir === null) return false;
+  if (!(await refPathIsAbsent(commonDir, branch))) return false;
+  const packedRefs = path.join(commonDir, "packed-refs");
+  if (await pathExists(packedRefs)) {
+    try {
+      await access(packedRefs, fsConstants.R_OK);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }

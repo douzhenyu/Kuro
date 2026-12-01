@@ -128,31 +128,90 @@ function readQuotedToken(
   return null;
 }
 
-/** Paths from a `diff --git` header, quoted or unquoted, as a coverage fallback. */
-export function diffHeaderPaths(block: string): string[] {
+function stripDiffPrefix(path: string): string {
+  if (path === "/dev/null") return path;
+  return path.startsWith("a/") || path.startsWith("b/") ? path.slice(2) : path;
+}
+
+function markerPath(line: string, prefix: string): string {
+  return stripDiffPrefix(decodeDiffPath(line.slice(prefix.length)));
+}
+
+/**
+ * Paths from a `diff --git` header where both sides are identical (empty new or
+ * deleted files, binary/mode-only blocks). A quoted header is scanned as two
+ * proper C-quoted tokens; an unquoted header is `a/<P> b/<P>`, so the midpoint
+ * is computed exactly instead of naively splitting on `" b/"` (a real path may
+ * contain that sequence, e.g. `section b/summary.md`).
+ */
+function exactHeaderPaths(
+  block: string,
+): { oldPath: string; newPath: string } | null {
   const line = block.split("\n")[0] ?? "";
-  if (!line.startsWith("diff --git ")) return [];
+  if (!line.startsWith("diff --git ")) return null;
   const rest = line.slice("diff --git ".length);
-  const tokens: string[] = [];
   if (rest.startsWith('"')) {
-    let cursor = 0;
-    while (tokens.length < 2) {
-      while (rest[cursor] === " ") cursor += 1;
-      const quoted = readQuotedToken(rest, cursor);
-      if (quoted === null) break;
-      tokens.push(quoted.token);
-      cursor = quoted.end;
-    }
-  } else {
-    // Git emits unquoted `a/path b/path`; split at the last ` b/` delimiter.
-    const split = rest.lastIndexOf(" b/");
-    if (split !== -1) {
-      tokens.push(rest.slice(0, split), rest.slice(split + 1));
-    }
+    const first = readQuotedToken(rest, 0);
+    if (first === null) return null;
+    let cursor = first.end;
+    while (rest[cursor] === " ") cursor += 1;
+    const second = readQuotedToken(rest, cursor);
+    if (second === null) return null;
+    return {
+      oldPath: stripDiffPrefix(decodeDiffPath(first.token)),
+      newPath: stripDiffPrefix(decodeDiffPath(second.token)),
+    };
   }
-  return tokens
-    .map(normalizeDiffPath)
-    .filter((path) => path.length > 0 && path !== "/dev/null");
+  const mid = (rest.length - 5) / 2;
+  if (!Number.isInteger(mid) || mid <= 0 || !rest.startsWith("a/")) {
+    return null;
+  }
+  const path = rest.slice(2, 2 + mid);
+  if (rest.slice(2 + mid, 5 + mid) !== " b/") return null;
+  if (rest.slice(2, 2 + mid) !== rest.slice(5 + mid)) return null;
+  return { oldPath: path, newPath: path };
+}
+
+/**
+ * Authoritative old/new paths for one block. `---`/`+++` markers and
+ * `rename`/`copy` lines are single-path lines and win outright; only blocks
+ * without them fall back to the exact `diff --git` header.
+ */
+function blockPaths(
+  block: string,
+  file?: FileData,
+): { oldPath: string; newPath: string } {
+  const lines = block.split("\n");
+  const oldLine = lines.find((line) => line.startsWith("--- "));
+  const newLine = lines.find((line) => line.startsWith("+++ "));
+  if (oldLine !== undefined && newLine !== undefined) {
+    return {
+      oldPath: markerPath(oldLine, "--- "),
+      newPath: markerPath(newLine, "+++ "),
+    };
+  }
+  const renameFrom = lines.find((line) => line.startsWith("rename from "));
+  const renameTo = lines.find((line) => line.startsWith("rename to "));
+  if (renameFrom !== undefined && renameTo !== undefined) {
+    return {
+      oldPath: decodeDiffPath(renameFrom.slice("rename from ".length)),
+      newPath: decodeDiffPath(renameTo.slice("rename to ".length)),
+    };
+  }
+  const copyFrom = lines.find((line) => line.startsWith("copy from "));
+  const copyTo = lines.find((line) => line.startsWith("copy to "));
+  if (copyFrom !== undefined && copyTo !== undefined) {
+    return {
+      oldPath: decodeDiffPath(copyFrom.slice("copy from ".length)),
+      newPath: decodeDiffPath(copyTo.slice("copy to ".length)),
+    };
+  }
+  const header = exactHeaderPaths(block);
+  if (header !== null) return header;
+  return {
+    oldPath: file === undefined ? "" : decodeDiffPath(file.oldPath),
+    newPath: file === undefined ? "" : decodeDiffPath(file.newPath),
+  };
 }
 
 /** True when the block's index line is a zero hash plus an empty-blob hash. */
@@ -252,11 +311,14 @@ function hunkCounts(hunk: FileData["hunks"][number]): {
   return { oldLines, newLines };
 }
 
-/** Display paths (new path, or old for a deletion) for each diff block. */
-export function diffDisplayPaths(patch: string): string[] {
-  return diffBlocks(patch).map((block) => {
-    const paths = diffHeaderPaths(block);
-    return paths[paths.length - 1] ?? "";
+/** Display paths (decoded new path, or old for a deletion) per block. */
+export function diffDisplayPaths(
+  patch: string,
+  files: readonly FileData[] = [],
+): string[] {
+  return diffBlocks(patch).map((block, index) => {
+    const { oldPath, newPath } = blockPaths(block, files[index]);
+    return newPath === "/dev/null" ? oldPath : newPath;
   });
 }
 
@@ -305,7 +367,8 @@ export function inspectPatch(
     if (file === undefined) {
       return { ok: false, error: "diff 文件块无法与解析结果对应。" };
     }
-    if (file.oldPath === "" && file.newPath === "") {
+    const blockPathValues = blockPaths(block, file);
+    if (blockPathValues.oldPath === "" && blockPathValues.newPath === "") {
       return { ok: false, error: "diff 中的文件缺少可识别的路径。" };
     }
     const body = block
@@ -369,15 +432,11 @@ export function inspectPatch(
   }
   if (expectedFiles !== undefined && expectedFiles.length > 0) {
     const covered = new Set<string>();
-    for (const file of files) {
-      for (const raw of [file.oldPath, file.newPath]) {
-        if (raw === "" || raw === "/dev/null") continue;
-        covered.add(decodeDiffPath(raw));
+    for (const [index, block] of blocks.entries()) {
+      const paths = blockPaths(block, files[index]);
+      for (const path of [paths.oldPath, paths.newPath]) {
+        if (path !== "" && path !== "/dev/null") covered.add(path);
       }
-    }
-    // Quoted/spaced paths may defeat the parser; the headers are authoritative.
-    for (const block of blocks) {
-      for (const path of diffHeaderPaths(block)) covered.add(path);
     }
     const missing = expectedFiles.find((path) => !covered.has(path));
     if (missing !== undefined) {

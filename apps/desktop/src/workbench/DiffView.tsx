@@ -22,7 +22,10 @@ export function DiffView({
   emptyHint?: string;
 }) {
   const inspection = useMemo(() => inspectPatch(patch), [patch]);
-  const displayPaths = useMemo(() => diffDisplayPaths(patch), [patch]);
+  const displayPaths = useMemo(
+    () => (inspection.ok ? diffDisplayPaths(patch, inspection.files) : []),
+    [patch, inspection],
+  );
 
   if (!inspection.ok) {
     return (

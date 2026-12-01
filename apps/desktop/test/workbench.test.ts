@@ -2829,3 +2829,22 @@ test("Issue #8 / Round 8 Fix 1: DiffView renders the decoded quote filename", as
   assert.match(textContent, /quote"name\.ts/);
   assert.doesNotMatch(textContent, /quote\\"name/);
 });
+
+test("Issue #8 / Round 9 Fix 2: DiffView displays the decoded NEW path for a quoted rename", async (t) => {
+  const patch = [
+    'diff --git "a/old\\"name.ts" "b/new\\"name.ts"',
+    "similarity index 100%",
+    'rename from "old\\"name.ts"',
+    'rename to "new\\"name.ts"',
+    "",
+  ].join("\n");
+  const view = await mount(createElement(DiffView, { patch }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => query(view.container, '[data-testid="diff-view"]') !== null,
+    "the rendered rename diff",
+  );
+  const textContent = text(view.container);
+  assert.match(textContent, /new"name\.ts/);
+  assert.doesNotMatch(textContent, /old"name\.ts/);
+});

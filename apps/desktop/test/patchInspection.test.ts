@@ -15,6 +15,7 @@ import {
   inspectPatch,
   normalizeDiffPath,
 } from "../src/workbench/patchInspection.ts";
+import { safeReadConfigArgs } from "../../daemon/src/git.ts";
 
 const VALID = [
   "diff --git a/src.ts b/src.ts",
@@ -317,4 +318,89 @@ test("decodeDiffPath preserves (and decodes) trailing spaces, emoji, and quotes"
   assert.equal(decodeDiffPath("trailing "), "trailing ");
   assert.equal(decodeDiffPath('"a/emoji\\360\\237\\230\\200\\"x.ts"'), 'a/emoji😀"x.ts');
   assert.equal(decodeDiffPath('"b/quote\\"name.ts"\t'), 'b/quote"name.ts');
+});
+
+test("inspectPatch handles paths containing ' b/' exactly", () => {
+  const modified = [
+    "diff --git a/section b/summary.md b/section b/summary.md",
+    "--- a/section b/summary.md\t",
+    "+++ b/section b/summary.md\t",
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  assert.equal(inspectPatch(modified, ["section b/summary.md"]).ok, true);
+  assert.equal(inspectPatch(modified, ["summary.md"]).ok, false);
+  assert.deepEqual(diffDisplayPaths(modified), ["section b/summary.md"]);
+
+  const emptyAdd = [
+    "diff --git a/section b/summary.md b/section b/summary.md",
+    "new file mode 100644",
+    "index 0000000..e69de29",
+    "",
+  ].join("\n");
+  assert.equal(inspectPatch(emptyAdd, ["section b/summary.md"]).ok, true);
+  assert.deepEqual(diffDisplayPaths(emptyAdd), ["section b/summary.md"]);
+
+  const emptyDelete = [
+    "diff --git a/section b/summary.md b/section b/summary.md",
+    "deleted file mode 100644",
+    "index e69de29..0000000",
+    "",
+  ].join("\n");
+  assert.equal(inspectPatch(emptyDelete, ["section b/summary.md"]).ok, true);
+  assert.deepEqual(diffDisplayPaths(emptyDelete), ["section b/summary.md"]);
+
+  const dir = [
+    "diff --git a/dir b/file b/dir b/file",
+    "--- a/dir b/file\t",
+    "+++ b/dir b/file\t",
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  assert.equal(inspectPatch(dir, ["dir b/file"]).ok, true);
+  assert.equal(inspectPatch(dir, ["file"]).ok, false);
+  assert.deepEqual(diffDisplayPaths(dir), ["dir b/file"]);
+});
+
+test("a quoted rename displays the decoded NEW path", () => {
+  const patch = [
+    'diff --git "a/old\\"name.ts" "b/new\\"name.ts"',
+    "similarity index 100%",
+    'rename from "old\\"name.ts"',
+    'rename to "new\\"name.ts"',
+    "",
+  ].join("\n");
+  const inspection = inspectPatch(patch, ['old"name.ts', 'new"name.ts']);
+  assert.equal(inspection.ok, true, JSON.stringify(inspection));
+  assert.deepEqual(
+    diffDisplayPaths(patch, inspection.ok ? inspection.files : []),
+    ['new"name.ts'],
+  );
+});
+
+test("safeReadConfigArgs pins diff prefixes against diff.noprefix/mnemonicPrefix", async (t) => {
+  const root = await makeTempDir("prefix-pin");
+  t.after(() => removeDir(root));
+  const repo = await makeGitRepository(root, "prefix-repo");
+  await runGit(repo, ["config", "diff.noprefix", "true"]);
+  await runGit(repo, ["config", "diff.mnemonicPrefix", "true"]);
+  const base = await runGit(repo, ["rev-parse", "HEAD"]);
+  await writeFile(path.join(repo, "empty"), "", "utf8");
+  await runGit(repo, ["add", "--all"]);
+  await gitCommit(repo, "test: add an empty file");
+  const args = await safeReadConfigArgs(repo);
+  const patch = await runGit(repo, [
+    ...args,
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    `${base}..HEAD`,
+  ]);
+  assert.match(patch, /diff --git a\/empty b\/empty/);
+  assert.equal(inspectPatch(patch, ["empty"]).ok, true);
 });
