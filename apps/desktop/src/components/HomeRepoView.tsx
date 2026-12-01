@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   Brain,
   FileText,
@@ -22,7 +24,9 @@ import type { KuroApiClient } from "../lib/api";
 import { cn } from "../lib/cn";
 import {
   describeHomeRepoError,
+  frontmatterEntries,
   projectNoteSelectionId,
+  splitMarkdownPreview,
   toggleHabitLock,
   toggleProjectNoteLock,
 } from "./homeRepoState.ts";
@@ -54,6 +58,9 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
   const [pendingHabitId, setPendingHabitId] = useState<string | null>(null);
   const [pendingNoteId, setPendingNoteId] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
+  // ADR-0010: an established OSS Markdown viewer (react-markdown + GFM), not a
+  // hand-rolled <pre>. `Source` still shows the exact on-disk bytes.
+  const [previewMode, setPreviewMode] = useState<"preview" | "source">("preview");
   // Only the newest in-flight refresh may write state, so a slow earlier
   // response can never replace a newer snapshot (or resurrect a deleted asset).
   const refreshGuard = useRef<StudioRefreshGuard>(new StudioRefreshGuard());
@@ -430,20 +437,11 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
               <span>Markdown 源文件预览</span>
             </div>
             {preview ? (
-              <>
-                <div className="mb-1 text-[13px] font-semibold text-[#1D1D1F]">
-                  {preview.title}
-                </div>
-                <div className="mb-2 text-[11.5px] text-[#6E6E73]">
-                  {preview.subtitle}
-                </div>
-                <div className="mb-3 rounded-lg bg-[#F5F5F3] px-2.5 py-1.5 font-mono text-[11px] text-[#515155]">
-                  {preview.filePath}
-                </div>
-                <pre className="max-h-[70vh] overflow-auto rounded-xl border border-[#ECECE9] bg-[#FAFAFA] p-3.5 font-mono text-[11.5px] leading-relaxed text-[#2C2C2E]">
-                  {preview.markdown}
-                </pre>
-              </>
+              <MarkdownInspector
+                preview={preview}
+                mode={previewMode}
+                onModeChange={setPreviewMode}
+              />
             ) : (
               <EmptyHint>
                 从左侧选择 Habit、Skill、Agent、Squad 或 Project Note 查看其真实
@@ -456,6 +454,180 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
     </main>
   );
 }
+
+/**
+ * The inspector pane for one selected asset: frontmatter metadata summary plus
+ * real rendered Markdown (GFM tables/lists/code), with a Source tab that shows
+ * the exact bytes. `react-markdown` never uses `dangerouslySetInnerHTML`, so a
+ * document's HTML is inert by default.
+ */
+export function MarkdownInspector({
+  preview,
+  mode,
+  onModeChange,
+}: {
+  preview: PreviewItem;
+  mode: "preview" | "source";
+  onModeChange: (mode: "preview" | "source") => void;
+}) {
+  const parts = useMemo(
+    () => splitMarkdownPreview(preview.markdown),
+    [preview.markdown],
+  );
+  const entries = useMemo(
+    () => frontmatterEntries(parts.frontmatter),
+    [parts.frontmatter],
+  );
+  return (
+    <>
+      <div className="mb-1 flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="truncate text-[13px] font-semibold text-[#1D1D1F]">
+            {preview.title}
+          </div>
+          <div className="truncate text-[11.5px] text-[#6E6E73]">
+            {preview.subtitle}
+          </div>
+        </div>
+        <div
+          role="tablist"
+          aria-label="Markdown 显示方式"
+          className="flex shrink-0 rounded-lg border border-[#E4E4E0] bg-[#F5F5F3] p-0.5"
+        >
+          {(["preview", "source"] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              role="tab"
+              aria-selected={mode === option}
+              onClick={() => onModeChange(option)}
+              className={cn(
+                "rounded-md px-2 py-0.5 text-[10.5px] font-medium capitalize transition-colors",
+                mode === option
+                  ? "bg-white text-[#1D1D1F] shadow-2xs"
+                  : "text-[#6E6E73] hover:text-[#1D1D1F]",
+              )}
+            >
+              {option === "preview" ? "Preview" : "Source"}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mb-3 truncate rounded-lg bg-[#F5F5F3] px-2.5 py-1.5 font-mono text-[11px] text-[#515155]">
+        {preview.filePath}
+      </div>
+      {mode === "preview" ? (
+        <div
+          data-markdown-preview
+          className="max-h-[70vh] overflow-auto rounded-xl border border-[#ECECE9] bg-white p-3.5"
+        >
+          {entries.length > 0 && (
+            <dl className="mb-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-lg border border-[#ECECE9] bg-[#FAFAFA] px-3 py-2">
+              {entries.map((entry) => (
+                <div key={entry.key} className="contents">
+                  <dt className="font-mono text-[10.5px] text-[#86868B]">
+                    {entry.key}
+                  </dt>
+                  <dd className="truncate font-mono text-[11px] text-[#2C2C2E]">
+                    {entry.value || "—"}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={markdownComponents}
+          >
+            {parts.body}
+          </ReactMarkdown>
+        </div>
+      ) : (
+        <pre
+          data-markdown-source
+          className="max-h-[70vh] overflow-auto rounded-xl border border-[#ECECE9] bg-[#FAFAFA] p-3.5 font-mono text-[11.5px] leading-relaxed text-[#2C2C2E]"
+        >
+          {preview.markdown}
+        </pre>
+      )}
+    </>
+  );
+}
+
+const markdownComponents = {
+  h1: (props: React.HTMLAttributes<HTMLHeadingElement>) => (
+    <h1
+      {...props}
+      className="mt-2 mb-1.5 text-[16px] font-semibold text-[#1D1D1F]"
+    />
+  ),
+  h2: (props: React.HTMLAttributes<HTMLHeadingElement>) => (
+    <h2
+      {...props}
+      className="mt-3 mb-1.5 text-[14px] font-semibold text-[#1D1D1F]"
+    />
+  ),
+  h3: (props: React.HTMLAttributes<HTMLHeadingElement>) => (
+    <h3
+      {...props}
+      className="mt-2.5 mb-1 text-[12.5px] font-semibold text-[#1D1D1F]"
+    />
+  ),
+  p: (props: React.HTMLAttributes<HTMLParagraphElement>) => (
+    <p {...props} className="mb-2 text-[12px] leading-relaxed text-[#2C2C2E]" />
+  ),
+  ul: (props: React.HTMLAttributes<HTMLUListElement>) => (
+    <ul
+      {...props}
+      className="mb-2 list-disc space-y-0.5 pl-5 text-[12px] leading-relaxed text-[#2C2C2E]"
+    />
+  ),
+  ol: (props: React.HTMLAttributes<HTMLOListElement>) => (
+    <ol
+      {...props}
+      className="mb-2 list-decimal space-y-0.5 pl-5 text-[12px] leading-relaxed text-[#2C2C2E]"
+    />
+  ),
+  li: (props: React.LiHTMLAttributes<HTMLLIElement>) => (
+    <li {...props} className="marker:text-[#86868B]" />
+  ),
+  code: (props: React.HTMLAttributes<HTMLElement>) => (
+    <code
+      {...props}
+      className="rounded bg-[#F2F2F0] px-1 py-0.5 font-mono text-[11px] text-[#B3261E]"
+    />
+  ),
+  pre: (props: React.HTMLAttributes<HTMLPreElement>) => (
+    <pre
+      {...props}
+      className="mb-2 overflow-auto rounded-lg border border-[#ECECE9] bg-[#FAFAFA] p-2.5 font-mono text-[11px] leading-relaxed text-[#2C2C2E] [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-[#2C2C2E]"
+    />
+  ),
+  blockquote: (props: React.HTMLAttributes<HTMLQuoteElement>) => (
+    <blockquote
+      {...props}
+      className="mb-2 border-l-2 border-[#D4D4D0] pl-3 text-[12px] text-[#515155]"
+    />
+  ),
+  table: (props: React.TableHTMLAttributes<HTMLTableElement>) => (
+    <table
+      {...props}
+      className="mb-2 w-full border-collapse text-left text-[11.5px]"
+    />
+  ),
+  th: (props: React.ThHTMLAttributes<HTMLTableCellElement>) => (
+    <th
+      {...props}
+      className="border-b border-[#ECECE9] px-2 py-1 font-semibold text-[#1D1D1F]"
+    />
+  ),
+  td: (props: React.TdHTMLAttributes<HTMLTableCellElement>) => (
+    <td {...props} className="border-b border-[#F2F2F0] px-2 py-1" />
+  ),
+  a: (props: React.AnchorHTMLAttributes<HTMLAnchorElement>) => (
+    <a {...props} className="text-[#1D1D1F] underline underline-offset-2" />
+  ),
+};
 
 function SectionHeader({
   title,

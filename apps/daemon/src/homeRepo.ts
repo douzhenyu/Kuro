@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  link,
   lstat,
   mkdir,
   readFile,
@@ -8,10 +7,10 @@ import {
   rename,
   rm,
   stat,
-  unlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import * as YAML from "yaml";
 import {
   canonicalPath,
@@ -55,16 +54,17 @@ import {
   gitEnclosingRepository,
   gitGitDirectory,
   gitHead,
-  gitIndexEntry,
+  gitIndexEntries,
   gitInit,
   gitPathInHistory,
   gitPathsChanged,
   gitPathsNotInHead,
-  gitRestoreIndexEntry,
+  gitRestoreIndexEntries,
   gitRm,
   gitShowFile,
   gitTopLevel,
   gitTrackedPaths,
+  hasUnmergedEntries,
   type GitIndexEntry,
 } from "./git.ts";
 import {
@@ -119,28 +119,28 @@ const TEMP_FILE_SUFFIX = ".kuro-tmp";
 const TEMP_FILE_NAME =
   /^(.+)\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.kuro-tmp$/;
 
-/** Cross-process mutation lock, kept inside the real Git directory (never tracked). */
-const PROCESS_LOCK_FILE = "kuro-home.lock";
-/**
- * Secondary lock that serializes stale-lock reclamation. Without it two Daemons
- * could both read one dead lock and both unlink it, unlinking a *fresh* lock
- * the other just published.
- */
-const PROCESS_LOCK_REAPER_FILE = "kuro-home.reap.lock";
-/** Suffix of a lock payload file that is atomically hard-linked into place. */
-const PROCESS_LOCK_TEMP_SUFFIX = ".kuro-lock-tmp";
+/** Cross-process mutation lock database, kept inside the real Git directory. */
+const PROCESS_LOCK_DB = "kuro-home.lock.sqlite";
 const PROCESS_LOCK_TIMEOUT_MS = 15_000;
 const PROCESS_LOCK_INITIAL_BACKOFF_MS = 10;
-const PROCESS_LOCK_MAX_BACKOFF_MS = 200;
+const PROCESS_LOCK_MAX_BACKOFF_MS = 30;
 
 /**
- * One path's complete pre-mutation state: its working-tree bytes (or absence)
- * AND its exact Git index entry. Both must be restored on rollback.
+ * Per-Git-directory in-process queue. Two `HomeRepo` instances in ONE process
+ * each own a private write queue, so without this module-level key they could
+ * both reach the kernel lock at once and rely on SQLite timing to take turns.
+ * Chaining on the canonical Git directory makes same-process callers serialize
+ * deterministically before the (async-retrying) kernel lock is even attempted.
+ */
+const IN_PROCESS_LOCKS = new Map<string, Promise<unknown>>();
+
+/** One path's complete pre-mutation state: its working-tree bytes (or absence)
+ * AND every exact Git index entry. Both must be restored on rollback.
  */
 interface PathSnapshot {
   relativePath: string;
   content: string | null;
-  index: GitIndexEntry | null;
+  index: GitIndexEntry[];
 }
 
 /** One document mutation: write new bytes, or delete a tracked document. */
@@ -157,40 +157,63 @@ function contentRevision(raw: string): string {
   return createHash("sha256").update(raw, "utf8").digest("hex");
 }
 
-/** A Markdown document split at its frontmatter fences, byte-for-byte. */
+/**
+ * A Markdown document split at its frontmatter fences, byte-for-byte. The BOM,
+ * both fence lines (including any trailing horizontal whitespace), and the body
+ * are kept exactly as written so a surgical edit can reassemble the document
+ * without normalizing a single unrelated byte.
+ */
 interface SplitFrontmatter {
-  /** The opener exactly as written (`---` or `---yaml`). */
+  /** A leading UTF-8 BOM, or an empty string. */
+  bom: string;
+  /** The opener exactly as written (trailing spaces/tabs included). */
   opening: string;
   /** The YAML text between the fences, without either fence line. */
   frontmatterText: string;
+  /** The closing fence exactly as written (trailing spaces/tabs included). */
+  closing: string;
   /** The document's own line ending, so CRLF files stay CRLF. */
   lineEnding: string;
   /** Everything after the closing fence's line ending, verbatim. */
   body: string;
 }
 
+const FRONTMATTER_FENCES: ReadonlySet<string> = new Set(["---", "---yaml"]);
+
+/** True for `---` or `---yaml`, ignoring horizontal whitespace after it. */
+function isFrontmatterFence(line: string): boolean {
+  return FRONTMATTER_FENCES.has(line.replace(/[ \t]+$/, ""));
+}
+
 /**
  * Splits raw Markdown into frontmatter and body without mutating either. No
  * `.trim()` is applied: leading indentation of the body (an indented code
- * block, a nested list) is content, not formatting.
+ * block, a nested list) is content, not formatting. A leading BOM and trailing
+ * horizontal whitespace on either fence are accepted and preserved, so the
+ * reader and writer agree on exactly where the frontmatter begins and ends.
  */
 function splitFrontmatter(raw: string): SplitFrontmatter | null {
-  const firstBreak = raw.indexOf("\n");
+  const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const content = bom === "" ? raw : raw.slice(bom.length);
+  const firstBreak = content.indexOf("\n");
   if (firstBreak === -1) return null;
-  const opening = raw.slice(0, firstBreak).replace(/\r$/, "");
-  if (opening !== "---" && opening !== "---yaml") return null;
-  const lineEnding = firstBreak > 0 && raw[firstBreak - 1] === "\r" ? "\r\n" : "\n";
+  const opening = content.slice(0, firstBreak).replace(/\r$/, "");
+  if (!isFrontmatterFence(opening)) return null;
+  const lineEnding =
+    firstBreak > 0 && content[firstBreak - 1] === "\r" ? "\r\n" : "\n";
   let position = firstBreak + 1;
-  while (position <= raw.length) {
-    const nextBreak = raw.indexOf("\n", position);
-    const lineEnd = nextBreak === -1 ? raw.length : nextBreak;
-    const line = raw.slice(position, lineEnd).replace(/\r$/, "");
-    if (line === "---") {
+  while (position <= content.length) {
+    const nextBreak = content.indexOf("\n", position);
+    const lineEnd = nextBreak === -1 ? content.length : nextBreak;
+    const closing = content.slice(position, lineEnd).replace(/\r$/, "");
+    if (isFrontmatterFence(closing)) {
       return {
+        bom,
         opening,
-        frontmatterText: raw.slice(firstBreak + 1, position),
+        frontmatterText: content.slice(firstBreak + 1, position),
+        closing,
         lineEnding,
-        body: raw.slice(nextBreak === -1 ? raw.length : nextBreak + 1),
+        body: content.slice(nextBreak === -1 ? content.length : nextBreak + 1),
       };
     }
     if (nextBreak === -1) break;
@@ -227,10 +250,44 @@ function parseFrontmatterDocument(
 }
 
 /**
- * Applies surgical key updates to a document's YAML frontmatter through the
- * `yaml` AST (ADR-0010), keeping comments, key order, key quoting, unknown
- * keys, and every byte of the Markdown body intact. A document without
- * frontmatter gets a clean block prepended.
+ * Renders one YAML scalar for a value splice. Plain style is kept whenever the
+ * value is safe (so `leader: researcher` stays readable); a value containing a
+ * line break falls back to a double-quoted scalar, which is valid YAML and can
+ * never turn into a multi-line block that breaks the target line's layout.
+ */
+function formatFrontmatterValue(value: string | boolean): string {
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (value.includes("\n") || value.includes("\r")) {
+    return JSON.stringify(value);
+  }
+  const rendered = YAML.stringify(
+    { value },
+    { lineWidth: 0, flowCollectionPadding: false },
+  ).trimEnd();
+  const prefix = "value: ";
+  if (rendered.startsWith(prefix) && !rendered.includes("\n")) {
+    return rendered.slice(prefix.length);
+  }
+  return JSON.stringify(value);
+}
+
+/** A pending byte-range replacement in the frontmatter text. */
+interface FrontmatterSplice {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+/**
+ * Applies surgical key updates to a document's YAML frontmatter (ADR-0010),
+ * keeping comments, key order, key quoting, unknown keys, flow-map spacing, and
+ * every byte of the Markdown body intact.
+ *
+ * The `yaml` AST is used only to locate each key's exact character range; the
+ * bytes are edited by splicing that range instead of re-serializing the
+ * document. An unrelated entry such as `meta: { a: 1 }` therefore stays
+ * byte-for-byte `meta: { a: 1 }` instead of `{a: 1}`. A document without
+ * frontmatter gets a clean block prepended after any BOM.
  *
  * Throws `InvalidDocumentError` before the caller writes anything when the
  * existing frontmatter is not valid YAML or not a mapping: a lock toggle must
@@ -243,36 +300,90 @@ function withFrontmatterValues(
 ): string {
   const split = splitFrontmatter(raw);
   if (split === null) {
+    const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
+    const body = bom === "" ? raw : raw.slice(bom.length);
     const lines = Object.entries(updates)
       .filter(([, value]) => value !== null)
-      .map(([key, value]) => `${key}: ${String(value)}`);
-    return `---\n${lines.join("\n")}\n---\n\n${raw}`;
+      .map(([key, value]) => `${key}: ${formatFrontmatterValue(value!)}`);
+    return `${bom}---\n${lines.join("\n")}\n---\n\n${body}`;
   }
   const document = parseFrontmatterDocument(filePath, split.frontmatterText);
   const contents = document.contents as YAML.YAMLMap<unknown, unknown>;
+
+  // A flow mapping (`{ a: 1, locked: false }`) cannot be edited line-by-line
+  // without destroying its layout; it falls back to the AST serializer. Block
+  // mappings — every real Home Repo document — use exact byte splices below.
+  if (contents.flow) {
+    for (const [key, value] of Object.entries(updates)) {
+      if (value === null) document.delete(key);
+      else document.set(key, document.createNode(value));
+    }
+    const serialized = document
+      .toString({ lineWidth: 0, flowCollectionPadding: false })
+      .replace(/\n/g, split.lineEnding);
+    return `${split.bom}${split.opening}${split.lineEnding}${serialized}${split.closing}${split.lineEnding}${split.body}`;
+  }
+
+  const splices: FrontmatterSplice[] = [];
+  const appended: string[] = [];
   for (const [key, value] of Object.entries(updates)) {
-    // Update the existing Pair in place so its key quoting survives; `set()`
-    // would be equivalent for a plain key but this keeps `'locked'` quoted.
-    const existing = contents.items.find(
-      (item) => YAML.isScalar(item.key) && item.key.value === key,
-    );
+    // Locate the Pair through the key's scalar value, so an unquoted `locked`,
+    // a `"locked"`, and a `'locked'` are all found without touching the key.
+    let existing: { key: YAML.Scalar; value: YAML.Node | null } | null = null;
+    for (const item of contents.items) {
+      if (YAML.isScalar(item.key) && item.key.value === key) {
+        existing = {
+          key: item.key,
+          value: YAML.isNode(item.value) ? item.value : null,
+        };
+        break;
+      }
+    }
     if (value === null) {
-      if (existing) contents.items = contents.items.filter((item) => item !== existing);
+      if (existing === null) continue;
+      const start = existing.key.range?.[0];
+      const end = existing.value?.range?.[2] ?? existing.key.range?.[2];
+      if (start === undefined || end === undefined) continue;
+      // Remove the whole line so no blank indentation or orphaned comment
+      // remains; the pair's own range ends after any inline comment.
+      const lineStart = split.frontmatterText.lastIndexOf("\n", start - 1) + 1;
+      const newline = split.frontmatterText.indexOf("\n", end);
+      splices.push({
+        start: lineStart,
+        end: newline === -1 ? split.frontmatterText.length : newline + 1,
+        replacement: "",
+      });
       continue;
     }
-    if (existing) {
-      // Mutating the existing scalar keeps its trailing comment and quoting in
-      // place; replacing the node would drop both.
-      if (YAML.isScalar(existing.value)) existing.value.value = value;
-      else existing.value = document.createNode(value);
-    } else {
-      document.set(key, document.createNode(value));
+    const formatted = formatFrontmatterValue(value);
+    if (existing?.value?.range) {
+      // Replace only the value's own characters, keeping the key, its quoting,
+      // the separating spaces, and any trailing comment exactly as written.
+      splices.push({
+        start: existing.value.range[0],
+        end: existing.value.range[1],
+        replacement: formatted,
+      });
+      continue;
     }
+    appended.push(`${key}: ${formatted}`);
   }
-  const serialized = document
-    .toString({ lineWidth: 0, flowCollectionPadding: false })
-    .replace(/\n/g, split.lineEnding);
-  return `${split.opening}${split.lineEnding}${serialized}---${split.lineEnding}${split.body}`;
+
+  let frontmatterText = split.frontmatterText;
+  for (const splice of [...splices].sort((a, b) => b.start - a.start)) {
+    frontmatterText =
+      frontmatterText.slice(0, splice.start) +
+      splice.replacement +
+      frontmatterText.slice(splice.end);
+  }
+  if (appended.length > 0) {
+    if (frontmatterText.length > 0 && !frontmatterText.endsWith("\n")) {
+      frontmatterText += split.lineEnding;
+    }
+    frontmatterText +=
+      appended.join(split.lineEnding) + split.lineEnding;
+  }
+  return `${split.bom}${split.opening}${split.lineEnding}${frontmatterText}${split.closing}${split.lineEnding}${split.body}`;
 }
 
 /** Updates only the `locked` scalar through the surgical frontmatter edit. */
@@ -643,30 +754,23 @@ export function assertExternalSkillRootsSafe(
   }
 }
 
-/** One process's published claim on the Home Repo mutation lock. */
-interface ProcessLockRecord {
-  pid: number;
-  token: string;
-  createdAt: string;
-}
-
 /**
- * The cross-process Home Repo mutation lock (ADR-0009).
+ * The cross-process Home Repo mutation lock (ADR-0009, ADR-0010).
  *
  * Lives inside the real Git directory, so it is never part of the working tree,
- * never staged, and never committed. Its design removes every TOCTOU window:
+ * never staged, and never committed. The lock is a SQLite database whose only
+ * job is to hold one `BEGIN IMMEDIATE` transaction:
  *
- * - A payload is written and closed in a unique temp file, then published with
- *   an atomic hard `link()`. A reader never observes an empty/partial lock, and
- *   link-vs-EEXIST is the single atomic acquire decision.
- * - A lock is only ever reclaimed when its recorded PID is demonstrably dead
- *   (`process.kill(pid, 0)` throws `ESRCH`). Age is never a reason: stealing a
- *   live writer's lock is exactly how two writers end up in one Git index.
- * - Reclamation is serialized by a secondary reaper lock, and the lock is
- *   re-read inside it; only a lock whose `token` still matches the dead one is
- *   unlinked.
- * - Release unlinks only while the lock still carries this acquisition's token,
- *   so a lock another process has since acquired is never deleted by mistake.
+ * - `BEGIN IMMEDIATE` takes an OS-kernel file lock (`fcntl` on POSIX,
+ *   `LockFileEx` on Windows), so a crashed or `SIGKILL`ed process releases it
+ *   instantly at the kernel level. There is no PID to observe, no stale lock to
+ *   reap, no PID-reuse race, and no unlink a live writer's lock could race.
+ * - Acquisition retries with a short async backoff, so a contender waits without
+ *   blocking the Node event loop and a live holder that never releases surfaces
+ *   as a bounded timeout instead of an infinite wait.
+ * - The lock file is **never unlinked**. Removing it after closing would split
+ *   the inode: a contender holding the old inode could still "own" a file that a
+ *   third process has already recreated at the same path.
  */
 export class HomeRepoProcessLock {
   private readonly gitDirectory: string;
@@ -677,9 +781,9 @@ export class HomeRepoProcessLock {
     this.timeoutMs = timeoutMs;
   }
 
-  /** The lock file this instance contends for. */
+  /** The SQLite lock database this instance contends for. */
   get lockPath(): string {
-    return path.join(this.gitDirectory, PROCESS_LOCK_FILE);
+    return path.join(this.gitDirectory, PROCESS_LOCK_DB);
   }
 
   /**
@@ -692,154 +796,82 @@ export class HomeRepoProcessLock {
     const deadline = Date.now() + this.timeoutMs;
     let delay = PROCESS_LOCK_INITIAL_BACKOFF_MS;
     for (;;) {
-      const record: ProcessLockRecord = {
-        pid: process.pid,
-        token: randomUUID(),
-        createdAt: new Date().toISOString(),
-      };
-      if (await this.publishLockFile(PROCESS_LOCK_FILE, record)) {
+      let db: DatabaseSync | null = null;
+      try {
+        db = new DatabaseSync(lockPath);
+        // DELETE journal: this database only ever holds one write transaction,
+        // so a WAL checkpoint could never be the reason a lock is released.
+        db.exec("PRAGMA journal_mode = DELETE;");
+        db.exec("PRAGMA busy_timeout = 0;");
+        db.exec("BEGIN IMMEDIATE;");
+        const held = db;
+        let released = false;
         return async () => {
-          await this.release(record.token);
+          if (released) return;
+          released = true;
+          try {
+            held.exec("COMMIT;");
+          } catch {
+            // SQLite already rolled the transaction back; the close below is
+            // what actually releases the kernel lock.
+          }
+          try {
+            held.close();
+          } catch {
+            // Closing an already-closed handle is not a lock failure.
+          }
         };
+      } catch (error) {
+        try {
+          db?.close();
+        } catch {
+          // A handle that failed to open has nothing to close.
+        }
+        if (!isSqliteBusy(error)) throw error;
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Timed out waiting for the Home Repo mutation lock ${lockPath}`,
+          );
+        }
+        await sleep(delay);
+        delay = Math.min(delay * 2, PROCESS_LOCK_MAX_BACKOFF_MS);
       }
-      await this.reclaimStale();
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `Timed out waiting for the Home Repo mutation lock ${lockPath}`,
-        );
-      }
-      await sleep(delay);
-      delay = Math.min(delay * 2, PROCESS_LOCK_MAX_BACKOFF_MS);
     }
-  }
-
-  /**
-   * Publishes a lock record atomically: the payload is written and closed in a
-   * unique temp file, then hard-linked onto `name`. Linking is the atomic
-   * create-vs-exists decision, and a reader never sees a partial payload.
-   */
-  private async publishLockFile(
-    name: string,
-    record: ProcessLockRecord,
-  ): Promise<boolean> {
-    const targetPath = path.join(this.gitDirectory, name);
-    const temporaryPath = path.join(
-      this.gitDirectory,
-      `${name}.${process.pid}.${record.token}${PROCESS_LOCK_TEMP_SUFFIX}`,
-    );
-    try {
-      await writeFile(temporaryPath, JSON.stringify(record), {
-        encoding: "utf8",
-        flag: "wx",
-      });
-      await link(temporaryPath, targetPath);
-      return true;
-    } catch (error) {
-      if (isErrno(error, "EEXIST")) return false;
-      throw error;
-    } finally {
-      await ignoreFailure(() => unlink(temporaryPath));
-    }
-  }
-
-  /** Reads and validates a lock payload, or `null` when it is not one. */
-  private async readLockRecord(
-    lockPath: string,
-  ): Promise<ProcessLockRecord | null> {
-    let raw: string;
-    try {
-      raw = await readFile(lockPath, "utf8");
-    } catch {
-      return null;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return null;
-    }
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const { pid, token, createdAt } = parsed as {
-      pid?: unknown;
-      token?: unknown;
-      createdAt?: unknown;
-    };
-    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-      return null;
-    }
-    if (typeof token !== "string" || token.length === 0) return null;
-    return {
-      pid,
-      token,
-      createdAt: typeof createdAt === "string" ? createdAt : "",
-    };
-  }
-
-  /**
-   * Unlinks the lock only while it still carries `token`. A stale reclaim may
-   * have removed our lock and another Daemon may already own it: unlinking by
-   * name alone would delete *their* lock and admit a third writer.
-   */
-  private async release(token: string): Promise<void> {
-    const current = await this.readLockRecord(this.lockPath);
-    if (current === null || current.token !== token) return;
-    await ignoreFailure(() => unlink(this.lockPath));
-  }
-
-  /** Reclaims the lock only when its recorded PID is demonstrably dead. */
-  private async reclaimStale(): Promise<void> {
-    const stale = await this.readLockRecord(this.lockPath);
-    if (stale !== null && isProcessAlive(stale.pid)) return;
-
-    const reaperRecord: ProcessLockRecord = {
-      pid: process.pid,
-      token: randomUUID(),
-      createdAt: new Date().toISOString(),
-    };
-    const reaperPath = path.join(this.gitDirectory, PROCESS_LOCK_REAPER_FILE);
-    if (!(await this.publishLockFile(PROCESS_LOCK_REAPER_FILE, reaperRecord))) {
-      // Someone else is reclaiming right now; retry on the next backoff, but
-      // never let a reaper killed mid-flight block reclamation forever.
-      await this.discardDeadReaper(reaperPath);
-      return;
-    }
-    try {
-      // Re-read INSIDE the reaper lock. Only a lock whose token is still the
-      // dead lock's token may be unlinked; a fresh owner is never touched.
-      const current = await this.readLockRecord(this.lockPath);
-      if (stale === null) {
-        if (current !== null) return;
-        await ignoreFailure(() => unlink(this.lockPath));
-        return;
-      }
-      if (current === null || current.token !== stale.token) return;
-      if (isProcessAlive(current.pid)) return;
-      await ignoreFailure(() => unlink(this.lockPath));
-    } finally {
-      await this.releaseReaper(reaperRecord.token);
-    }
-  }
-
-  /** Releases the reaper lock only while it still carries our token. */
-  private async releaseReaper(token: string): Promise<void> {
-    const reaperPath = path.join(this.gitDirectory, PROCESS_LOCK_REAPER_FILE);
-    const current = await this.readLockRecord(reaperPath);
-    if (current === null || current.token !== token) return;
-    await ignoreFailure(() => unlink(reaperPath));
-  }
-
-  /**
-   * A process killed while reclaiming would leave the reaper lock behind
-   * forever and block every future reclaim. Only a dead owner's reaper lock is
-   * removed; a live reaper is left alone to finish its check.
-   */
-  private async discardDeadReaper(reaperPath: string): Promise<void> {
-    const record = await this.readLockRecord(reaperPath);
-    if (record !== null && isProcessAlive(record.pid)) return;
-    await ignoreFailure(() => unlink(reaperPath));
   }
 }
 
+/** SQLite reports lock contention on the primary or a busy/locked result code. */
+function isSqliteBusy(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { errcode, message } = error as {
+    errcode?: unknown;
+    message?: unknown;
+  };
+  if (errcode === 5 || errcode === 6) return true;
+  return typeof message === "string" && message.includes("database is locked");
+}
+
+/**
+ * Serializes one operation by key inside this process. The promise chain is
+ * always settled, so one failed operation can never wedge the queue for the
+ * next caller.
+ */
+function withInProcessLock<T>(
+  key: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = IN_PROCESS_LOCKS.get(key) ?? Promise.resolve();
+  const result = previous.then(operation, operation);
+  const settled = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  IN_PROCESS_LOCKS.set(key, settled);
+  void settled.then(() => {
+    if (IN_PROCESS_LOCKS.get(key) === settled) IN_PROCESS_LOCKS.delete(key);
+  });
+  return result;
+}
 /**
  * The Git-backed knowledge brain (ADR-0003, ADR-0009). This class only ever
  * writes inside the Home Repo; target business repositories are read-only.
@@ -904,22 +936,15 @@ export class HomeRepo {
   }
 
   /**
-   * Cross-process mutual exclusion through a lock file inside `.git/`, so it is
-   * never part of the working tree, never staged, and never committed. A lock
-   * left by a killed process is reclaimed once its PID is gone or it is older
-   * than the stale bound; acquisition is bounded and every failure path releases
-   * the lock it owns.
+   * Cross-process mutual exclusion through a kernel-held SQLite transaction
+   * inside `.git/`, so it is never part of the working tree, never staged, and
+   * never committed. Same-process callers are chained on the canonical Git
+   * directory FIRST, so two `HomeRepo` instances never even race the kernel
+   * lock. A holder that dies (even by `SIGKILL`) releases the lock in the
+   * kernel, so nothing stale is ever reclaimed and no live writer's lock can be
+   * unlinked by mistake.
    */
   private async withProcessLock<T>(operation: () => Promise<T>): Promise<T> {
-    const release = await this.acquireProcessLock();
-    try {
-      return await operation();
-    } finally {
-      await release();
-    }
-  }
-
-  private async acquireProcessLock(): Promise<() => Promise<void>> {
     // `rev-parse --git-dir` resolves a linked worktree's `.git` file to its real
     // per-worktree Git directory. Looking only at `<path>/.git` would treat a
     // worktree Home Repo as "not a repository" and skip cross-process locking
@@ -927,10 +952,20 @@ export class HomeRepo {
     const gitDirectory = await gitGitDirectory(this.path);
     if (gitDirectory === null || !(await isRealDirectory(gitDirectory))) {
       // Not a repository (yet): there is no shared index to protect and no Git
-      // directory to hold a lock file, so the in-process queue is sufficient.
-      return async () => {};
+      // directory to hold a lock database, so the instance queue is sufficient.
+      return operation();
     }
-    return new HomeRepoProcessLock(gitDirectory, this.lockTimeoutMs).acquire();
+    return withInProcessLock(canonicalPath(gitDirectory), async () => {
+      const release = await new HomeRepoProcessLock(
+        gitDirectory,
+        this.lockTimeoutMs,
+      ).acquire();
+      try {
+        return await operation();
+      } finally {
+        await release();
+      }
+    });
   }
 
   async init(options: HomeRepoInitOptions = {}): Promise<void> {
@@ -1554,6 +1589,10 @@ export class HomeRepo {
       document.filePath,
       document.raw,
     ).data;
+    // A user editing a generated Solo Squad takes ownership of it. Dropping the
+    // marker means a later rebind allocates a fresh Solo Squad instead of
+    // treating the user's committed prose as disposable Kuro output.
+    if (existing.generated === true) delete existing.generated;
     const content = serializeSquadDocument(
       { ...input, id: squadId, body },
       existing,
@@ -1769,25 +1808,34 @@ export class HomeRepo {
     } else if (input.agentId !== undefined) {
       const agent = await this.findAgent(input.agentId);
       if (!agent) throw new UnknownAgentError(input.agentId);
-      // A Squad another Project also references belongs to that binding: it may
-      // never be rewritten here, or rebinding one Project would silently change
-      // another Project's Leader. Such a binding (and every reusable Squad)
-      // gets a freshly allocated Squad exclusive to this Project instead.
-      const projects = await this.listProjects();
-      squadId = isExclusiveGeneratedSoloSquad(project, projects)
-        ? project.squad
-        : await this.allocateGeneratedSoloSquadId(projectId);
       leader = agent.id;
       mode = "solo";
-      const existingSquad = await this.findSquad(squadId);
-      if (existingSquad && existingSquad.members.length > 0) {
-        throw new ProjectSquadInvalidError(
-          projectId,
-          squadId,
-          existingSquad.members.length,
-        );
-      }
-      if (!existingSquad || existingSquad.leader !== agent.id) {
+      // Only a Kuro-GENERATED, zero-member, exclusive, committed and clean Solo
+      // Squad may be rewritten in place. A user-created reusable Squad (even one
+      // literally named `squad-<projectId>`), a Squad with members, a Squad
+      // another Project shares, and a generated Squad with uncommitted edits all
+      // belong to the user: they are never overwritten and never turned into a
+      // `400 project_squad_invalid`. A fresh generated Solo Squad is allocated
+      // for this binding instead.
+      const existingSquad = await this.findSquad(project.squad);
+      const reusable =
+        existingSquad !== null &&
+        (await this.isReusableGeneratedSoloSquad(project, existingSquad));
+      if (reusable && existingSquad !== null) {
+        squadId = existingSquad.id;
+        if (existingSquad.leader !== agent.id) {
+          writes.push({
+            kind: "write",
+            relativePath: squadDocumentPath(squadId),
+            content: serializeSoloSquadDocument(
+              project.name,
+              squadId,
+              agent.id,
+            ),
+          });
+        }
+      } else {
+        squadId = await this.allocateGeneratedSoloSquadId(projectId);
         writes.push({
           kind: "write",
           relativePath: squadDocumentPath(squadId),
@@ -1837,6 +1885,15 @@ export class HomeRepo {
     }
     if (writes.length === 0) return project;
 
+    // Uncommitted manual edits to `project.md` (a hand-written `setupHook`, the
+    // notes body) are NEVER swept into a rebind commit. The binding mutation is
+    // refused before a single byte reaches disk or the index.
+    if (
+      writes.some((write) => write.relativePath === projectRelativePath)
+    ) {
+      await this.assertPathClean(projectRelativePath);
+    }
+
     await this.transact(
       writes,
       input.agentId !== undefined
@@ -1852,9 +1909,10 @@ export class HomeRepo {
 
   /**
    * A brand-new Squad id exclusively owned by one Project. `squad-<projectId>`
-   * is preferred; when that id is already taken (a reusable Squad, or a folder
-   * that exists but is not a valid document), a short random suffix keeps the
-   * allocation unique without ever touching the taken document.
+   * is preferred; when that id is already taken (a reusable Squad, a folder that
+   * exists but is not a valid document, or a document committed in `HEAD` whose
+   * working-tree file was deleted), a short random suffix keeps the allocation
+   * unique without ever touching the taken document.
    */
   private async allocateGeneratedSoloSquadId(
     projectId: string,
@@ -1875,7 +1933,37 @@ export class HomeRepo {
 
   private async squadIdTaken(squadId: string): Promise<boolean> {
     if (await this.findSquad(squadId)) return true;
-    return pathEntryExists(path.join(this.path, squadDocumentPath(squadId)));
+    const relativePath = squadDocumentPath(squadId);
+    if (await pathEntryExists(path.join(this.path, relativePath))) return true;
+    // A committed document whose working-tree file was deleted still owns its
+    // id: regenerating it would resurrect a file the user deliberately removed.
+    return (await gitPathsNotInHead(this.path, [relativePath])).length === 0;
+  }
+
+  /**
+   * True only when a Project's current Squad is Kuro's own disposable generated
+   * Solo Squad: explicitly `generated`, zero-member, exclusive to this Project,
+   * committed in `HEAD`, and clean on disk. Anything else belongs to the user.
+   */
+  private async isReusableGeneratedSoloSquad(
+    project: ProjectBinding,
+    squad: SquadDefinition,
+  ): Promise<boolean> {
+    if (squad.generated !== true || squad.members.length > 0) return false;
+    const relativePath = squadDocumentPath(squad.id);
+    const projects = await this.listProjects();
+    if (
+      projects.some(
+        (other) => other.id !== project.id && other.squad === squad.id,
+      )
+    ) {
+      return false;
+    }
+    const [notInHead, changed] = await Promise.all([
+      gitPathsNotInHead(this.path, [relativePath]),
+      gitPathsChanged(this.path, [relativePath]),
+    ]);
+    return notInHead.length === 0 && !changed;
   }
 
   /** Refuses a stale read: the caller's revision must match the bytes on disk. */
@@ -1913,9 +2001,9 @@ export class HomeRepo {
   }
 
   /**
-   * Immutable snapshot of one path: its working-tree bytes (or absence) AND its
-   * exact Git index entry. A directory or symlink squatting on the target is
-   * refused here, before any byte of any touched path is written.
+   * Immutable snapshot of one path: its working-tree bytes (or absence) AND
+   * every exact Git index entry. A directory or symlink squatting on the target
+   * is refused here, before any byte of any touched path is written.
    */
   private async snapshotPath(relativePath: string): Promise<PathSnapshot> {
     const target = path.join(this.path, relativePath);
@@ -1934,14 +2022,17 @@ export class HomeRepo {
     return {
       relativePath,
       content: info === null ? null : await readFile(target, "utf8"),
-      index: await gitIndexEntry(this.path, relativePath),
+      index: await gitIndexEntries(this.path, relativePath),
     };
   }
 
   /**
    * Restores one path to its snapshotted state: the exact working-tree bytes
-   * (or removal of a file that did not exist) and the exact prior index entry.
-   * A user's freshly staged version is never reset to `HEAD`.
+   * (or removal of a file that did not exist) and every exact prior index entry
+   * (merge-conflict stages included). A user's freshly staged version is never
+   * reset to `HEAD`, and an untracked path is forced back out of the index even
+   * when the restored bytes differ from both `HEAD` and what the failed mutation
+   * staged.
    */
   private async restorePathSnapshot(snapshot: PathSnapshot): Promise<void> {
     const target = path.join(this.path, snapshot.relativePath);
@@ -1950,7 +2041,7 @@ export class HomeRepo {
     } else {
       await this.writeHomeRepoFile(snapshot.relativePath, snapshot.content);
     }
-    await gitRestoreIndexEntry(
+    await gitRestoreIndexEntries(
       this.path,
       snapshot.relativePath,
       snapshot.index,
@@ -1982,7 +2073,14 @@ export class HomeRepo {
     }
     const snapshots: PathSnapshot[] = [];
     for (const change of changes) {
-      snapshots.push(await this.snapshotPath(change.relativePath));
+      const snapshot = await this.snapshotPath(change.relativePath);
+      // A path in the middle of a merge conflict has no stage-0 entry. Writing
+      // it would silently collapse the user's conflict, so the whole mutation
+      // is refused BEFORE any disk or index byte is touched.
+      if (hasUnmergedEntries(snapshot.index)) {
+        throw new DocumentDirtyError(change.relativePath);
+      }
+      snapshots.push(snapshot);
     }
     const relativePaths = changes.map((change) => change.relativePath);
     try {
@@ -2015,8 +2113,21 @@ export class HomeRepo {
         await gitCommit(this.path, message, relativePaths);
       }
     } catch (error) {
+      // A rollback failure must never be swallowed: the primary failure is still
+      // rethrown (so callers keep the real cause), with every failed restore
+      // step attached so it is observable instead of silently lost.
+      const rollbackFailures: unknown[] = [];
       for (const snapshot of snapshots) {
-        await ignoreFailure(() => this.restorePathSnapshot(snapshot));
+        try {
+          await this.restorePathSnapshot(snapshot);
+        } catch (rollbackError) {
+          rollbackFailures.push(rollbackError);
+        }
+      }
+      if (rollbackFailures.length > 0 && error instanceof Error) {
+        (
+          error as Error & { rollbackFailures?: readonly unknown[] }
+        ).rollbackFailures = rollbackFailures;
       }
       throw error;
     }
@@ -2770,28 +2881,11 @@ function isReusableSquadBinding(project: ProjectBinding): boolean {
 }
 
 /**
- * True when a Project's Squad is a zero-member Squad generated exclusively for
- * it (so rebinding may rewrite it) rather than a reusable Squad or one another
- * Project also references (which must never be mutated here).
- */
-function isExclusiveGeneratedSoloSquad(
-  project: ProjectBinding,
-  projects: readonly ProjectBinding[],
-): boolean {
-  const base = generatedSoloSquadId(project.id);
-  const ownedByThisProject =
-    project.squad === base || project.squad.startsWith(`${base}-`);
-  if (!ownedByThisProject) return false;
-  return !projects.some(
-    (other) => other.id !== project.id && other.squad === project.squad,
-  );
-}
-
-/**
  * The one and only serialization of a Zero-member Solo Squad (ADR-0006).
  * Registration and repair both use it, so a Squad regenerated after a crash is
  * byte-identical to a freshly registered one and can be recognized as Kuro's
- * own write instead of the user's edit.
+ * own write instead of the user's edit. `generated: true` is what marks it as
+ * disposable; a hand-authored Squad never carries it.
  */
 function serializeSoloSquadDocument(
   projectName: string,
@@ -2805,6 +2899,7 @@ function serializeSoloSquadDocument(
       leader: leaderId,
       members: [],
       description: `Zero-member Solo Squad for Project ${projectName}.`,
+      generated: true,
     },
     `# ${projectName} Solo\n\nSolo execution: the Leader acts without subordinate members.`,
   );
@@ -3017,15 +3112,6 @@ async function isRealFile(target: string): Promise<boolean> {
     return (await lstat(target)).isFile();
   } catch {
     return false;
-  }
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return !isErrno(error, "ESRCH");
   }
 }
 

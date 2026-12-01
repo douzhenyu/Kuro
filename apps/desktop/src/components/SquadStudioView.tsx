@@ -38,10 +38,13 @@ import {
   refreshAgentForm,
   refreshSquadForm,
   removeArgument,
+  removeSkillReference,
+  skillIsAttached,
   squadFormFromDefinition,
   squadInputFromForm,
+  toggleDiscoveredSkill,
   toggleMember,
-  toggleSkill,
+  unmatchedSkillReferences,
   updateArgument,
   worktreePreferenceOptions,
   type AgentFormState,
@@ -175,7 +178,12 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
     setError(null);
     try {
       await api.deleteAgent(agent.id, agent.revision ?? undefined);
-      if (agentForm.editingId === agent.id) setAgentForm(EMPTY_AGENT_FORM);
+      // Functional update: by the time the delete resolves the user may have
+      // opened ANOTHER Agent. Inspecting the CURRENT form (not the one captured
+      // when the request started) keeps that newer draft intact.
+      setAgentForm((current) =>
+        current.editingId === agent.id ? EMPTY_AGENT_FORM : current,
+      );
       showNotice(`已删除 Agent「${agent.name}」`);
       await load();
     } catch (cause) {
@@ -216,9 +224,13 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
     setError(null);
     try {
       await api.deleteSquad(squad.id, squad.revision ?? undefined);
-      if (squadForm.editingId === squad.id) {
-        setSquadForm({ ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" });
-      }
+      // Same guard as Agent deletion: never wipe a Squad draft opened while the
+      // delete was in flight.
+      setSquadForm((current) =>
+        current.editingId === squad.id
+          ? { ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" }
+          : current,
+      );
       showNotice(`已删除 Squad「${squad.name}」`);
       await load();
     } catch (cause) {
@@ -226,10 +238,17 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
     }
   };
 
-  const toggleAgentSkill = (skillId: string) => {
+  const toggleAgentSkill = (skill: SkillDocument) => {
     setAgentForm((current) => ({
       ...current,
-      skills: toggleSkill(current.skills, skillId),
+      skills: toggleDiscoveredSkill(current.skills, skill),
+    }));
+  };
+
+  const removeAgentSkillReference = (reference: string) => {
+    setAgentForm((current) => ({
+      ...current,
+      skills: removeSkillReference(current.skills, reference),
     }));
   };
 
@@ -321,6 +340,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
               {agents.map((agent) => (
                 <div
                   key={agent.id}
+                  data-agent-id={agent.id}
                   className={cn(
                     "flex flex-col rounded-xl border p-3 transition-all",
                     agentForm.editingId === agent.id
@@ -389,6 +409,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
               saving={saving}
               onSubmit={saveAgent}
               onToggleSkill={toggleAgentSkill}
+              onRemoveSkillReference={removeAgentSkillReference}
             />
           </section>
         </div>
@@ -420,6 +441,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
               {squads.map((squad) => (
                 <div
                   key={squad.id}
+                  data-squad-id={squad.id}
                   className={cn(
                     "rounded-xl border p-3 transition-all",
                     squadForm.editingId === squad.id
@@ -486,6 +508,7 @@ export function AgentForm({
   saving,
   onSubmit,
   onToggleSkill,
+  onRemoveSkillReference = () => {},
 }: {
   form: AgentFormState;
   setForm: (updater: (current: AgentFormState) => AgentFormState) => void;
@@ -493,11 +516,16 @@ export function AgentForm({
   harnesses: HarnessDescriptor[];
   saving: boolean;
   onSubmit: (event: React.FormEvent) => void;
-  onToggleSkill: (skillId: string) => void;
+  onToggleSkill: (skill: SkillDocument) => void;
+  onRemoveSkillReference?: (reference: string) => void;
 }) {
   const argsError = agentFormArgsError(form);
   return (
-    <form onSubmit={onSubmit} className="mt-4 space-y-3 border-t border-[#ECECE9] pt-4">
+    <form
+      onSubmit={onSubmit}
+      data-agent-form
+      className="mt-4 space-y-3 border-t border-[#ECECE9] pt-4"
+    >
       <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
         <UserRound className="h-3.5 w-3.5" />
         {form.editingId ? `编辑 Agent · ${form.editingId}` : "创建 Agent"}
@@ -633,13 +661,17 @@ export function AgentForm({
       <Field label="Attached Skills">
         <div className="flex flex-wrap gap-1.5">
           {skills.map((skill) => {
-            const selected = form.skills.includes(skill.name);
+            // Legacy bindings may name the Skill by document id or by the
+            // folder/file stem instead of its declared name; all three resolve
+            // to the same Skill in the Daemon, so all three show as attached.
+            const selected = skillIsAttached(form.skills, skill);
             return (
               <button
                 key={skill.id}
                 type="button"
+                aria-pressed={selected}
                 title={`${skill.origin}${skill.overridesExternal ? ` · 覆盖 ${skill.overriddenExternalPaths.length} 个外部同名` : ""}`}
-                onClick={() => onToggleSkill(skill.name)}
+                onClick={() => onToggleSkill(skill)}
                 className={cn(
                   "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] transition-colors",
                   selected
@@ -667,6 +699,23 @@ export function AgentForm({
           {skills.length === 0 && (
             <span className="text-[11px] text-[#9A9AA0]">尚未发现 Skills</span>
           )}
+          {unmatchedSkillReferences(form.skills, skills).map((reference) => (
+            <span
+              key={`unmatched-${reference}`}
+              className="inline-flex items-center gap-1 rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2 py-0.5 font-mono text-[10.5px] text-[#92400E]"
+              title="这个引用没有匹配到任何已发现的 Skill（可能是手工写入的旧引用）"
+            >
+              {reference}
+              <button
+                type="button"
+                aria-label={`移除未匹配的 Skill 引用 ${reference}`}
+                onClick={() => onRemoveSkillReference(reference)}
+                className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-[#FDE68A]"
+              >
+                <X className="h-2.5 w-2.5" />
+              </button>
+            </span>
+          ))}
         </div>
       </Field>
 
@@ -720,7 +769,11 @@ export function SquadForm({
 }) {
   const memberCandidates = agents.filter((agent) => agent.id !== form.leader);
   return (
-    <form onSubmit={onSubmit} className="mt-4 space-y-3 border-t border-[#ECECE9] pt-4">
+    <form
+      onSubmit={onSubmit}
+      data-squad-form
+      className="mt-4 space-y-3 border-t border-[#ECECE9] pt-4"
+    >
       <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
         <Users className="h-3.5 w-3.5" />
         {form.editingId ? `编辑 Squad · ${form.editingId}` : "创建 Squad"}
@@ -770,6 +823,7 @@ export function SquadForm({
               <button
                 key={agent.id}
                 type="button"
+                aria-pressed={selected}
                 onClick={() => onToggleMember(agent.id)}
                 className={cn(
                   "rounded-full border px-2 py-0.5 text-[10.5px] transition-colors",

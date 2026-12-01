@@ -338,3 +338,22 @@ export interface HarnessAdapter {
     signal?: AbortSignal,
   ): AsyncIterable<HarnessStreamEvent>;
 }
+
+/**
+ * The Agent fields that are only valid for the Harness the Agent is bound to.
+ *
+ * `model` and `args` are Harness-specific (Claude's `--effort high` is not a
+ * Codex flag). When a follow-up turn or a Worker Run explicitly targets ANOTHER
+ * Harness, they are omitted entirely so a foreign flag can never reach a CLI
+ * that does not understand it.
+ */
+export function harnessScopedAgentOptions(
+  agent: { harness: HarnessId; model?: string; args: readonly string[] },
+  targetHarness: HarnessId,
+): { model?: string; args?: string[] } {
+  if (agent.harness !== targetHarness) return {};
+  return {
+    ...(agent.model ? { model: agent.model } : {}),
+    args: [...agent.args],
+  };
+}

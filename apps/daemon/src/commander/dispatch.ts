@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  harnessScopedAgentOptions,
   isInflightWorkerRunState,
   isTerminalMissionState,
   type ArtifactInspectInput,
@@ -760,8 +761,10 @@ export class WorkerDispatchService {
         objective: task.objective,
         contextPrompt: prepared.compiled.prompt,
         permissionMode: agent.permissionMode,
-        ...(agent.model ? { model: agent.model } : {}),
-        args: [...agent.args],
+        // A Worker Run may override the Agent's Harness. Model overrides and
+        // tuning flags belong to the BOUND Harness only, so a Codex run never
+        // receives Claude's `model` or `--effort high`.
+        ...harnessScopedAgentOptions(agent, harnessId),
         worktreePreference: agent.worktreePreference,
         continuity: {
           mode: "fresh",

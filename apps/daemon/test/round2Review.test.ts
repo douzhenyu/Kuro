@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import {
   lstat,
   chmod,
@@ -77,21 +75,6 @@ async function makeHome(
   });
   await homeRepo.init();
   return { homeRepoPath, homeRepo };
-}
-
-/** A PID whose process has definitely exited, so `kill(pid, 0)` throws ESRCH. */
-async function exitedPid(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "process.exit(0)"], {
-    stdio: "ignore",
-  });
-  const pid = child.pid;
-  assert.ok(pid);
-  await once(child, "exit");
-  return pid;
-}
-
-async function readJsonFile<T>(file: string): Promise<T> {
-  return JSON.parse(await readFile(file, "utf8")) as T;
 }
 
 /**
@@ -274,7 +257,7 @@ test("P1/S1: a failed delete restores a tracked file together with its staged in
 // P1 #2: cross-process lock
 // ---------------------------------------------------------------------------
 
-test("P1/S6: the lock lives in the real Git dir of a linked worktree and never reclaims a live PID", async (t) => {
+test("P1/S6: the kernel lock lives in the real Git dir of a linked worktree, never dirties status, and never steals a live holder", async (t) => {
   const root = await makeTempDir("linked-lock");
   t.after(() => removeDir(root));
   const repo = path.join(root, "repo");
@@ -301,85 +284,57 @@ test("P1/S6: the lock lives in the real Git dir of a linked worktree and never r
   const homeRepo = new HomeRepo({
     path: worktree,
     externalSkillsDirs: [],
-    lockTimeoutMs: 250,
+    lockTimeoutMs: 2_000,
   });
   await homeRepo.init();
 
-  const lockPath = path.join(gitDirectory, "kuro-home.lock");
-  // A dead owner's lock is reclaimed, proving the worktree mutation took it.
-  const deadPid = await exitedPid();
-  await writeFile(
-    lockPath,
-    JSON.stringify({
-      pid: deadPid,
-      token: "dead-token",
-      createdAt: "2000-01-01T00:00:00.000Z",
-    }),
-    "utf8",
-  );
+  // The lock database lives inside the Git directory: it is never a working-tree
+  // file, so it can neither appear in `git status` nor be committed.
+  const lockPath = path.join(gitDirectory, "kuro-home.lock.sqlite");
   const created = await homeRepo.createAgent({
     ...validAgent,
     id: "worktree-agent",
   });
   assert.equal(created.id, "worktree-agent");
-  assert.equal(await exists(lockPath), false, "the dead lock is gone again");
-
-  // A live owner is NEVER reclaimed, even when its payload is ancient.
-  await writeFile(
-    lockPath,
-    JSON.stringify({
-      pid: process.pid,
-      token: "live-token",
-      createdAt: "2000-01-01T00:00:00.000Z",
-    }),
-    "utf8",
-  );
-  await assert.rejects(
-    homeRepo.createAgent({ ...validAgent, id: "blocked-agent" }),
-    /Timed out waiting for the Home Repo mutation lock/,
-  );
+  assert.equal(await exists(lockPath), true);
   assert.equal(
-    (await readJsonFile<{ token: string }>(lockPath)).token,
-    "live-token",
-    "a live PID's lock is never stolen, whatever its age",
+    await exists(path.join(worktree, "kuro-home.lock.sqlite")),
+    false,
+    "the lock never appears in the working tree",
   );
-  assert.equal(await exists(path.join(worktree, "agents", "blocked-agent.md")), false);
-  await rm(lockPath, { force: true });
+  await cleanStatus(worktree);
 
-  // Release never unlinks another owner's lock (token mismatch).
-  const lock = new HomeRepoProcessLock(gitDirectory, 1_000);
-  const release = await lock.acquire();
-  await writeFile(
-    lockPath,
-    JSON.stringify({
-      pid: process.pid,
-      token: "someone-else",
-      createdAt: new Date().toISOString(),
-    }),
-    "utf8",
+  // A live kernel holder is NEVER stolen: acquisition times out honestly.
+  const holder = new HomeRepoProcessLock(gitDirectory, 1_000);
+  const release = await holder.acquire();
+  try {
+    await assert.rejects(
+      homeRepo.createAgent({ ...validAgent, id: "blocked-agent" }),
+      /Timed out waiting for the Home Repo mutation lock/,
+    );
+  } finally {
+    await release();
+  }
+  assert.equal(
+    await exists(path.join(worktree, "agents", "blocked-agent.md")),
+    false,
   );
+  // Release is idempotent and leaves the database (a stable inode) in place.
   await release();
+  assert.equal(await exists(lockPath), true);
   assert.equal(
-    await exists(lockPath),
-    true,
-    "release must not unlink a lock another owner has since published",
+    (await homeRepo.createAgent({ ...validAgent, id: "after-release" })).id,
+    "after-release",
   );
+  await cleanStatus(worktree);
 });
 
 test("P1/S6: a Home Repo boot takes the cross-process lock before any repair", async (t) => {
   const { homeRepoPath } = await makeHome(t, "init-lock");
   const gitDirectory = await gitGitDirectory(homeRepoPath);
   assert.ok(gitDirectory);
-  const lockPath = path.join(gitDirectory, "kuro-home.lock");
-  await writeFile(
-    lockPath,
-    JSON.stringify({
-      pid: process.pid,
-      token: "held-by-live-owner",
-      createdAt: new Date().toISOString(),
-    }),
-    "utf8",
-  );
+  const holder = new HomeRepoProcessLock(gitDirectory, 1_000);
+  const release = await holder.acquire();
   try {
     const second = new HomeRepo({
       path: homeRepoPath,
@@ -391,7 +346,7 @@ test("P1/S6: a Home Repo boot takes the cross-process lock before any repair", a
       /Timed out waiting for the Home Repo mutation lock/,
     );
   } finally {
-    await rm(lockPath, { force: true });
+    await release();
   }
 });
 

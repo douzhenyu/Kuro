@@ -34,7 +34,9 @@ import {
   refreshAgentForm,
   refreshSquadForm,
   removeArgument,
+  skillIsAttached,
   squadFormFromDefinition,
+  toggleDiscoveredSkill,
   updateArgument,
   worktreePreferenceOptions,
 } from "../src/components/squadStudioState.ts";
@@ -480,4 +482,109 @@ test("P1/S7 + Spec #8: a deleted Agent is pruned, stale refreshes are ignored, a
   ]);
   assert.equal(clean.remoteChanged, false);
   assert.equal(clean.form.revision, otherClient.revision);
+});
+
+test("P2/#4: a clean form adopts a remote update silently, while a dirty draft keeps its own baseline revision", async (t) => {
+  const { api } = await setup(t);
+  const created = await api.createAgent({
+    id: "baseline-agent",
+    name: "Baseline Agent",
+    role: "v1 role",
+    harness: "claude",
+    skills: [],
+    permissionMode: "read-only",
+    locked: false,
+    args: [],
+    worktreePreference: "auto",
+    instructions: "v1 instructions",
+  });
+
+  // The user opens the form but edits nothing, then another client updates the
+  // document. Refresh must adopt v2 fields AND v2 revision without a banner.
+  const opened = agentFormFromDefinition(created);
+  const v2 = await api.updateAgent(created.id, {
+    ...agentInputFromForm(opened),
+    role: "v2 role",
+    instructions: "v2 instructions",
+  });
+  const cleanRefresh = refreshAgentForm(opened, [v2]);
+  assert.equal(cleanRefresh.remoteChanged, false);
+  assert.equal(cleanRefresh.form.role, "v2 role");
+  assert.equal(cleanRefresh.form.instructions, "v2 instructions");
+  assert.equal(cleanRefresh.form.revision, v2.revision);
+  assert.equal(cleanRefresh.form.baseline?.role, "v2 role");
+
+  // Now the user edits locally, another client moves the server on, and the
+  // draft keeps BOTH its fields and its original expectedRevision.
+  const draft = { ...agentFormFromDefinition(v2), role: "unsaved local role" };
+  const v3 = await api.updateAgent(created.id, {
+    ...agentInputFromForm(agentFormFromDefinition(v2)),
+    instructions: "v3 instructions",
+  });
+  const dirtyRefresh = refreshAgentForm(draft, [v3]);
+  assert.equal(dirtyRefresh.remoteChanged, true);
+  assert.equal(dirtyRefresh.form.role, "unsaved local role");
+  assert.equal(dirtyRefresh.form.revision, v2.revision);
+
+  const conflict = await api
+    .updateAgent(created.id, agentInputFromForm(dirtyRefresh.form))
+    .then(
+      () => null,
+      (error: unknown) => error,
+    );
+  assert.ok(conflict instanceof KuroApiError);
+  assert.equal(conflict.code, "document_conflict");
+});
+
+test("P2/#10: a legacy Skill reference (id or stem) shows attached and toggling it off removes every match", () => {
+  const skill = externalSkill({
+    id: "skill-row-1",
+    name: "code-review",
+    relativePath: "review/SKILL.md",
+  });
+
+  // A hand-written binding names the folder stem, not the declared name.
+  const stemForm = {
+    ...agentFormFromDefinition(agent({ skills: ["review"] })),
+  };
+  assert.equal(skillIsAttached(stemForm.skills, skill), true);
+  assert.deepEqual(toggleDiscoveredSkill(stemForm.skills, skill), []);
+
+  // An id reference plus the stem both disappear on one toggle.
+  const mixed = ["skill-row-1", "review", "other"];
+  assert.deepEqual(toggleDiscoveredSkill(mixed, skill), ["other"]);
+
+  // Attaching writes the canonical declared name.
+  assert.deepEqual(toggleDiscoveredSkill([], skill), ["code-review"]);
+
+  const attachedMarkup = renderToStaticMarkup(
+    createElement(AgentForm, {
+      form: { ...EMPTY_AGENT_FORM, skills: ["review"] },
+      setForm: () => {},
+      skills: [skill],
+      harnesses: [],
+      saving: false,
+      onSubmit: () => {},
+      onToggleSkill: () => {},
+      onRemoveSkillReference: () => {},
+    }),
+  );
+  assert.match(attachedMarkup, /aria-pressed="true"/);
+  assert.match(attachedMarkup, /\/code-review/);
+
+  // An unmatched legacy reference is always visible and removable.
+  const unmatchedMarkup = renderToStaticMarkup(
+    createElement(AgentForm, {
+      form: { ...EMPTY_AGENT_FORM, skills: ["ghost-skill"] },
+      setForm: () => {},
+      skills: [skill],
+      harnesses: [],
+      saving: false,
+      onSubmit: () => {},
+      onToggleSkill: () => {},
+      onRemoveSkillReference: () => {},
+    }),
+  );
+  assert.match(unmatchedMarkup, /ghost-skill/);
+  assert.match(unmatchedMarkup, /移除未匹配的 Skill 引用 ghost-skill/);
 });

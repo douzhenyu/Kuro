@@ -30,6 +30,20 @@ export interface ParsedDocument<T> {
 
 const YAML_FENCES = ["---", "---yaml"] as const;
 
+/**
+ * The document's first line without a leading UTF-8 BOM, its trailing line
+ * ending, and any horizontal whitespace after the fence. Both the reader and
+ * the surgical writer must agree on exactly this definition, or a document
+ * with `---   ` or a BOM would parse in one place and be rejected in another.
+ */
+function openingFenceLine(raw: string): string {
+  const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const newline = content.indexOf("\n");
+  return (newline === -1 ? content : content.slice(0, newline))
+    .replace(/\r$/, "")
+    .replace(/[ \t]+$/, "");
+}
+
 function rejectInlineEngine(language: string) {
   return (): never => {
     throw new Error(`Refusing executable ${language} frontmatter`);
@@ -45,12 +59,9 @@ const YAML_ONLY_MATTER_OPTIONS = {
 } as const;
 
 function assertSafeFrontmatterFence(filePath: string, raw: string): void {
-  if (!raw.startsWith("---")) return;
-  const newline = raw.indexOf("\n");
-  const openingLine = (newline === -1 ? raw : raw.slice(0, newline)).replace(
-    /\r$/,
-    "",
-  );
+  const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  if (!content.startsWith("---")) return;
+  const openingLine = openingFenceLine(raw);
   if ((YAML_FENCES as readonly string[]).includes(openingLine)) return;
   throw new InvalidDocumentError(filePath, [
     `<frontmatter>: unsupported frontmatter fence ${JSON.stringify(openingLine)}; only --- and ---yaml are allowed`,

@@ -147,6 +147,13 @@ export const squadFrontmatterSchema = z
     leader: z.string().min(1),
     members: z.array(z.string().min(1)).default([]),
     description: z.string().default(""),
+    /**
+     * True only for a zero-member Solo Squad Kuro generated for a Project.
+     * A hand-authored or user-edited Squad never carries it, so a rebind cannot
+     * mistake the user's reusable Squad for a disposable generated one merely
+     * because of its file name.
+     */
+    generated: z.boolean().optional(),
   })
   .refine((squad) => !squad.members.includes(squad.leader), {
     message: "A Squad Leader cannot also be a subordinate member",

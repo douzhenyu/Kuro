@@ -20,10 +20,13 @@ import type { KuroApiClient } from "../lib/api";
  * all ordinary functions here.
  */
 
-export interface AgentFormState {
-  editingId: string | null;
-  /** Revision read when the form was opened, sent as `expectedRevision`. */
-  revision: string | null;
+/**
+ * The editable Agent fields. A form keeps a snapshot of exactly these values at
+ * the moment the document was loaded or last adopted from the server, so
+ * "dirty" is a comparison against the user's OWN baseline instead of whatever
+ * the server happens to return on the next refresh.
+ */
+export interface AgentFormValues {
   name: string;
   role: string;
   harness: HarnessId;
@@ -40,18 +43,32 @@ export interface AgentFormState {
   instructions: string;
 }
 
-export interface SquadFormState {
-  editingId: string | null;
-  revision: string | null;
+export interface SquadFormValues {
   name: string;
   leader: string;
   members: string[];
   description: string;
 }
 
+export interface AgentFormState extends AgentFormValues {
+  editingId: string | null;
+  /** Revision read when the form was opened, sent as `expectedRevision`. */
+  revision: string | null;
+  /** The fields exactly as loaded; `null` only for a brand-new empty form. */
+  baseline: AgentFormValues | null;
+}
+
+export interface SquadFormState extends SquadFormValues {
+  editingId: string | null;
+  revision: string | null;
+  /** The fields exactly as loaded; `null` only for a brand-new empty form. */
+  baseline: SquadFormValues | null;
+}
+
 export const EMPTY_AGENT_FORM: AgentFormState = {
   editingId: null,
   revision: null,
+  baseline: null,
   name: "",
   role: "",
   harness: "claude",
@@ -67,6 +84,7 @@ export const EMPTY_AGENT_FORM: AgentFormState = {
 export const EMPTY_SQUAD_FORM: SquadFormState = {
   editingId: null,
   revision: null,
+  baseline: null,
   name: "",
   leader: "",
   members: [],
@@ -134,10 +152,8 @@ export function applyPermissionMode(
   };
 }
 
-export function agentFormFromDefinition(agent: AgentDefinition): AgentFormState {
+function agentValuesFromDefinition(agent: AgentDefinition): AgentFormValues {
   return {
-    editingId: agent.id,
-    revision: agent.revision,
     name: agent.name,
     role: agent.role,
     harness: agent.harness,
@@ -151,10 +167,8 @@ export function agentFormFromDefinition(agent: AgentDefinition): AgentFormState 
   };
 }
 
-export function squadFormFromDefinition(squad: SquadDefinition): SquadFormState {
+function squadValuesFromDefinition(squad: SquadDefinition): SquadFormValues {
   return {
-    editingId: squad.id,
-    revision: squad.revision,
     name: squad.name,
     leader: squad.leader,
     members: [...squad.members],
@@ -162,10 +176,101 @@ export function squadFormFromDefinition(squad: SquadDefinition): SquadFormState 
   };
 }
 
+export function agentFormFromDefinition(agent: AgentDefinition): AgentFormState {
+  return {
+    editingId: agent.id,
+    revision: agent.revision,
+    baseline: agentValuesFromDefinition(agent),
+    ...agentValuesFromDefinition(agent),
+  };
+}
+
+export function squadFormFromDefinition(squad: SquadDefinition): SquadFormState {
+  return {
+    editingId: squad.id,
+    revision: squad.revision,
+    baseline: squadValuesFromDefinition(squad),
+    ...squadValuesFromDefinition(squad),
+  };
+}
+
 export function toggleSkill(skills: readonly string[], skillId: string): string[] {
   return skills.includes(skillId)
     ? skills.filter((id) => id !== skillId)
     : [...skills, skillId];
+}
+
+/**
+ * The folder (`review/SKILL.md` → `review`) or file (`review.md` → `review`)
+ * stem a legacy Agent binding may name instead of the declared Skill name. The
+ * Daemon resolves Skills through exactly this same fallback (`missionContext.ts`),
+ * so the Studio must show the same attachment as attached.
+ */
+export function skillStem(skill: Pick<SkillDocument, "id" | "relativePath">): string {
+  const parts = skill.relativePath.split("/");
+  const last = parts[parts.length - 1] ?? "";
+  if (last === "SKILL.md") return parts[parts.length - 2] ?? skill.id;
+  return last.replace(/\.md$/, "");
+}
+
+/** True when a stored Agent reference names this discovered Skill. */
+export function skillReferenceMatches(
+  reference: string,
+  skill: Pick<SkillDocument, "id" | "name" | "relativePath">,
+): boolean {
+  return (
+    reference === skill.name ||
+    reference === skill.id ||
+    reference === skillStem(skill)
+  );
+}
+
+/** True when the Agent draft already attaches this discovered Skill. */
+export function skillIsAttached(
+  skills: readonly string[],
+  skill: Pick<SkillDocument, "id" | "name" | "relativePath">,
+): boolean {
+  return skills.some((reference) => skillReferenceMatches(reference, skill));
+}
+
+/**
+ * Toggles a discovered Skill OFF by removing EVERY reference that resolves to
+ * it (declared name, document id, and legacy stem), so a stale legacy ref can
+ * never survive behind a visible "detached" state. Attaching writes the
+ * canonical declared `name`.
+ */
+export function toggleDiscoveredSkill(
+  skills: readonly string[],
+  skill: Pick<SkillDocument, "id" | "name" | "relativePath">,
+): string[] {
+  if (skillIsAttached(skills, skill)) {
+    return skills.filter(
+      (reference) => !skillReferenceMatches(reference, skill),
+    );
+  }
+  return [...skills, skill.name];
+}
+
+/** Removes one exact reference, used by an unmatched legacy chip. */
+export function removeSkillReference(
+  skills: readonly string[],
+  reference: string,
+): string[] {
+  return skills.filter((entry) => entry !== reference);
+}
+
+/**
+ * References the merged Skill pool cannot resolve at all. They are rendered as
+ * removable chips so a hand-edited stub can always be seen and cleaned up.
+ */
+export function unmatchedSkillReferences(
+  skills: readonly string[],
+  discovered: readonly Pick<SkillDocument, "id" | "name" | "relativePath">[],
+): string[] {
+  return skills.filter(
+    (reference) =>
+      !discovered.some((skill) => skillReferenceMatches(reference, skill)),
+  );
 }
 
 export function toggleMember(
@@ -177,57 +282,51 @@ export function toggleMember(
     : [...members, agentId];
 }
 
-/** True when two Agent drafts hold the same editable values (revision aside). */
-function agentFieldsEqual(a: AgentFormState, b: AgentFormState): boolean {
+/** True when an Agent draft differs from the fields it was loaded with. */
+function agentValuesEqual(
+  form: AgentFormValues,
+  baseline: AgentFormValues,
+): boolean {
   return (
-    a.editingId === b.editingId &&
-    a.name === b.name &&
-    a.role === b.role &&
-    a.harness === b.harness &&
-    a.model === b.model &&
-    a.args.length === b.args.length &&
-    a.args.every((value, index) => value === b.args[index]) &&
-    a.skills.length === b.skills.length &&
-    a.skills.every((value, index) => value === b.skills[index]) &&
-    a.permissionMode === b.permissionMode &&
-    a.worktreePreference === b.worktreePreference &&
-    a.locked === b.locked &&
-    a.instructions === b.instructions
+    form.name === baseline.name &&
+    form.role === baseline.role &&
+    form.harness === baseline.harness &&
+    form.model === baseline.model &&
+    form.args.length === baseline.args.length &&
+    form.args.every((value, index) => value === baseline.args[index]) &&
+    form.skills.length === baseline.skills.length &&
+    form.skills.every((value, index) => value === baseline.skills[index]) &&
+    form.permissionMode === baseline.permissionMode &&
+    form.worktreePreference === baseline.worktreePreference &&
+    form.locked === baseline.locked &&
+    form.instructions === baseline.instructions
   );
 }
 
-/** True when two Squad drafts hold the same editable values (revision aside). */
-function squadFieldsEqual(a: SquadFormState, b: SquadFormState): boolean {
+/** True when a Squad draft differs from the fields it was loaded with. */
+function squadValuesEqual(
+  form: SquadFormValues,
+  baseline: SquadFormValues,
+): boolean {
   return (
-    a.editingId === b.editingId &&
-    a.name === b.name &&
-    a.leader === b.leader &&
-    a.members.length === b.members.length &&
-    a.members.every((value, index) => value === b.members[index]) &&
-    a.description === b.description
+    form.name === baseline.name &&
+    form.leader === baseline.leader &&
+    form.members.length === baseline.members.length &&
+    form.members.every((value, index) => value === baseline.members[index]) &&
+    form.description === baseline.description
   );
 }
 
-/** True when the form holds unsaved edits against the loaded document. */
-export function agentFormIsDirty(
-  form: AgentFormState,
-  agents: readonly AgentDefinition[],
-): boolean {
-  if (!form.editingId) return false;
-  const fresh = agents.find((agent) => agent.id === form.editingId);
-  if (!fresh) return false;
-  return !agentFieldsEqual(form, agentFormFromDefinition(fresh));
+/** True when the Agent form holds unsaved edits against its loaded baseline. */
+export function agentFormIsDirty(form: AgentFormState): boolean {
+  if (!form.editingId || form.baseline === null) return false;
+  return !agentValuesEqual(form, form.baseline);
 }
 
-/** True when the Squad form holds unsaved edits against the loaded document. */
-export function squadFormIsDirty(
-  form: SquadFormState,
-  squads: readonly SquadDefinition[],
-): boolean {
-  if (!form.editingId) return false;
-  const fresh = squads.find((squad) => squad.id === form.editingId);
-  if (!fresh) return false;
-  return !squadFieldsEqual(form, squadFormFromDefinition(fresh));
+/** True when the Squad form holds unsaved edits against its loaded baseline. */
+export function squadFormIsDirty(form: SquadFormState): boolean {
+  if (!form.editingId || form.baseline === null) return false;
+  return !squadValuesEqual(form, form.baseline);
 }
 
 export interface FormRefreshResult<TForm> {
@@ -252,9 +351,11 @@ export function refreshAgentForm(
   if (!current.editingId) return { form: current, remoteChanged: false };
   const fresh = agents.find((agent) => agent.id === current.editingId);
   if (!fresh) return { form: EMPTY_AGENT_FORM, remoteChanged: false };
-  const baseline = agentFormFromDefinition(fresh);
-  if (agentFieldsEqual(current, baseline)) {
-    return { form: baseline, remoteChanged: false };
+  // The dirty decision is made against the baseline the user loaded, NOT
+  // against the server document just fetched. A user who touched nothing must
+  // adopt a remote update silently instead of seeing a false conflict banner.
+  if (!agentFormIsDirty(current)) {
+    return { form: agentFormFromDefinition(fresh), remoteChanged: false };
   }
   if (current.revision === fresh.revision) {
     return { form: current, remoteChanged: false };
@@ -262,7 +363,7 @@ export function refreshAgentForm(
   return { form: current, remoteChanged: true };
 }
 
-/** Squad counterpart of `refreshAgentForm`; same conflict-safe rules. */
+/** Squad counterpart of `refreshAgentForm`; same baseline-based rules. */
 export function refreshSquadForm(
   current: SquadFormState,
   squads: readonly SquadDefinition[],
@@ -270,9 +371,8 @@ export function refreshSquadForm(
   if (!current.editingId) return { form: current, remoteChanged: false };
   const fresh = squads.find((squad) => squad.id === current.editingId);
   if (!fresh) return { form: EMPTY_SQUAD_FORM, remoteChanged: false };
-  const baseline = squadFormFromDefinition(fresh);
-  if (squadFieldsEqual(current, baseline)) {
-    return { form: baseline, remoteChanged: false };
+  if (!squadFormIsDirty(current)) {
+    return { form: squadFormFromDefinition(fresh), remoteChanged: false };
   }
   if (current.revision === fresh.revision) {
     return { form: current, remoteChanged: false };

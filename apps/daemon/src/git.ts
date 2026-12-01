@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
@@ -495,69 +495,143 @@ export async function gitTrackedPaths(
 }
 
 /**
- * One path's exact Git index entry: the POSIX mode and the blob it points at.
- * A caller that mutates a document snapshots this before touching disk so a
- * rollback can restore the user's own staged version instead of discarding it.
+ * One path's exact Git index entry: the POSIX mode, the blob it points at, and
+ * the merge stage it belongs to (`0` for a normal entry, `1`–`3` for the
+ * base/ours/theirs entries of an unmerged path). A caller that mutates a
+ * document snapshots every entry before touching disk so a rollback can restore
+ * the user's own staged version instead of discarding it.
  */
 export interface GitIndexEntry {
   mode: string;
   sha: string;
+  stage: number;
 }
 
 /**
- * Reads the index entry for exactly one path, or `null` when Git does not track
- * it. `--literal-pathspecs` keeps a hand-authored name such as `notes/[a].md`
- * from matching a sibling, and `-z` keeps non-ASCII names byte-identical.
+ * Reads EVERY index entry for exactly one path. A path in the middle of a merge
+ * conflict has no stage-0 entry at all: Git records stages 1/2/3 instead, and a
+ * reader that only looks for stage 0 would report "untracked" while silently
+ * collapsing the conflict on the next write. `--literal-pathspecs` keeps a
+ * hand-authored name such as `notes/[a].md` from matching a sibling, and `-z`
+ * keeps non-ASCII names byte-identical.
  */
-export async function gitIndexEntry(
+export async function gitIndexEntries(
   cwd: string,
   relativePath: string,
-): Promise<GitIndexEntry | null> {
+): Promise<GitIndexEntry[]> {
   const output = await git(
     cwd,
     [LITERAL_PATHSPECS, "ls-files", "--stage", "-z", "--", relativePath],
     { trim: false },
   );
-  const entry = splitNulSeparated(output)[0];
-  if (!entry) return null;
-  const tab = entry.indexOf("\t");
-  if (tab === -1) return null;
-  // `<mode> <sha> <stage>`; only stage 0 is ever written by a Home Repo mutation.
-  const [mode, sha, stage] = entry.slice(0, tab).split(" ");
-  if (!mode || !sha || stage !== "0") return null;
-  return { mode, sha };
+  const entries: GitIndexEntry[] = [];
+  for (const entry of splitNulSeparated(output)) {
+    const tab = entry.indexOf("\t");
+    if (tab === -1) continue;
+    const [mode, sha, stage] = entry.slice(0, tab).split(" ");
+    if (!mode || !sha || stage === undefined) continue;
+    const parsedStage = Number.parseInt(stage, 10);
+    if (!Number.isInteger(parsedStage) || parsedStage < 0 || parsedStage > 3) {
+      continue;
+    }
+    entries.push({ mode, sha, stage: parsedStage });
+  }
+  return entries;
+}
+
+/** True when Git reports the path as an unresolved merge conflict. */
+export function hasUnmergedEntries(entries: readonly GitIndexEntry[]): boolean {
+  return entries.some((entry) => entry.stage !== 0);
 }
 
 /**
- * Restores exactly one path's prior index entry.
+ * Runs a Git subcommand with a payload on stdin. `update-index --index-info`
+ * reads index records from stdin, which `execFile` cannot supply without a
+ * shell — and a shell would make a hand-authored path an injection vector.
+ */
+async function gitWithStdin(
+  cwd: string,
+  args: readonly string[],
+  input: string,
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn("git", [...args], {
+      cwd,
+      env: gitEnvironment(),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(new GitCommandError(args, cwd, stderr, error));
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      settled = true;
+      if (code === 0) resolve(stdout);
+      else reject(new GitCommandError(args, cwd, stderr));
+    });
+    child.stdin.on("error", () => {
+      // A Git that exits before reading stdin reports the real failure on
+      // `close`; an EPIPE here must never mask it.
+    });
+    child.stdin.end(input, "utf8");
+  });
+}
+
+const EMPTY_BLOB_SHA = "0".repeat(40);
+
+/**
+ * Restores exactly one path's prior index state.
  *
  * `git reset HEAD -- <path>` is deliberately never used: it resets the path to
  * `HEAD`, which silently destroys a staged version the user had already built
- * up before Kuro touched the file. `update-index --cacheinfo` puts the exact
- * blob back, and a path Git did not track is removed from the index again.
+ * up before Kuro touched the file. `update-index --index-info` puts every saved
+ * entry back verbatim — including all three merge-conflict stages — and a path
+ * Git did not track is removed from the index again.
+ *
+ * `git rm --cached` refuses when the staged bytes differ from BOTH `HEAD` and
+ * the restored working-tree bytes, so `--force` (and `--ignore-unmatch` for a
+ * path that is not in the index) is required for an untracked rollback to leave
+ * the path completely unstaged.
  */
-export async function gitRestoreIndexEntry(
+export async function gitRestoreIndexEntries(
   cwd: string,
   relativePath: string,
-  entry: GitIndexEntry | null,
+  entries: readonly GitIndexEntry[],
 ): Promise<void> {
-  if (entry === null) {
+  if (entries.length === 0) {
     await git(cwd, [
       LITERAL_PATHSPECS,
       "rm",
       "--cached",
+      "--force",
       "--ignore-unmatch",
       "--",
       relativePath,
     ]);
     return;
   }
-  await git(cwd, [
-    "update-index",
-    "--add",
-    "--cacheinfo",
-    `${entry.mode},${entry.sha},${relativePath}`,
-  ]);
+  // The leading mode-0 record clears every current entry (including a stage-0
+  // entry the mutation staged); the records after it rebuild the exact prior
+  // state, stages included. Both forms are newline/TAB terminated, so a path is
+  // taken literally and never re-parsed as a pathspec.
+  const lines = [`0 ${EMPTY_BLOB_SHA}\t${relativePath}`];
+  for (const entry of entries) {
+    lines.push(`${entry.mode} ${entry.sha} ${entry.stage}\t${relativePath}`);
+  }
+  await gitWithStdin(cwd, ["update-index", "--index-info"], `${lines.join("\n")}\n`);
 }
 
 export interface GitWorkspaceState {
