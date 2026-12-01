@@ -9,7 +9,7 @@ export function describeWorkbenchError(error: unknown): string {
   if (error instanceof KuroApiError) {
     switch (error.code) {
       case "unauthorized":
-        return "缺少人类控制令牌（control token）：请在 Desktop 的开发代理或嵌入客户端中配置后再试。";
+        return "缺少人类控制令牌（control token）：请在会话解锁弹窗中输入或通过宿主客户端注入后再试。";
       case "mission_in_flight":
         return "Mission 正在运行中；请在 Worker 抽屉中插话，或等待当前 Leader Session 结束。";
       case "invalid_mission_state":

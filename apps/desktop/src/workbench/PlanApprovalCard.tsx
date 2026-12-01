@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Coins, Pencil, ShieldQuestion, X } from "lucide-react";
+import { Check, Coins, ShieldQuestion, X } from "lucide-react";
 import type { AgentDefinition, MissionPlanRecord } from "@kuro/core";
 import { Card, PrimaryButton, SecondaryButton, SectionLabel } from "./ui";
 
@@ -28,7 +28,7 @@ export function PlanApprovalCard({
   onReject: (reason?: string) => void;
 }) {
   const [note, setNote] = useState("");
-  const [editing, setEditing] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
   const decided = plan.state !== "pending";
   const agentName = (agentId: string) =>
     agents.find((agent) => agent.id === agentId)?.name ?? agentId;
@@ -94,14 +94,14 @@ export function PlanApprovalCard({
               决定备注：{plan.decisionNote}
             </p>
           )
-        ) : editing ? (
+        ) : rejecting ? (
           <div className="space-y-2">
             <textarea
               value={note}
               onChange={(event) => setNote(event.target.value)}
               rows={2}
               aria-label="拒绝 Dispatch Plan 的原因"
-              placeholder="说明要调整的范围或成本，Leader 会据此重新规划"
+              placeholder="说明拒绝原因及希望调整的范围或成本，Leader 会据此重新规划"
               className="w-full resize-none rounded-lg border border-[#E4E4E0] px-2.5 py-2 text-[12px] text-[#1D1D1F] placeholder-[#9A9AA0] focus:border-[#B8B8B3] focus:outline-none"
             />
             <div className="flex items-center gap-2">
@@ -113,7 +113,7 @@ export function PlanApprovalCard({
                 <X className="h-3.5 w-3.5" />
                 确认拒绝
               </SecondaryButton>
-              <SecondaryButton onClick={() => setEditing(false)}>
+              <SecondaryButton onClick={() => setRejecting(false)}>
                 取消
               </SecondaryButton>
             </div>
@@ -131,10 +131,10 @@ export function PlanApprovalCard({
             <SecondaryButton
               testId="plan-reject"
               disabled={pending}
-              onClick={() => setEditing(true)}
+              onClick={() => setRejecting(true)}
             >
-              <Pencil className="h-3.5 w-3.5" />
-              要求调整
+              <X className="h-3.5 w-3.5" />
+              拒绝并要求重规划
             </SecondaryButton>
             <span className="text-[10.5px] text-[#9A9AA0]">
               批准是唯一会启动 Worker Run 的路径
