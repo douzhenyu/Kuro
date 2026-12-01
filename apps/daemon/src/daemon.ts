@@ -12,6 +12,8 @@ import { MissionDeliveryService } from "./commander/delivery.ts";
 import { CommanderMcpEndpoint } from "./commander/mcp.ts";
 import { MissionPlanService } from "./commander/plan.ts";
 import { WorkerDispatchService } from "./commander/dispatch.ts";
+import { WorkerInterventionService } from "./commander/intervention.ts";
+import { PermissionGateService } from "./commander/permissions.ts";
 import {
   WorktreeManager,
   defaultWorktreesRoot,
@@ -21,6 +23,7 @@ import { gitEnclosingRepository } from "./git.ts";
 import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
 import { LocalHarnessDiscovery } from "./harness/discovery.ts";
 import { HarnessAdapterRegistry } from "./harness/registry.ts";
+import { LeaderInterjectionChannels } from "./harness/liveChannel.ts";
 import { HARNESS_SPECS, descriptorFor } from "./harness/specs.ts";
 import { HomeRepo, assertExternalSkillRootsSafe } from "./homeRepo.ts";
 import { createHttpApp } from "./http.ts";
@@ -95,6 +98,9 @@ export class KuroDaemon {
   readonly plans: MissionPlanService;
   readonly delivery: MissionDeliveryService;
   readonly commander: CommanderMcpEndpoint;
+  readonly permissions: PermissionGateService;
+  readonly interventions: WorkerInterventionService;
+  readonly leaderChannels: LeaderInterjectionChannels;
   readonly bus: MissionEventBus;
   readonly app: Hono;
   readonly descriptors: readonly HarnessDescriptor[];
@@ -121,6 +127,9 @@ export class KuroDaemon {
     plans: MissionPlanService;
     delivery: MissionDeliveryService;
     commander: CommanderMcpEndpoint;
+    permissions: PermissionGateService;
+    interventions: WorkerInterventionService;
+    leaderChannels: LeaderInterjectionChannels;
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
     recovery: InterruptedRecoverySummary;
@@ -137,6 +146,9 @@ export class KuroDaemon {
     this.plans = params.plans;
     this.delivery = params.delivery;
     this.commander = params.commander;
+    this.permissions = params.permissions;
+    this.interventions = params.interventions;
+    this.leaderChannels = params.leaderChannels;
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
     this.recovery = params.recovery;
@@ -148,6 +160,8 @@ export class KuroDaemon {
       plans: this.plans,
       delivery: this.delivery,
       commander: this.commander,
+      permissions: this.permissions,
+      interventions: this.interventions,
       descriptors: this.descriptors,
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
@@ -261,14 +275,18 @@ export class KuroDaemon {
     if (server) await closeServer(server);
 
     // A Leader blocked on plan approval must be released before the drain, or
-    // shutdown waits for a human decision that will never arrive.
+    // shutdown waits for a human decision that will never arrive. Pending
+    // permission gates and Leader pipes are released the same way.
     this.plans.abortAll();
+    this.permissions.abortAll();
+    this.interventions.beginShutdown();
     this.runner.abortAll();
     await this.runner.settledAll();
     // Worker Runs outlive a failed Leader turn only until they are aborted; drain
     // them so no spawned child process or worktree survives the store closing.
     this.dispatch.abortAll();
     await this.dispatch.settledAll();
+    this.leaderChannels.closeAll();
     this.bus.clear();
     // Closing the store releases SQLite's exclusive inode lock immediately.
     this.store.close();
@@ -382,6 +400,12 @@ export async function createDaemon(
     // only read once a Mission can actually start.
     let daemon: KuroDaemon | null = null;
     const bus = new MissionEventBus();
+    const leaderChannels = new LeaderInterjectionChannels();
+    const permissions = new PermissionGateService({
+      store,
+      bus,
+      idFactory: options.idFactory,
+    });
     const context = new MissionContextService({
       store,
       homeRepo,
@@ -446,6 +470,7 @@ export async function createDaemon(
       context,
       worktrees,
       auth: commanderAuth,
+      permissions,
       idFactory: options.idFactory,
       ...(options.defaultWorkerTimeoutMs !== undefined
         ? { defaultTimeoutMs: options.defaultWorkerTimeoutMs }
@@ -460,6 +485,7 @@ export async function createDaemon(
       dispatch,
       worktrees,
       commanderAuth,
+      leaderChannels,
       // Only a listening Daemon exposes the Commander endpoint to a follow-up.
       commanderBaseUrl: () => daemon?.url() ?? null,
       idFactory: options.idFactory,
@@ -473,9 +499,18 @@ export async function createDaemon(
       dispatch,
       worktrees,
       commanderAuth,
+      leaderChannels,
       commanderBaseUrl: () => daemon?.url() ?? null,
       idFactory: options.idFactory,
       now: options.now,
+    });
+    const interventions = new WorkerInterventionService({
+      store,
+      bus,
+      dispatch,
+      adapters,
+      leaderChannels,
+      idFactory: options.idFactory,
     });
     const plans = new MissionPlanService({
       store,
@@ -504,6 +539,7 @@ export async function createDaemon(
       dispatch,
       plans,
       delivery,
+      interventions,
       auth: commanderAuth,
     });
     // The delivery boundary is constructed after the runner (it depends on the
@@ -523,6 +559,9 @@ export async function createDaemon(
       plans,
       delivery,
       commander,
+      permissions,
+      interventions,
+      leaderChannels,
       adapters,
       descriptors,
       recovery,

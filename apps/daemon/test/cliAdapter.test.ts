@@ -842,12 +842,19 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.equal(claudeArgs[claudeArgs.indexOf("--permission-mode") + 1], "acceptEdits");
   assert.equal(
     claudeArgs[claudeArgs.indexOf("--tools") + 1],
-    "Read,Edit,Write,Glob,Grep",
-    "a writable Claude worker is confined to workspace file edits",
+    "Read,Edit,Write,Glob,Grep,Bash",
+    "a writable Claude worker may edit and run routine shell commands",
+  );
+  const allowedIndex = claudeArgs.indexOf("--allowedTools");
+  assert.ok(allowedIndex > 0, "writable Claude must pre-approve routine shell tools");
+  const allowedTools = (claudeArgs[allowedIndex + 1] ?? "").split(",");
+  assert.ok(
+    allowedTools.includes("Bash(pnpm test:*)"),
+    "the routine test command must be non-interactively approved",
   );
   assert.ok(
-    !(claudeArgs[claudeArgs.indexOf("--tools") + 1] ?? "").includes("Bash"),
-    "no host-authority shell tool is exposed to a writable worker",
+    allowedTools.every((tool) => !tool.includes("*:*")),
+    "no wildcard shell approval may be granted",
   );
 
   const claudeReadOnly = fakeSpawn({
@@ -903,11 +910,14 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.equal(writablePermission.glob, "allow");
   assert.equal(writablePermission.grep, "allow");
   assert.equal(writablePermission.list, "allow");
+  const writableBash = writablePermission.bash as Record<string, string>;
+  assert.equal(writableBash["*"], "deny");
   assert.equal(
-    writablePermission.bash,
-    "deny",
-    "a writable OpenCode worker must not run host shell commands",
+    writableBash["pnpm test*"],
+    "allow",
+    "the routine test command runs without an interactive prompt",
   );
+  assert.equal(writableBash["git push*"], undefined);
   assert.equal(writablePermission.external_directory, "deny");
 
   const opencodeReadOnly = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
@@ -997,6 +1007,7 @@ test("a Claude Leader Session receives an authenticated Commander --mcp-config a
       "mcp__kuro-commander__worker_dispatch",
       "mcp__kuro-commander__worker_status",
       "mcp__kuro-commander__worker_cancel",
+      "mcp__kuro-commander__worker_message",
       "mcp__kuro-commander__artifact_inspect",
       "mcp__kuro-commander__mission_verify",
       "mcp__kuro-commander__mission_integrate",

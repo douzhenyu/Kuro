@@ -1,6 +1,10 @@
 import { z } from "zod";
 import type { HandoffReason, MissionResumeMode } from "./continuity.ts";
 import type { HarnessId } from "./domain.ts";
+import type {
+  HarnessInterjection,
+  HarnessPermissionGate,
+} from "./permission.ts";
 import type { AgentWorktreePreference } from "./workspace.ts";
 
 /** Every Harness Kuro negotiates with (ADR-0008). */
@@ -315,6 +319,18 @@ export interface HarnessRunRequest {
   worktreePreference?: AgentWorktreePreference;
   /** Mission-scoped Commander MCP endpoints a Leader Session may call. */
   mcpServers?: readonly HarnessMcpServer[];
+  /**
+   * The Daemon-owned authorization gate (ADR-0007). An adapter asks before an
+   * action that is not routine inside its isolated worktree; the Daemon pauses
+   * the run until the user answers, independently of plan approval.
+   */
+  permissionGate?: HarnessPermissionGate;
+  /**
+   * Live user interjections for this run. Only provided when the adapter
+   * declares `liveInterjection`; otherwise the Daemon degrades the message to
+   * a queued, stop-and-resume, or cancel-and-redispatch strategy.
+   */
+  interjections?: AsyncIterable<HarnessInterjection>;
 }
 
 /** Structured stream emitted by a Harness adapter while a Worker Run executes. */

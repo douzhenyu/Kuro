@@ -4,6 +4,8 @@ import {
   COMMANDER_MCP_SERVER_NAME,
   COMMANDER_TOOL_NAMES,
   assertAgentArgsSafe,
+  claudeRoutineBashTools,
+  openCodeBashPermission,
   type AgentPermissionMode,
   type AgentWorktreePreference,
   type HarnessCapabilities,
@@ -146,7 +148,9 @@ const OPENCODE_WRITABLE_PERMISSION = {
   list: "allow",
   edit: "allow",
   write: "allow",
-  bash: "deny",
+  // Only the routine test/lint/build allowlist runs without a prompt; every
+  // other Bash command is denied natively rather than waiting on terminal stdin.
+  bash: openCodeBashPermission("allow"),
   webfetch: "deny",
   websearch: "deny",
   task: "deny",
@@ -172,11 +176,18 @@ export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 
 /**
  * Tools a writable Worker Run may use inside its disposable Daemon worktree.
- * Shell execution is deliberately absent: a writable worker is confined to
- * workspace file edits until Issue #7 adds explicit command gating, so it can
- * never acquire host authority or hang on an unapproved approval prompt.
+ * Bash is available only through the routine-command allowlist below, which is
+ * what lets a worker run tests, lint, and typecheck non-interactively while
+ * anything outside that list still needs the Daemon's explicit gate.
  */
-export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep";
+export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash";
+
+/**
+ * Non-interactive Bash approval list for a writable Claude Worker Run. Claude
+ * Code denies any Bash command outside these entries in `-p` mode instead of
+ * waiting on a terminal `y/n` prompt, so a background run can never hang.
+ */
+export const CLAUDE_WRITABLE_ALLOWED_TOOLS = claudeRoutineBashTools().join(",");
 
 /**
  * Every Commander tool a Squad Leader Session may call. They are passed as
@@ -294,6 +305,13 @@ export function cliInvocationFor(
           // writable Worker Run is already inside a disposable Daemon worktree.
           "--tools",
           writable ? CLAUDE_WRITABLE_TOOLS : CLAUDE_READ_ONLY_TOOLS,
+          // A writable run pre-approves only routine test/lint/build shell
+          // commands; anything else is denied non-interactively instead of
+          // blocking on a `y/n` prompt. A Commander Leader Session (read-only)
+          // keeps its own pre-approved tool list below.
+          ...(writable
+            ? ["--allowedTools", CLAUDE_WRITABLE_ALLOWED_TOOLS]
+            : []),
           // `--safe-mode` prevents every MCP server from loading, so a Commander
           // Leader Session instead pins exactly Kuro's server with
           // `--strict-mcp-config` and pre-approves its tools. Those runs

@@ -6,6 +6,12 @@ import {
   type AgentPermissionMode,
 } from "./harness.ts";
 import {
+  humanInterventionRecordSchema,
+  humanInterventionStrategySchema,
+  type HumanInterventionRecord,
+  type HumanInterventionStrategy,
+} from "./permission.ts";
+import {
   acceptanceActionSchema,
   changeSetRecordSchema,
   costTierSchema,
@@ -52,6 +58,7 @@ export const COMMANDER_TOOL_NAMES = [
   "worker_dispatch",
   "worker_status",
   "worker_cancel",
+  "worker_message",
   "artifact_inspect",
   "mission_verify",
   "mission_integrate",
@@ -124,6 +131,27 @@ export const workerCancelInputSchema = z.object({
 
 export type WorkerCancelInput = z.infer<typeof workerCancelInputSchema>;
 
+export const workerMessageInputSchema = z.object({
+  workerRunId: z.string().trim().min(1),
+  message: z.string().trim().min(1).max(4000),
+});
+
+export type WorkerMessageInput = z.infer<typeof workerMessageInputSchema>;
+
+export interface WorkerMessageResult {
+  missionId: string;
+  workerRun: WorkerRunView;
+  /** Which `HarnessCapabilities` degradation applied to this message. */
+  strategy: HumanInterventionStrategy;
+  /** True when the message reached the running Harness live. */
+  deliveredLive: boolean;
+  /** True when the Mission's Leader Session received a live notice. */
+  leaderNotified: boolean;
+  intervention: HumanInterventionRecord;
+  /** The follow-up Worker Run the strategy started, when one exists. */
+  followUpWorkerRunId: string | null;
+}
+
 export const artifactInspectInputSchema = z
   .object({
     changeSetId: z.string().trim().min(1).optional(),
@@ -182,6 +210,16 @@ export const workerRunViewSchema = z.object({
   branch: z.string().min(1).nullable(),
   changeSetId: z.string().min(1).nullable(),
   summary: z.string().nullable(),
+});
+
+export const workerMessageResultSchema = z.object({
+  missionId: z.string().min(1),
+  workerRun: workerRunViewSchema,
+  strategy: humanInterventionStrategySchema,
+  deliveredLive: z.boolean(),
+  leaderNotified: z.boolean(),
+  intervention: humanInterventionRecordSchema,
+  followUpWorkerRunId: z.string().min(1).nullable(),
 });
 
 export interface ArtifactInspectResult {

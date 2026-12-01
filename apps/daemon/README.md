@@ -88,11 +88,15 @@ fallback). Existing Agent documents are never rewritten.
 | GET | `/api/projects/:id/notes` | Markdown notes stored beside a Project binding in the Home Repo |
 | GET/POST | `/api/missions` | List or start a Solo or Squad Mission |
 | GET | `/api/missions/:id` | Persisted Mission, Tasks, Worker Runs, ChangeSets, Friction, and events |
-| ALL | `/mcp/missions/:id` | Mission-scoped Commander MCP endpoint (`squad_list`, `worker_dispatch`, `worker_status`, `worker_cancel`, `artifact_inspect`) |
+| ALL | `/mcp/missions/:id` | Mission-scoped Commander MCP endpoint (`squad_list`, `worker_dispatch`, `worker_status`, `worker_cancel`, `worker_message`, `artifact_inspect`, `mission_verify`, `mission_integrate`, `mission_complete`) |
 | GET | `/api/missions/:id/worker-runs` | Worker Run attempts with their Context Snapshot, worktree, branch, and attempt number |
 | GET | `/api/missions/:id/changesets` | Commit-bounded ChangeSets produced by the Mission |
 | GET | `/api/missions/:id/changesets/:changeSetId` | Inspect one ChangeSet (`baseCommit`, `headCommit`, `changedFiles`, `diffStat`, `patch`) |
 | GET | `/api/missions/:id/worker-runs/:workerRunId/changeset` | The ChangeSet one Worker Run produced |
+| POST | `/api/missions/:id/worker-runs/:workerRunId/message` | Send a live user interjection to a running Worker Run (capability-degraded: direct, queued, stop-and-resume, cancel-and-redispatch) |
+| GET | `/api/missions/:id/interventions` | Recorded `HumanIntervention` signals with their applied strategy and Leader synchronization flag |
+| GET | `/api/missions/:id/permission-requests` | Explicit authorization requests, optionally filtered by `workerRunId` |
+| POST | `/api/missions/:id/permission-requests/:requestId/decision` | Answer one pending request with `allow` or `deny`, independent of plan approval |
 | GET | `/api/missions/:id/friction` | Structured Friction evidence recorded for the Mission |
 | GET/POST | `/api/missions/:id/turns` | List canonical turns or run a follow-up Leader turn (native resume or Handoff Packet fallback) |
 | GET | `/api/missions/:id/brief` | Read the Daemon-maintained Mission Brief |
@@ -168,10 +172,19 @@ and injects a `Handoff Packet` from the Daemon's canonical transcript.
 
 | Harness | Command shape | Read-only boundary |
 | --- | --- | --- |
-| Claude Code | `-p --verbose --output-format stream-json --permission-mode <plan\|acceptEdits> --tools <Read,Grep,Glob\|Read,Edit,Write,Glob,Grep> [--safe-mode --disallowedTools mcp__* \| --strict-mcp-config --mcp-config <Commander> --allowedTools <5 mcp__kuro-commander__* tools>] --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Read-only turns use plan mode plus the read-only tool allowlist and `--safe-mode`; every `mcp__*` tool is additionally denied. A Squad Leader Session pins exactly Kuro's Commander with `--strict-mcp-config --mcp-config` (bearer header included) and pre-approves its five tools; a writable Worker Run uses `acceptEdits` with **workspace file tools only** (no `Bash`) inside its disposable worktree. `plansDirectory` is pinned outside any repository and no project slash commands/skills load. Declares `sessionResume: true` and `mcpTools: true` |
+| Claude Code | `-p --verbose --output-format stream-json --permission-mode <plan\|acceptEdits> --tools <Read,Grep,Glob\|Read,Edit,Write,Glob,Grep,Bash> [--allowedTools <routine test/lint/build Bash prefixes>] [--safe-mode --disallowedTools mcp__* \| --strict-mcp-config --mcp-config <Commander> --allowedTools <mcp__kuro-commander__* tools>] --settings <disableAllHooks + plansDirectory> [--resume <sessionId>] --disable-slash-commands --setting-sources user --append-system-prompt <instructions> <prompt>` | Read-only turns use plan mode plus the read-only tool allowlist and `--safe-mode`; every `mcp__*` tool is additionally denied. A Squad Leader Session pins exactly Kuro's Commander with `--strict-mcp-config --mcp-config` (bearer header included) and pre-approves its tools; a writable Worker Run uses `acceptEdits` with workspace file tools plus `Bash` pre-approved only for the routine test/lint/build allowlist inside its disposable worktree. `plansDirectory` is pinned outside any repository and no project slash commands/skills load. Declares `sessionResume: true` and `mcpTools: true` |
 | Codex | `exec --sandbox <read-only\|workspace-write> --json <prompt>` | Read-only sandbox for read-only turns; a writable Worker Run gets Codex's `workspace-write` sandbox inside its disposable worktree |
-| OpenCode | `run --pure --format json --agent <plan\|build> <prompt>` | `--pure` disables external/project plugins; `OPENCODE_PERMISSION` denies every mutating tool for `plan`, and for `build` allows only workspace file tools (`read`, `glob`, `grep`, `list`, `edit`, `write`) with `bash`, `external_directory`, web, and task access denied |
+| OpenCode | `run --pure --format json --agent <plan\|build> <prompt>` | `--pure` disables external/project plugins; `OPENCODE_PERMISSION` denies every mutating tool for `plan`, and for `build` allows workspace file tools (`read`, `glob`, `grep`, `list`, `edit`, `write`) plus only the routine test/lint/build Bash patterns; every other `bash`, `external_directory`, web, and task access stays denied |
 | Pi | `-p --mode json --no-session --no-mcp --no-extensions --no-skills --tools read,grep,find,ls --append-system-prompt <instructions> <prompt>` | Read-only tool allowlist only; Pi's built-in file writer has no workspace sandbox, so `permissionControl` is `false` and writable Worker Runs refuse Pi until sandboxed writes exist. No session files, MCP, extensions, or skills |
+
+Routine in-worktree edits and test commands run non-interactively through those
+native sandbox flags. Anything outside the routine allowlist (an escaping path,
+`rm -rf`, `git push`, network egress, or a command not on the list) is surfaced by
+the Daemon's `PermissionGateService` as a pending `permission.requested` SSE event
+and pauses the Worker Run until the user answers over HTTP; a denial fails the
+attempt with structured Friction, and a pending request expires when the run is
+cancelled or the Daemon restarts. Real CLI adapters whose native sandbox refuses
+such an action report it honestly rather than hanging on stdin.
 
 No CLI can load project-local executable plugins, hooks, extensions, skills, or
 MCP servers during read-only Solo/follow-up runs: Claude runs with both
@@ -195,8 +208,10 @@ with partial lines buffered across stdout chunks and plain text falling back to
 `output`. Declared `HarnessCapabilities` describe only what each adapter really
 does today: Claude Code declares `sessionResume: true` while `codex`, `opencode`,
 and `pi` declare `sessionResume: false` (falling back to Handoff Packets);
-`liveInterjection` is `false` across all Harnesses and only Claude Code declares
-`mcpTools: true` (the Commander Leader path); `streaming`,
+`liveInterjection` is `false` across the real CLIs today, so a live
+`worker_message` degrades to queued, stop-and-resume, or cancel-and-redispatch
+delivery; only Claude Code declares `mcpTools: true` (the Commander Leader path);
+the `FakeHarnessAdapter` seam exercises every declared capability in tests. `streaming`,
 `gracefulCancel`, `structuredEvents`, and `tokenUsage` are `true` across all Harnesses, while `permissionControl` is `true` for `claude`, `codex`, and `opencode` and `false` for `pi` (which has no native workspace-write sandbox; interactive approval is still not offered).
 
 ## Storage split

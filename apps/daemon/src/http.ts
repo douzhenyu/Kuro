@@ -16,7 +16,9 @@ import {
   missionIntegrateInputSchema,
   missionPolishInputSchema,
   missionVerifyInputSchema,
+  permissionDecisionInputSchema,
   prHandoffInputSchema,
+  workerMessageInputSchema,
   rejectMissionPlanInputSchema,
   isTerminalMissionEventType,
   isTerminalMissionState,
@@ -69,6 +71,15 @@ import {
 } from "./commander/dispatch.ts";
 import type { MissionDeliveryService } from "./commander/delivery.ts";
 import {
+  PermissionRequestAlreadyDecidedError,
+  PermissionRequestNotFoundError,
+  type PermissionGateService,
+} from "./commander/permissions.ts";
+import {
+  WorkerRunNotInterruptibleError,
+  type WorkerInterventionService,
+} from "./commander/intervention.ts";
+import {
   IntegrationUnavailableError,
   MissionBusyError,
   MissionPlanNotFoundError,
@@ -101,6 +112,8 @@ export interface HttpDependencies {
   plans: MissionPlanService;
   delivery: MissionDeliveryService;
   commander: CommanderMcpEndpoint;
+  permissions: PermissionGateService;
+  interventions: WorkerInterventionService;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
@@ -264,6 +277,15 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof WorkerRunNotFoundError) {
       return jsonError(c, 404, "worker_run_not_found", error.message);
+    }
+    if (error instanceof WorkerRunNotInterruptibleError) {
+      return jsonError(c, 409, "worker_run_not_interruptible", error.message);
+    }
+    if (error instanceof PermissionRequestNotFoundError) {
+      return jsonError(c, 404, "permission_request_not_found", error.message);
+    }
+    if (error instanceof PermissionRequestAlreadyDecidedError) {
+      return jsonError(c, 409, "permission_request_decided", error.message);
     }
     if (error instanceof ChangeSetNotFoundError) {
       return jsonError(c, 404, "changeset_not_found", error.message);
@@ -568,6 +590,58 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         return jsonError(c, 404, "changeset_not_found", "ChangeSet not found");
       }
       return c.json({ changeSet });
+    }),
+  );
+
+  app.post("/api/missions/:missionId/worker-runs/:workerRunId/message", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJson(c, workerMessageInputSchema);
+      if (!parsed.ok) return parsed.response;
+      if (parsed.data.workerRunId !== c.req.param("workerRunId")) {
+        return jsonError(
+          c,
+          400,
+          "validation_error",
+          "The Worker Run in the body must match the one in the path",
+        );
+      }
+      const result = await deps.interventions.interject(
+        missionId,
+        parsed.data.workerRunId,
+        parsed.data.message,
+      );
+      return c.json(result, 202);
+    }),
+  );
+
+  app.get("/api/missions/:missionId/interventions", (c) =>
+    withMission(c, (missionId) =>
+      c.json({
+        interventions: deps.store.listHumanInterventions(missionId),
+      }),
+    ),
+  );
+
+  app.get("/api/missions/:missionId/permission-requests", (c) =>
+    withMission(c, (missionId) => {
+      const workerRunId = c.req.query("workerRunId");
+      return c.json({
+        requests: deps.permissions.list(missionId, workerRunId),
+      });
+    }),
+  );
+
+  app.post("/api/missions/:missionId/permission-requests/:requestId/decision", (c) =>
+    withMission(c, async (missionId) => {
+      const parsed = await readJson(c, permissionDecisionInputSchema);
+      if (!parsed.ok) return parsed.response;
+      const request = deps.permissions.decide(
+        missionId,
+        c.req.param("requestId"),
+        parsed.data.decision,
+        parsed.data.note ?? null,
+      );
+      return c.json({ request });
     }),
   );
 

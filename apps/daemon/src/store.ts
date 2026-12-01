@@ -18,7 +18,12 @@ import type {
   HandoffPacketRecord,
   HandoffReason,
   HarnessId,
+  HumanInterventionOutcome,
+  HumanInterventionRecord,
+  HumanInterventionStrategy,
   InterruptedRecoverySummary,
+  PermissionRequestRecord,
+  PermissionRequestState,
   AcceptanceStrategy,
   MissionAcceptanceRecord,
   MissionBriefRecord,
@@ -234,6 +239,35 @@ interface ContextSnapshotRow {
   created_at: string;
 }
 
+interface HumanInterventionRow {
+  id: string;
+  mission_id: string;
+  worker_run_id: string;
+  task_id: string;
+  message: string;
+  strategy: string;
+  outcome: string;
+  resulting_worker_run_id: string | null;
+  leader_notified: number;
+  created_at: string;
+}
+
+interface PermissionRequestRow {
+  id: string;
+  mission_id: string;
+  worker_run_id: string;
+  task_id: string;
+  agent_id: string;
+  permission_mode: string;
+  kind: string;
+  action: string;
+  reason: string;
+  state: string;
+  decision_note: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
 interface EventRow {
   id: number;
   mission_id: string;
@@ -370,6 +404,34 @@ export interface RecordMissionAcceptanceInput {
   primaryBranch: string | null;
   commit: string | null;
   note: string | null;
+}
+
+export interface CreateHumanInterventionInput {
+  id: string;
+  missionId: string;
+  workerRunId: string;
+  taskId: string;
+  message: string;
+  strategy: HumanInterventionStrategy;
+  leaderNotified: boolean;
+}
+
+export interface UpdateHumanInterventionInput {
+  outcome: HumanInterventionOutcome;
+  resultingWorkerRunId?: string | null;
+  leaderNotified?: boolean;
+}
+
+export interface CreatePermissionRequestInput {
+  id: string;
+  missionId: string;
+  workerRunId: string;
+  taskId: string;
+  agentId: string;
+  permissionMode: AgentPermissionMode;
+  kind: PermissionRequestRecord["kind"];
+  action: string;
+  reason: string;
 }
 
 export interface AppendEventInput {
@@ -646,6 +708,35 @@ CREATE TABLE IF NOT EXISTS mission_integrations (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS human_interventions (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  worker_run_id TEXT NOT NULL REFERENCES worker_runs(id),
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  message TEXT NOT NULL,
+  strategy TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  resulting_worker_run_id TEXT REFERENCES worker_runs(id),
+  leader_notified INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS permission_requests (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  worker_run_id TEXT NOT NULL REFERENCES worker_runs(id),
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  agent_id TEXT NOT NULL,
+  permission_mode TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  action TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  state TEXT NOT NULL,
+  decision_note TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS mission_acceptances (
   id TEXT PRIMARY KEY,
   mission_id TEXT NOT NULL UNIQUE REFERENCES missions(id),
@@ -679,6 +770,10 @@ CREATE INDEX IF NOT EXISTS idx_context_snapshots_mission ON context_snapshots(mi
 CREATE INDEX IF NOT EXISTS idx_mission_plans_mission ON mission_plans(mission_id, revision);
 CREATE INDEX IF NOT EXISTS idx_mission_reviews_mission ON mission_reviews(mission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_mission_acceptances_mission ON mission_acceptances(mission_id);
+CREATE INDEX IF NOT EXISTS idx_human_interventions_mission ON human_interventions(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_human_interventions_task ON human_interventions(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_permission_requests_mission ON permission_requests(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_permission_requests_worker ON permission_requests(worker_run_id, created_at);
 
 -- A Worker Run's Context Snapshot is provenance: it is written once, at
 -- admission, and may never be replaced by a later attempt's compilation.
@@ -1484,6 +1579,8 @@ export class RuntimeStore {
       reviews: this.listMissionReviews(missionId),
       integration: this.getMissionIntegration(missionId),
       acceptance: this.getMissionAcceptance(missionId),
+      humanInterventions: this.listHumanInterventions(missionId),
+      permissionRequests: this.listPermissionRequests(missionId),
     };
   }
 
@@ -1637,6 +1734,10 @@ export class RuntimeStore {
         affected.add(row.mission_id);
         workerRuns += 1;
       }
+
+      // A pending authorization request has no live adapter waiting for it
+      // after a restart, so it must not look answerable forever.
+      this.expirePendingPermissionRequests("daemon_restart");
 
       for (const missionId of affected) {
         this.appendEvent({
@@ -1945,6 +2046,207 @@ export class RuntimeStore {
     return rows.map(toSnapshot);
   }
 
+  createHumanIntervention(
+    input: CreateHumanInterventionInput,
+  ): HumanInterventionRecord {
+    this.db
+      .prepare(
+        `INSERT INTO human_interventions
+          (id, mission_id, worker_run_id, task_id, message, strategy, outcome,
+           resulting_worker_run_id, leader_notified, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.workerRunId,
+        input.taskId,
+        input.message,
+        input.strategy,
+        input.leaderNotified ? 1 : 0,
+        this.timestamp(),
+      );
+    return this.getHumanIntervention(
+      input.missionId,
+      input.id,
+    ) as HumanInterventionRecord;
+  }
+
+  getHumanIntervention(
+    missionId: string,
+    interventionId: string,
+  ): HumanInterventionRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM human_interventions WHERE mission_id = ? AND id = ?",
+      )
+      .get(missionId, interventionId) as HumanInterventionRow | undefined;
+    return row ? toHumanIntervention(row) : null;
+  }
+
+  listHumanInterventions(missionId: string): HumanInterventionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM human_interventions WHERE mission_id = ? ORDER BY created_at, rowid",
+      )
+      .all(missionId) as unknown as HumanInterventionRow[];
+    return rows.map(toHumanIntervention);
+  }
+
+  /**
+   * Every interjection recorded against a Task, oldest first. A follow-up
+   * Worker Run attempt recompiles its objective from these rows, so a queued
+   * message is never lost between attempts.
+   */
+  listHumanInterventionsForTask(taskId: string): HumanInterventionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM human_interventions WHERE task_id = ? ORDER BY created_at, rowid",
+      )
+      .all(taskId) as unknown as HumanInterventionRow[];
+    return rows.map(toHumanIntervention);
+  }
+
+  updateHumanIntervention(
+    missionId: string,
+    interventionId: string,
+    input: UpdateHumanInterventionInput,
+  ): HumanInterventionRecord {
+    this.db
+      .prepare(
+        `UPDATE human_interventions
+            SET outcome = ?,
+                resulting_worker_run_id = COALESCE(?, resulting_worker_run_id),
+                leader_notified = COALESCE(?, leader_notified)
+          WHERE mission_id = ? AND id = ?`,
+      )
+      .run(
+        input.outcome,
+        input.resultingWorkerRunId ?? null,
+        input.leaderNotified === undefined ? null : input.leaderNotified ? 1 : 0,
+        missionId,
+        interventionId,
+      );
+    const updated = this.getHumanIntervention(missionId, interventionId);
+    if (!updated) {
+      throw new Error(`Human intervention not found: ${interventionId}`);
+    }
+    return updated;
+  }
+
+  createPermissionRequest(
+    input: CreatePermissionRequestInput,
+  ): PermissionRequestRecord {
+    this.db
+      .prepare(
+        `INSERT INTO permission_requests
+          (id, mission_id, worker_run_id, task_id, agent_id, permission_mode,
+           kind, action, reason, state, decision_note, created_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`,
+      )
+      .run(
+        input.id,
+        input.missionId,
+        input.workerRunId,
+        input.taskId,
+        input.agentId,
+        input.permissionMode,
+        input.kind,
+        input.action,
+        input.reason,
+        this.timestamp(),
+      );
+    return this.getPermissionRequest(
+      input.missionId,
+      input.id,
+    ) as PermissionRequestRecord;
+  }
+
+  getPermissionRequest(
+    missionId: string,
+    requestId: string,
+  ): PermissionRequestRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM permission_requests WHERE mission_id = ? AND id = ?",
+      )
+      .get(missionId, requestId) as PermissionRequestRow | undefined;
+    return row ? toPermissionRequest(row) : null;
+  }
+
+  listPermissionRequests(
+    missionId: string,
+    workerRunId?: string,
+  ): PermissionRequestRecord[] {
+    const rows = workerRunId
+      ? (this.db
+          .prepare(
+            "SELECT * FROM permission_requests WHERE mission_id = ? AND worker_run_id = ? ORDER BY created_at, rowid",
+          )
+          .all(missionId, workerRunId) as unknown as PermissionRequestRow[])
+      : (this.db
+          .prepare(
+            "SELECT * FROM permission_requests WHERE mission_id = ? ORDER BY created_at, rowid",
+          )
+          .all(missionId) as unknown as PermissionRequestRow[]);
+    return rows.map(toPermissionRequest);
+  }
+
+  listPendingPermissionRequests(
+    missionId?: string,
+  ): PermissionRequestRecord[] {
+    const rows = missionId
+      ? (this.db
+          .prepare(
+            "SELECT * FROM permission_requests WHERE mission_id = ? AND state = 'pending' ORDER BY created_at, rowid",
+          )
+          .all(missionId) as unknown as PermissionRequestRow[])
+      : (this.db
+          .prepare(
+            "SELECT * FROM permission_requests WHERE state = 'pending' ORDER BY created_at, rowid",
+          )
+          .all() as unknown as PermissionRequestRow[]);
+    return rows.map(toPermissionRequest);
+  }
+
+  decidePermissionRequest(
+    missionId: string,
+    requestId: string,
+    state: Exclude<PermissionRequestState, "pending">,
+    note: string | null,
+  ): PermissionRequestRecord {
+    const result = this.db
+      .prepare(
+        `UPDATE permission_requests
+            SET state = ?, decision_note = ?, decided_at = ?
+          WHERE mission_id = ? AND id = ? AND state = 'pending'`,
+      )
+      .run(state, note, this.timestamp(), missionId, requestId);
+    const updated = this.getPermissionRequest(missionId, requestId);
+    if (!updated) {
+      throw new Error(`Permission request not found: ${requestId}`);
+    }
+    if (result.changes === 0 && updated.state === "pending") {
+      throw new Error(`Permission request ${requestId} could not be settled`);
+    }
+    return updated;
+  }
+
+  /**
+   * Crash recovery: a request no live run is waiting on can never be answered,
+   * so it settles as `expired` instead of blocking a future Client forever.
+   */
+  expirePendingPermissionRequests(reason: string): number {
+    const result = this.db
+      .prepare(
+        `UPDATE permission_requests
+            SET state = 'expired', decision_note = ?, decided_at = ?
+          WHERE state = 'pending'`,
+      )
+      .run(reason, this.timestamp());
+    return Number(result.changes);
+  }
+
   close(): void {
     this.db.close();
     this.ownership?.release();
@@ -2178,6 +2480,39 @@ function toSnapshot(row: ContextSnapshotRow): ContextSnapshotRecord {
     staticPrefixHash: row.static_prefix_hash,
     prompt: row.prompt,
     createdAt: row.created_at,
+  };
+}
+
+function toHumanIntervention(row: HumanInterventionRow): HumanInterventionRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    workerRunId: row.worker_run_id,
+    taskId: row.task_id,
+    message: row.message,
+    strategy: row.strategy as HumanInterventionStrategy,
+    outcome: row.outcome as HumanInterventionOutcome,
+    resultingWorkerRunId: row.resulting_worker_run_id,
+    leaderNotified: row.leader_notified === 1,
+    createdAt: row.created_at,
+  };
+}
+
+function toPermissionRequest(row: PermissionRequestRow): PermissionRequestRecord {
+  return {
+    id: row.id,
+    missionId: row.mission_id,
+    workerRunId: row.worker_run_id,
+    taskId: row.task_id,
+    agentId: row.agent_id,
+    permissionMode: row.permission_mode as AgentPermissionMode,
+    kind: row.kind as PermissionRequestRecord["kind"],
+    action: row.action,
+    reason: row.reason,
+    state: row.state as PermissionRequestState,
+    decisionNote: row.decision_note,
+    createdAt: row.created_at,
+    decidedAt: row.decided_at,
   };
 }
 

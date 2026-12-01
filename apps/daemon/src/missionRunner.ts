@@ -29,6 +29,7 @@ import type { WorktreeManager } from "./commander/worktree.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "./harness/consume.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
+import type { LeaderInterjectionChannels } from "./harness/liveChannel.ts";
 import { UnknownAgentError, type HomeRepo } from "./homeRepo.ts";
 import type { MissionContextService } from "./missionContext.ts";
 import type { RuntimeStore } from "./store.ts";
@@ -88,6 +89,8 @@ export interface MissionRunnerOptions {
   commanderAuth?: CommanderSessionAuth;
   /** Provisions the disposable read-only checkout of an `always` Agent. */
   worktrees?: WorktreeManager;
+  /** Live Leader Session pipes so a Worker interjection can sync the team. */
+  leaderChannels?: LeaderInterjectionChannels;
   idFactory?: () => string;
   now?: () => Date;
 }
@@ -125,6 +128,7 @@ export class MissionRunner {
   private readonly commanderBaseUrl: () => string | null;
   private readonly commanderAuth: CommanderSessionAuth | null;
   private readonly worktrees: WorktreeManager | null;
+  private readonly leaderChannels: LeaderInterjectionChannels | null;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
   private readonly executions = new Map<string, Promise<void>>();
@@ -148,6 +152,7 @@ export class MissionRunner {
     this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
     this.commanderAuth = options.commanderAuth ?? null;
     this.worktrees = options.worktrees ?? null;
+    this.leaderChannels = options.leaderChannels ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date());
   }
@@ -528,6 +533,11 @@ export class MissionRunner {
     // The token exists only for this Leader turn: it is minted immediately
     // before the Harness starts and revoked as soon as the turn ends or aborts.
     const session = this.commanderAuth.mint(mission.id);
+    const leaderChannel =
+      this.leaderChannels !== null &&
+      adapter.descriptor.capabilities.liveInterjection
+        ? this.leaderChannels.open(mission.id)
+        : null;
     let outcome;
     try {
       const request: HarnessRunRequest = {
@@ -548,6 +558,7 @@ export class MissionRunner {
         permissionMode: "read-only",
         ...harnessScopedAgentOptions(leader, leader.harness),
         worktreePreference: leader.worktreePreference,
+        ...(leaderChannel ? { interjections: leaderChannel.messages } : {}),
         mcpServers: [
           {
             name: "kuro-commander",
@@ -582,6 +593,8 @@ export class MissionRunner {
       // dies here, BEFORE the `dispatch.settled()` drain below, so no tool call
       // can be admitted while already-dispatched Worker Runs are settling.
       this.commanderAuth.revoke(session);
+      leaderChannel?.close();
+      if (leaderChannel) this.leaderChannels?.close(mission.id);
     }
 
     this.store.appendMissionTurn({

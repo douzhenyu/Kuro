@@ -10,6 +10,7 @@ import {
   planSubmitInputSchema,
   workerCancelInputSchema,
   workerDispatchInputSchema,
+  workerMessageInputSchema,
   workerStatusInputSchema,
 } from "@kuro/core";
 import type { RuntimeStore } from "../store.ts";
@@ -17,6 +18,7 @@ import type { CommanderSessionAuth } from "./auth.ts";
 import type { MissionDeliveryService } from "./delivery.ts";
 import type { WorkerDispatchService } from "./dispatch.ts";
 import type { MissionPlanService } from "./plan.ts";
+import type { WorkerInterventionService } from "./intervention.ts";
 
 /** The Mission-scoped path every Commander tool call is addressed to. */
 export const COMMANDER_MCP_PATH_PREFIX = "/mcp/missions";
@@ -88,6 +90,7 @@ export class CommanderMcpEndpoint {
   private readonly dispatch: WorkerDispatchService;
   private readonly plans: MissionPlanService;
   private readonly delivery: MissionDeliveryService;
+  private readonly interventions: WorkerInterventionService;
   private readonly auth: CommanderSessionAuth;
 
   constructor(deps: {
@@ -95,12 +98,14 @@ export class CommanderMcpEndpoint {
     dispatch: WorkerDispatchService;
     plans: MissionPlanService;
     delivery: MissionDeliveryService;
+    interventions: WorkerInterventionService;
     auth: CommanderSessionAuth;
   }) {
     this.store = deps.store;
     this.dispatch = deps.dispatch;
     this.plans = deps.plans;
     this.delivery = deps.delivery;
+    this.interventions = deps.interventions;
     this.auth = deps.auth;
   }
 
@@ -263,6 +268,26 @@ export class CommanderMcpEndpoint {
           missionId,
           input.workerRunId,
           input.reason ?? "cancelled by the Leader",
+        );
+        return toolResult(result);
+      },
+    );
+
+    server.registerTool(
+      "worker_message",
+      {
+        title: "Send a live message to a Worker Run",
+        description:
+          "Delivers a user interjection to a running Worker Run. The Daemon records a HumanIntervention and Friction signal, synchronizes the Mission's Leader Session, and degrades delivery to direct steering, next-turn queueing, stop-and-resume, or cancel-and-redispatch according to the Harness's declared capabilities.",
+        inputSchema: workerMessageInputSchema.shape,
+      },
+      async (args) => {
+        requireActiveSession();
+        const input = workerMessageInputSchema.parse(args);
+        const result = await this.interventions.interject(
+          missionId,
+          input.workerRunId,
+          input.message,
         );
         return toolResult(result);
       },

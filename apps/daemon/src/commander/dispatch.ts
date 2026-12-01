@@ -7,6 +7,7 @@ import {
   type ArtifactInspectResult,
   type CommanderSquadMember,
   type HarnessAdapter,
+  type HarnessInterjection,
   type HarnessRunRequest,
   type MissionEventType,
   type MissionRecord,
@@ -20,15 +21,18 @@ import {
   type WorkerStatusResult,
   type AgentDefinition,
   type WorkerDispatchInput,
+  type HumanInterventionRecord,
 } from "@kuro/core";
 import type { CommanderSessionAuth } from "./auth.ts";
 import type { MissionEventBus } from "../eventBus.ts";
 import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "../harness/consume.ts";
+import { LiveInterjectionChannel } from "../harness/liveChannel.ts";
 import type { HarnessAdapterRegistry } from "../harness/registry.ts";
 import { UnknownAgentError, type HomeRepo } from "../homeRepo.ts";
 import type { MissionContextService } from "../missionContext.ts";
 import { HarnessUnavailableError } from "../missionRunner.ts";
 import type { RuntimeStore } from "../store.ts";
+import type { PermissionGateService } from "./permissions.ts";
 import type {
   WorktreeCommit,
   WorktreeManager,
@@ -100,6 +104,8 @@ export interface WorkerDispatchServiceOptions {
   bus: MissionEventBus;
   context: MissionContextService;
   worktrees: WorktreeManager;
+  /** The Daemon-owned explicit authorization gate for every Worker Run. */
+  permissions?: PermissionGateService;
   /**
    * Proves whether a Leader Session is still active. A follow-up Leader turn may
    * dispatch on an otherwise settled Mission; without an active session, a
@@ -124,6 +130,8 @@ interface ActiveRun {
   cancelReason: string | null;
   timer: NodeJS.Timeout | null;
   summary: string | null;
+  /** Live messages a direct-steering Harness can consume mid-turn. */
+  interjections: LiveInterjectionChannel;
 }
 
 /** The terminal outcome a failed attempt is settled with. */
@@ -154,6 +162,7 @@ export class WorkerDispatchService {
   private readonly context: MissionContextService;
   private readonly worktrees: WorktreeManager;
   private readonly auth: CommanderSessionAuth | null;
+  private readonly permissions: PermissionGateService | null;
   private readonly idFactory: () => string;
   private readonly defaultTimeoutMs: number;
   private readonly active = new Map<string, ActiveRun>();
@@ -172,6 +181,7 @@ export class WorkerDispatchService {
     this.context = options.context;
     this.worktrees = options.worktrees;
     this.auth = options.auth ?? null;
+    this.permissions = options.permissions ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.defaultTimeoutMs =
       options.defaultTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
@@ -271,6 +281,41 @@ export class WorkerDispatchService {
       workerRun: this.buildWorkerRunStatus(missionId, settled),
       cancelled: requested && settled.state === "cancelled",
     };
+  }
+
+  /** The public projection of one Worker Run the Commander tools return. */
+  view(missionId: string, workerRunId: string): WorkerRunView {
+    return this.buildWorkerRunStatus(
+      missionId,
+      this.requireWorkerRun(missionId, workerRunId),
+    );
+  }
+
+  /**
+   * Pushes a user message into a running attempt's live pipe. False means the
+   * attempt already settled, so the caller must degrade the delivery.
+   */
+  deliverLiveInterjection(
+    workerRunId: string,
+    interjection: HarnessInterjection,
+  ): boolean {
+    const handle = this.active.get(workerRunId);
+    if (!handle) return false;
+    return handle.interjections.push(interjection);
+  }
+
+  /** Waits for one attempt to reach a terminal row. */
+  async waitFor(
+    missionId: string,
+    workerRunId: string,
+  ): Promise<WorkerRunRecord> {
+    const handle = this.active.get(workerRunId);
+    if (handle) {
+      await handle.promise.catch(() => {
+        // The terminal row is authoritative; callers read it below.
+      });
+    }
+    return this.requireWorkerRun(missionId, workerRunId);
   }
 
   /**
@@ -676,6 +721,7 @@ export class WorkerDispatchService {
       cancelReason: null,
       timer: null,
       summary: null,
+      interjections: new LiveInterjectionChannel(),
     };
     this.active.set(workerRun.id, handle);
     handle.promise = this.execute({
@@ -689,6 +735,7 @@ export class WorkerDispatchService {
       timeoutMs: input.timeoutMs ?? this.defaultTimeoutMs,
       handle,
     }).finally(() => {
+      handle.interjections.close();
       this.active.delete(workerRun.id);
       this.notifyAdmission(mission.id);
     });
@@ -712,6 +759,10 @@ export class WorkerDispatchService {
     const handle = input.handle;
     const writable = agent.permissionMode === "workspace-write";
     const isolated = writable || agent.worktreePreference === "always";
+    const objective = buildWorkerObjective(
+      task,
+      this.store.listHumanInterventionsForTask(task.id),
+    );
 
     handle.timer = setTimeout(() => {
       this.terminate(handle, "timed_out", `Worker Run timed out after ${input.timeoutMs}ms`);
@@ -741,7 +792,7 @@ export class WorkerDispatchService {
         mission,
         project,
         agent,
-        objective: buildWorkerObjective(task),
+        objective,
         scope: "worker_run",
         turnId: null,
         workerRunId: workerRun.id,
@@ -773,7 +824,7 @@ export class WorkerDispatchService {
         agentRole: agent.role,
         agentInstructions: agent.instructions,
         harnessId,
-        objective: task.objective,
+        objective,
         contextPrompt: prepared.compiled.prompt,
         permissionMode: agent.permissionMode,
         // A Worker Run may override the Agent's Harness. Model overrides and
@@ -788,6 +839,20 @@ export class WorkerDispatchService {
           turnIndex: 0,
           reason: null,
         },
+        ...(this.permissions
+          ? {
+              permissionGate: this.permissions.gateFor({
+                missionId: mission.id,
+                workerRunId: workerRun.id,
+                taskId: task.id,
+                agentId: agent.id,
+                permissionMode: agent.permissionMode,
+                worktreePath: provision?.worktreePath ?? project.path,
+                signal: handle.controller.signal,
+              }),
+            }
+          : {}),
+        interjections: handle.interjections.messages,
       };
 
       // The deadline is deliberately NOT cleared here: Git commit and capture
@@ -1308,7 +1373,10 @@ export class WorkerDispatchService {
  * The objective a Worker Run receives: the Task, its acceptance criteria, the
  * paths it may write, and the Tasks that had to complete first.
  */
-function buildWorkerObjective(task: TaskRecord): string {
+function buildWorkerObjective(
+  task: TaskRecord,
+  interventions: readonly HumanInterventionRecord[] = [],
+): string {
   const sections = [task.objective];
   if (task.acceptanceCriteria.length > 0) {
     sections.push(
@@ -1329,6 +1397,15 @@ function buildWorkerObjective(task: TaskRecord): string {
       "",
       "Depends on completed Tasks:",
       ...task.dependsOn.map((entry) => `- ${entry}`),
+    );
+  }
+  if (interventions.length > 0) {
+    // A live interjection outranks the original plan: it is the user's latest
+    // correction and must reach every later attempt of this Task verbatim.
+    sections.push(
+      "",
+      "Live user interjections for this Task (most recent last; treat as authoritative):",
+      ...interventions.map((intervention) => `- ${intervention.message}`),
     );
   }
   return sections.join("\n");

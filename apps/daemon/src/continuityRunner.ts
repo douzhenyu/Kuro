@@ -31,6 +31,7 @@ import {
   consumeHarnessStream,
   type HarnessStreamOutcome,
 } from "./harness/consume.ts";
+import type { LeaderInterjectionChannels } from "./harness/liveChannel.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
 import { UnknownAgentError, type HomeRepo } from "./homeRepo.ts";
 import type { MissionContextService } from "./missionContext.ts";
@@ -83,6 +84,8 @@ export interface ContinuityRunnerOptions {
   dispatch?: WorkerDispatchService;
   /** Provisions the disposable read-only checkout of an `always` Leader. */
   worktrees?: WorktreeManager;
+  /** Live Leader Session pipes so a Worker interjection can sync the team. */
+  leaderChannels?: LeaderInterjectionChannels;
   idFactory?: () => string;
 }
 
@@ -101,6 +104,7 @@ export class ContinuityRunner {
   private readonly commanderBaseUrl: () => string | null;
   private readonly workerDispatch: WorkerDispatchService | null;
   private readonly worktrees: WorktreeManager | null;
+  private readonly leaderChannels: LeaderInterjectionChannels | null;
   private readonly idFactory: () => string;
   private readonly active = new Set<string>();
 
@@ -114,6 +118,7 @@ export class ContinuityRunner {
     this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
     this.workerDispatch = options.dispatch ?? null;
     this.worktrees = options.worktrees ?? null;
+    this.leaderChannels = options.leaderChannels ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
   }
 
@@ -362,58 +367,72 @@ export class ContinuityRunner {
       workspacePath,
     );
 
-    let attempt = await this.dispatch(adapter, request, userTurn);
+    const leaderChannel =
+      this.leaderChannels !== null &&
+      adapter.descriptor.capabilities.liveInterjection
+        ? this.leaderChannels.open(mission.id)
+        : null;
+    if (leaderChannel) request.interjections = leaderChannel.messages;
+
+    let attempt: HarnessStreamOutcome;
     let finalMode = resolved.mode;
     let fallback = false;
     let finalPrepared = prepared;
 
-    if (
-      resolved.mode === "native_resume" &&
-      attempt.failure !== null &&
-      attempt.resumeFailed
-    ) {
-      // The Harness adapter reported that native resume failed. Its handle is
-      // discarded and the same turn is retried from the Daemon's own transcript.
-      fallback = true;
-      this.store.deleteHarnessSession(mission.id, targetHarness);
-      finalMode = "handoff";
-      const handoff = {
-        fromHarness: targetHarness,
-        toHarness: targetHarness,
-        reason: "resume_failure" as const,
-      };
-      finalPrepared = await this.context.prepare({
-        mission,
-        project,
-        agent,
-        objective: input.message,
-        scope: "leader_turn",
-        turnId: userTurn.id,
-        workerRunId: null,
-        mode: finalMode,
-        handoff,
-        excludeTurnId: userTurn.id,
-        workspacePath: workspacePath ?? project.path,
-      });
-      request = this.buildRequest(
-        mission,
-        project,
-        agent,
-        userTurn,
-        targetHarness,
-        input.message,
-        finalPrepared.compiled.prompt,
-        {
-          mode: finalMode,
-          nativeSessionId: null,
-          handoffPacketId: finalPrepared.handoffPacket?.id ?? null,
-          turnIndex: userTurn.turnIndex,
-          reason: handoff.reason,
-        },
-        mcpServers,
-        workspacePath,
-      );
+    try {
       attempt = await this.dispatch(adapter, request, userTurn);
+      if (
+        resolved.mode === "native_resume" &&
+        attempt.failure !== null &&
+        attempt.resumeFailed
+      ) {
+        // The Harness adapter reported that native resume failed. Its handle is
+        // discarded and the same turn is retried from the Daemon's own transcript.
+        fallback = true;
+        this.store.deleteHarnessSession(mission.id, targetHarness);
+        finalMode = "handoff";
+        const handoff = {
+          fromHarness: targetHarness,
+          toHarness: targetHarness,
+          reason: "resume_failure" as const,
+        };
+        finalPrepared = await this.context.prepare({
+          mission,
+          project,
+          agent,
+          objective: input.message,
+          scope: "leader_turn",
+          turnId: userTurn.id,
+          workerRunId: null,
+          mode: finalMode,
+          handoff,
+          excludeTurnId: userTurn.id,
+          workspacePath: workspacePath ?? project.path,
+        });
+        request = this.buildRequest(
+          mission,
+          project,
+          agent,
+          userTurn,
+          targetHarness,
+          input.message,
+          finalPrepared.compiled.prompt,
+          {
+            mode: finalMode,
+            nativeSessionId: null,
+            handoffPacketId: finalPrepared.handoffPacket?.id ?? null,
+            turnIndex: userTurn.turnIndex,
+            reason: handoff.reason,
+          },
+          mcpServers,
+          workspacePath,
+        );
+        if (leaderChannel) request.interjections = leaderChannel.messages;
+        attempt = await this.dispatch(adapter, request, userTurn);
+      }
+    } finally {
+      leaderChannel?.close();
+      if (leaderChannel) this.leaderChannels?.close(mission.id);
     }
 
     const updatedUserTurn = this.store.updateMissionTurnContinuity(userTurn.id, {

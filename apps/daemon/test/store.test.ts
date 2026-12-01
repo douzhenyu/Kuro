@@ -781,3 +781,56 @@ test("waiting Mission states survive recovery while in-flight execution is inter
     store.close();
   }
 });
+
+test("crash recovery expires a pending permission request that no run can answer", () => {
+  const store = createStore();
+  try {
+    store.createMission({
+      id: "mission-permission-recovery",
+      projectId: "project-1",
+      objective: "Wait for authorization",
+      mode: "squad",
+      squadId: "squad-1",
+      leaderAgentId: "solo-engineer",
+    });
+    store.updateMissionState("mission-permission-recovery", "planning");
+    store.updateMissionState("mission-permission-recovery", "executing");
+    const task = store.createTask({
+      id: "task-permission-recovery",
+      missionId: "mission-permission-recovery",
+      objective: "Push the branch",
+    });
+    const workerRun = store.createWorkerRun({
+      id: "run-permission-recovery",
+      missionId: "mission-permission-recovery",
+      taskId: task.id,
+      agentId: "coder",
+      harnessId: "codex",
+      permissionMode: "workspace-write",
+    });
+    const request = store.createPermissionRequest({
+      id: "permission-recovery",
+      missionId: "mission-permission-recovery",
+      workerRunId: workerRun.id,
+      taskId: task.id,
+      agentId: "coder",
+      permissionMode: "workspace-write",
+      kind: "command",
+      action: "git push origin main",
+      reason: "publish",
+    });
+    assert.equal(request.state, "pending");
+
+    store.markInflightAsInterrupted("daemon_restart");
+
+    const expired = store.getPermissionRequest(
+      "mission-permission-recovery",
+      "permission-recovery",
+    );
+    assert.equal(expired?.state, "expired");
+    assert.match(expired?.decisionNote ?? "", /daemon_restart/);
+    assert.equal(store.listPendingPermissionRequests().length, 0);
+  } finally {
+    store.close();
+  }
+});
