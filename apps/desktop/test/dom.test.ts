@@ -130,6 +130,8 @@ function studioApi(options: {
   squads?: SquadDefinition[];
   deleteAgent?: (id: string) => Promise<void>;
   listAgents?: () => Promise<AgentDefinition[]>;
+  updateAgent?: (id: string) => Promise<AgentDefinition>;
+  updateSquad?: (id: string) => Promise<SquadDefinition>;
 }) {
   const state = { agents: options.agents, squads: options.squads ?? [] };
   const api = {
@@ -151,7 +153,8 @@ function studioApi(options: {
       if (options.deleteAgent) await options.deleteAgent(id);
       state.agents = state.agents.filter((entry) => entry.id !== id);
     },
-    async updateAgent() {
+    async updateAgent(id: string) {
+      if (options.updateAgent) return options.updateAgent(id);
       throw new Error("not used");
     },
     async createAgent() {
@@ -163,7 +166,8 @@ function studioApi(options: {
     async deleteSquad() {
       throw new Error("not used");
     },
-    async updateSquad() {
+    async updateSquad(id: string) {
+      if (options.updateSquad) return options.updateSquad(id);
       throw new Error("not used");
     },
     async createSquad() {
@@ -227,6 +231,170 @@ test("P2/#11: deleting Agent A while opening Agent B keeps B's draft intact", as
     'input[placeholder="Review Agent"]',
   ) as HTMLInputElement | null;
   assert.equal(nameInput?.value, "Agent AGENT-B");
+});
+
+test("R4/P2#8: refreshing a clean Squad form adopts a remotely removed member and deleted Agent without a conflict banner", async (t) => {
+  const a = agent("agent-a");
+  const b = agent("agent-b");
+  const { api, state } = studioApi({
+    agents: [a, b],
+    squads: [squad("squad-one", a.id, [b.id])],
+  });
+  const view = await mount(createElement(SquadStudioView, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => view.container.querySelector('[data-squad-id="squad-one"]') !== null,
+    "the Squad card",
+  );
+  await click(
+    buttons(
+      view.container.querySelector('[data-squad-id="squad-one"]') as HTMLElement,
+    ).find((button) => button.textContent?.trim() === "编辑"),
+  );
+  await waitForDom(
+    () => view.container.textContent?.includes("编辑 Squad · squad-one") ?? false,
+    "the Squad form",
+  );
+
+  // Another client removes the member and deletes that Agent.
+  state.agents = [a];
+  state.squads = [
+    {
+      ...squad("squad-one", a.id, []),
+      name: "Squad One v2",
+      revision: "d".repeat(64),
+    },
+  ];
+  await click(buttonByText(view.container, "刷新"));
+
+  await waitForDom(
+    () =>
+      (view.container.querySelector(
+        "[data-squad-form] input",
+      ) as HTMLInputElement | null)?.value === "Squad One v2",
+    "the server's latest Squad to be adopted",
+  );
+  assert.equal(
+    view.container.querySelectorAll(
+      '[data-squad-form] [aria-pressed="true"]',
+    ).length,
+    0,
+    "the removed member is no longer selected",
+  );
+  assert.doesNotMatch(
+    view.container.textContent ?? "",
+    /远端文档已在你编辑期间被修改/,
+    "a clean form must never show a conflict banner",
+  );
+});
+
+test("R4/P2#9: resolving Agent A's save never wipes the Agent B draft opened while it was in flight", async (t) => {
+  const gate = deferred();
+  const saved = agent("agent-a", {
+    name: "Agent A updated",
+    revision: "e".repeat(64),
+  });
+  const { api } = studioApi({
+    agents: [agent("agent-a"), agent("agent-b")],
+    updateAgent: async () => {
+      await gate.promise;
+      return saved;
+    },
+  });
+  const view = await mount(createElement(SquadStudioView, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => view.container.querySelector('[data-agent-id="agent-a"]') !== null,
+    "the Agent cards",
+  );
+
+  await click(
+    buttons(
+      view.container.querySelector('[data-agent-id="agent-a"]') as HTMLElement,
+    ).find((button) => button.textContent?.trim() === "编辑"),
+  );
+  await waitForDom(
+    () => view.container.textContent?.includes("编辑 Agent · agent-a") ?? false,
+    "Agent A's form",
+  );
+  await click(buttonByText(view.container, "保存修改"));
+
+  // Open B while A's save is still pending.
+  await click(
+    buttons(
+      view.container.querySelector('[data-agent-id="agent-b"]') as HTMLElement,
+    ).find((button) => button.textContent?.trim() === "编辑"),
+  );
+  await waitForDom(
+    () => view.container.textContent?.includes("编辑 Agent · agent-b") ?? false,
+    "Agent B's form",
+  );
+
+  gate.resolve();
+  await flush();
+  await waitForDom(
+    () => view.container.textContent?.includes("编辑 Agent · agent-b") ?? false,
+    "Agent B's draft to survive the save",
+  );
+  const nameInput = view.container.querySelector(
+    'input[placeholder="Review Agent"]',
+  ) as HTMLInputElement | null;
+  assert.equal(nameInput?.value, "Agent AGENT-B");
+});
+
+test("R4/P2#9: resolving Squad A's save never wipes the Squad B draft opened while it was in flight", async (t) => {
+  const gate = deferred();
+  const saved = {
+    ...squad("squad-one", "agent-a", []),
+    name: "Squad One updated",
+    revision: "f".repeat(64),
+  };
+  const { api } = studioApi({
+    agents: [agent("agent-a")],
+    squads: [squad("squad-one", "agent-a", []), squad("squad-two", "agent-a", [])],
+    updateSquad: async () => {
+      await gate.promise;
+      return saved;
+    },
+  });
+  const view = await mount(createElement(SquadStudioView, { api }));
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => view.container.querySelector('[data-squad-id="squad-one"]') !== null,
+    "the Squad cards",
+  );
+
+  await click(
+    buttons(
+      view.container.querySelector('[data-squad-id="squad-one"]') as HTMLElement,
+    ).find((button) => button.textContent?.trim() === "编辑"),
+  );
+  await waitForDom(
+    () => view.container.textContent?.includes("编辑 Squad · squad-one") ?? false,
+    "Squad A's form",
+  );
+  await click(buttonByText(view.container, "保存修改"));
+
+  await click(
+    buttons(
+      view.container.querySelector('[data-squad-id="squad-two"]') as HTMLElement,
+    ).find((button) => button.textContent?.trim() === "编辑"),
+  );
+  await waitForDom(
+    () => view.container.textContent?.includes("编辑 Squad · squad-two") ?? false,
+    "Squad B's form",
+  );
+
+  gate.resolve();
+  await flush();
+  await waitForDom(
+    () => view.container.textContent?.includes("编辑 Squad · squad-two") ?? false,
+    "Squad B's draft to survive the save",
+  );
+  const nameInput = view.container.querySelector(
+    '[data-squad-form] input',
+  ) as HTMLInputElement | null;
+  assert.equal(nameInput?.value, "Squad squad-two");
 });
 
 test("P2/#11: deleting an Agent prunes the live Squad draft and an out-of-order refresh never resurrects it", async (t) => {

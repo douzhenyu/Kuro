@@ -28,7 +28,7 @@ test("plain and explicit YAML fences parse through the hardened YAML engine", ()
   });
 });
 
-test("JavaScript frontmatter is rejected before gray-matter can evaluate it", () => {
+test("JavaScript frontmatter is rejected before any executable engine can run", () => {
   const marker = `__kuro_js_frontmatter_${process.pid}_${Date.now()}`;
   const raw = `---js\n(globalThis[${JSON.stringify(marker)}] = true), { id: "evil", title: "Evil" }\n---\n\nBody\n`;
 

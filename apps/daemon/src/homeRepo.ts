@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
+  chmod,
   mkdir,
   readFile,
   readdir,
@@ -22,6 +23,7 @@ import type { z } from "zod";
 import {
   agentFrontmatterSchema,
   habitFrontmatterSchema,
+  parseFrontmatter,
   projectFrontmatterSchema,
   slugifyDocumentId,
   squadFrontmatterSchema,
@@ -50,17 +52,20 @@ import { parseDocument, parseMarkdownFrontmatter, serializeDocument } from "./do
 import { InvalidDocumentError } from "./documents.ts";
 import {
   gitAdd,
+  gitClearAssumeUnchanged,
   gitCommit,
   gitEnclosingRepository,
   gitGitDirectory,
   gitHead,
   gitIndexEntries,
+  gitIndexFlags,
   gitInit,
   gitPathInHistory,
   gitPathsChanged,
   gitPathsNotInHead,
   gitRestoreIndexEntries,
   gitRm,
+  gitSetAssumeUnchanged,
   gitShowFile,
   gitTopLevel,
   gitTrackedPaths,
@@ -134,12 +139,17 @@ const PROCESS_LOCK_MAX_BACKOFF_MS = 30;
  */
 const IN_PROCESS_LOCKS = new Map<string, Promise<unknown>>();
 
-/** One path's complete pre-mutation state: its working-tree bytes (or absence)
- * AND every exact Git index entry. Both must be restored on rollback.
+/** One path's complete pre-mutation state: its working-tree bytes (or absence),
+ * its permission bits, its index-only flags, AND every exact Git index entry.
+ * All of it must be restored on rollback.
  */
 interface PathSnapshot {
   relativePath: string;
   content: string | null;
+  /** POSIX permission bits of the file before the mutation, or `null`. */
+  mode: number | null;
+  /** Whether the index entry carried `assume-unchanged` before the mutation. */
+  assumeUnchanged: boolean;
   index: GitIndexEntry[];
 }
 
@@ -158,71 +168,11 @@ function contentRevision(raw: string): string {
 }
 
 /**
- * A Markdown document split at its frontmatter fences, byte-for-byte. The BOM,
- * both fence lines (including any trailing horizontal whitespace), and the body
- * are kept exactly as written so a surgical edit can reassemble the document
- * without normalizing a single unrelated byte.
+ * Parses a frontmatter block with the `yaml` AST parser, refusing errors. The
+ * block boundaries themselves come from `@kuro/core` (the same helper the
+ * reader and the Desktop Preview use); this parse exists only to locate the
+ * exact character ranges a surgical edit splices.
  */
-interface SplitFrontmatter {
-  /** A leading UTF-8 BOM, or an empty string. */
-  bom: string;
-  /** The opener exactly as written (trailing spaces/tabs included). */
-  opening: string;
-  /** The YAML text between the fences, without either fence line. */
-  frontmatterText: string;
-  /** The closing fence exactly as written (trailing spaces/tabs included). */
-  closing: string;
-  /** The document's own line ending, so CRLF files stay CRLF. */
-  lineEnding: string;
-  /** Everything after the closing fence's line ending, verbatim. */
-  body: string;
-}
-
-const FRONTMATTER_FENCES: ReadonlySet<string> = new Set(["---", "---yaml"]);
-
-/** True for `---` or `---yaml`, ignoring horizontal whitespace after it. */
-function isFrontmatterFence(line: string): boolean {
-  return FRONTMATTER_FENCES.has(line.replace(/[ \t]+$/, ""));
-}
-
-/**
- * Splits raw Markdown into frontmatter and body without mutating either. No
- * `.trim()` is applied: leading indentation of the body (an indented code
- * block, a nested list) is content, not formatting. A leading BOM and trailing
- * horizontal whitespace on either fence are accepted and preserved, so the
- * reader and writer agree on exactly where the frontmatter begins and ends.
- */
-function splitFrontmatter(raw: string): SplitFrontmatter | null {
-  const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
-  const content = bom === "" ? raw : raw.slice(bom.length);
-  const firstBreak = content.indexOf("\n");
-  if (firstBreak === -1) return null;
-  const opening = content.slice(0, firstBreak).replace(/\r$/, "");
-  if (!isFrontmatterFence(opening)) return null;
-  const lineEnding =
-    firstBreak > 0 && content[firstBreak - 1] === "\r" ? "\r\n" : "\n";
-  let position = firstBreak + 1;
-  while (position <= content.length) {
-    const nextBreak = content.indexOf("\n", position);
-    const lineEnd = nextBreak === -1 ? content.length : nextBreak;
-    const closing = content.slice(position, lineEnd).replace(/\r$/, "");
-    if (isFrontmatterFence(closing)) {
-      return {
-        bom,
-        opening,
-        frontmatterText: content.slice(firstBreak + 1, position),
-        closing,
-        lineEnding,
-        body: content.slice(nextBreak === -1 ? content.length : nextBreak + 1),
-      };
-    }
-    if (nextBreak === -1) break;
-    position = nextBreak + 1;
-  }
-  return null;
-}
-
-/** Parses a frontmatter block with the `yaml` AST parser, refusing errors. */
 function parseFrontmatterDocument(
   filePath: string,
   frontmatterText: string,
@@ -241,7 +191,7 @@ function parseFrontmatterDocument(
       document.errors.map((error) => `<frontmatter>: ${error.message}`),
     );
   }
-  if (!YAML.isMap(document.contents)) {
+  if (document.contents !== null && !YAML.isMap(document.contents)) {
     throw new InvalidDocumentError(filePath, [
       "<frontmatter>: YAML frontmatter must be a mapping",
     ]);
@@ -283,22 +233,33 @@ interface FrontmatterSplice {
  * keeping comments, key order, key quoting, unknown keys, flow-map spacing, and
  * every byte of the Markdown body intact.
  *
- * The `yaml` AST is used only to locate each key's exact character range; the
- * bytes are edited by splicing that range instead of re-serializing the
- * document. An unrelated entry such as `meta: { a: 1 }` therefore stays
- * byte-for-byte `meta: { a: 1 }` instead of `{a: 1}`. A document without
- * frontmatter gets a clean block prepended after any BOM.
+ * The shared `@kuro/core` parser decides where the frontmatter is (so the
+ * reader, writer, and Desktop Preview can never disagree); the `yaml` AST is
+ * used only to locate each key's exact character range, and the bytes are
+ * edited by splicing that range instead of re-serializing the document. An
+ * unrelated entry such as `meta: { a: 1 }` therefore stays byte-for-byte
+ * `meta: { a: 1 }` instead of `{a: 1}`. A document without frontmatter gets a
+ * clean block prepended after any BOM.
  *
  * Throws `InvalidDocumentError` before the caller writes anything when the
- * existing frontmatter is not valid YAML or not a mapping: a lock toggle must
- * never "repair" a document by discarding the user's broken YAML.
+ * existing frontmatter is not valid YAML: a lock toggle must never "repair" a
+ * document by discarding the user's broken YAML.
  */
 function withFrontmatterValues(
   filePath: string,
   raw: string,
   updates: Readonly<Record<string, string | boolean | null>>,
 ): string {
-  const split = splitFrontmatter(raw);
+  const parsed = parseFrontmatter(raw);
+  if (parsed.status === "invalid") {
+    throw new InvalidDocumentError(
+      filePath,
+      parsed.issues.map((issue) => `<frontmatter>: ${issue}`),
+    );
+  }
+  // No frontmatter — including a plain Markdown document whose `---` rules
+  // enclose prose, which is not metadata — gets one clean block prepended.
+  const split = parsed.status === "frontmatter" ? parsed.block : null;
   if (split === null) {
     const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
     const body = bom === "" ? raw : raw.slice(bom.length);
@@ -308,12 +269,14 @@ function withFrontmatterValues(
     return `${bom}---\n${lines.join("\n")}\n---\n\n${body}`;
   }
   const document = parseFrontmatterDocument(filePath, split.frontmatterText);
-  const contents = document.contents as YAML.YAMLMap<unknown, unknown>;
+  const contents = YAML.isMap(document.contents)
+    ? (document.contents as YAML.YAMLMap<unknown, unknown>)
+    : null;
 
   // A flow mapping (`{ a: 1, locked: false }`) cannot be edited line-by-line
   // without destroying its layout; it falls back to the AST serializer. Block
   // mappings — every real Home Repo document — use exact byte splices below.
-  if (contents.flow) {
+  if (contents?.flow) {
     for (const [key, value] of Object.entries(updates)) {
       if (value === null) document.delete(key);
       else document.set(key, document.createNode(value));
@@ -330,7 +293,7 @@ function withFrontmatterValues(
     // Locate the Pair through the key's scalar value, so an unquoted `locked`,
     // a `"locked"`, and a `'locked'` are all found without touching the key.
     let existing: { key: YAML.Scalar; value: YAML.Node | null } | null = null;
-    for (const item of contents.items) {
+    for (const item of contents?.items ?? []) {
       if (YAML.isScalar(item.key) && item.key.value === key) {
         existing = {
           key: item.key,
@@ -342,15 +305,18 @@ function withFrontmatterValues(
     if (value === null) {
       if (existing === null) continue;
       const start = existing.key.range?.[0];
-      const end = existing.value?.range?.[2] ?? existing.key.range?.[2];
-      if (start === undefined || end === undefined) continue;
+      if (start === undefined) continue;
       // Remove the whole line so no blank indentation or orphaned comment
-      // remains; the pair's own range ends after any inline comment.
+      // remains. `range[2]` already includes the pair's trailing newline, so
+      // scanning from it would delete the NEXT key (`registeredAt`) too; the
+      // value's own end (`range[1]`) is the last character of THIS line.
       const lineStart = split.frontmatterText.lastIndexOf("\n", start - 1) + 1;
-      const newline = split.frontmatterText.indexOf("\n", end);
+      const valueEnd =
+        existing.value?.range?.[1] ?? existing.key.range?.[1] ?? start;
+      const lineBreak = split.frontmatterText.indexOf("\n", valueEnd);
       splices.push({
         start: lineStart,
-        end: newline === -1 ? split.frontmatterText.length : newline + 1,
+        end: lineBreak === -1 ? split.frontmatterText.length : lineBreak + 1,
         replacement: "",
       });
       continue;
@@ -917,6 +883,29 @@ export class HomeRepo {
   }
 
   /**
+   * A Home Repo that is ALREADY a checkout (a linked worktree, or a repository
+   * initialized with `--separate-git-dir`) keeps its real Git directory wherever
+   * Git says it is. Kuro's cross-process lock database lives inside that
+   * directory, so a read-only external Skill root that overlaps it would make
+   * discovery read a writable file. The check runs before SQLite is ever opened.
+   */
+  private async assertExternalSkillRootsSafeForExistingGitDir(): Promise<void> {
+    this.assertExternalSkillRootsSafe();
+    const gitDirectory = await gitGitDirectory(this.path);
+    if (gitDirectory === null) return;
+    const canonicalGitDirectory = canonicalPath(gitDirectory);
+    for (const directory of this.externalSkillsDirs) {
+      if (pathsOverlap(directory, canonicalGitDirectory)) {
+        throw new ExternalSkillsPathConflictError(
+          directory,
+          canonicalGitDirectory,
+          "overlaps the Home Repo's real Git directory",
+        );
+      }
+    }
+  }
+
+  /**
    * Serializes one mutation inside this process AND across processes. Two
    * Daemons (or a test holding two HomeRepo instances) pointed at the same
    * directory would otherwise both compute commit state and interleave writes
@@ -970,8 +959,10 @@ export class HomeRepo {
 
   async init(options: HomeRepoInitOptions = {}): Promise<void> {
     // A misconfigured read-only root could make Skill discovery read inside the
-    // Home Repo (or the runtime store) and then be mutated by a later write.
-    this.assertExternalSkillRootsSafe();
+    // Home Repo (or the runtime store) and then be mutated by a later write. An
+    // existing checkout is resolved to its REAL Git directory too, because the
+    // lock database is created there before anything else happens.
+    await this.assertExternalSkillRootsSafeForExistingGitDir();
 
     const enclosing = await gitEnclosingRepository(this.path);
     if (enclosing !== null) {
@@ -1130,16 +1121,9 @@ export class HomeRepo {
   }
 
   async listSquads(): Promise<SquadDefinition[]> {
-    const documents = await this.readDocumentFiles(
-      "squads",
-      squadFrontmatterSchema,
+    return (await this.squadDocuments()).map((document) =>
+      toSquadDefinitionFromDocument(document),
     );
-    return documents.map(({ data, body, raw }) => ({
-      ...data,
-      body,
-      rawMarkdown: raw,
-      revision: contentRevision(raw),
-    }));
   }
 
   async listProjects(): Promise<ProjectBinding[]> {
@@ -1349,8 +1333,37 @@ export class HomeRepo {
   }
 
   async findSquad(squadId: string): Promise<SquadDefinition | null> {
-    const squads = await this.listSquads();
-    return squads.find((squad) => squad.id === squadId) ?? null;
+    return (await this.findSquadRecord(squadId))?.document ?? null;
+  }
+
+  /**
+   * One Squad together with the file it was ACTUALLY discovered in. A user may
+   * rename `squads/<id>.md` to anything at all; a reuse decision that trusted
+   * the conventional path would either overwrite a user's renamed document or
+   * regenerate a Solo Squad on top of a different file squatting on that path.
+   */
+  private async findSquadRecord(
+    squadId: string,
+  ): Promise<{ document: SquadDefinition; relativePath: string } | null> {
+    const records = await this.squadRecords();
+    return records.find((record) => record.document.id === squadId) ?? null;
+  }
+
+  /** Every discovered Squad document, with its real path and decoded fields. */
+  private async squadRecords(): Promise<
+    { document: SquadDefinition; relativePath: string }[]
+  > {
+    return (await this.squadDocuments()).map((document) => ({
+      document: toSquadDefinitionFromDocument(document),
+      relativePath: document.relativePath,
+    }));
+  }
+
+  /** Raw discovered Squad files, before the reader's shape is applied. */
+  private async squadDocuments(): Promise<
+    HomeRepoDocumentFile<SquadFrontmatter>[]
+  > {
+    return this.readDocumentFiles("squads", squadFrontmatterSchema);
   }
 
   async findProject(projectId: string): Promise<ProjectBinding | null> {
@@ -1507,7 +1520,7 @@ export class HomeRepo {
     if (!source) throw new AgentNotFoundError(sourceId);
     const agentId = input.id ?? (await this.nextCopyId(sourceId, "agent"));
     await this.assertAgentIdAvailable(agentId);
-    const name = input.name ?? `${source.data.name} Copy`;
+    const name = input.name ?? copyAgentName(source.data.name);
     const content = serializeAgentDocument({
       ...source.data,
       id: agentId,
@@ -1811,22 +1824,23 @@ export class HomeRepo {
       leader = agent.id;
       mode = "solo";
       // Only a Kuro-GENERATED, zero-member, exclusive, committed and clean Solo
-      // Squad may be rewritten in place. A user-created reusable Squad (even one
-      // literally named `squad-<projectId>`), a Squad with members, a Squad
-      // another Project shares, and a generated Squad with uncommitted edits all
-      // belong to the user: they are never overwritten and never turned into a
-      // `400 project_squad_invalid`. A fresh generated Solo Squad is allocated
-      // for this binding instead.
-      const existingSquad = await this.findSquad(project.squad);
+      // Squad — discovered at its canonical path — may be rewritten in place. A
+      // user-created reusable Squad (even one literally named
+      // `squad-<projectId>`), a Squad with members, a Squad another Project
+      // shares, a renamed generated Squad, and a generated Squad with
+      // uncommitted edits all belong to the user: they are never overwritten and
+      // never turned into a `400 project_squad_invalid`. A fresh generated Solo
+      // Squad is allocated for this binding instead.
+      const existingRecord = await this.findSquadRecord(project.squad);
       const reusable =
-        existingSquad !== null &&
-        (await this.isReusableGeneratedSoloSquad(project, existingSquad));
-      if (reusable && existingSquad !== null) {
-        squadId = existingSquad.id;
-        if (existingSquad.leader !== agent.id) {
+        existingRecord !== null &&
+        (await this.isReusableGeneratedSoloSquad(project, existingRecord));
+      if (reusable && existingRecord !== null) {
+        squadId = existingRecord.document.id;
+        if (existingRecord.document.leader !== agent.id) {
           writes.push({
             kind: "write",
-            relativePath: squadDocumentPath(squadId),
+            relativePath: existingRecord.relativePath,
             content: serializeSoloSquadDocument(
               project.name,
               squadId,
@@ -1942,15 +1956,28 @@ export class HomeRepo {
 
   /**
    * True only when a Project's current Squad is Kuro's own disposable generated
-   * Solo Squad: explicitly `generated`, zero-member, exclusive to this Project,
-   * committed in `HEAD`, and clean on disk. Anything else belongs to the user.
+   * Solo Squad: explicitly `generated`, zero-member, discovered at the canonical
+   * path, exclusive to this Project and the ONLY document with that id, and
+   * committed in `HEAD` with no uncommitted edits on disk. Anything else
+   * belongs to the user.
    */
   private async isReusableGeneratedSoloSquad(
     project: ProjectBinding,
-    squad: SquadDefinition,
+    record: { document: SquadDefinition; relativePath: string },
   ): Promise<boolean> {
+    const { document: squad, relativePath } = record;
     if (squad.generated !== true || squad.members.length > 0) return false;
-    const relativePath = squadDocumentPath(squad.id);
+    // A renamed generated file, or another file squatting on the conventional
+    // path, is never rewritten: the caller allocates a fresh unused Solo Squad
+    // id and leaves every existing file exactly as it is.
+    if (relativePath !== squadDocumentPath(squad.id)) return false;
+    // A duplicate id in a second document makes ownership ambiguous.
+    const records = await this.squadRecords();
+    if (
+      records.filter((entry) => entry.document.id === squad.id).length !== 1
+    ) {
+      return false;
+    }
     const projects = await this.listProjects();
     if (
       projects.some(
@@ -2001,9 +2028,10 @@ export class HomeRepo {
   }
 
   /**
-   * Immutable snapshot of one path: its working-tree bytes (or absence) AND
-   * every exact Git index entry. A directory or symlink squatting on the target
-   * is refused here, before any byte of any touched path is written.
+   * Immutable snapshot of one path: its working-tree bytes (or absence), its
+   * permission bits, its `assume-unchanged` flag, AND every exact Git index
+   * entry. A directory or symlink squatting on the target is refused here,
+   * before any byte of any touched path is written.
    */
   private async snapshotPath(relativePath: string): Promise<PathSnapshot> {
     const target = path.join(this.path, relativePath);
@@ -2019,20 +2047,47 @@ export class HomeRepo {
         `Home Repo write target is not a regular file: ${target}`,
       );
     }
+    const [content, index, flags] = await Promise.all([
+      info === null ? Promise.resolve(null) : readFile(target, "utf8"),
+      gitIndexEntries(this.path, relativePath),
+      gitIndexFlags(this.path, relativePath),
+    ]);
     return {
       relativePath,
-      content: info === null ? null : await readFile(target, "utf8"),
-      index: await gitIndexEntries(this.path, relativePath),
+      content,
+      mode: info === null ? null : info.mode & 0o777,
+      assumeUnchanged: flags.assumeUnchanged,
+      index,
     };
   }
 
   /**
+   * Snapshots every path a mutation is about to touch. A path in the middle of
+   * a merge conflict has no stage-0 entry; writing it would silently collapse
+   * the user's conflict, so the whole mutation is refused BEFORE any disk or
+   * index byte is touched.
+   */
+  private async snapshotPaths(
+    relativePaths: readonly string[],
+  ): Promise<PathSnapshot[]> {
+    const snapshots: PathSnapshot[] = [];
+    for (const relativePath of relativePaths) {
+      const snapshot = await this.snapshotPath(relativePath);
+      if (hasUnmergedEntries(snapshot.index)) {
+        throw new DocumentDirtyError(relativePath);
+      }
+      snapshots.push(snapshot);
+    }
+    return snapshots;
+  }
+
+  /**
    * Restores one path to its snapshotted state: the exact working-tree bytes
-   * (or removal of a file that did not exist) and every exact prior index entry
-   * (merge-conflict stages included). A user's freshly staged version is never
-   * reset to `HEAD`, and an untracked path is forced back out of the index even
-   * when the restored bytes differ from both `HEAD` and what the failed mutation
-   * staged.
+   * (or removal of a file that did not exist), the exact permission bits, the
+   * `assume-unchanged` flag, and every exact prior index entry (merge-conflict
+   * stages included). A user's freshly staged version is never reset to `HEAD`,
+   * and an untracked path is forced back out of the index even when the restored
+   * bytes differ from both `HEAD` and what the failed mutation staged.
    */
   private async restorePathSnapshot(snapshot: PathSnapshot): Promise<void> {
     const target = path.join(this.path, snapshot.relativePath);
@@ -2040,12 +2095,42 @@ export class HomeRepo {
       await rm(target, { recursive: true, force: true });
     } else {
       await this.writeHomeRepoFile(snapshot.relativePath, snapshot.content);
+      // A temp-file rename creates a fresh inode with the process umask, so an
+      // executable document would silently degrade from 0755 to 0644 on
+      // rollback. The snapshot's own mode is restored explicitly.
+      if (snapshot.mode !== null) await chmod(target, snapshot.mode);
     }
     await gitRestoreIndexEntries(
       this.path,
       snapshot.relativePath,
       snapshot.index,
     );
+    if (snapshot.assumeUnchanged) {
+      await gitSetAssumeUnchanged(this.path, [snapshot.relativePath]);
+    }
+  }
+
+  /**
+   * Restores every snapshot after a failed mutation and rethrows the original
+   * failure with any rollback failures attached, so the real cause survives.
+   */
+  private async rollbackSnapshots(
+    snapshots: readonly PathSnapshot[],
+    error: unknown,
+  ): Promise<never> {
+    const rollbackFailures: unknown[] = [];
+    for (const snapshot of snapshots) {
+      try {
+        await this.restorePathSnapshot(snapshot);
+      } catch (rollbackError) {
+        rollbackFailures.push(rollbackError);
+      }
+    }
+    if (rollbackFailures.length > 0 && error instanceof Error) {
+      (error as Error & { rollbackFailures?: readonly unknown[] }).rollbackFailures =
+        rollbackFailures;
+    }
+    throw error;
   }
 
   /**
@@ -2071,17 +2156,9 @@ export class HomeRepo {
         path.join(this.path, change.relativePath),
       );
     }
-    const snapshots: PathSnapshot[] = [];
-    for (const change of changes) {
-      const snapshot = await this.snapshotPath(change.relativePath);
-      // A path in the middle of a merge conflict has no stage-0 entry. Writing
-      // it would silently collapse the user's conflict, so the whole mutation
-      // is refused BEFORE any disk or index byte is touched.
-      if (hasUnmergedEntries(snapshot.index)) {
-        throw new DocumentDirtyError(change.relativePath);
-      }
-      snapshots.push(snapshot);
-    }
+    const snapshots = await this.snapshotPaths(
+      changes.map((change) => change.relativePath),
+    );
     const relativePaths = changes.map((change) => change.relativePath);
     try {
       const writtenPaths: string[] = [];
@@ -2094,7 +2171,20 @@ export class HomeRepo {
           deletedPaths.push(change.relativePath);
         }
       }
-      if (writtenPaths.length > 0) await gitAdd(this.path, writtenPaths);
+      if (writtenPaths.length > 0) {
+        // `assume-unchanged` makes `git add` skip the working-tree file, which
+        // would leave Kuro's write uncommitted and `HEAD` stale. The flag is
+        // cleared before staging and restored by the rollback snapshot.
+        const hidden = snapshots
+          .filter(
+            (snapshot) =>
+              snapshot.assumeUnchanged &&
+              writtenPaths.includes(snapshot.relativePath),
+          )
+          .map((snapshot) => snapshot.relativePath);
+        await gitClearAssumeUnchanged(this.path, hidden);
+        await gitAdd(this.path, writtenPaths);
+      }
       if (deletedPaths.length > 0) {
         const tracked = new Set(
           await gitTrackedPaths(this.path, deletedPaths),
@@ -2116,20 +2206,7 @@ export class HomeRepo {
       // A rollback failure must never be swallowed: the primary failure is still
       // rethrown (so callers keep the real cause), with every failed restore
       // step attached so it is observable instead of silently lost.
-      const rollbackFailures: unknown[] = [];
-      for (const snapshot of snapshots) {
-        try {
-          await this.restorePathSnapshot(snapshot);
-        } catch (rollbackError) {
-          rollbackFailures.push(rollbackError);
-        }
-      }
-      if (rollbackFailures.length > 0 && error instanceof Error) {
-        (
-          error as Error & { rollbackFailures?: readonly unknown[] }
-        ).rollbackFailures = rollbackFailures;
-      }
-      throw error;
+      await this.rollbackSnapshots(snapshots, error);
     }
   }
 
@@ -2190,7 +2267,8 @@ export class HomeRepo {
 
   private async nextCopyId(sourceId: string, kind: "agent" | "squad"): Promise<string> {
     for (let index = 1; ; index += 1) {
-      const candidate = `${sourceId}-copy${index === 1 ? "" : `-${index}`}`;
+      const suffix = index === 1 ? "-copy" : `-copy-${index}`;
+      const candidate = copyDocumentId(sourceId, suffix);
       const taken =
         kind === "agent"
           ? await this.findAgentDocument(candidate)
@@ -2252,12 +2330,19 @@ export class HomeRepo {
         projectDocumentPath(existing.id);
       // A reusable Squad is a user-owned document. A retried registration must
       // never regenerate, overwrite, or delete it: it only commits the Project
-      // binding an interrupted attempt may have left behind.
+      // binding an interrupted attempt may have left behind. The index state is
+      // snapshotted first, so a failed repair commit cannot leave the path
+      // staged (or half-committed).
       if (isReusableSquadBinding(existing)) {
-        await this.commitPendingPaths(
-          [projectPath],
-          `fix: commit the interrupted registration of Project "${existing.name}"`,
-        );
+        const snapshots = await this.snapshotPaths([projectPath]);
+        try {
+          await this.commitPendingPaths(
+            [projectPath],
+            `fix: commit the interrupted registration of Project "${existing.name}"`,
+          );
+        } catch (error) {
+          await this.rollbackSnapshots(snapshots, error);
+        }
         return { project: existing, created: false };
       }
       // A Squad-bound Project already has a user-owned Squad document: there is
@@ -2266,19 +2351,28 @@ export class HomeRepo {
       // A crash between the binding writes and their commit leaves the documents
       // on disk but outside Git, so a retried registration repairs the Solo Squad
       // and then commits whatever the interrupted run left behind — both
-      // documents in ONE commit, so the binding is never half-committed.
-      const { squadPath, regenerated } = await this.ensureSoloSquad(existing);
-      // Both documents already in `HEAD` and untouched means nothing is
-      // pending: a `project.md` or `squad-*.md` the user edited by hand is never
-      // committed implicitly. A Squad this retry just wrote — or one an
-      // interrupted retry regenerated on disk but never committed — is an
-      // exception: it is Kuro's own write, so it is committed instead of left
-      // dirty.
-      await this.commitPendingPaths(
-        [projectPath, squadPath],
-        `fix: commit the interrupted registration of Project "${existing.name}"`,
-        regenerated ? [squadPath] : [],
-      );
+      // documents in ONE commit, so the binding is never half-committed. The
+      // whole repair runs under a snapshot: a failed commit restores the working
+      // tree AND the index exactly, never leaving a freshly written Squad file
+      // or a staged change behind.
+      const squadPath = squadDocumentPath(existing.squad);
+      const snapshots = await this.snapshotPaths([projectPath, squadPath]);
+      try {
+        const { regenerated } = await this.ensureSoloSquad(existing);
+        // Both documents already in `HEAD` and untouched means nothing is
+        // pending: a `project.md` or `squad-*.md` the user edited by hand is
+        // never committed implicitly. A Squad this retry just wrote — or one an
+        // interrupted retry regenerated on disk but never committed — is an
+        // exception: it is Kuro's own write, so it is committed instead of left
+        // dirty.
+        await this.commitPendingPaths(
+          [projectPath, squadPath],
+          `fix: commit the interrupted registration of Project "${existing.name}"`,
+          regenerated ? [squadPath] : [],
+        );
+      } catch (error) {
+        await this.rollbackSnapshots(snapshots, error);
+      }
       return { project: existing, created: false };
     }
 
@@ -2850,6 +2944,17 @@ function serializeSquadDocument(
   return serializeDocument(frontmatter, input.body);
 }
 
+function toSquadDefinitionFromDocument(
+  document: HomeRepoDocumentFile<SquadFrontmatter>,
+): SquadDefinition {
+  return {
+    ...document.data,
+    body: document.body,
+    rawMarkdown: document.raw,
+    revision: contentRevision(document.raw),
+  };
+}
+
 function toSquadDefinition(
   input: SquadInput & { id: string; body: string },
   rawMarkdown: string,
@@ -2869,6 +2974,48 @@ function toSquadDefinition(
 /** The zero-member Squad a Solo Project generates for itself on registration. */
 function generatedSoloSquadId(projectId: string): string {
   return `squad-${projectId}`;
+}
+
+/** The document name/id contracts both cap a value at 120 characters. */
+const MAX_DOCUMENT_NAME_LENGTH = 120;
+const MAX_DOCUMENT_ID_LENGTH = 120;
+
+/**
+ * Keeps `suffix` and truncates `base` (by code point, never mid-surrogate) so
+ * `base + suffix` can never exceed `max` characters.
+ */
+function truncateForSuffix(
+  base: string,
+  suffix: string,
+  max: number,
+): string {
+  const room = Math.max(0, max - suffix.length);
+  return [...base].slice(0, room).join("");
+}
+
+/** `"Review Agent"` -> `"Review Agent Copy"`, always within the name contract. */
+function copyAgentName(base: string): string {
+  const suffix = " Copy";
+  const truncated = truncateForSuffix(
+    base,
+    suffix,
+    MAX_DOCUMENT_NAME_LENGTH,
+  ).trimEnd();
+  return `${truncated === "" ? "Agent" : truncated}${suffix}`;
+}
+
+/**
+ * A duplicate's document id (`-copy`, `-copy-2`, …) clamped to the id contract.
+ * The base is truncated before the suffix and any trailing hyphen it reveals is
+ * trimmed, so the result always satisfies `documentIdSchema`.
+ */
+function copyDocumentId(base: string, suffix: string): string {
+  const truncated = truncateForSuffix(
+    base,
+    suffix,
+    MAX_DOCUMENT_ID_LENGTH,
+  ).replace(/-+$/u, "");
+  return `${truncated === "" ? "copy" : truncated}${suffix}`;
 }
 
 /**

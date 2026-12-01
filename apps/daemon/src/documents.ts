@@ -1,15 +1,15 @@
-import matter from "gray-matter";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { parseFrontmatter } from "@kuro/core";
+import { stringify as stringifyYaml } from "yaml";
 import type { z } from "zod";
 
 /**
- * Home Repo documents are Markdown with YAML frontmatter: gray-matter reads the
- * frontmatter, `yaml` writes it, and Zod validates the result against the
- * core contracts (ADR-0009, ADR-0010).
+ * Home Repo documents are Markdown with YAML frontmatter: the shared
+ * `@kuro/core` splitter/parser reads the frontmatter, `yaml` writes it, and Zod
+ * validates the result against the core contracts (ADR-0009, ADR-0010).
  *
- * Only plain `---` and explicit `---yaml` fences are accepted. gray-matter's
- * default `---js`/`---javascript` engines evaluate code before Zod can run, so
- * the parser rejects those fences and disables every non-YAML engine as well.
+ * Only plain `---` and explicit `---yaml` opening fences are accepted. Every
+ * other `---<language>` spelling (`---js`, `---javascript`, `---json`, …) is
+ * rejected outright, so no executable frontmatter engine can ever run.
  */
 export class InvalidDocumentError extends Error {
   readonly filePath: string;
@@ -44,20 +44,6 @@ function openingFenceLine(raw: string): string {
     .replace(/[ \t]+$/, "");
 }
 
-function rejectInlineEngine(language: string) {
-  return (): never => {
-    throw new Error(`Refusing executable ${language} frontmatter`);
-  };
-}
-
-const YAML_ONLY_MATTER_OPTIONS = {
-  engines: {
-    yaml: { parse: (text: string) => parseYaml(text) },
-    js: { parse: rejectInlineEngine("js") },
-    javascript: { parse: rejectInlineEngine("javascript") },
-  },
-} as const;
-
 function assertSafeFrontmatterFence(filePath: string, raw: string): void {
   const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   if (!content.startsWith("---")) return;
@@ -89,28 +75,28 @@ export function parseDocument<T>(
 /**
  * Tolerant frontmatter parse for files Kuro only ever reads (discovered Skills
  * and Project notes). The same fence safety applies: no executable engines.
+ *
+ * A document whose `---` rules enclose plain Markdown prose has NO frontmatter
+ * and its whole text is the body — the same decision the Desktop Preview makes
+ * through the same shared parser. A block that looks like YAML but does not
+ * parse is an invalid document (400) instead of being silently rewritten.
  */
 export function parseMarkdownFrontmatter(
   filePath: string,
   raw: string,
 ): { data: Record<string, unknown>; body: string } {
   assertSafeFrontmatterFence(filePath, raw);
-  let parsed: matter.GrayMatterFile<string>;
-  try {
-    parsed = matter(raw, YAML_ONLY_MATTER_OPTIONS);
-  } catch (error) {
-    // A malformed frontmatter is an invalid DOCUMENT (400), not an internal
-    // Daemon failure: reporting it as such keeps a bad file from looking like a
-    // crash while still refusing to render it as knowledge.
-    throw new InvalidDocumentError(filePath, [
-      `<frontmatter>: ${error instanceof Error ? error.message : String(error)}`,
-    ]);
+  const parsed = parseFrontmatter(raw);
+  if (parsed.status === "invalid") {
+    throw new InvalidDocumentError(
+      filePath,
+      parsed.issues.map((issue) => `<frontmatter>: ${issue}`),
+    );
   }
-  const data =
-    parsed.data && typeof parsed.data === "object"
-      ? (parsed.data as Record<string, unknown>)
-      : {};
-  return { data, body: parsed.content.trim() };
+  if (parsed.status === "absent") {
+    return { data: {}, body: raw.trim() };
+  }
+  return { data: parsed.block.data, body: parsed.block.body.trim() };
 }
 
 export function serializeDocument(

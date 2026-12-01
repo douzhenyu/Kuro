@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -11,7 +11,13 @@ import {
   defaultWorktreesRoot,
 } from "../src/commander/worktree.ts";
 import { canonicalPath } from "../src/paths.ts";
-import { makeGitRepository, makeTempDir, removeDir, runGit } from "./helpers.ts";
+import {
+  gitCommit,
+  makeGitRepository,
+  makeTempDir,
+  removeDir,
+  runGit,
+} from "./helpers.ts";
 
 async function exists(target: string): Promise<boolean> {
   try {
@@ -270,6 +276,80 @@ test("sweep reclaims an abandoned Worker Run's checkout and branch, and leaves u
     canonicalPath(await runGit(userWorktree, ["rev-parse", "--show-toplevel"])),
     canonicalPath(userWorktree),
   );
+});
+
+test("R4/P1#1: releasing a Kuro worktree never runs a repo-wide prune that drops an offline user worktree", async (t) => {
+  const root = await makeTempDir("worktree-offline-user");
+  t.after(() => removeDir(root));
+  const repo = await makeGitRepository(root, "business-repo");
+  // A legitimate developer setting that makes a repo-wide prune destructive.
+  await runGit(repo, ["config", "gc.worktreePruneExpire", "now"]);
+  const manager = new WorktreeManager({ root: path.join(root, "worktrees") });
+
+  // A user worktree that is temporarily offline: registered, but its checkout
+  // directory is gone. It belongs to the user and must survive Kuro's cleanup.
+  const userWorktree = path.join(root, "user-offline-worktree");
+  await runGit(repo, ["worktree", "add", "--force", userWorktree, "HEAD"]);
+  await rm(userWorktree, { recursive: true, force: true });
+
+  const provision = await manager.provision({
+    repoPath: repo,
+    missionId: "mission-1",
+    workerRunId: "worker-run-a",
+  });
+  await manager.discard({
+    repoPath: repo,
+    worktreePath: provision.worktreePath,
+    branch: provision.branch,
+  });
+
+  const listed = await runGit(repo, ["worktree", "list", "--porcelain"]);
+  assert.ok(
+    listed.includes(userWorktree),
+    "the user's offline worktree registration must still be present",
+  );
+  assert.ok(
+    !listed.includes(provision.worktreePath),
+    "Kuro's own worktree registration is gone",
+  );
+});
+
+test("R4/P1#1: sweep removes BOTH the checkout and its registration in a --separate-git-dir repository", async (t) => {
+  const root = await makeTempDir("worktree-separate-git-dir");
+  t.after(() => removeDir(root));
+  const repo = path.join(root, "business-repo");
+  const gitDirectory = path.join(root, "separate-repo.git");
+  await runGit(root, [
+    "init",
+    "--initial-branch=main",
+    "--separate-git-dir",
+    gitDirectory,
+    repo,
+  ]);
+  await writeFile(path.join(repo, "README.md"), "# Business repo\n", "utf8");
+  await runGit(repo, ["add", "--all"]);
+  await gitCommit(repo, "chore: initial commit");
+
+  const manager = new WorktreeManager({ root: path.join(root, "worktrees") });
+  await manager.ensureManagedRoot();
+  const checkout = path.join(manager.root, "mission-a", "worker-run-a");
+  await runGit(repo, ["worktree", "add", "--force", checkout, "HEAD"]);
+  assert.equal(
+    (await readdir(path.join(gitDirectory, "worktrees"))).length,
+    1,
+    "the separate Git directory holds the one registration",
+  );
+
+  await manager.sweepAbandoned();
+
+  assert.equal(await exists(checkout), false, "the checkout is reclaimed");
+  assert.equal(
+    await exists(path.join(gitDirectory, "worktrees", "worker-run-a")),
+    false,
+    "its registration inside the SEPARATE Git directory is removed",
+  );
+  const listed = await runGit(repo, ["worktree", "list", "--porcelain"]);
+  assert.ok(!listed.includes(checkout));
 });
 
 test("two Daemons sharing one state directory never sweep each other's worktrees", async (t) => {

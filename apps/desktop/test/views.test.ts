@@ -42,9 +42,11 @@ import {
 } from "../src/components/squadStudioState.ts";
 import {
   describeHomeRepoError,
+  splitMarkdownPreview,
   toggleHabitLock,
   toggleProjectNoteLock,
 } from "../src/components/homeRepoState.ts";
+import { parseMarkdownFrontmatter } from "../../daemon/src/documents.ts";
 import {
   KuroApiError,
   createKuroApiClient,
@@ -379,6 +381,113 @@ test("P1/S5: empty args are never dropped, the harness allowlist is shown, and i
     }),
   );
   assert.match(unknownFlag, /--sandbox is not an allowed claude tuning flag/);
+});
+
+test("R4/P2#11: only the SINGLE winning Skill is marked attached, matching the Daemon's precedence", () => {
+  const codeReview = externalSkill({
+    id: "skill-code-review",
+    name: "Code Review",
+    relativePath: "review/SKILL.md",
+  });
+  const review = externalSkill({
+    id: "skill-review",
+    name: "review",
+    relativePath: "other/SKILL.md",
+  });
+  const pool = [codeReview, review];
+  const skills = ["review"];
+
+  // `review` is Skill B's exact declared name, which wins over Skill A's stem.
+  assert.equal(skillIsAttached(skills, codeReview, pool), false);
+  assert.equal(skillIsAttached(skills, review, pool), true);
+
+  // Toggling B off removes the reference that actually resolved to B.
+  assert.deepEqual(toggleDiscoveredSkill(skills, review, pool), []);
+  // Toggling A off must NOT remove B's winning reference.
+  const both = ["review", "Code Review"];
+  assert.deepEqual(toggleDiscoveredSkill(both, codeReview, pool), ["review"]);
+
+  const markup = renderToStaticMarkup(
+    createElement(AgentForm, {
+      form: { ...EMPTY_AGENT_FORM, skills },
+      setForm: () => {},
+      skills: pool,
+      harnesses: [],
+      saving: false,
+      onSubmit: () => {},
+      onToggleSkill: () => {},
+      onRemoveSkillReference: () => {},
+    }),
+  );
+  assert.equal(
+    (markup.match(/aria-pressed="true"/g) ?? []).length,
+    1,
+    "exactly one Skill card is checked",
+  );
+  assert.match(markup, /aria-pressed="true"[^>]*>[\s\S]*?\/review/);
+});
+
+test("R4/P2#8: a clean Squad form adopts a remote member removal and revision before pruning deleted Agents", () => {
+  const a = agent({ id: "agent-a", name: "Agent A" });
+  const refresh = { ...agent({ id: "agent-b", name: "Agent B" }), revision: "old" };
+  const oldSquad = {
+    id: "squad-one",
+    name: "Squad One",
+    leader: a.id,
+    members: [refresh.id],
+    description: "A Squad.",
+    body: "# Squad",
+    revision: "old",
+  };
+  const updatedSquad = { ...oldSquad, members: [], revision: "new" };
+
+  // The fixed composition: refresh FIRST so a clean form adopts the server's
+  // revision, then prune. No false conflict banner.
+  const clean = squadFormFromDefinition(oldSquad);
+  const refreshed = refreshSquadForm(clean, [updatedSquad]);
+  assert.equal(refreshed.remoteChanged, false);
+  const pruned = pruneSquadDraft(refreshed.form, [a]);
+  assert.equal(pruned.revision, "new");
+  assert.deepEqual(pruned.members, []);
+
+  // The old composition (prune first) would look dirty and keep the stale
+  // revision, which is exactly the conflict banner this finding is about.
+  const stale = refreshSquadForm(
+    pruneSquadDraft(clean, [a]),
+    [updatedSquad],
+  );
+  assert.equal(stale.remoteChanged, true);
+});
+
+test("R4/P2#7: Daemon and Desktop Preview agree on plain rules and on `---yaml`", () => {
+  const plain = [
+    "---",
+    "",
+    "Plain prose line one.",
+    "",
+    "Plain prose line two.",
+    "",
+    "---",
+    "",
+    "# After",
+    "",
+  ].join("\n");
+  assert.deepEqual(parseMarkdownFrontmatter("plain.md", plain).data, {});
+  const preview = splitMarkdownPreview(plain);
+  assert.equal(preview.frontmatter, null);
+  assert.equal(preview.body, plain);
+  assert.match(preview.body, /Plain prose line two\./);
+
+  // `---yaml` is never a closing fence in either implementation.
+  const yamlFence = "---\n---yaml\nBody prose\n";
+  assert.deepEqual(parseMarkdownFrontmatter("yaml.md", yamlFence).data, {});
+  assert.equal(splitMarkdownPreview(yamlFence).frontmatter, null);
+  assert.equal(splitMarkdownPreview(yamlFence).body, yamlFence);
+
+  // A real mapping is split identically in both.
+  const real = "---\nid: x\n---\n\nBody\n";
+  assert.equal(parseMarkdownFrontmatter("real.md", real).data.id, "x");
+  assert.equal(splitMarkdownPreview(real).frontmatter, "id: x");
 });
 
 test("P1/S7 + Spec #8: a deleted Agent is pruned, stale refreshes are ignored, and a dirty draft conflicts instead of clobbering", async (t) => {

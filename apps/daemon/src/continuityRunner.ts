@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   harnessScopedAgentOptions,
   isInflightMissionState,
+  isSoloSquad,
   type AgentDefinition,
   type HandoffReason,
   type HarnessAdapter,
@@ -183,8 +184,14 @@ export class ContinuityRunner {
     if (!adapter) throw new HarnessUnavailableError(targetHarness);
     // A Squad follow-up turn is another Leader Session: a Harness that cannot
     // host the Commander MCP tools would run with no way to delegate, so the
-    // switch is refused instead of silently starting a dead-end turn.
-    if (squad !== null && !adapter.descriptor.capabilities.mcpTools) {
+    // switch is refused instead of silently starting a dead-end turn. A Squad
+    // whose last member was removed is SOLO again (ADR-0006): it needs no
+    // Commander surface at all, so a Harness without MCP tools may run it.
+    if (
+      squad !== null &&
+      !isSoloSquad(squad) &&
+      !adapter.descriptor.capabilities.mcpTools
+    ) {
       throw new HarnessUnavailableError(
         targetHarness,
         "cannot host a Squad Leader Session: it does not support MCP tools",
@@ -265,13 +272,15 @@ export class ContinuityRunner {
 
   /**
    * Mints the Commander token for a Squad follow-up Leader turn. A Solo Mission
-   * has no Commander surface, so it never gets one.
+   * — including a Squad whose last member was removed — has no Commander
+   * surface, so it never gets one.
    */
   private openCommanderSession(
     mission: MissionRecord,
     squad: { members: readonly string[] } | null,
   ): CommanderSession | null {
     if (mission.mode !== "squad" || squad === null) return null;
+    if (squad.members.length === 0) return null;
     if (!this.commanderAuth) return null;
     if (!this.commanderBaseUrl()) return null;
     return this.commanderAuth.mint(mission.id);

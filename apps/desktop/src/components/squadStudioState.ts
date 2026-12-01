@@ -213,39 +213,54 @@ export function skillStem(skill: Pick<SkillDocument, "id" | "relativePath">): st
   return last.replace(/\.md$/, "");
 }
 
-/** True when a stored Agent reference names this discovered Skill. */
-export function skillReferenceMatches(
-  reference: string,
-  skill: Pick<SkillDocument, "id" | "name" | "relativePath">,
-): boolean {
+/**
+ * Resolves ONE stored reference to AT MOST ONE discovered Skill, using exactly
+ * the Daemon's precedence (`missionContext.ts`): the declared `name` first, then
+ * the document `id`, then the legacy folder/file stem. The Studio must mark only
+ * that single winner as attached, because the Daemon injects only that single
+ * winner into a Mission.
+ */
+export function resolveSkillReference<
+  TSkill extends Pick<SkillDocument, "id" | "name" | "relativePath">,
+>(reference: string, discovered: readonly TSkill[]): TSkill | null {
   return (
-    reference === skill.name ||
-    reference === skill.id ||
-    reference === skillStem(skill)
+    discovered.find((skill) => skill.name === reference) ??
+    discovered.find((skill) => skill.id === reference) ??
+    discovered.find((skill) => skillStem(skill) === reference) ??
+    null
   );
 }
 
-/** True when the Agent draft already attaches this discovered Skill. */
+/** True when the Agent draft's reference resolves to this discovered Skill. */
 export function skillIsAttached(
   skills: readonly string[],
   skill: Pick<SkillDocument, "id" | "name" | "relativePath">,
+  discovered: readonly Pick<SkillDocument, "id" | "name" | "relativePath">[] = [
+    skill,
+  ],
 ): boolean {
-  return skills.some((reference) => skillReferenceMatches(reference, skill));
+  return skills.some(
+    (reference) => resolveSkillReference(reference, discovered)?.id === skill.id,
+  );
 }
 
 /**
- * Toggles a discovered Skill OFF by removing EVERY reference that resolves to
- * it (declared name, document id, and legacy stem), so a stale legacy ref can
- * never survive behind a visible "detached" state. Attaching writes the
- * canonical declared `name`.
+ * Toggles a discovered Skill OFF by removing only the references that actually
+ * resolve to THAT Skill, so a reference claimed by another Skill's precedence
+ * (for example a name that matches a different card exactly) is left untouched.
+ * Attaching writes the canonical declared `name`.
  */
 export function toggleDiscoveredSkill(
   skills: readonly string[],
   skill: Pick<SkillDocument, "id" | "name" | "relativePath">,
+  discovered: readonly Pick<SkillDocument, "id" | "name" | "relativePath">[] = [
+    skill,
+  ],
 ): string[] {
-  if (skillIsAttached(skills, skill)) {
+  if (skillIsAttached(skills, skill, discovered)) {
     return skills.filter(
-      (reference) => !skillReferenceMatches(reference, skill),
+      (reference) =>
+        resolveSkillReference(reference, discovered)?.id !== skill.id,
     );
   }
   return [...skills, skill.name];
@@ -268,8 +283,7 @@ export function unmatchedSkillReferences(
   discovered: readonly Pick<SkillDocument, "id" | "name" | "relativePath">[],
 ): string[] {
   return skills.filter(
-    (reference) =>
-      !discovered.some((skill) => skillReferenceMatches(reference, skill)),
+    (reference) => resolveSkillReference(reference, discovered) === null,
   );
 }
 

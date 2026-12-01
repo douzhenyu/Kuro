@@ -1,3 +1,4 @@
+import { parseFrontmatter } from "@kuro/core";
 import type { HabitDocument, ProjectNoteDocument } from "@kuro/core";
 import { KuroApiError, type KuroApiClient } from "../lib/api";
 
@@ -61,31 +62,31 @@ function isPreviewFence(line: string): boolean {
 }
 
 /**
- * Splits a Home Repo document for the Preview tab. It accepts the same optional
- * BOM and trailing fence whitespace the Daemon's writer preserves, so Preview
- * and Source always describe the same bytes.
+ * Splits a Home Repo document for the Preview tab through the SAME
+ * `@kuro/core` parser the Daemon reads and writes with, so Preview can never
+ * disagree with the lock writer.
+ *
+ * A document whose `---` lines are Markdown horizontal rules (the block between
+ * them is prose, not a YAML mapping) has NO frontmatter: the full text is the
+ * body, so nothing between the rules is ever hidden. The same holds for a
+ * document whose block is not parsable YAML — Preview shows every byte and lets
+ * the Daemon own validation.
  */
 export function splitMarkdownPreview(markdown: string): MarkdownPreviewParts {
-  const content = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
-  const firstBreak = content.indexOf("\n");
-  if (firstBreak === -1) return { frontmatter: null, body: content };
-  const opening = content.slice(0, firstBreak).replace(/\r$/, "");
-  if (!isPreviewFence(opening)) return { frontmatter: null, body: content };
-  let position = firstBreak + 1;
-  while (position <= content.length) {
-    const nextBreak = content.indexOf("\n", position);
-    const lineEnd = nextBreak === -1 ? content.length : nextBreak;
-    const line = content.slice(position, lineEnd).replace(/\r$/, "");
-    if (isPreviewFence(line)) {
-      return {
-        frontmatter: content.slice(firstBreak + 1, position).trimEnd(),
-        body: content.slice(nextBreak === -1 ? content.length : nextBreak + 1),
-      };
-    }
-    if (nextBreak === -1) break;
-    position = nextBreak + 1;
+  const parsed = parseFrontmatter(markdown);
+  if (parsed.status !== "frontmatter") {
+    // No frontmatter (or an invalid one): render every byte as the body. The
+    // BOM is dropped from the rendered text exactly like the previous Preview
+    // implementation did, since it carries no visible content.
+    return {
+      frontmatter: null,
+      body: markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown,
+    };
   }
-  return { frontmatter: null, body: content };
+  return {
+    frontmatter: parsed.block.frontmatterText.trimEnd(),
+    body: parsed.block.body,
+  };
 }
 
 /** One `key: value` line of the frontmatter summary. */

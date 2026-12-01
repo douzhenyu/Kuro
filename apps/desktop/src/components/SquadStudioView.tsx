@@ -69,6 +69,28 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   // Only the newest in-flight refresh may write state: an out-of-order stale
   // response must never resurrect a deleted Agent or overwrite newer state.
   const refreshGuard = useRef<StudioRefreshGuard>(new StudioRefreshGuard());
+  // Monotonic form-session counters. Opening, editing, or resetting a form
+  // bumps its counter, so an in-flight save can tell whether the form it
+  // submitted is still the one on screen when it resolves.
+  const agentFormSession = useRef(0);
+  const squadFormSession = useRef(0);
+
+  // Every USER action on a form (open, edit, reset) bumps the counter; server
+  // refreshes below deliberately use the raw setter instead.
+  const updateAgentForm = useCallback(
+    (updater: (current: AgentFormState) => AgentFormState) => {
+      agentFormSession.current += 1;
+      setAgentForm(updater);
+    },
+    [],
+  );
+  const updateSquadForm = useCallback(
+    (updater: (current: SquadFormState) => SquadFormState) => {
+      squadFormSession.current += 1;
+      setSquadForm(updater);
+    },
+    [],
+  );
 
   // Squad Studio reads exactly the four assets it renders. Loading the whole
   // Home Repo snapshot here also scanned Skills twice and let an unrelated
@@ -88,8 +110,13 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
       setSquads(squadList);
       setHarnesses(harnessList);
       setSkills(skillList);
+      // A CLEAN form adopts the server's newest Squad AND revision first. Only
+      // then is a deleted Agent pruned: pruning a clean draft before the
+      // refresh would make it look locally dirty, so it would keep a stale
+      // revision and show a false conflict banner instead of adopting the
+      // server's update.
       setSquadForm((current) =>
-        refreshSquadForm(pruneSquadDraft(current, agentList), squadList).form,
+        pruneSquadDraft(refreshSquadForm(current, squadList).form, agentList),
       );
       // A clean form adopts the server revision; a dirty one keeps both its
       // edits and its original expectedRevision so a save conflicts honestly.
@@ -124,12 +151,12 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
 
   const reloadAgent = () => {
     const fresh = agents.find((agent) => agent.id === agentForm.editingId);
-    if (fresh) setAgentForm(agentFormFromDefinition(fresh));
+    if (fresh) updateAgentForm(() => agentFormFromDefinition(fresh));
   };
 
   const reloadSquad = () => {
     const fresh = squads.find((squad) => squad.id === squadForm.editingId);
-    if (fresh) setSquadForm(squadFormFromDefinition(fresh));
+    if (fresh) updateSquadForm(() => squadFormFromDefinition(fresh));
   };
 
   const showNotice = (text: string) => {
@@ -142,6 +169,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
     setSaving(true);
     setError(null);
     const input = agentInputFromForm(agentForm);
+    const submittedSession = agentFormSession.current;
     try {
       if (agentForm.editingId) {
         await api.updateAgent(agentForm.editingId, input);
@@ -150,7 +178,13 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
         const agent = await api.createAgent(createAgentInputFromForm(agentForm));
         showNotice(`已创建 Agent「${agent.name}」并提交 Home Repo`);
       }
-      setAgentForm(EMPTY_AGENT_FORM);
+      // The user may have opened or edited ANOTHER Agent while this save was in
+      // flight. Only the exact form session that was submitted may be reset;
+      // otherwise that newer draft would be wiped.
+      if (agentFormSession.current === submittedSession) {
+        agentFormSession.current += 1;
+        setAgentForm(EMPTY_AGENT_FORM);
+      }
       await load();
     } catch (cause) {
       setError(describeError(cause));
@@ -160,7 +194,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   };
 
   const editAgent = (agent: AgentDefinition) => {
-    setAgentForm(agentFormFromDefinition(agent));
+    updateAgentForm(() => agentFormFromDefinition(agent));
   };
 
   const duplicateAgent = async (agent: AgentDefinition) => {
@@ -181,9 +215,11 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
       // Functional update: by the time the delete resolves the user may have
       // opened ANOTHER Agent. Inspecting the CURRENT form (not the one captured
       // when the request started) keeps that newer draft intact.
-      setAgentForm((current) =>
-        current.editingId === agent.id ? EMPTY_AGENT_FORM : current,
-      );
+      setAgentForm((current) => {
+        if (current.editingId !== agent.id) return current;
+        agentFormSession.current += 1;
+        return EMPTY_AGENT_FORM;
+      });
       showNotice(`已删除 Agent「${agent.name}」`);
       await load();
     } catch (cause) {
@@ -196,6 +232,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
     setSaving(true);
     setError(null);
     const input = squadInputFromForm(squadForm);
+    const submittedSession = squadFormSession.current;
     try {
       if (squadForm.editingId) {
         await api.updateSquad(squadForm.editingId, input);
@@ -204,10 +241,15 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
         const squad = await api.createSquad(createSquadInputFromForm(squadForm));
         showNotice(`已创建 Squad「${squad.name}」并提交 Home Repo`);
       }
-      setSquadForm({
-        ...EMPTY_SQUAD_FORM,
-        leader: agents[0]?.id ?? "",
-      });
+      // Same guard as Agent saves: never wipe a Squad the user opened while
+      // this save was still in flight.
+      if (squadFormSession.current === submittedSession) {
+        squadFormSession.current += 1;
+        setSquadForm({
+          ...EMPTY_SQUAD_FORM,
+          leader: agents[0]?.id ?? "",
+        });
+      }
       await load();
     } catch (cause) {
       setError(describeError(cause));
@@ -217,7 +259,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   };
 
   const editSquad = (squad: SquadDefinition) => {
-    setSquadForm(squadFormFromDefinition(squad));
+    updateSquadForm(() => squadFormFromDefinition(squad));
   };
 
   const deleteSquad = async (squad: SquadDefinition) => {
@@ -226,11 +268,11 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
       await api.deleteSquad(squad.id, squad.revision ?? undefined);
       // Same guard as Agent deletion: never wipe a Squad draft opened while the
       // delete was in flight.
-      setSquadForm((current) =>
-        current.editingId === squad.id
-          ? { ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" }
-          : current,
-      );
+      setSquadForm((current) => {
+        if (current.editingId !== squad.id) return current;
+        squadFormSession.current += 1;
+        return { ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" };
+      });
       showNotice(`已删除 Squad「${squad.name}」`);
       await load();
     } catch (cause) {
@@ -239,21 +281,21 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   };
 
   const toggleAgentSkill = (skill: SkillDocument) => {
-    setAgentForm((current) => ({
+    updateAgentForm((current) => ({
       ...current,
-      skills: toggleDiscoveredSkill(current.skills, skill),
+      skills: toggleDiscoveredSkill(current.skills, skill, skills),
     }));
   };
 
   const removeAgentSkillReference = (reference: string) => {
-    setAgentForm((current) => ({
+    updateAgentForm((current) => ({
       ...current,
       skills: removeSkillReference(current.skills, reference),
     }));
   };
 
   const toggleSquadMember = (agentId: string) => {
-    setSquadForm((current) => ({
+    updateSquadForm((current) => ({
       ...current,
       members: toggleMember(current.members, agentId),
     }));
@@ -328,7 +370,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
               </div>
               <button
                 type="button"
-                onClick={() => setAgentForm(EMPTY_AGENT_FORM)}
+                onClick={() => updateAgentForm(() => EMPTY_AGENT_FORM)}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#1D1D1F] bg-[#1D1D1F] px-2.5 py-1 text-[11px] font-medium text-white"
               >
                 <Plus className="h-3 w-3" />
@@ -403,7 +445,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
 
             <AgentForm
               form={agentForm}
-              setForm={setAgentForm}
+              setForm={updateAgentForm}
               skills={skills}
               harnesses={harnesses}
               saving={saving}
@@ -428,7 +470,10 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
               <button
                 type="button"
                 onClick={() =>
-                  setSquadForm({ ...EMPTY_SQUAD_FORM, leader: agents[0]?.id ?? "" })
+                  updateSquadForm(() => ({
+                    ...EMPTY_SQUAD_FORM,
+                    leader: agents[0]?.id ?? "",
+                  }))
                 }
                 className="inline-flex items-center gap-1 rounded-lg border border-[#1D1D1F] bg-[#1D1D1F] px-2.5 py-1 text-[11px] font-medium text-white"
               >
@@ -487,7 +532,7 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
 
             <SquadForm
               form={squadForm}
-              setForm={setSquadForm}
+              setForm={updateSquadForm}
               agents={agents}
               saving={saving}
               onSubmit={saveSquad}
@@ -664,7 +709,7 @@ export function AgentForm({
             // Legacy bindings may name the Skill by document id or by the
             // folder/file stem instead of its declared name; all three resolve
             // to the same Skill in the Daemon, so all three show as attached.
-            const selected = skillIsAttached(form.skills, skill);
+            const selected = skillIsAttached(form.skills, skill, skills);
             return (
               <button
                 key={skill.id}

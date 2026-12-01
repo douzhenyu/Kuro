@@ -856,9 +856,10 @@ export class WorktreeManager {
    * directory may still be REGISTERED as a Git worktree in the target business
    * repository; deleting it without unregistering leaves a stale
    * `git worktree list` entry forever. Every nested `.git` FILE is therefore
-   * resolved back to its repository and removed through
-   * `removeCheckoutPath()` (which runs `git worktree remove --force` and
-   * `git worktree prune`) BEFORE the directory itself is deleted.
+   * resolved to ITS OWN registration directory and unregistered before the
+   * directory itself is deleted. Only that one registration is ever removed:
+   * `git worktree prune` would also drop a developer's temporarily offline
+   * worktrees, which are none of Kuro's business.
    */
   async sweepAbandoned(): Promise<void> {
     const entries = await readdir(this.root, { withFileTypes: true });
@@ -877,13 +878,15 @@ export class WorktreeManager {
   }
 
   /**
-   * Finds `.git` files below `target` and unregisters each checkout from the
-   * repository its `gitdir:` line names. Only the standard
-   * `<repo>/.git/worktrees/<name>` admin layout is handled; any other target is
-   * simply deleted, exactly as before.
+   * Finds `.git` FILES below `target` and unregisters each checkout by removing
+   * only its own registration directory. This works for a standard
+   * `<repo>/.git/worktrees/<name>` layout AND for a repository initialized with
+   * `--separate-git-dir`, because the registration is located from the
+   * checkout's own `gitdir:` pointer rather than from a guessed repository
+   * root.
    */
   private async pruneRegisteredWorktrees(target: string): Promise<void> {
-    const registrations: { repository: string; worktreePath: string }[] = [];
+    const checkouts: string[] = [];
     const collect = async (directory: string, depth: number): Promise<void> => {
       if (depth > 6) return;
       let entries;
@@ -894,12 +897,7 @@ export class WorktreeManager {
       }
       for (const entry of entries) {
         if (entry.name === ".git" && entry.isFile()) {
-          const repository = await repositoryForWorktreeGitFile(
-            path.join(directory, ".git"),
-          );
-          if (repository !== null) {
-            registrations.push({ repository, worktreePath: directory });
-          }
+          checkouts.push(directory);
           continue;
         }
         // `.git` directories and symlinked directories are never followed: a
@@ -911,9 +909,9 @@ export class WorktreeManager {
       }
     };
     await collect(target, 0);
-    for (const { repository, worktreePath } of registrations) {
-      await this.removeCheckoutPath(repository, worktreePath).catch(() => {
-        // The repository is gone, or the registration was already pruned; the
+    for (const checkout of checkouts) {
+      await removeWorktreeRegistration(checkout).catch(() => {
+        // A `.git` file not owned by a worktree registration is left alone; the
         // directory removal below still reclaims the checkout.
       });
     }
@@ -1008,9 +1006,9 @@ export class WorktreeManager {
   }
 
   /**
-   * Removes one managed checkout and its Git registration. `git worktree prune`
-   * is never used: it would also drop unrelated registrations inside the user's
-   * repository.
+   * Removes one managed checkout and ITS OWN Git registration. Repo-wide
+   * `git worktree prune` is never used: it would unregister every worktree the
+   * developer happens to have offline, not just Kuro's checkout.
    */
   private async removeCheckoutPath(
     repoRoot: string,
@@ -1020,18 +1018,18 @@ export class WorktreeManager {
     // physically inside it before touching Git or deleting files.
     await this.assertManagedRoot();
     this.assertManagedContainment(worktreePath);
-    await git(repoRoot, [
-      "worktree",
-      "remove",
-      "--force",
-      worktreePath,
-    ]).catch(() => {
-      // Already released by an interrupted cleanup: nothing left to remove.
-    });
-    await git(repoRoot, ["worktree", "prune"]).catch(() => {
-      // Pruning only drops registrations whose checkout directory is already
-      // gone; if Git cannot prune, the directory removal below still applies.
-    });
+    try {
+      // `worktree remove --force` removes ONLY this checkout and its specific
+      // registration.
+      await git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+    } catch {
+      // The checkout directory was already missing or corrupted. Unregister
+      // exactly this checkout by deleting the registration whose `gitdir`
+      // points back at it; no other registration is ever touched.
+      await removeWorktreeRegistration(worktreePath).catch(() => {
+        // An unreadable pointer leaves nothing provably Kuro's to remove.
+      });
+    }
     await rm(worktreePath, { recursive: true, force: true }).catch(() => {
       // Best effort; the branch is what carries the delivery.
     });
@@ -1263,28 +1261,51 @@ async function fingerprintDirectory(directory: string): Promise<string> {
   return hash.digest("hex");
 }
 
-/**
- * Resolves a checkout's `.git` file (`gitdir: <repo>/.git/worktrees/<name>`) to
- * the business repository that owns the registration, or `null` when the file
- * does not describe that exact layout. The path is read as data only: nothing
- * is ever executed or written from it here.
- */
-async function repositoryForWorktreeGitFile(
-  gitFile: string,
-): Promise<string | null> {
-  let content: string;
+/** File contents as UTF-8, or `null` when it cannot be read. */
+async function readFileOrNull(target: string): Promise<string | null> {
   try {
-    content = await readFile(gitFile, "utf8");
+    return await readFile(target, "utf8");
   } catch {
     return null;
   }
+}
+
+/**
+ * Unregisters exactly ONE checkout, without any repo-wide Git command.
+ *
+ * A checkout's `.git` FILE names its per-worktree admin directory
+ * (`<commonGitDir>/worktrees/<name>`). That directory holds a `gitdir` file
+ * pointing back at `<checkout>/.git`; the back-pointer is what proves the
+ * registration belongs to this checkout, and only then is the admin directory
+ * removed. A repository initialized with `--separate-git-dir` works identically
+ * because `<commonGitDir>` is never guessed.
+ *
+ * Repo-wide `git worktree prune` is deliberately never run: with
+ * `gc.worktreePruneExpire=now` (a legitimate developer setting) it would
+ * unregister the developer's own temporarily offline worktrees.
+ */
+async function removeWorktreeRegistration(
+  worktreePath: string,
+): Promise<void> {
+  const gitFile = path.join(worktreePath, ".git");
+  const gitDirectory = await worktreeGitDirectory(gitFile);
+  if (gitDirectory === null) return;
+  // Only a per-worktree admin directory is Kuro's to remove. A submodule
+  // checkout (`gitdir: ../.git/modules/<name>`) and any other shape are left
+  // alone.
+  if (path.basename(path.dirname(gitDirectory)) !== "worktrees") return;
+  const backPointer = await readFileOrNull(path.join(gitDirectory, "gitdir"));
+  if (backPointer === null) return;
+  const registeredCheckout = path.resolve(gitDirectory, backPointer.trim());
+  if (canonicalPath(registeredCheckout) !== canonicalPath(gitFile)) return;
+  await rm(gitDirectory, { recursive: true, force: true });
+}
+
+/** Resolves a checkout `.git` file's `gitdir:` pointer, or `null`. */
+async function worktreeGitDirectory(gitFile: string): Promise<string | null> {
+  const content = await readFileOrNull(gitFile);
+  if (content === null) return null;
   const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
   if (!match?.[1]) return null;
-  const gitDirectory = path.resolve(path.dirname(gitFile), match[1]);
-  const segments = gitDirectory.split(path.sep);
-  const worktreesIndex = segments.lastIndexOf("worktrees");
-  if (worktreesIndex < 2) return null;
-  if (segments[worktreesIndex - 1] !== ".git") return null;
-  const repository = segments.slice(0, worktreesIndex - 1).join(path.sep);
-  return repository.length > 0 ? repository : null;
+  return path.resolve(path.dirname(gitFile), match[1]);
 }

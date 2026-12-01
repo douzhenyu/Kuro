@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -400,15 +400,108 @@ export async function gitPathsChanged(
   paths: readonly string[],
 ): Promise<boolean> {
   if (paths.length === 0) return false;
-  return (
-    (await git(cwd, [
-      LITERAL_PATHSPECS,
-      "status",
-      "--porcelain",
-      "--",
-      ...paths,
-    ])) !== ""
+  // A repo-local `status.showUntrackedFiles=no` (a common dotfiles setting)
+  // would otherwise hide an untracked document from every dirty check. The
+  // explicit `--untracked-files=all` and the `-c` override both win over the
+  // repository's own configuration, and every file inside a new directory is
+  // listed so a path is never missed.
+  const status = await git(cwd, [
+    "-c",
+    "status.showUntrackedFiles=all",
+    LITERAL_PATHSPECS,
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+    "--",
+    ...paths,
+  ]);
+  if (status !== "") return true;
+  // `assume-unchanged` and `skip-worktree` deliberately make `git status`
+  // silent about a file whose bytes differ from `HEAD`. A mutation must still
+  // see the user's edit, so those paths are compared against `HEAD` directly.
+  for (const relativePath of paths) {
+    const flags = await gitIndexFlags(cwd, relativePath);
+    if (!flags.assumeUnchanged && !flags.skipWorktree) continue;
+    const [onDisk, inHead] = await Promise.all([
+      readTextFile(path.join(cwd, relativePath)),
+      gitShowFile(cwd, `HEAD:${relativePath}`),
+    ]);
+    if (onDisk !== inHead) return true;
+  }
+  return false;
+}
+
+/** The index-only flags that hide a working-tree change from `git status`. */
+export interface GitIndexFlags {
+  assumeUnchanged: boolean;
+  skipWorktree: boolean;
+}
+
+/**
+ * Reads the flags of exactly one path. `ls-files -v` prints a lowercase tag for
+ * an `assume-unchanged` entry and `S` for a `skip-worktree` entry, so both are
+ * recognized from the same listing. A path Git does not track has no flags.
+ */
+export async function gitIndexFlags(
+  cwd: string,
+  relativePath: string,
+): Promise<GitIndexFlags> {
+  const output = await git(
+    cwd,
+    [LITERAL_PATHSPECS, "ls-files", "-v", "-z", "--", relativePath],
+    { trim: false },
   );
+  for (const entry of splitNulSeparated(output)) {
+    // `-v -z` records are `<tag> <path>\0`.
+    if (entry.length < 3 || entry[1] !== " ") continue;
+    const tag = entry[0]!;
+    return {
+      assumeUnchanged: tag !== tag.toUpperCase(),
+      skipWorktree: tag.toUpperCase() === "S",
+    };
+  }
+  return { assumeUnchanged: false, skipWorktree: false };
+}
+
+/** Clears `assume-unchanged` so a following `git add` stages Kuro's write. */
+export async function gitClearAssumeUnchanged(
+  cwd: string,
+  paths: readonly string[],
+): Promise<void> {
+  if (paths.length === 0) return;
+  await git(cwd, [
+    LITERAL_PATHSPECS,
+    "update-index",
+    "--no-assume-unchanged",
+    "--",
+    ...paths,
+  ]);
+}
+
+/** Restores an `assume-unchanged` flag a rollback must leave exactly as found. */
+export async function gitSetAssumeUnchanged(
+  cwd: string,
+  paths: readonly string[],
+): Promise<void> {
+  if (paths.length === 0) return;
+  await git(cwd, [
+    LITERAL_PATHSPECS,
+    "update-index",
+    "--assume-unchanged",
+    "--",
+    ...paths,
+  ]);
+}
+
+/** File contents as UTF-8, or `null` when the file (or parent) is missing. */
+async function readTextFile(target: string): Promise<string | null> {
+  try {
+    return await readFile(target, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
 }
 
 /** Splits `-z` output, which separates entries with — and ends on — a NUL. */
@@ -529,7 +622,11 @@ export async function gitIndexEntries(
     const tab = entry.indexOf("\t");
     if (tab === -1) continue;
     const [mode, sha, stage] = entry.slice(0, tab).split(" ");
-    if (!mode || !sha || stage === undefined) continue;
+    // A SHA-1 repository writes 40 hex characters and a SHA-256 repository 64,
+    // so both object formats must be accepted by the same reader.
+    if (!mode || !sha || !/^[0-9a-f]{40,64}$/.test(sha) || stage === undefined) {
+      continue;
+    }
     const parsedStage = Number.parseInt(stage, 10);
     if (!Number.isInteger(parsedStage) || parsedStage < 0 || parsedStage > 3) {
       continue;
@@ -590,8 +687,6 @@ async function gitWithStdin(
   });
 }
 
-const EMPTY_BLOB_SHA = "0".repeat(40);
-
 /**
  * Restores exactly one path's prior index state.
  *
@@ -601,37 +696,37 @@ const EMPTY_BLOB_SHA = "0".repeat(40);
  * entry back verbatim — including all three merge-conflict stages — and a path
  * Git did not track is removed from the index again.
  *
- * `git rm --cached` refuses when the staged bytes differ from BOTH `HEAD` and
- * the restored working-tree bytes, so `--force` (and `--ignore-unmatch` for a
- * path that is not in the index) is required for an untracked rollback to leave
- * the path completely unstaged.
+ * The path is first cleared with `git rm --cached`, which works identically in
+ * SHA-1 and SHA-256 repositories: the old form hardcoded a 40-zero blob id,
+ * which a SHA-256 index rejects. `--force` (and `--ignore-unmatch` for a path
+ * that is not in the index) is required for an untracked rollback to leave the
+ * path completely unstaged.
+ *
+ * The saved entries are then fed back NUL-terminated with `-z`, so a hand-named
+ * file containing a newline stays one record instead of being split in two.
  */
 export async function gitRestoreIndexEntries(
   cwd: string,
   relativePath: string,
   entries: readonly GitIndexEntry[],
 ): Promise<void> {
-  if (entries.length === 0) {
-    await git(cwd, [
-      LITERAL_PATHSPECS,
-      "rm",
-      "--cached",
-      "--force",
-      "--ignore-unmatch",
-      "--",
-      relativePath,
-    ]);
-    return;
-  }
-  // The leading mode-0 record clears every current entry (including a stage-0
-  // entry the mutation staged); the records after it rebuild the exact prior
-  // state, stages included. Both forms are newline/TAB terminated, so a path is
-  // taken literally and never re-parsed as a pathspec.
-  const lines = [`0 ${EMPTY_BLOB_SHA}\t${relativePath}`];
-  for (const entry of entries) {
-    lines.push(`${entry.mode} ${entry.sha} ${entry.stage}\t${relativePath}`);
-  }
-  await gitWithStdin(cwd, ["update-index", "--index-info"], `${lines.join("\n")}\n`);
+  await git(cwd, [
+    LITERAL_PATHSPECS,
+    "rm",
+    "--cached",
+    "--force",
+    "--ignore-unmatch",
+    "--",
+    relativePath,
+  ]);
+  if (entries.length === 0) return;
+  const records = entries
+    .map(
+      (entry) =>
+        `${entry.mode} ${entry.sha} ${entry.stage}\t${relativePath}\0`,
+    )
+    .join("");
+  await gitWithStdin(cwd, ["update-index", "-z", "--index-info"], records);
 }
 
 export interface GitWorkspaceState {

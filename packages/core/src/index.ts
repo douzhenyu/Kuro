@@ -1,4 +1,5 @@
 export * from "./domain.ts";
+export * from "./frontmatter.ts";
 export * from "./compiler.ts";
 export * from "./continuity.ts";
 export * from "./harness.ts";
