@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  link,
   lstat,
   mkdir,
-  open,
   readFile,
   readdir,
   rename,
@@ -12,6 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import * as YAML from "yaml";
 import {
   canonicalPath,
   defaultExternalSkillsDirs,
@@ -35,6 +36,7 @@ import type {
   HarnessId,
   HomeReposSnapshot,
   ProjectBinding,
+  ProjectFrontmatter,
   ProjectNoteDocument,
   ProjectSnapshot,
   SkillDocument,
@@ -46,20 +48,24 @@ import type {
   UpdateSquadInput,
 } from "@kuro/core";
 import { parseDocument, parseMarkdownFrontmatter, serializeDocument } from "./documents.ts";
+import { InvalidDocumentError } from "./documents.ts";
 import {
   gitAdd,
   gitCommit,
   gitEnclosingRepository,
+  gitGitDirectory,
   gitHead,
+  gitIndexEntry,
   gitInit,
   gitPathInHistory,
   gitPathsChanged,
   gitPathsNotInHead,
-  gitResetPaths,
+  gitRestoreIndexEntry,
   gitRm,
   gitShowFile,
   gitTopLevel,
   gitTrackedPaths,
+  type GitIndexEntry,
 } from "./git.ts";
 import {
   DEFAULT_AGENT_ID,
@@ -113,26 +119,34 @@ const TEMP_FILE_SUFFIX = ".kuro-tmp";
 const TEMP_FILE_NAME =
   /^(.+)\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.kuro-tmp$/;
 
-/** Cross-process mutation lock, kept inside `.git/` so it is never tracked. */
+/** Cross-process mutation lock, kept inside the real Git directory (never tracked). */
 const PROCESS_LOCK_FILE = "kuro-home.lock";
+/**
+ * Secondary lock that serializes stale-lock reclamation. Without it two Daemons
+ * could both read one dead lock and both unlink it, unlinking a *fresh* lock
+ * the other just published.
+ */
+const PROCESS_LOCK_REAPER_FILE = "kuro-home.reap.lock";
+/** Suffix of a lock payload file that is atomically hard-linked into place. */
+const PROCESS_LOCK_TEMP_SUFFIX = ".kuro-lock-tmp";
 const PROCESS_LOCK_TIMEOUT_MS = 15_000;
 const PROCESS_LOCK_INITIAL_BACKOFF_MS = 10;
 const PROCESS_LOCK_MAX_BACKOFF_MS = 200;
-/** A lock older than this is reclaimed even if its PID still looks alive. */
-const PROCESS_LOCK_STALE_MS = 2 * 60 * 1000;
-/**
- * A lock file whose owner metadata is still empty is being written right now
- * (`open(...,"wx")` then `writeFile`). It is only treated as abandoned once it
- * has stayed unreadable for this grace, so two Daemons cannot both win a
- * freshly created lock.
- */
-const PROCESS_LOCK_UNREADABLE_GRACE_MS = 5_000;
 
-/** One path's bytes before a mutation, or `null` when it did not exist. */
-interface FileSnapshot {
+/**
+ * One path's complete pre-mutation state: its working-tree bytes (or absence)
+ * AND its exact Git index entry. Both must be restored on rollback.
+ */
+interface PathSnapshot {
   relativePath: string;
   content: string | null;
+  index: GitIndexEntry | null;
 }
+
+/** One document mutation: write new bytes, or delete a tracked document. */
+type DocumentChange =
+  | { kind: "write"; relativePath: string; content: string }
+  | { kind: "delete"; relativePath: string };
 
 /**
  * Deterministic document revision: sha256 of the exact file bytes. Any edit
@@ -143,42 +157,149 @@ function contentRevision(raw: string): string {
   return createHash("sha256").update(raw, "utf8").digest("hex");
 }
 
+/** A Markdown document split at its frontmatter fences, byte-for-byte. */
+interface SplitFrontmatter {
+  /** The opener exactly as written (`---` or `---yaml`). */
+  opening: string;
+  /** The YAML text between the fences, without either fence line. */
+  frontmatterText: string;
+  /** The document's own line ending, so CRLF files stay CRLF. */
+  lineEnding: string;
+  /** Everything after the closing fence's line ending, verbatim. */
+  body: string;
+}
+
 /**
- * Updates only the `locked` scalar inside a document's YAML frontmatter.
- *
- * The rest of the frontmatter (including YAML comments and unknown keys) and
- * every byte of the Markdown body are preserved verbatim: re-serializing the
- * document would drop comments and re-indent fenced code. A document without
- * frontmatter gets a clean `locked` block prepended.
+ * Splits raw Markdown into frontmatter and body without mutating either. No
+ * `.trim()` is applied: leading indentation of the body (an indented code
+ * block, a nested list) is content, not formatting.
  */
-function withLockFlag(raw: string, locked: boolean): string {
-  const lines = raw.split("\n");
-  const opener = lines[0]?.replace(/\r$/, "");
-  if (opener !== "---" && opener !== "---yaml") {
-    return `---\nlocked: ${locked}\n---\n\n${raw}`;
+function splitFrontmatter(raw: string): SplitFrontmatter | null {
+  const firstBreak = raw.indexOf("\n");
+  if (firstBreak === -1) return null;
+  const opening = raw.slice(0, firstBreak).replace(/\r$/, "");
+  if (opening !== "---" && opening !== "---yaml") return null;
+  const lineEnding = firstBreak > 0 && raw[firstBreak - 1] === "\r" ? "\r\n" : "\n";
+  let position = firstBreak + 1;
+  while (position <= raw.length) {
+    const nextBreak = raw.indexOf("\n", position);
+    const lineEnd = nextBreak === -1 ? raw.length : nextBreak;
+    const line = raw.slice(position, lineEnd).replace(/\r$/, "");
+    if (line === "---") {
+      return {
+        opening,
+        frontmatterText: raw.slice(firstBreak + 1, position),
+        lineEnding,
+        body: raw.slice(nextBreak === -1 ? raw.length : nextBreak + 1),
+      };
+    }
+    if (nextBreak === -1) break;
+    position = nextBreak + 1;
   }
-  let closing = -1;
-  for (let index = 1; index < lines.length; index += 1) {
-    if (lines[index]?.replace(/\r$/, "") === "---") {
-      closing = index;
-      break;
+  return null;
+}
+
+/** Parses a frontmatter block with the `yaml` AST parser, refusing errors. */
+function parseFrontmatterDocument(
+  filePath: string,
+  frontmatterText: string,
+): YAML.Document.Parsed {
+  let document: YAML.Document.Parsed;
+  try {
+    document = YAML.parseDocument(frontmatterText);
+  } catch (error) {
+    throw new InvalidDocumentError(filePath, [
+      `<frontmatter>: ${error instanceof Error ? error.message : String(error)}`,
+    ]);
+  }
+  if (document.errors.length > 0) {
+    throw new InvalidDocumentError(
+      filePath,
+      document.errors.map((error) => `<frontmatter>: ${error.message}`),
+    );
+  }
+  if (!YAML.isMap(document.contents)) {
+    throw new InvalidDocumentError(filePath, [
+      "<frontmatter>: YAML frontmatter must be a mapping",
+    ]);
+  }
+  return document;
+}
+
+/**
+ * Applies surgical key updates to a document's YAML frontmatter through the
+ * `yaml` AST (ADR-0010), keeping comments, key order, key quoting, unknown
+ * keys, and every byte of the Markdown body intact. A document without
+ * frontmatter gets a clean block prepended.
+ *
+ * Throws `InvalidDocumentError` before the caller writes anything when the
+ * existing frontmatter is not valid YAML or not a mapping: a lock toggle must
+ * never "repair" a document by discarding the user's broken YAML.
+ */
+function withFrontmatterValues(
+  filePath: string,
+  raw: string,
+  updates: Readonly<Record<string, string | boolean | null>>,
+): string {
+  const split = splitFrontmatter(raw);
+  if (split === null) {
+    const lines = Object.entries(updates)
+      .filter(([, value]) => value !== null)
+      .map(([key, value]) => `${key}: ${String(value)}`);
+    return `---\n${lines.join("\n")}\n---\n\n${raw}`;
+  }
+  const document = parseFrontmatterDocument(filePath, split.frontmatterText);
+  const contents = document.contents as YAML.YAMLMap<unknown, unknown>;
+  for (const [key, value] of Object.entries(updates)) {
+    // Update the existing Pair in place so its key quoting survives; `set()`
+    // would be equivalent for a plain key but this keeps `'locked'` quoted.
+    const existing = contents.items.find(
+      (item) => YAML.isScalar(item.key) && item.key.value === key,
+    );
+    if (value === null) {
+      if (existing) contents.items = contents.items.filter((item) => item !== existing);
+      continue;
+    }
+    if (existing) {
+      // Mutating the existing scalar keeps its trailing comment and quoting in
+      // place; replacing the node would drop both.
+      if (YAML.isScalar(existing.value)) existing.value.value = value;
+      else existing.value = document.createNode(value);
+    } else {
+      document.set(key, document.createNode(value));
     }
   }
-  if (closing === -1) {
-    // Malformed (unterminated) frontmatter: close it before the body so the
-    // update cannot swallow the whole document.
-    return `---\nlocked: ${locked}\n---\n\n${lines.slice(1).join("\n")}`;
+  const serialized = document
+    .toString({ lineWidth: 0, flowCollectionPadding: false })
+    .replace(/\n/g, split.lineEnding);
+  return `${split.opening}${split.lineEnding}${serialized}---${split.lineEnding}${split.body}`;
+}
+
+/** Updates only the `locked` scalar through the surgical frontmatter edit. */
+function withLockFlag(filePath: string, raw: string, locked: boolean): string {
+  return withFrontmatterValues(filePath, raw, { locked });
+}
+
+/**
+ * Validates an assembled document *before* it reaches disk or Git. A surgical
+ * frontmatter edit is only safe when the reassembled bytes still parse and
+ * still satisfy their Zod contract, so a toggle can never commit a document
+ * that breaks the next Home Repo read.
+ */
+function assertAssembledDocument<T>(
+  filePath: string,
+  raw: string,
+  schema?: z.ZodType<T>,
+): void {
+  try {
+    if (schema) parseDocument(filePath, raw, schema);
+    else parseMarkdownFrontmatter(filePath, raw);
+  } catch (error) {
+    if (error instanceof InvalidDocumentError) throw error;
+    throw new InvalidDocumentError(filePath, [
+      error instanceof Error ? error.message : String(error),
+    ]);
   }
-  for (let index = 1; index < closing; index += 1) {
-    const line = lines[index] ?? "";
-    const match = /^locked:(\s*)([^#]*?)(\s*#.*)?\s*$/.exec(line.replace(/\r$/, ""));
-    if (!match) continue;
-    const comment = match[3] ?? "";
-    lines[index] = `locked:${match[1]}${locked}${comment}`;
-    return lines.join("\n");
-  }
-  lines.splice(closing, 0, `locked: ${locked}`);
-  return lines.join("\n");
 }
 
 export class ProjectPathNotRepositoryError extends Error {
@@ -352,16 +473,16 @@ export class DocumentConflictError extends Error {
 }
 
 /**
- * The target document has uncommitted edits on disk. Committing a lock toggle
- * would sweep those manual edits into Kuro's commit, so the toggle is refused
- * and the working tree is left exactly as the user wrote it.
+ * The target document is untracked or has uncommitted edits on disk. Committing
+ * a lock toggle or deleting it would lose or sweep those manual edits into
+ * Kuro's commit, so the mutation is refused and the file is left untouched.
  */
 export class DocumentDirtyError extends Error {
   readonly relativePath: string;
 
   constructor(relativePath: string) {
     super(
-      `Document ${relativePath} has uncommitted changes on disk; commit or revert them before changing its lock`,
+      `Document ${relativePath} has uncommitted changes on disk (or is not committed yet); commit or revert them before mutating it`,
     );
     this.name = "DocumentDirtyError";
     this.relativePath = relativePath;
@@ -464,11 +585,259 @@ export interface HomeRepoOptions {
   worktreesRoot?: string;
   now?: () => Date;
   idFactory?: () => string;
+  /** Test seam: bound on cross-process lock acquisition (default 15s). */
+  lockTimeoutMs?: number;
 }
 
 export interface HomeRepoInitOptions {
   /** Locally usable Harnesses used to pick starter Agent bindings. */
   availableHarnesses?: readonly HarnessId[];
+}
+
+export interface ExternalSkillRootCheck {
+  externalSkillsDirs: readonly string[];
+  homeRepoPath: string;
+  stateDbPath?: string | null;
+  worktreesRoot?: string | null;
+}
+
+/**
+ * A read-only Skill root must be disjoint from every path Kuro writes, in BOTH
+ * directions: a root that contains the runtime store or the managed worktree
+ * root would let discovery read files a later mutation writes or sweeps, and a
+ * root *inside* the worktree root would be deleted by boot-time housekeeping.
+ *
+ * Exported so the Daemon can run it BEFORE it opens SQLite: a misconfigured
+ * root must never create (or lock) a database it then refuses to use.
+ */
+export function assertExternalSkillRootsSafe(
+  check: ExternalSkillRootCheck,
+): void {
+  for (const directory of check.externalSkillsDirs) {
+    const canonicalDir = canonicalPath(directory);
+    const canonicalHome = canonicalPath(check.homeRepoPath);
+    if (
+      canonicalDir === canonicalHome ||
+      isPathInside(canonicalDir, canonicalHome) ||
+      isPathInside(canonicalHome, canonicalDir)
+    ) {
+      throw new ExternalSkillsPathConflictError(
+        directory,
+        check.homeRepoPath,
+        "equals, encloses, or is enclosed by the Home Repo",
+      );
+    }
+    for (const [writablePath, description] of [
+      [check.stateDbPath ?? null, "overlaps the runtime store"],
+      [check.worktreesRoot ?? null, "overlaps the managed worktree root"],
+    ] as const) {
+      if (writablePath === null) continue;
+      if (pathsOverlap(canonicalDir, writablePath)) {
+        throw new ExternalSkillsPathConflictError(
+          directory,
+          writablePath,
+          description,
+        );
+      }
+    }
+  }
+}
+
+/** One process's published claim on the Home Repo mutation lock. */
+interface ProcessLockRecord {
+  pid: number;
+  token: string;
+  createdAt: string;
+}
+
+/**
+ * The cross-process Home Repo mutation lock (ADR-0009).
+ *
+ * Lives inside the real Git directory, so it is never part of the working tree,
+ * never staged, and never committed. Its design removes every TOCTOU window:
+ *
+ * - A payload is written and closed in a unique temp file, then published with
+ *   an atomic hard `link()`. A reader never observes an empty/partial lock, and
+ *   link-vs-EEXIST is the single atomic acquire decision.
+ * - A lock is only ever reclaimed when its recorded PID is demonstrably dead
+ *   (`process.kill(pid, 0)` throws `ESRCH`). Age is never a reason: stealing a
+ *   live writer's lock is exactly how two writers end up in one Git index.
+ * - Reclamation is serialized by a secondary reaper lock, and the lock is
+ *   re-read inside it; only a lock whose `token` still matches the dead one is
+ *   unlinked.
+ * - Release unlinks only while the lock still carries this acquisition's token,
+ *   so a lock another process has since acquired is never deleted by mistake.
+ */
+export class HomeRepoProcessLock {
+  private readonly gitDirectory: string;
+  private readonly timeoutMs: number;
+
+  constructor(gitDirectory: string, timeoutMs = PROCESS_LOCK_TIMEOUT_MS) {
+    this.gitDirectory = gitDirectory;
+    this.timeoutMs = timeoutMs;
+  }
+
+  /** The lock file this instance contends for. */
+  get lockPath(): string {
+    return path.join(this.gitDirectory, PROCESS_LOCK_FILE);
+  }
+
+  /**
+   * Acquires the lock, returning an idempotent-safe release function. The
+   * acquisition is bounded; a live holder that never releases surfaces as a
+   * timeout instead of an infinite wait.
+   */
+  async acquire(): Promise<() => Promise<void>> {
+    const lockPath = this.lockPath;
+    const deadline = Date.now() + this.timeoutMs;
+    let delay = PROCESS_LOCK_INITIAL_BACKOFF_MS;
+    for (;;) {
+      const record: ProcessLockRecord = {
+        pid: process.pid,
+        token: randomUUID(),
+        createdAt: new Date().toISOString(),
+      };
+      if (await this.publishLockFile(PROCESS_LOCK_FILE, record)) {
+        return async () => {
+          await this.release(record.token);
+        };
+      }
+      await this.reclaimStale();
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out waiting for the Home Repo mutation lock ${lockPath}`,
+        );
+      }
+      await sleep(delay);
+      delay = Math.min(delay * 2, PROCESS_LOCK_MAX_BACKOFF_MS);
+    }
+  }
+
+  /**
+   * Publishes a lock record atomically: the payload is written and closed in a
+   * unique temp file, then hard-linked onto `name`. Linking is the atomic
+   * create-vs-exists decision, and a reader never sees a partial payload.
+   */
+  private async publishLockFile(
+    name: string,
+    record: ProcessLockRecord,
+  ): Promise<boolean> {
+    const targetPath = path.join(this.gitDirectory, name);
+    const temporaryPath = path.join(
+      this.gitDirectory,
+      `${name}.${process.pid}.${record.token}${PROCESS_LOCK_TEMP_SUFFIX}`,
+    );
+    try {
+      await writeFile(temporaryPath, JSON.stringify(record), {
+        encoding: "utf8",
+        flag: "wx",
+      });
+      await link(temporaryPath, targetPath);
+      return true;
+    } catch (error) {
+      if (isErrno(error, "EEXIST")) return false;
+      throw error;
+    } finally {
+      await ignoreFailure(() => unlink(temporaryPath));
+    }
+  }
+
+  /** Reads and validates a lock payload, or `null` when it is not one. */
+  private async readLockRecord(
+    lockPath: string,
+  ): Promise<ProcessLockRecord | null> {
+    let raw: string;
+    try {
+      raw = await readFile(lockPath, "utf8");
+    } catch {
+      return null;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const { pid, token, createdAt } = parsed as {
+      pid?: unknown;
+      token?: unknown;
+      createdAt?: unknown;
+    };
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+      return null;
+    }
+    if (typeof token !== "string" || token.length === 0) return null;
+    return {
+      pid,
+      token,
+      createdAt: typeof createdAt === "string" ? createdAt : "",
+    };
+  }
+
+  /**
+   * Unlinks the lock only while it still carries `token`. A stale reclaim may
+   * have removed our lock and another Daemon may already own it: unlinking by
+   * name alone would delete *their* lock and admit a third writer.
+   */
+  private async release(token: string): Promise<void> {
+    const current = await this.readLockRecord(this.lockPath);
+    if (current === null || current.token !== token) return;
+    await ignoreFailure(() => unlink(this.lockPath));
+  }
+
+  /** Reclaims the lock only when its recorded PID is demonstrably dead. */
+  private async reclaimStale(): Promise<void> {
+    const stale = await this.readLockRecord(this.lockPath);
+    if (stale !== null && isProcessAlive(stale.pid)) return;
+
+    const reaperRecord: ProcessLockRecord = {
+      pid: process.pid,
+      token: randomUUID(),
+      createdAt: new Date().toISOString(),
+    };
+    const reaperPath = path.join(this.gitDirectory, PROCESS_LOCK_REAPER_FILE);
+    if (!(await this.publishLockFile(PROCESS_LOCK_REAPER_FILE, reaperRecord))) {
+      // Someone else is reclaiming right now; retry on the next backoff, but
+      // never let a reaper killed mid-flight block reclamation forever.
+      await this.discardDeadReaper(reaperPath);
+      return;
+    }
+    try {
+      // Re-read INSIDE the reaper lock. Only a lock whose token is still the
+      // dead lock's token may be unlinked; a fresh owner is never touched.
+      const current = await this.readLockRecord(this.lockPath);
+      if (stale === null) {
+        if (current !== null) return;
+        await ignoreFailure(() => unlink(this.lockPath));
+        return;
+      }
+      if (current === null || current.token !== stale.token) return;
+      if (isProcessAlive(current.pid)) return;
+      await ignoreFailure(() => unlink(this.lockPath));
+    } finally {
+      await this.releaseReaper(reaperRecord.token);
+    }
+  }
+
+  /** Releases the reaper lock only while it still carries our token. */
+  private async releaseReaper(token: string): Promise<void> {
+    const reaperPath = path.join(this.gitDirectory, PROCESS_LOCK_REAPER_FILE);
+    const current = await this.readLockRecord(reaperPath);
+    if (current === null || current.token !== token) return;
+    await ignoreFailure(() => unlink(reaperPath));
+  }
+
+  /**
+   * A process killed while reclaiming would leave the reaper lock behind
+   * forever and block every future reclaim. Only a dead owner's reaper lock is
+   * removed; a live reaper is left alone to finish its check.
+   */
+  private async discardDeadReaper(reaperPath: string): Promise<void> {
+    const record = await this.readLockRecord(reaperPath);
+    if (record !== null && isProcessAlive(record.pid)) return;
+    await ignoreFailure(() => unlink(reaperPath));
+  }
 }
 
 /**
@@ -482,6 +851,7 @@ export class HomeRepo {
   private readonly worktreesRoot: string | null;
   private readonly now: () => Date;
   private readonly idFactory: () => string;
+  private readonly lockTimeoutMs: number;
   /**
    * Serializes every Home Repo mutation. Writes, `git add`, and `git commit`
    * are one critical section, so concurrent HTTP mutations can never interleave
@@ -502,47 +872,16 @@ export class HomeRepo {
       : null;
     this.now = options.now ?? (() => new Date());
     this.idFactory = options.idFactory ?? (() => randomUUID());
+    this.lockTimeoutMs = options.lockTimeoutMs ?? PROCESS_LOCK_TIMEOUT_MS;
   }
 
-  /**
-   * A read-only Skill root must be disjoint from every path Kuro writes. If it
-   * equals, encloses, or is enclosed by the Home Repo — or encloses the runtime
-   * store or the managed worktree root — discovery could scan files that a
-   * later mutation deletes or rewrites.
-   */
   private assertExternalSkillRootsSafe(): void {
-    for (const directory of this.externalSkillsDirs) {
-      const canonicalDir = canonicalPath(directory);
-      const canonicalHome = canonicalPath(this.path);
-      if (
-        canonicalDir === canonicalHome ||
-        isPathInside(canonicalDir, canonicalHome) ||
-        isPathInside(canonicalHome, canonicalDir)
-      ) {
-        throw new ExternalSkillsPathConflictError(
-          directory,
-          this.path,
-          "equals, encloses, or is enclosed by the Home Repo",
-        );
-      }
-      for (const [writablePath, description] of [
-        [this.stateDbPath, "encloses the runtime store"],
-        [this.worktreesRoot, "encloses the managed worktree root"],
-      ] as const) {
-        if (writablePath === null) continue;
-        const canonicalWritable = canonicalPath(writablePath);
-        if (
-          canonicalDir === canonicalWritable ||
-          isPathInside(canonicalWritable, canonicalDir)
-        ) {
-          throw new ExternalSkillsPathConflictError(
-            directory,
-            writablePath,
-            description,
-          );
-        }
-      }
-    }
+    assertExternalSkillRootsSafe({
+      externalSkillsDirs: this.externalSkillsDirs,
+      homeRepoPath: this.path,
+      stateDbPath: this.stateDbPath,
+      worktreesRoot: this.worktreesRoot,
+    });
   }
 
   /**
@@ -581,77 +920,17 @@ export class HomeRepo {
   }
 
   private async acquireProcessLock(): Promise<() => Promise<void>> {
-    const gitDirectory = path.join(this.path, ".git");
-    if (!(await isRealDirectory(gitDirectory))) {
-      // Not a repository (yet): there is no shared index to protect and no
-      // `.git/` to hold a lock file, so the in-process queue is sufficient.
+    // `rev-parse --git-dir` resolves a linked worktree's `.git` file to its real
+    // per-worktree Git directory. Looking only at `<path>/.git` would treat a
+    // worktree Home Repo as "not a repository" and skip cross-process locking
+    // entirely, letting two writers interleave one index.
+    const gitDirectory = await gitGitDirectory(this.path);
+    if (gitDirectory === null || !(await isRealDirectory(gitDirectory))) {
+      // Not a repository (yet): there is no shared index to protect and no Git
+      // directory to hold a lock file, so the in-process queue is sufficient.
       return async () => {};
     }
-    const lockPath = path.join(gitDirectory, PROCESS_LOCK_FILE);
-    const deadline = Date.now() + PROCESS_LOCK_TIMEOUT_MS;
-    let delay = PROCESS_LOCK_INITIAL_BACKOFF_MS;
-    for (;;) {
-      try {
-        const handle = await open(lockPath, "wx");
-        try {
-          await handle.writeFile(
-            JSON.stringify({
-              pid: process.pid,
-              createdAt: new Date().toISOString(),
-            }),
-            "utf8",
-          );
-        } finally {
-          await handle.close();
-        }
-        return async () => {
-          await ignoreFailure(() => unlink(lockPath));
-        };
-      } catch (error) {
-        if (!isErrno(error, "EEXIST")) throw error;
-        await this.reclaimStaleProcessLock(lockPath);
-        if (Date.now() >= deadline) {
-          throw new Error(
-            `Timed out waiting for the Home Repo mutation lock ${lockPath}`,
-          );
-        }
-        await sleep(delay);
-        delay = Math.min(delay * 2, PROCESS_LOCK_MAX_BACKOFF_MS);
-      }
-    }
-  }
-
-  /** Removes a lock whose owner is demonstrably gone or far too old. */
-  private async reclaimStaleProcessLock(lockPath: string): Promise<void> {
-    let raw: string;
-    try {
-      raw = await readFile(lockPath, "utf8");
-    } catch {
-      return;
-    }
-    let owner: { pid?: unknown } | null = null;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      owner =
-        typeof parsed === "object" && parsed !== null
-          ? (parsed as { pid?: unknown })
-          : null;
-    } catch {
-      owner = null;
-    }
-    if (owner === null) {
-      // Metadata not written yet (or corrupt): only a lock that has stayed
-      // unreadable past the grace period is reclaimed.
-      if (await isLockFileOlderThan(lockPath, PROCESS_LOCK_UNREADABLE_GRACE_MS)) {
-        await ignoreFailure(() => unlink(lockPath));
-      }
-      return;
-    }
-    const pid = typeof owner.pid === "number" ? owner.pid : null;
-    const stale =
-      pid === null || !isProcessAlive(pid) || (await isLockFileTooOld(lockPath));
-    if (!stale) return;
-    await ignoreFailure(() => unlink(lockPath));
+    return new HomeRepoProcessLock(gitDirectory, this.lockTimeoutMs).acquire();
   }
 
   async init(options: HomeRepoInitOptions = {}): Promise<void> {
@@ -678,98 +957,111 @@ export class HomeRepo {
 
     await mkdir(this.path, { recursive: true });
 
-    const hadHead = (await gitHead(this.path)) !== null;
     if (enclosing !== null) {
       // The root of an existing repository is adopted only when it proves it is
       // Kuro's own repository: a committed repository must carry the marker in
       // `HEAD`, and one without commits must still be provably empty or an
       // interrupted first Kuro boot. Anything else is a business repository and
       // is refused before a starter file or a temp file is written into it.
-      if (hadHead) {
+      if ((await gitHead(this.path)) !== null) {
         await this.assertKuroHomeRepoInHead();
       } else {
         await this.assertInitializableRepository();
       }
-    }
-    // A crashed rename can leave a temp file behind. It is never knowledge, so
-    // it is removed before the repair commit so recovery ends on a clean tree.
-    await this.removeStaleTempFiles(enclosing !== null);
-
-    const files = starterFiles({
-      availableHarnesses: options.availableHarnesses,
-    });
-    const allStarterPaths = Object.keys(files);
-
-    // Validate every pending target before any write so a symlinked seed
-    // directory can never redirect a partial Home Repo seed into a business
-    // repository. Before the first commit an existing seed that no longer parses
-    // is treated as pending too: an interrupted first boot can leave a truncated
-    // document on disk, which must be repaired rather than committed broken.
-    const pending: { relativePath: string; content: string }[] = [];
-    for (const [relativePath, content] of Object.entries(files)) {
-      const target = path.join(this.path, relativePath);
-      if (
-        (await fileExists(target)) &&
-        (hadHead || (await this.starterFileParses(target, relativePath)))
-      ) {
-        continue;
-      }
-      if (!(await fileExists(target)) && hadHead) {
-        // A missing starter file has two very different meanings. If `HEAD`
-        // still records it, the working tree is an uncommitted deletion (a
-        // crash between `rm` and commit, or a user edit in progress) and the
-        // asset is restored. If `HEAD` does not mention it but history does,
-        // the deletion was committed deliberately: a restart must never
-        // resurrect a starter Agent or Squad the user removed.
-        const inHead = await gitShowFile(this.path, `HEAD:${relativePath}`);
-        if (
-          inHead === null &&
-          (await gitPathInHistory(this.path, relativePath))
-        ) {
-          continue;
-        }
-      }
-      await this.assertHomeRepoWriteTarget(target);
-      pending.push({ relativePath, content });
     }
 
     if (enclosing === null) {
       await gitInit(this.path);
     }
 
-    const written: string[] = [];
-    for (const { relativePath, content } of pending) {
-      await this.writeHomeRepoFile(relativePath, content);
-      written.push(relativePath);
-    }
+    // The cross-process lock is taken before ANY repair: stale-temp sweeping,
+    // starter restoration, and the repair commit are one critical section. Two
+    // Daemons booting against the same Home Repo must never seed or commit
+    // against each other's half-written tree.
+    await this.withProcessLock(async () => {
+      const hadHead = (await gitHead(this.path)) !== null;
 
-    // A boot interrupted between regenerating a starter file and committing it
-    // leaves the file on disk with exactly Kuro's generated content while `HEAD`
-    // still records an older version (or a tracked customisation). Such a file
-    // is Kuro's own write and must end committed. A file the user edited by hand
-    // differs from the generated content, so it is never forced and stays
-    // uncommitted for review.
-    const regenerated = await this.starterPathsMatchingDisk(files, written);
+      // A crashed rename can leave a temp file behind. It is never knowledge, so
+      // it is removed before the repair commit so recovery ends on a clean tree.
+      await this.removeStaleTempFiles();
 
-    // A boot interrupted before its first commit can leave the seeds on disk
-    // with no HEAD; commit every starter path then so `init()` always ends on a
-    // clean initial commit. Once a HEAD exists, only the starter paths this boot
-    // wrote or regenerated, and those an earlier interrupted boot left outside
-    // HEAD, are staged: a tracked seed the user has since edited stays
-    // uncommitted.
-    await this.commitPendingPaths(
-      hadHead ? [...new Set([...written, ...allStarterPaths])] : allStarterPaths,
-      hadHead
-        ? "chore: add missing starter Home Repo assets"
-        : "chore: initialize Kuro Home Repo",
-      // Seeding this boot rewrote or regenerated these files, so they are Kuro's
-      // own writes even when `HEAD` already mentions them: a starter deleted from
-      // the working tree and regenerated must end committed, not dirty.
-      [...new Set([...written, ...regenerated])],
-    );
+      const files = starterFiles({
+        availableHarnesses: options.availableHarnesses,
+      });
+      const allStarterPaths = Object.keys(files);
 
-    // Pre-existing user changes are never committed implicitly: only the seed
-    // files above are staged, so a dirty Home Repo keeps the user's work intact.
+      // Validate every pending target before any write so a symlinked seed
+      // directory can never redirect a partial Home Repo seed into a business
+      // repository. Before the first commit an existing seed that no longer
+      // parses is treated as pending too: an interrupted first boot can leave a
+      // truncated document on disk, which must be repaired rather than
+      // committed broken.
+      const pending: { relativePath: string; content: string }[] = [];
+      for (const [relativePath, content] of Object.entries(files)) {
+        const target = path.join(this.path, relativePath);
+        if (
+          (await fileExists(target)) &&
+          (hadHead || (await this.starterFileParses(target, relativePath)))
+        ) {
+          continue;
+        }
+        if (!(await fileExists(target)) && hadHead) {
+          // A missing starter file has two very different meanings. If `HEAD`
+          // still records it, the working tree is an uncommitted deletion (a
+          // crash between `rm` and commit, or a user edit in progress) and the
+          // asset is restored. If `HEAD` does not mention it but history does,
+          // the deletion was committed deliberately: a restart must never
+          // resurrect a starter Agent or Squad the user removed.
+          const inHead = await gitShowFile(this.path, `HEAD:${relativePath}`);
+          if (
+            inHead === null &&
+            (await gitPathInHistory(this.path, relativePath))
+          ) {
+            continue;
+          }
+        }
+        await this.assertHomeRepoWriteTarget(target);
+        pending.push({ relativePath, content });
+      }
+
+      const written: string[] = [];
+      for (const { relativePath, content } of pending) {
+        await this.writeHomeRepoFile(relativePath, content);
+        written.push(relativePath);
+      }
+
+      // A boot interrupted between regenerating a starter file and committing it
+      // leaves the file on disk with exactly Kuro's generated content while
+      // `HEAD` still records an older version (or a tracked customisation). Such
+      // a file is Kuro's own write and must end committed. A file the user
+      // edited by hand differs from the generated content, so it is never forced
+      // and stays uncommitted for review.
+      const regenerated = await this.starterPathsMatchingDisk(files, written);
+
+      // A boot interrupted before its first commit can leave the seeds on disk
+      // with no HEAD; commit every starter path then so `init()` always ends on
+      // a clean initial commit. Once a HEAD exists, only the starter paths this
+      // boot wrote or regenerated, and those an earlier interrupted boot left
+      // outside HEAD, are staged: a tracked seed the user has since edited stays
+      // uncommitted.
+      await this.commitPendingPaths(
+        hadHead
+          ? [...new Set([...written, ...allStarterPaths])]
+          : allStarterPaths,
+        hadHead
+          ? "chore: add missing starter Home Repo assets"
+          : "chore: initialize Kuro Home Repo",
+        // Seeding this boot rewrote or regenerated these files, so they are
+        // Kuro's own writes even when `HEAD` already mentions them: a starter
+        // deleted from the working tree and regenerated must end committed,
+        // not dirty.
+        [...new Set([...written, ...regenerated])],
+      );
+
+      // Pre-existing user changes are never committed implicitly: only the seed
+      // files above are staged, so a dirty Home Repo keeps the user's work
+      // intact.
+    });
   }
 
   async headCommit(): Promise<string | null> {
@@ -816,15 +1108,38 @@ export class HomeRepo {
   }
 
   async listProjects(): Promise<ProjectBinding[]> {
-    // A Project binding is only ever `projects/<id>/project.md`. Walking the
-    // tree recursively would also pick up `projects/<id>/notes/project.md` and
-    // turn a human note into a second Project with the same id.
+    const documents = await this.projectDocuments();
+    return documents.map(({ data, body, raw }) => ({
+      ...data,
+      body,
+      rawMarkdown: raw,
+    }));
+  }
+
+  /**
+   * Every Project binding together with the directory it was actually
+   * discovered in. A user may rename `projects/<id>` to anything at all; a
+   * reader that assumes `projects/<id>` would then miss that Project's notes
+   * and a writer would create a duplicate binding in a second folder.
+   */
+  private async projectDocuments(): Promise<
+    (HomeRepoDocumentFile<ProjectFrontmatter> & {
+      /** POSIX path of the folder holding `project.md`, e.g. `projects/custom`. */
+      directoryRelativePath: string;
+    })[]
+  > {
+    // A Project binding is only ever `projects/<dir>/project.md`. Walking the
+    // tree recursively would also pick up `projects/<dir>/notes/project.md`
+    // and turn a human note into a second Project with the same id.
     const root = path.join(this.path, "projects");
     if (!(await isRealDirectory(root))) return [];
     const entries = await readdir(root, { withFileTypes: true });
-    const documents: HomeRepoDocumentFile<z.infer<typeof projectFrontmatterSchema>>[] =
-      [];
-    for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+    const documents: (HomeRepoDocumentFile<ProjectFrontmatter> & {
+      directoryRelativePath: string;
+    })[] = [];
+    for (const entry of [...entries].sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )) {
       // A symlinked Project folder is never followed: it could point anywhere.
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
       const file = path.join(root, entry.name, "project.md");
@@ -834,16 +1149,33 @@ export class HomeRepo {
       documents.push({
         filePath: file,
         relativePath: path.relative(this.path, file).split(path.sep).join("/"),
+        directoryRelativePath: path.posix.join("projects", entry.name),
         raw,
         data,
         body,
       });
     }
-    return documents.map(({ data, body, raw }) => ({
-      ...data,
-      body,
-      rawMarkdown: raw,
-    }));
+    return documents;
+  }
+
+  /** The discovered folder of one Project, or `null` when it is not bound. */
+  private async projectDirectoryRelativePath(
+    projectId: string,
+  ): Promise<string | null> {
+    const document = (await this.projectDocuments()).find(
+      (entry) => entry.data.id === projectId,
+    );
+    return document?.directoryRelativePath ?? null;
+  }
+
+  /** The discovered `project.md` path of one Project, or `null`. */
+  private async projectDocumentRelativePath(
+    projectId: string,
+  ): Promise<string | null> {
+    const document = (await this.projectDocuments()).find(
+      (entry) => entry.data.id === projectId,
+    );
+    return document?.relativePath ?? null;
   }
 
   /**
@@ -856,6 +1188,14 @@ export class HomeRepo {
     externalSkillCount: number;
   }> {
     const external: SkillDocument[] = [];
+    // A symlink in a read-only root may never resolve into a path Kuro writes:
+    // discovery would then read (and later a mutation would rewrite or sweep)
+    // the same bytes through two different names.
+    const forbiddenRoots = [
+      this.path,
+      ...(this.stateDbPath ? [this.stateDbPath] : []),
+      ...(this.worktreesRoot ? [this.worktreesRoot] : []),
+    ];
     // Canonical realpaths already read, so two roots linked to one directory
     // (or a symlink cycle) can never make discovery loop or duplicate a Skill.
     const visited = new Set<string>();
@@ -863,6 +1203,7 @@ export class HomeRepo {
       external.push(
         ...(await discoverSkillsInRoot(directory, "external-readonly", {
           visited,
+          forbiddenRoots,
         })),
       );
     }
@@ -897,7 +1238,15 @@ export class HomeRepo {
     }
 
     // Distinct names can still slug to the same id (for example `a b` and
-    // `a-b`), so ids are made unique after the merge rather than per root.
+    // `a-b`), so ids are made unique after the merge rather than per root. The
+    // order is deterministic (name, then Home Repo precedence, then path) so a
+    // collision always resolves to the same id across restarts.
+    merged.sort(
+      (a, b) =>
+        a.name.localeCompare(b.name) ||
+        (a.origin === b.origin ? 0 : a.origin === "home-repo" ? -1 : 1) ||
+        a.filePath.localeCompare(b.filePath),
+    );
     const usedIds = new Set<string>();
     for (const skill of merged) {
       skill.id = uniqueId(skill.id, usedIds);
@@ -914,11 +1263,17 @@ export class HomeRepo {
   async listProjectNotes(
     project: Pick<ProjectBinding, "id">,
   ): Promise<ProjectNoteDocument[]> {
-    const root = path.join(this.path, "projects", project.id);
+    // The binding's folder is whatever it was actually discovered in: a user may
+    // rename `projects/<id>` while keeping the id in frontmatter.
+    const directoryRelativePath =
+      (await this.projectDirectoryRelativePath(project.id)) ??
+      path.posix.join("projects", project.id);
+    const root = path.join(this.path, ...directoryRelativePath.split("/"));
     const files = await listMarkdownFiles(root, this.path);
     const notes: ProjectNoteDocument[] = [];
     for (const file of files) {
-      if (path.relative(root, file) === "project.md") continue;
+      const relativePath = path.relative(root, file).split(path.sep).join("/");
+      if (relativePath === "project.md") continue;
       const raw = await readFile(file, "utf8");
       let parsed: { data: Record<string, unknown>; body: string };
       try {
@@ -928,7 +1283,6 @@ export class HomeRepo {
         // Kuro can render; it is skipped instead of poisoning the snapshot.
         continue;
       }
-      const relativePath = path.relative(root, file);
       const fallbackTitle = path.basename(file, ".md");
       const title =
         nonEmptyString(parsed.data.title) ??
@@ -936,7 +1290,10 @@ export class HomeRepo {
         fallbackTitle;
       const updatedAt = await fileModifiedAt(file);
       notes.push({
-        id: relativePath.replace(/\.md$/, ""),
+        // The `.md` extension is kept: a note literally named `.md`, `..md`, or
+        // `...md` would otherwise produce an empty, `.`, or `..` id — an id no
+        // HTTP path or filesystem lookup can safely address.
+        id: relativePath,
         projectId: project.id,
         title,
         filePath: file,
@@ -1064,17 +1421,10 @@ export class HomeRepo {
     const relativePath = agentDocumentPath(agentId);
     // A create failure must leave no half-created document and no staged path:
     // a retry then sees a clean Home Repo instead of a false `agent_exists`.
-    const snapshot = await this.snapshotPath(relativePath);
-    try {
-      await this.writeHomeRepoFile(relativePath, content);
-      await this.commitDocument(
-        relativePath,
-        `feat: add Agent "${input.name}" to Home Repo`,
-      );
-    } catch (error) {
-      await this.rollbackSnapshot(snapshot);
-      throw error;
-    }
+    await this.transact(
+      [{ kind: "write", relativePath, content }],
+      `feat: add Agent "${input.name}" to Home Repo`,
+    );
     return toAgentDefinition({ ...input, id: agentId }, instructions, content);
   }
 
@@ -1098,19 +1448,13 @@ export class HomeRepo {
       content === document.raw ? document.raw : content,
     );
     if (content !== document.raw) {
-      const snapshot = await this.snapshotPath(document.relativePath);
-      try {
-        await this.writeHomeRepoFile(document.relativePath, content);
-        await this.commitDocument(
-          document.relativePath,
-          `feat: update Agent "${input.name}" in Home Repo`,
-        );
-      } catch (error) {
-        // Restore the previous bytes and drop the staged path so the document
-        // the user had is exactly the document that survives the failure.
-        await this.rollbackSnapshot(snapshot);
-        throw error;
-      }
+      // The shared transaction restores BOTH the previous bytes and the exact
+      // prior index entry, so a staged version the user had built up survives a
+      // failed commit instead of being reset to `HEAD`.
+      await this.transact(
+        [{ kind: "write", relativePath: document.relativePath, content }],
+        `feat: update Agent "${input.name}" in Home Repo`,
+      );
     }
     return toAgentDefinition(
       { ...input, id: agentId },
@@ -1136,17 +1480,10 @@ export class HomeRepo {
       instructions: source.body,
     });
     const relativePath = agentDocumentPath(agentId);
-    const snapshot = await this.snapshotPath(relativePath);
-    try {
-      await this.writeHomeRepoFile(relativePath, content);
-      await this.commitDocument(
-        relativePath,
-        `feat: duplicate Agent "${source.data.name}" as "${name}" in Home Repo`,
-      );
-    } catch (error) {
-      await this.rollbackSnapshot(snapshot);
-      throw error;
-    }
+    await this.transact(
+      [{ kind: "write", relativePath, content }],
+      `feat: duplicate Agent "${source.data.name}" as "${name}" in Home Repo`,
+    );
     return toAgentDefinition(
       { ...source.data, id: agentId, name },
       source.body,
@@ -1176,18 +1513,15 @@ export class HomeRepo {
     const project = projects.find((candidate) => candidate.leader === agentId);
     if (project) throw new AgentInUseError(agentId, `Project ${project.id}`);
 
-    // A failed `git rm`/commit restores the deleted file so a retry finds the
-    // Agent again instead of a false 404.
-    const snapshot = await this.snapshotPath(document.relativePath);
-    try {
-      await this.deleteDocument(
-        document.relativePath,
-        `feat: remove Agent "${document.data.name}" from Home Repo`,
-      );
-    } catch (error) {
-      await this.rollbackSnapshot(snapshot);
-      throw error;
-    }
+    // Deleting an untracked or dirty document would silently discard an
+    // unversioned file without any Git commit to recover it from.
+    await this.assertDeletable(document.relativePath);
+    // A failed `git rm`/commit restores the deleted file (and its exact index
+    // entry) so a retry finds the Agent again instead of a false 404.
+    await this.transact(
+      [{ kind: "delete", relativePath: document.relativePath }],
+      `feat: remove Agent "${document.data.name}" from Home Repo`,
+    );
   }
 
   private async createSquadUnlocked(input: SquadInput): Promise<SquadDefinition> {
@@ -1197,17 +1531,10 @@ export class HomeRepo {
     const body = squadBody(input);
     const content = serializeSquadDocument({ ...input, id: squadId, body });
     const relativePath = squadDocumentPath(squadId);
-    const snapshot = await this.snapshotPath(relativePath);
-    try {
-      await this.writeHomeRepoFile(relativePath, content);
-      await this.commitDocument(
-        relativePath,
-        `feat: add Squad "${input.name}" to Home Repo`,
-      );
-    } catch (error) {
-      await this.rollbackSnapshot(snapshot);
-      throw error;
-    }
+    await this.transact(
+      [{ kind: "write", relativePath, content }],
+      `feat: add Squad "${input.name}" to Home Repo`,
+    );
     return toSquadDefinition({ ...input, id: squadId, body }, content);
   }
 
@@ -1237,34 +1564,44 @@ export class HomeRepo {
     // `project.md` in the SAME commit, so a Project can never point at a Squad
     // whose shape contradicts it.
     const mode = input.members.length > 0 ? "squad" : "solo";
-    const writes: { relativePath: string; content: string }[] = [];
+    const changes: DocumentChange[] = [];
     if (content !== document.raw) {
-      writes.push({ relativePath: document.relativePath, content });
+      changes.push({
+        kind: "write",
+        relativePath: document.relativePath,
+        content,
+      });
     }
-    for (const project of await this.listProjects()) {
-      if (project.squad !== squadId) continue;
-      if (project.leader === input.leader && project.mode === mode) continue;
-      const projectRelativePath = projectDocumentPath(project.id);
-      const projectRaw =
-        project.rawMarkdown ??
-        (await readFileIfExists(path.join(this.path, projectRelativePath)));
-      if (projectRaw === null) continue;
-      const parsed = parseMarkdownFrontmatter(
-        path.join(this.path, projectRelativePath),
-        projectRaw,
+    for (const project of await this.projectDocuments()) {
+      if (project.data.squad !== squadId) continue;
+      if (project.data.leader === input.leader && project.data.mode === mode) {
+        continue;
+      }
+      // A bound binding with uncommitted edits is refused before anything is
+      // written: sweeping a user's manual `setupHook` edit into a Squad commit
+      // would silently destroy their work.
+      await this.assertPathClean(project.relativePath);
+      // Surgical frontmatter update: the user's comments, custom keys, and the
+      // Markdown body stay byte-identical.
+      const updated = withFrontmatterValues(project.filePath, project.raw, {
+        leader: input.leader,
+        mode,
+      });
+      assertAssembledDocument(
+        project.filePath,
+        updated,
+        projectFrontmatterSchema,
       );
-      writes.push({
-        relativePath: projectRelativePath,
-        content: serializeDocument(
-          { ...parsed.data, leader: input.leader, mode },
-          parsed.body,
-        ),
+      changes.push({
+        kind: "write",
+        relativePath: project.relativePath,
+        content: updated,
       });
     }
 
-    if (writes.length > 0) {
-      await this.writeManyAndCommit(
-        writes,
+    if (changes.length > 0) {
+      await this.transact(
+        changes,
         `feat: update Squad "${input.name}" in Home Repo`,
       );
     }
@@ -1287,16 +1624,11 @@ export class HomeRepo {
         `is referenced by Project ${project.id}; rebind that Project to another Squad or Solo Agent first (PATCH /api/projects/${project.id})`,
       );
     }
-    const snapshot = await this.snapshotPath(document.relativePath);
-    try {
-      await this.deleteDocument(
-        document.relativePath,
-        `feat: remove Squad "${document.data.name}" from Home Repo`,
-      );
-    } catch (error) {
-      await this.rollbackSnapshot(snapshot);
-      throw error;
-    }
+    await this.assertDeletable(document.relativePath);
+    await this.transact(
+      [{ kind: "delete", relativePath: document.relativePath }],
+      `feat: remove Squad "${document.data.name}" from Home Repo`,
+    );
   }
 
   private async setHabitLockedUnlocked(
@@ -1323,23 +1655,19 @@ export class HomeRepo {
         revision: contentRevision(document.raw),
       };
     }
-    // Only the `locked` scalar changes: YAML comments, unknown keys, and every
-    // byte of the Markdown body (including leading code-block indentation) are
-    // preserved verbatim instead of being re-serialized.
-    const content = withLockFlag(document.raw, locked);
-    const snapshot = await this.snapshotPath(document.relativePath);
-    try {
-      await this.writeHomeRepoFile(document.relativePath, content);
-      await this.commitDocument(
-        document.relativePath,
-        locked
-          ? `chore: lock Habit "${document.data.title}" in Home Repo`
-          : `chore: unlock Habit "${document.data.title}" in Home Repo`,
-      );
-    } catch (error) {
-      await this.rollbackSnapshot(snapshot);
-      throw error;
-    }
+    // Only the `locked` scalar changes: YAML comments, key order and quoting,
+    // unknown keys, and every byte of the Markdown body (including leading
+    // code-block indentation) are preserved verbatim by the AST edit.
+    const content = withLockFlag(document.filePath, document.raw, locked);
+    // Validate the ASSEMBLED document before a byte reaches disk or Git: a
+    // toggle must never commit a document the next Home Repo read rejects.
+    assertAssembledDocument(document.filePath, content, habitFrontmatterSchema);
+    await this.transact(
+      [{ kind: "write", relativePath: document.relativePath, content }],
+      locked
+        ? `chore: lock Habit "${document.data.title}" in Home Repo`
+        : `chore: unlock Habit "${document.data.title}" in Home Repo`,
+    );
     const parsed = parseMarkdownFrontmatter(document.filePath, content);
     return {
       ...document.data,
@@ -1365,10 +1693,13 @@ export class HomeRepo {
     if (!note) throw new ProjectNoteNotFoundError(projectId, noteId);
     this.assertRevision(`${projectId}/${noteId}`, note.rawMarkdown, expectedRevision);
     // A note's own `relativePath` is relative to its Project folder; Git and the
-    // Home Repo write target need the full `projects/<id>/<note>` path.
+    // Home Repo write target need the full discovered `projects/<dir>/<note>`
+    // path (the folder may have been renamed while keeping its id).
+    const projectDirectory =
+      (await this.projectDirectoryRelativePath(projectId)) ??
+      path.posix.join("projects", projectId);
     const homeRelativePath = path.posix.join(
-      "projects",
-      projectId,
+      projectDirectory,
       note.relativePath,
     );
     await this.assertPathClean(homeRelativePath);
@@ -1376,21 +1707,17 @@ export class HomeRepo {
 
     // A note that has no frontmatter yet gets one clean block prepended; its
     // body bytes are otherwise untouched. A note that already has frontmatter
-    // is updated surgically so comments and formatting survive.
-    const content = withLockFlag(note.rawMarkdown, locked);
-    const snapshot = await this.snapshotPath(homeRelativePath);
-    try {
-      await this.writeHomeRepoFile(homeRelativePath, content);
-      await this.commitDocument(
-        homeRelativePath,
-        locked
-          ? `chore: lock Project note "${note.title}" in Home Repo`
-          : `chore: unlock Project note "${note.title}" in Home Repo`,
-      );
-    } catch (error) {
-      await this.rollbackSnapshot(snapshot);
-      throw error;
-    }
+    // is updated surgically so comments, key order, and formatting survive.
+    const content = withLockFlag(note.filePath, note.rawMarkdown, locked);
+    // Notes have no Zod document contract of their own, so the assembled bytes
+    // are still parsed here: invalid YAML must never reach disk.
+    assertAssembledDocument(note.filePath, content);
+    await this.transact(
+      [{ kind: "write", relativePath: homeRelativePath, content }],
+      locked
+        ? `chore: lock Project note "${note.title}" in Home Repo`
+        : `chore: unlock Project note "${note.title}" in Home Repo`,
+    );
     const refreshed = await this.listProjectNotes(project);
     return (
       refreshed.find((entry) => entry.relativePath === note.relativePath) ?? note
@@ -1407,16 +1734,23 @@ export class HomeRepo {
     input: UpdateProjectBindingInput,
   ): Promise<ProjectBinding> {
     const project = await this.requireProject(projectId);
-    const projectRelativePath = projectDocumentPath(projectId);
+    // The binding folder may have been renamed by the user; always write back to
+    // the discovered `project.md` instead of assuming `projects/<id>`.
+    const projectRelativePath =
+      (await this.projectDocumentRelativePath(projectId)) ??
+      projectDocumentPath(projectId);
+    const projectFilePath = path.join(
+      this.path,
+      ...projectRelativePath.split("/"),
+    );
     const projectRaw =
-      project.rawMarkdown ??
-      (await readFileIfExists(path.join(this.path, projectRelativePath)));
+      project.rawMarkdown ?? (await readFileIfExists(projectFilePath));
     if (projectRaw === null) throw new ProjectNotFoundError(projectId);
 
     let squadId = project.squad;
     let leader = project.leader;
     let mode = project.mode;
-    const writes: { relativePath: string; content: string }[] = [];
+    const writes: DocumentChange[] = [];
 
     if (input.squadId !== undefined) {
       const squad = await this.findSquad(input.squadId);
@@ -1435,7 +1769,14 @@ export class HomeRepo {
     } else if (input.agentId !== undefined) {
       const agent = await this.findAgent(input.agentId);
       if (!agent) throw new UnknownAgentError(input.agentId);
-      squadId = generatedSoloSquadId(projectId);
+      // A Squad another Project also references belongs to that binding: it may
+      // never be rewritten here, or rebinding one Project would silently change
+      // another Project's Leader. Such a binding (and every reusable Squad)
+      // gets a freshly allocated Squad exclusive to this Project instead.
+      const projects = await this.listProjects();
+      squadId = isExclusiveGeneratedSoloSquad(project, projects)
+        ? project.squad
+        : await this.allocateGeneratedSoloSquadId(projectId);
       leader = agent.id;
       mode = "solo";
       const existingSquad = await this.findSquad(squadId);
@@ -1448,6 +1789,7 @@ export class HomeRepo {
       }
       if (!existingSquad || existingSquad.leader !== agent.id) {
         writes.push({
+          kind: "write",
           relativePath: squadDocumentPath(squadId),
           content: serializeSoloSquadDocument(
             project.name,
@@ -1458,28 +1800,44 @@ export class HomeRepo {
       }
     }
 
-    const parsed = parseMarkdownFrontmatter(
-      path.join(this.path, projectRelativePath),
-      projectRaw,
-    );
-    const frontmatter: Record<string, unknown> = {
-      ...parsed.data,
-      squad: squadId,
-      leader,
-      mode,
-    };
-    if (input.setupHook === null) {
-      delete frontmatter.setupHook;
-    } else if (input.setupHook !== undefined) {
-      frontmatter.setupHook = input.setupHook;
-    }
-    const content = serializeDocument(frontmatter, parsed.body);
-    if (content !== projectRaw) {
-      writes.push({ relativePath: projectRelativePath, content });
+    const setupHookUnchanged =
+      input.setupHook === undefined ||
+      (input.setupHook === null
+        ? project.setupHook === undefined
+        : project.setupHook === input.setupHook);
+    if (
+      project.squad !== squadId ||
+      project.leader !== leader ||
+      project.mode !== mode ||
+      !setupHookUnchanged
+    ) {
+      // Surgical frontmatter update keeps YAML comments, key order, custom keys,
+      // and the Markdown body byte-identical.
+      const updates: Record<string, string | boolean | null> = {
+        squad: squadId,
+        leader,
+        mode,
+      };
+      if (input.setupHook !== undefined) updates.setupHook = input.setupHook;
+      const content = withFrontmatterValues(
+        projectFilePath,
+        projectRaw,
+        updates,
+      );
+      assertAssembledDocument(
+        projectFilePath,
+        content,
+        projectFrontmatterSchema,
+      );
+      writes.push({
+        kind: "write",
+        relativePath: projectRelativePath,
+        content,
+      });
     }
     if (writes.length === 0) return project;
 
-    await this.writeManyAndCommit(
+    await this.transact(
       writes,
       input.agentId !== undefined
         ? `feat: rebind Project "${project.name}" to Solo Agent ${leader}`
@@ -1490,6 +1848,34 @@ export class HomeRepo {
     const updated = await this.findProject(projectId);
     if (!updated) throw new ProjectNotFoundError(projectId);
     return updated;
+  }
+
+  /**
+   * A brand-new Squad id exclusively owned by one Project. `squad-<projectId>`
+   * is preferred; when that id is already taken (a reusable Squad, or a folder
+   * that exists but is not a valid document), a short random suffix keeps the
+   * allocation unique without ever touching the taken document.
+   */
+  private async allocateGeneratedSoloSquadId(
+    projectId: string,
+  ): Promise<string> {
+    const base = generatedSoloSquadId(projectId);
+    if (!(await this.squadIdTaken(base))) return base;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const suffix = this.idFactory().replace(/[^\p{L}\p{N}]/gu, "").slice(0, 8);
+      const candidate = `${base}-${suffix}`;
+      if (candidate !== base && !(await this.squadIdTaken(candidate))) {
+        return candidate;
+      }
+    }
+    throw new Error(
+      `Could not allocate an exclusive Solo Squad id for Project ${projectId}`,
+    );
+  }
+
+  private async squadIdTaken(squadId: string): Promise<boolean> {
+    if (await this.findSquad(squadId)) return true;
+    return pathEntryExists(path.join(this.path, squadDocumentPath(squadId)));
   }
 
   /** Refuses a stale read: the caller's revision must match the bytes on disk. */
@@ -1512,56 +1898,126 @@ export class HomeRepo {
     }
   }
 
-  /** Immutable snapshot of one path's bytes, or `null` when it is absent. */
-  private async snapshotPath(relativePath: string): Promise<FileSnapshot> {
-    return {
-      relativePath,
-      content: await readFileIfExists(path.join(this.path, relativePath)),
-    };
-  }
-
-  /** Best-effort restore of one path, then drop it from the index. */
-  private async rollbackSnapshot(snapshot: FileSnapshot): Promise<void> {
-    await ignoreFailure(() => this.restoreSnapshot(snapshot));
-    await gitResetPaths(this.path, [snapshot.relativePath]);
-  }
-
-  /** Restores a snapshot; a path that did not exist before is removed again. */
-  private async restoreSnapshot(snapshot: FileSnapshot): Promise<void> {
-    const target = path.join(this.path, snapshot.relativePath);
-    if (snapshot.content === null) {
-      await rm(target, { force: true });
-      return;
+  /**
+   * Deleting must never silently discard an unversioned document: the file has
+   * to exist in `HEAD` AND be clean. Anything else is `409 document_dirty`.
+   */
+  private async assertDeletable(relativePath: string): Promise<void> {
+    const [notInHead, changed] = await Promise.all([
+      gitPathsNotInHead(this.path, [relativePath]),
+      gitPathsChanged(this.path, [relativePath]),
+    ]);
+    if (notInHead.length > 0 || changed) {
+      throw new DocumentDirtyError(relativePath);
     }
-    await this.writeHomeRepoFile(snapshot.relativePath, snapshot.content);
   }
 
   /**
-   * Writes several documents and commits exactly them in one commit. Every
-   * target is snapshotted first, so a failed write or Git step restores all of
-   * them and leaves no staged path behind.
+   * Immutable snapshot of one path: its working-tree bytes (or absence) AND its
+   * exact Git index entry. A directory or symlink squatting on the target is
+   * refused here, before any byte of any touched path is written.
    */
-  private async writeManyAndCommit(
-    writes: readonly { relativePath: string; content: string }[],
+  private async snapshotPath(relativePath: string): Promise<PathSnapshot> {
+    const target = path.join(this.path, relativePath);
+    let info;
+    try {
+      info = await lstat(target);
+    } catch (error) {
+      if (!isErrno(error, "ENOENT")) throw error;
+      info = null;
+    }
+    if (info !== null && !info.isFile()) {
+      throw new Error(
+        `Home Repo write target is not a regular file: ${target}`,
+      );
+    }
+    return {
+      relativePath,
+      content: info === null ? null : await readFile(target, "utf8"),
+      index: await gitIndexEntry(this.path, relativePath),
+    };
+  }
+
+  /**
+   * Restores one path to its snapshotted state: the exact working-tree bytes
+   * (or removal of a file that did not exist) and the exact prior index entry.
+   * A user's freshly staged version is never reset to `HEAD`.
+   */
+  private async restorePathSnapshot(snapshot: PathSnapshot): Promise<void> {
+    const target = path.join(this.path, snapshot.relativePath);
+    if (snapshot.content === null) {
+      await rm(target, { recursive: true, force: true });
+    } else {
+      await this.writeHomeRepoFile(snapshot.relativePath, snapshot.content);
+    }
+    await gitRestoreIndexEntry(
+      this.path,
+      snapshot.relativePath,
+      snapshot.index,
+    );
+  }
+
+  /**
+   * The ONE Home Repo mutation transaction: every write, delete, `git add`,
+   * `git rm`, and commit path goes through it.
+   *
+   * Before anything is written, each touched path is snapshotted with BOTH its
+   * working-tree bytes (or absence) and its exact Git index entry. Any failure
+   * during write, stage, remove, or commit restores both, so a failed mutation
+   * leaves the user's working tree and staged index exactly as they were — a
+   * pre-existing staged version of a file is preserved verbatim rather than
+   * being reset to `HEAD`.
+   */
+  private async transact(
+    changes: readonly DocumentChange[],
     message: string,
   ): Promise<void> {
-    const snapshots: FileSnapshot[] = [];
-    for (const write of writes) {
-      await this.assertHomeRepoWriteTarget(path.join(this.path, write.relativePath));
-      snapshots.push(await this.snapshotPath(write.relativePath));
+    if (changes.length === 0) return;
+    // Validate every target before a single byte is written, so a symlinked or
+    // nested-repository target can never redirect part of the transaction.
+    for (const change of changes) {
+      await this.assertHomeRepoWriteTarget(
+        path.join(this.path, change.relativePath),
+      );
     }
-    const relativePaths = writes.map((write) => write.relativePath);
+    const snapshots: PathSnapshot[] = [];
+    for (const change of changes) {
+      snapshots.push(await this.snapshotPath(change.relativePath));
+    }
+    const relativePaths = changes.map((change) => change.relativePath);
     try {
-      for (const write of writes) {
-        await this.writeHomeRepoFile(write.relativePath, write.content);
+      const writtenPaths: string[] = [];
+      const deletedPaths: string[] = [];
+      for (const change of changes) {
+        if (change.kind === "write") {
+          await this.writeHomeRepoFile(change.relativePath, change.content);
+          writtenPaths.push(change.relativePath);
+        } else {
+          deletedPaths.push(change.relativePath);
+        }
       }
-      await gitAdd(this.path, relativePaths);
-      await gitCommit(this.path, message, relativePaths);
+      if (writtenPaths.length > 0) await gitAdd(this.path, writtenPaths);
+      if (deletedPaths.length > 0) {
+        const tracked = new Set(
+          await gitTrackedPaths(this.path, deletedPaths),
+        );
+        for (const relativePath of deletedPaths) {
+          if (tracked.has(relativePath)) {
+            // `git rm` removes the index entry and the working-tree file
+            // together, and refuses a file with local modifications.
+            await gitRm(this.path, [relativePath]);
+          } else {
+            await rm(path.join(this.path, relativePath), { force: true });
+          }
+        }
+      }
+      if (await gitPathsChanged(this.path, relativePaths)) {
+        await gitCommit(this.path, message, relativePaths);
+      }
     } catch (error) {
       for (const snapshot of snapshots) {
-        await ignoreFailure(() => this.restoreSnapshot(snapshot));
+        await ignoreFailure(() => this.restorePathSnapshot(snapshot));
       }
-      await gitResetPaths(this.path, relativePaths);
       throw error;
     }
   }
@@ -1632,30 +2088,6 @@ export class HomeRepo {
     }
   }
 
-  /** Writes one path and commits only that path. */
-  private async commitDocument(relativePath: string, message: string): Promise<void> {
-    await gitAdd(this.path, [relativePath]);
-    await gitCommit(this.path, message, [relativePath]);
-  }
-
-  /**
-   * Deletes one tracked document and commits only that path. A document the
-   * user never committed is removed without inventing an empty commit.
-   */
-  private async deleteDocument(
-    relativePath: string,
-    message: string,
-  ): Promise<void> {
-    await this.assertHomeRepoWriteTarget(path.join(this.path, relativePath));
-    const tracked = await gitTrackedPaths(this.path, [relativePath]);
-    if (tracked.length === 0) {
-      await rm(path.join(this.path, relativePath), { force: true });
-      return;
-    }
-    await gitRm(this.path, [relativePath]);
-    await gitCommit(this.path, message, [relativePath]);
-  }
-
   /**
    * Binds a local Git repository to a Squad (or a Solo Agent). Solo is a
    * zero-member Squad (ADR-0006); a non-empty Squad runs in Squad mode and its
@@ -1704,7 +2136,9 @@ export class HomeRepo {
       (project) => canonicalPath(project.path) === canonicalPath(repoPath),
     );
     if (existing) {
-      const projectPath = projectDocumentPath(existing.id);
+      const projectPath =
+        (await this.projectDocumentRelativePath(existing.id)) ??
+        projectDocumentPath(existing.id);
       // A reusable Squad is a user-owned document. A retried registration must
       // never regenerate, overwrite, or delete it: it only commits the Project
       // binding an interrupted attempt may have left behind.
@@ -1775,28 +2209,49 @@ export class HomeRepo {
 
     // Validate every target before writing either file: a pre-existing symlink
     // inside the Home Repo must never redirect a Project binding outside it.
-    const targets = [projectRelativePath, ...(squadRelativePath ? [squadRelativePath] : [])];
+    const targets = [
+      projectRelativePath,
+      ...(squadRelativePath ? [squadRelativePath] : []),
+    ];
     for (const relativePath of targets) {
       await this.assertHomeRepoWriteTarget(path.join(this.path, relativePath));
     }
+    // Only a directory this registration actually creates may be removed again
+    // on rollback; a pre-existing one belongs to the user.
+    const projectDirectoryPath = path.join(
+      this.path,
+      path.dirname(projectRelativePath),
+    );
+    const projectDirectoryExisted = await pathEntryExists(projectDirectoryPath);
 
+    const changes: DocumentChange[] = [
+      { kind: "write", relativePath: projectRelativePath, content: projectContent },
+      ...(squadRelativePath !== null && squadContent !== null
+        ? [
+            {
+              kind: "write" as const,
+              relativePath: squadRelativePath,
+              content: squadContent,
+            },
+          ]
+        : []),
+    ];
     try {
-      await this.writeHomeRepoFile(projectRelativePath, projectContent);
-      if (squadRelativePath && squadContent) {
-        await this.writeHomeRepoFile(squadRelativePath, squadContent);
-      }
-      await gitAdd(this.path, targets);
-      await gitCommit(
-        this.path,
+      await this.transact(
+        changes,
         binding.mode === "squad"
           ? `feat: register project "${options.name}" with Squad ${binding.squadId}`
           : `feat: register project "${options.name}" with Solo Agent ${binding.leaderId}`,
-        targets,
       );
     } catch (error) {
-      // A failed second write or Git step must never leave an orphaned binding:
-      // both files and the directory created for them are rolled back together.
-      await this.rollbackProjectWrite(projectRelativePath, squadRelativePath);
+      // The transaction restored both documents and their index entries. A
+      // directory this registration created has no owner yet, so it is removed
+      // too; a pre-existing directory is left exactly as it was.
+      if (!projectDirectoryExisted) {
+        await ignoreFailure(() =>
+          rm(projectDirectoryPath, { recursive: true, force: true }),
+        );
+      }
       throw error;
     }
 
@@ -1919,16 +2374,16 @@ export class HomeRepo {
    * user named, a committed file, a symlink, and anything inside Git metadata or
    * a nested repository belong to their owner and are never touched.
    */
-  private async removeStaleTempFiles(isRepository: boolean): Promise<void> {
+  private async removeStaleTempFiles(): Promise<void> {
     const files: string[] = [];
     await walkRegularFiles(this.path, this.path, files);
     const relativePaths = files
       .filter((file) => TEMP_FILE_NAME.test(path.basename(file)))
       .map((file) => path.relative(this.path, file));
     if (relativePaths.length === 0) return;
-    const tracked = new Set(
-      isRepository ? await gitTrackedPaths(this.path, relativePaths) : [],
-    );
+    // `init()` always initializes the repository before this sweep, so `HEAD`
+    // and the index are readable here.
+    const tracked = new Set(await gitTrackedPaths(this.path, relativePaths));
     for (const relativePath of relativePaths) {
       if (tracked.has(relativePath)) continue;
       await rm(path.join(this.path, relativePath), { force: true });
@@ -2014,27 +2469,6 @@ export class HomeRepo {
       leaderId: agent.id,
       leaderName: agent.name,
     };
-  }
-
-  private async rollbackProjectWrite(
-    projectRelativePath: string,
-    squadRelativePath: string | null,
-  ): Promise<void> {
-    await ignoreFailure(() =>
-      rm(path.join(this.path, path.dirname(projectRelativePath)), {
-        recursive: true,
-        force: true,
-      }),
-    );
-    if (squadRelativePath) {
-      await ignoreFailure(() =>
-        rm(path.join(this.path, squadRelativePath), { force: true }),
-      );
-    }
-    await gitResetPaths(this.path, [
-      projectRelativePath,
-      ...(squadRelativePath ? [squadRelativePath] : []),
-    ]);
   }
 
   /**
@@ -2336,6 +2770,24 @@ function isReusableSquadBinding(project: ProjectBinding): boolean {
 }
 
 /**
+ * True when a Project's Squad is a zero-member Squad generated exclusively for
+ * it (so rebinding may rewrite it) rather than a reusable Squad or one another
+ * Project also references (which must never be mutated here).
+ */
+function isExclusiveGeneratedSoloSquad(
+  project: ProjectBinding,
+  projects: readonly ProjectBinding[],
+): boolean {
+  const base = generatedSoloSquadId(project.id);
+  const ownedByThisProject =
+    project.squad === base || project.squad.startsWith(`${base}-`);
+  if (!ownedByThisProject) return false;
+  return !projects.some(
+    (other) => other.id !== project.id && other.squad === project.squad,
+  );
+}
+
+/**
  * The one and only serialization of a Zero-member Solo Squad (ADR-0006).
  * Registration and repair both use it, so a Squad regenerated after a crash is
  * byte-identical to a freshly registered one and can be recognized as Kuro's
@@ -2378,12 +2830,17 @@ async function discoverSkillsInRoot(
   options: {
     containmentRoot?: string;
     visited?: Set<string>;
+    /** Writable Daemon paths a followed symlink may never resolve into. */
+    forbiddenRoots?: readonly string[];
   } = {},
 ): Promise<SkillDocument[]> {
   const followSymlinks = origin === "external-readonly";
   const containmentRoot = options.containmentRoot
     ? canonicalPath(options.containmentRoot)
     : null;
+  const forbiddenRoots = (options.forbiddenRoots ?? []).map((forbidden) =>
+    canonicalPath(forbidden),
+  );
   const visited = options.visited ?? new Set<string>();
 
   if (containmentRoot !== null) {
@@ -2396,7 +2853,9 @@ async function discoverSkillsInRoot(
   try {
     entries = await readdir(root, { withFileTypes: true });
   } catch (error) {
-    if (isErrno(error, "ENOENT") || isErrno(error, "ENOTDIR")) return [];
+    // An unreadable or vanished external root is not a Mission failure: there
+    // are simply no Skills to add from it.
+    if (isSkippableFsError(error)) return [];
     throw error;
   }
 
@@ -2409,13 +2868,18 @@ async function discoverSkillsInRoot(
       // `stat` follows a symlink for an external root; a Home Repo entry must
       // be a real file or directory and is resolved with `lstat` only.
       info = await (followSymlinks ? stat(candidate) : lstat(candidate));
-    } catch {
-      // A dangling symlink or a vanished entry is simply not a Skill.
-      continue;
+    } catch (error) {
+      // A dangling symlink, a vanished entry, or an unreadable one is simply
+      // not a Skill; a single broken entry must never abort discovery.
+      if (isSkippableFsError(error)) continue;
+      throw error;
     }
     if (containmentRoot !== null && !isStrictlyInsideCanonical(candidate, containmentRoot)) {
       continue;
     }
+    // A followed external symlink may not point into a path Kuro writes (the
+    // Home Repo, the runtime store, or the managed worktree root).
+    if (followSymlinks && overlapsAny(candidate, forbiddenRoots)) continue;
     const canonicalCandidate = canonicalPath(candidate);
     if (visited.has(canonicalCandidate)) continue;
     visited.add(canonicalCandidate);
@@ -2427,8 +2891,9 @@ async function discoverSkillsInRoot(
       let nestedInfo;
       try {
         nestedInfo = await (followSymlinks ? stat(nested) : lstat(nested));
-      } catch {
-        continue;
+      } catch (error) {
+        if (isSkippableFsError(error)) continue;
+        throw error;
       }
       if (!nestedInfo.isFile()) continue;
       if (
@@ -2437,6 +2902,7 @@ async function discoverSkillsInRoot(
       ) {
         continue;
       }
+      if (followSymlinks && overlapsAny(nested, forbiddenRoots)) continue;
       const canonicalFile = canonicalPath(nested);
       if (visited.has(canonicalFile)) continue;
       visited.add(canonicalFile);
@@ -2451,12 +2917,21 @@ async function discoverSkillsInRoot(
     let fileInfo;
     try {
       fileInfo = await (followSymlinks ? stat(filePath) : lstat(filePath));
-    } catch {
-      continue;
+    } catch (error) {
+      if (isSkippableFsError(error)) continue;
+      throw error;
     }
     if (!fileInfo.isFile() || fileInfo.size > MAX_SKILL_FILE_BYTES) continue;
 
-    const raw = await readFile(filePath, "utf8");
+    let raw: string;
+    try {
+      raw = await readFile(filePath, "utf8");
+    } catch (error) {
+      // A file that vanishes between `stat` and `read`, or that the Daemon
+      // cannot read, is skipped: one unreadable Skill must not abort a Mission.
+      if (isSkippableFsError(error)) continue;
+      throw error;
+    }
     let parsed: { data: Record<string, unknown>; body: string };
     try {
       parsed = parseMarkdownFrontmatter(filePath, raw);
@@ -2554,22 +3029,6 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function isLockFileTooOld(lockPath: string): Promise<boolean> {
-  return isLockFileOlderThan(lockPath, PROCESS_LOCK_STALE_MS);
-}
-
-async function isLockFileOlderThan(
-  lockPath: string,
-  ageMs: number,
-): Promise<boolean> {
-  try {
-    const info = await lstat(lockPath);
-    return Date.now() - info.mtimeMs > ageMs;
-  } catch {
-    return false;
-  }
-}
-
 function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
@@ -2599,6 +3058,30 @@ function isErrno(error: unknown, code: string): boolean {
     "code" in error &&
     (error as { code?: unknown }).code === code
   );
+}
+
+/**
+ * Filesystem failures that mean "this entry is not readable knowledge" rather
+ * than "the Daemon is broken". Discovery skips them instead of aborting a
+ * Mission because one external Skill file is unreadable or vanished.
+ */
+function isSkippableFsError(error: unknown): boolean {
+  return (
+    isErrno(error, "ENOENT") ||
+    isErrno(error, "EACCES") ||
+    isErrno(error, "EPERM") ||
+    isErrno(error, "ENOTDIR") ||
+    isErrno(error, "EISDIR") ||
+    isErrno(error, "ELOOP")
+  );
+}
+
+/** True when `candidate` equals, contains, or lives inside any forbidden path. */
+function overlapsAny(
+  candidate: string,
+  forbiddenPaths: readonly string[],
+): boolean {
+  return forbiddenPaths.some((forbidden) => pathsOverlap(candidate, forbidden));
 }
 
 /** Runs a best-effort cleanup step whose failure must not mask another error. */

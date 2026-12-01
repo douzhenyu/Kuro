@@ -1,8 +1,9 @@
 import { z } from "zod";
 import {
+  agentArgsAreSafe,
+  agentArgsError,
   agentPermissionModeSchema,
   harnessIdSchema,
-  isReservedAgentArg,
 } from "./harness.ts";
 
 /**
@@ -97,14 +98,20 @@ const agentFrontmatterShape = z.object({
 });
 
 /**
- * Agent arguments are user-authored CLI flags, so a reserved safety flag is
- * refused at the document boundary. The invocation builder validates again.
+ * Agent arguments are user-authored CLI flags, so every one must be on the
+ * selected Harness's strict tuning allowlist. The invocation builder validates
+ * again immediately before a real CLI process is spawned.
  */
 export const agentFrontmatterSchema = agentFrontmatterShape
-  .refine((agent) => !agent.args.some(isReservedAgentArg), {
-    message:
-      "Agent args may not contain reserved safety, sandbox, permission, MCP, hook, settings, or tool flags",
-    path: ["args"],
+  .superRefine((agent, context) => {
+    const error = agentArgsError(agent.harness, agent.args);
+    if (error !== null) {
+      context.addIssue({
+        code: "custom",
+        message: error,
+        path: ["args"],
+      });
+    }
   })
   // ADR-0007: a writable Agent only ever writes inside a Daemon worktree, so it
   // can never opt out of that isolation.

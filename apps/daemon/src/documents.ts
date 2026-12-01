@@ -84,7 +84,17 @@ export function parseMarkdownFrontmatter(
   raw: string,
 ): { data: Record<string, unknown>; body: string } {
   assertSafeFrontmatterFence(filePath, raw);
-  const parsed = matter(raw, YAML_ONLY_MATTER_OPTIONS);
+  let parsed: matter.GrayMatterFile<string>;
+  try {
+    parsed = matter(raw, YAML_ONLY_MATTER_OPTIONS);
+  } catch (error) {
+    // A malformed frontmatter is an invalid DOCUMENT (400), not an internal
+    // Daemon failure: reporting it as such keeps a bad file from looking like a
+    // crash while still refusing to render it as knowledge.
+    throw new InvalidDocumentError(filePath, [
+      `<frontmatter>: ${error instanceof Error ? error.message : String(error)}`,
+    ]);
+  }
   const data =
     parsed.data && typeof parsed.data === "object"
       ? (parsed.data as Record<string, unknown>)

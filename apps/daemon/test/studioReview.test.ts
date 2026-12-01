@@ -799,14 +799,14 @@ test("Spec #5: Project note lock toggles commit surgically, preserve the body, a
     notes: { id: string; locked: boolean; revision: string }[];
   }>(`${url}/api/projects/${project.body.id}/notes`);
   assert.equal(listed.status, 200);
-  const note = listed.body.notes.find((entry) => entry.id === "notes/design");
+  const note = listed.body.notes.find((entry) => entry.id === "notes/design.md");
   assert.ok(note);
   assert.equal(note.locked, false);
 
   const locked = await requestJson<{
     note: { locked: boolean; revision: string };
   }>(
-    `${url}/api/projects/${project.body.id}/notes/notes%2Fdesign`,
+    `${url}/api/projects/${project.body.id}/notes/notes/design.md`,
     "PATCH",
     { locked: true, expectedRevision: note.revision },
   );
@@ -826,7 +826,7 @@ test("Spec #5: Project note lock toggles commit surgically, preserve the body, a
   );
 
   const stale = await requestJson<ErrorBody>(
-    `${url}/api/projects/${project.body.id}/notes/notes%2Fdesign`,
+    `${url}/api/projects/${project.body.id}/notes/notes/design.md`,
     "PATCH",
     { locked: false, expectedRevision: note.revision },
   );
@@ -837,10 +837,10 @@ test("Spec #5: Project note lock toggles commit surgically, preserve the body, a
   const plainList = await getJson<{ notes: { id: string; revision: string }[] }>(
     `${url}/api/projects/${project.body.id}/notes`,
   );
-  const plain = plainList.body.notes.find((entry) => entry.id === "notes/plain");
+  const plain = plainList.body.notes.find((entry) => entry.id === "notes/plain.md");
   assert.ok(plain);
   const plainLocked = await requestJson<{ note: { locked: boolean } }>(
-    `${url}/api/projects/${project.body.id}/notes/notes%2Fplain`,
+    `${url}/api/projects/${project.body.id}/notes/notes/plain.md`,
     "PATCH",
     { locked: true, expectedRevision: plain.revision },
   );
@@ -856,10 +856,10 @@ test("Spec #5: Project note lock toggles commit surgically, preserve the body, a
   const current = await getJson<{ notes: { id: string; revision: string }[] }>(
     `${url}/api/projects/${project.body.id}/notes`,
   );
-  const dirtyNote = current.body.notes.find((entry) => entry.id === "notes/design");
+  const dirtyNote = current.body.notes.find((entry) => entry.id === "notes/design.md");
   assert.ok(dirtyNote);
   const refused = await requestJson<ErrorBody>(
-    `${url}/api/projects/${project.body.id}/notes/notes%2Fdesign`,
+    `${url}/api/projects/${project.body.id}/notes/notes/design.md`,
     "PATCH",
     { locked: false, expectedRevision: dirtyNote.revision },
   );
@@ -887,7 +887,7 @@ test("Spec #6: Project discovery reads only projects/<id>/project.md, never a ne
   const snapshot = await daemon.homeRepo.snapshot();
   assert.equal(snapshot.projects.length, 1);
   assert.ok(
-    snapshot.projects[0]!.notes.some((note) => note.id === "notes/project"),
+    snapshot.projects[0]!.notes.some((note) => note.id === "notes/project.md"),
     "the nested document surfaces as a Project note",
   );
 
@@ -905,7 +905,7 @@ test("Spec #6: Project discovery reads only projects/<id>/project.md, never a ne
   const restartedSnapshot = await restarted.homeRepo.snapshot();
   assert.equal(restartedSnapshot.projects.length, 1);
   assert.ok(
-    restartedSnapshot.projects[0]!.notes.some((note) => note.id === "notes/project"),
+    restartedSnapshot.projects[0]!.notes.some((note) => note.id === "notes/project.md"),
   );
 });
 

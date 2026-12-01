@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   FileText,
@@ -26,6 +26,7 @@ import {
   toggleHabitLock,
   toggleProjectNoteLock,
 } from "./homeRepoState.ts";
+import { StudioRefreshGuard } from "./squadStudioState.ts";
 
 interface HomeRepoViewProps {
   api: KuroApiClient;
@@ -53,15 +54,22 @@ export function HomeRepoView({ api }: HomeRepoViewProps) {
   const [pendingHabitId, setPendingHabitId] = useState<string | null>(null);
   const [pendingNoteId, setPendingNoteId] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
+  // Only the newest in-flight refresh may write state, so a slow earlier
+  // response can never replace a newer snapshot (or resurrect a deleted asset).
+  const refreshGuard = useRef<StudioRefreshGuard>(new StudioRefreshGuard());
 
   const load = useCallback(async () => {
+    const token = refreshGuard.current.begin();
     try {
       setError(null);
-      setSnapshot(await api.getHomeRepo());
+      const next = await api.getHomeRepo();
+      if (!refreshGuard.current.isCurrent(token)) return;
+      setSnapshot(next);
     } catch (cause) {
+      if (!refreshGuard.current.isCurrent(token)) return;
       setError(describeHomeRepoError(cause));
     } finally {
-      setLoading(false);
+      if (refreshGuard.current.isCurrent(token)) setLoading(false);
     }
   }, [api]);
 
@@ -646,5 +654,3 @@ function agentMarkdown(agent: AgentDefinition): string {
 function squadMarkdown(squad: SquadDefinition): string {
   return `---\nid: ${squad.id}\nname: ${squad.name}\nleader: ${squad.leader}\nmembers: [${squad.members.join(", ")}]\ndescription: ${squad.description}\n---\n\n${squad.body}`;
 }
-
-

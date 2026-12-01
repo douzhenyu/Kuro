@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { createDaemon } from "../../daemon/src/daemon.ts";
 import { FakeHarnessAdapter } from "../../daemon/src/harness/fakeAdapter.ts";
 import {
   freePort,
+  gitCommit,
   makeGitRepository,
   makeTempDir,
   removeDir,
+  runGit,
 } from "../../daemon/test/helpers.ts";
 import { KuroApiError, createKuroApiClient } from "../src/lib/api.ts";
 
@@ -20,7 +22,7 @@ const agentInput = {
   permissionMode: "read-only",
   locked: false,
   model: "claude-sonnet",
-  args: ["--fast"],
+  args: ["--effort", "high"],
   worktreePreference: "never",
   instructions: "Review the diff and report concrete findings.",
 };
@@ -202,5 +204,63 @@ test("the Desktop API client surfaces live Project notes from the Home Repo", as
   assert.match(notes[0]?.rawMarkdown ?? "", /smallest slice/);
 
   const snapshot = await api.getHomeRepo();
-  assert.equal(snapshot.projects[0]?.notes[0]?.id, "notes/design");
+  assert.equal(snapshot.projects[0]?.notes[0]?.id, "notes/design.md");
+});
+
+test("Spec #5: the Desktop API client locks `.md`, `..md`, and `notes/arch.md` notes segment-by-segment", async (t) => {
+  const externalRoot = path.join(await makeTempDir("desktop-note-ids"), "skills");
+  t.after(() => removeDir(path.dirname(externalRoot)));
+  const { api, homeRepoPath, root } = await setup(t, externalRoot);
+  const businessRepo = await makeGitRepository(root, "note-ids-business");
+  const response = await fetch(`${api.baseUrl}/api/projects`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "Note Ids Project", path: businessRepo }),
+  });
+  assert.equal(response.status, 201);
+  const project = (await response.json()) as { id: string };
+
+  const projectDir = path.join(homeRepoPath, "projects", project.id);
+  await mkdir(path.join(projectDir, "notes"), { recursive: true });
+  const noteRaw = "---\ntitle: Note\nlocked: false\n---\n\n# Note\n";
+  for (const relative of [".md", "..md", "notes/arch.md"]) {
+    await writeFile(path.join(projectDir, ...relative.split("/")), noteRaw, "utf8");
+  }
+  await runGit(homeRepoPath, ["add", "--", `projects/${project.id}`]);
+  await gitCommit(homeRepoPath, "test: add oddly named notes");
+
+  const notes = await api.getProjectNotes(project.id);
+  const ids = notes.map((note) => note.id).sort();
+  assert.deepEqual(ids, [".md", "..md", "notes/arch.md"].sort());
+  assert.ok(ids.every((id) => id !== "" && id !== "." && id !== ".."));
+
+  const dotDot = notes.find((note) => note.id === "..md");
+  assert.ok(dotDot);
+  const lockedDotDot = await api.setProjectNoteLocked(
+    project.id,
+    dotDot.id,
+    true,
+    dotDot.revision,
+  );
+  assert.equal(lockedDotDot.id, "..md");
+  assert.equal(lockedDotDot.locked, true);
+  assert.match(
+    await readFile(path.join(projectDir, "..md"), "utf8"),
+    /locked: true/,
+  );
+
+  const arch = notes.find((note) => note.id === "notes/arch.md");
+  assert.ok(arch);
+  const lockedArch = await api.setProjectNoteLocked(
+    project.id,
+    arch.id,
+    true,
+    arch.revision,
+  );
+  assert.equal(lockedArch.id, "notes/arch.md");
+  assert.equal(lockedArch.locked, true);
+  assert.match(
+    await readFile(path.join(projectDir, "notes", "arch.md"), "utf8"),
+    /locked: true/,
+  );
 });

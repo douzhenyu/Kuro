@@ -110,6 +110,16 @@ export interface CreateKuroApiClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+/**
+ * A Project note id is a POSIX path relative to the Project folder and keeps
+ * its `.md` extension (`notes/arch.md`, `.md`, `..md`). Each segment is encoded
+ * separately so the path separator stays a real URL path separator and a note
+ * named `..md` is never confused with a `..` traversal segment.
+ */
+export function encodeNotePath(noteId: string): string {
+  return noteId.split("/").map(encodeURIComponent).join("/");
+}
+
 interface ErrorEnvelope {
   error?: {
     code?: string;
@@ -266,7 +276,7 @@ export function createKuroApiClient(
     },
     async setProjectNoteLocked(projectId, noteId, locked, expectedRevision) {
       const body = await request<{ note: ProjectNoteDocument }>(
-        `/api/projects/${encodeURIComponent(projectId)}/notes/${encodeURIComponent(noteId)}`,
+        `/api/projects/${encodeURIComponent(projectId)}/notes/${encodeNotePath(noteId)}`,
         {
           method: "PATCH",
           body: JSON.stringify({

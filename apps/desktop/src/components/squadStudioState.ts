@@ -1,3 +1,4 @@
+import { agentArgsError } from "@kuro/core";
 import type {
   AgentDefinition,
   AgentPermissionMode,
@@ -176,6 +177,129 @@ export function toggleMember(
     : [...members, agentId];
 }
 
+/** True when two Agent drafts hold the same editable values (revision aside). */
+function agentFieldsEqual(a: AgentFormState, b: AgentFormState): boolean {
+  return (
+    a.editingId === b.editingId &&
+    a.name === b.name &&
+    a.role === b.role &&
+    a.harness === b.harness &&
+    a.model === b.model &&
+    a.args.length === b.args.length &&
+    a.args.every((value, index) => value === b.args[index]) &&
+    a.skills.length === b.skills.length &&
+    a.skills.every((value, index) => value === b.skills[index]) &&
+    a.permissionMode === b.permissionMode &&
+    a.worktreePreference === b.worktreePreference &&
+    a.locked === b.locked &&
+    a.instructions === b.instructions
+  );
+}
+
+/** True when two Squad drafts hold the same editable values (revision aside). */
+function squadFieldsEqual(a: SquadFormState, b: SquadFormState): boolean {
+  return (
+    a.editingId === b.editingId &&
+    a.name === b.name &&
+    a.leader === b.leader &&
+    a.members.length === b.members.length &&
+    a.members.every((value, index) => value === b.members[index]) &&
+    a.description === b.description
+  );
+}
+
+/** True when the form holds unsaved edits against the loaded document. */
+export function agentFormIsDirty(
+  form: AgentFormState,
+  agents: readonly AgentDefinition[],
+): boolean {
+  if (!form.editingId) return false;
+  const fresh = agents.find((agent) => agent.id === form.editingId);
+  if (!fresh) return false;
+  return !agentFieldsEqual(form, agentFormFromDefinition(fresh));
+}
+
+/** True when the Squad form holds unsaved edits against the loaded document. */
+export function squadFormIsDirty(
+  form: SquadFormState,
+  squads: readonly SquadDefinition[],
+): boolean {
+  if (!form.editingId) return false;
+  const fresh = squads.find((squad) => squad.id === form.editingId);
+  if (!fresh) return false;
+  return !squadFieldsEqual(form, squadFormFromDefinition(fresh));
+}
+
+export interface FormRefreshResult<TForm> {
+  form: TForm;
+  /**
+   * The server document changed while this draft had unsaved edits. The draft
+   * AND its original `expectedRevision` are kept, so saving reports
+   * `409 document_conflict` instead of silently clobbering the other edit.
+   */
+  remoteChanged: boolean;
+}
+
+/**
+ * Reconciles an Agent draft with a fresh server list. A clean form adopts the
+ * server's newest fields and revision. A dirty form keeps the user's edits; if
+ * the server revision moved it keeps the ORIGINAL revision too.
+ */
+export function refreshAgentForm(
+  current: AgentFormState,
+  agents: readonly AgentDefinition[],
+): FormRefreshResult<AgentFormState> {
+  if (!current.editingId) return { form: current, remoteChanged: false };
+  const fresh = agents.find((agent) => agent.id === current.editingId);
+  if (!fresh) return { form: EMPTY_AGENT_FORM, remoteChanged: false };
+  const baseline = agentFormFromDefinition(fresh);
+  if (agentFieldsEqual(current, baseline)) {
+    return { form: baseline, remoteChanged: false };
+  }
+  if (current.revision === fresh.revision) {
+    return { form: current, remoteChanged: false };
+  }
+  return { form: current, remoteChanged: true };
+}
+
+/** Squad counterpart of `refreshAgentForm`; same conflict-safe rules. */
+export function refreshSquadForm(
+  current: SquadFormState,
+  squads: readonly SquadDefinition[],
+): FormRefreshResult<SquadFormState> {
+  if (!current.editingId) return { form: current, remoteChanged: false };
+  const fresh = squads.find((squad) => squad.id === current.editingId);
+  if (!fresh) return { form: EMPTY_SQUAD_FORM, remoteChanged: false };
+  const baseline = squadFormFromDefinition(fresh);
+  if (squadFieldsEqual(current, baseline)) {
+    return { form: baseline, remoteChanged: false };
+  }
+  if (current.revision === fresh.revision) {
+    return { form: current, remoteChanged: false };
+  }
+  return { form: current, remoteChanged: true };
+}
+
+/**
+ * Monotonic guard for in-flight refreshes. Two overlapping loads can settle out
+ * of order; only the newest token may write state, so a stale response can
+ * never resurrect a deleted Agent or overwrite newer state.
+ */
+export class StudioRefreshGuard {
+  private latest = 0;
+
+  /** Marks a new request and returns its token. */
+  begin(): number {
+    this.latest += 1;
+    return this.latest;
+  }
+
+  /** True only for the most recently started request. */
+  isCurrent(token: number): boolean {
+    return token === this.latest;
+  }
+}
+
 /** Appends an empty argument row; the user types its exact value next. */
 export function addArgument(args: readonly string[]): string[] {
   return [...args, ""];
@@ -196,9 +320,20 @@ export function removeArgument(
   return args.filter((_, current) => current !== index);
 }
 
-/** The exact arguments the Daemon will receive, without join/split damage. */
+/**
+ * The exact arguments the Daemon will receive, without join/split damage.
+ *
+ * Never filtered: an empty row is a draft error the API reports as a validation
+ * failure, not something the UI silently drops behind the user's back. The
+ * array returned here is byte-for-byte what the CLI builder sees.
+ */
 export function submittedArguments(args: readonly string[]): string[] {
-  return args.filter((argument) => argument.length > 0);
+  return [...args];
+}
+
+/** The allowlist violation in the form's `args`, or `null` when valid. */
+export function agentFormArgsError(form: AgentFormState): string | null {
+  return agentArgsError(form.harness, form.args);
 }
 
 export function agentInputFromForm(form: AgentFormState): UpdateAgentInput & {

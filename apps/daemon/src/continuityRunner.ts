@@ -21,6 +21,10 @@ import type {
 } from "./commander/auth.ts";
 import { commanderMcpUrl } from "./commander/mcp.ts";
 import type { WorkerDispatchService } from "./commander/dispatch.ts";
+import type {
+  WorktreeManager,
+  WorktreeProvision,
+} from "./commander/worktree.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import {
   EMPTY_HARNESS_OUTPUT,
@@ -77,6 +81,8 @@ export interface ContinuityRunnerOptions {
   commanderBaseUrl?: () => string | null;
   /** Settles Worker Runs a Squad follow-up turn dispatched. */
   dispatch?: WorkerDispatchService;
+  /** Provisions the disposable read-only checkout of an `always` Leader. */
+  worktrees?: WorktreeManager;
   idFactory?: () => string;
 }
 
@@ -94,6 +100,7 @@ export class ContinuityRunner {
   private readonly commanderAuth: CommanderSessionAuth | null;
   private readonly commanderBaseUrl: () => string | null;
   private readonly workerDispatch: WorkerDispatchService | null;
+  private readonly worktrees: WorktreeManager | null;
   private readonly idFactory: () => string;
   private readonly active = new Set<string>();
 
@@ -106,6 +113,7 @@ export class ContinuityRunner {
     this.commanderAuth = options.commanderAuth ?? null;
     this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
     this.workerDispatch = options.dispatch ?? null;
+    this.worktrees = options.worktrees ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
   }
 
@@ -134,8 +142,32 @@ export class ContinuityRunner {
     input: MissionFollowUpInput,
   ): Promise<MissionTurnResult> {
     const project = await this.homeRepo.requireProject(mission.projectId);
-    const agent = await this.homeRepo.findAgent(mission.leaderAgentId);
+    // A Mission keeps the Leader it started with. When that Agent was deleted
+    // after the Project was rebound, the Project's current Leader is the
+    // authoritative one, so the follow-up still has a real Agent to run.
+    const agent =
+      (await this.homeRepo.findAgent(mission.leaderAgentId)) ??
+      (await this.homeRepo.findAgent(project.leader));
     if (!agent) throw new UnknownAgentError(mission.leaderAgentId);
+
+    // The Mission's original Squad may also have been deleted after a rebind.
+    // The Project's current Squad is then the live one; a Project rebound to
+    // Solo has no Commander surface at all, so a Squad-mode Mission must not
+    // falsely require an MCP-capable Harness for it.
+    const missionSquad =
+      mission.mode === "squad"
+        ? await this.homeRepo.findSquad(mission.squadId)
+        : null;
+    // A Squad-mode Mission may fall back to the Project's current Squad; a Solo
+    // Mission never gains a Commander surface merely because its Project was
+    // later rebound to a Squad.
+    const squad =
+      mission.mode === "squad"
+        ? (missionSquad ??
+          (project.mode === "squad"
+            ? await this.homeRepo.findSquad(project.squad)
+            : null))
+        : null;
 
     // Resolve continuity before appending the user turn: that turn is part of
     // the current request, not evidence about the previous Harness.
@@ -148,10 +180,7 @@ export class ContinuityRunner {
     // A Squad follow-up turn is another Leader Session: a Harness that cannot
     // host the Commander MCP tools would run with no way to delegate, so the
     // switch is refused instead of silently starting a dead-end turn.
-    if (
-      mission.mode === "squad" &&
-      !adapter.descriptor.capabilities.mcpTools
-    ) {
+    if (squad !== null && !adapter.descriptor.capabilities.mcpTools) {
       throw new HarnessUnavailableError(
         targetHarness,
         "cannot host a Squad Leader Session: it does not support MCP tools",
@@ -176,10 +205,13 @@ export class ContinuityRunner {
     // A Squad follow-up turn is another Leader Session: it needs its own
     // authenticated Commander handle, and the Daemon must wait for whatever it
     // dispatches before the turn is considered complete.
-    const squad =
-      mission.mode === "squad"
-        ? await this.homeRepo.findSquad(mission.squadId)
-        : null;
+    // An `always` Leader runs the turn in a disposable read-only checkout; it
+    // is never committed, so it can never become a ChangeSet.
+    const readOnlyWorktree = await this.provisionReadOnlyWorktree(
+      mission,
+      project,
+      agent,
+    );
     const commander = this.openCommanderSession(mission, squad);
     try {
       return await this.runTurn(
@@ -191,10 +223,49 @@ export class ContinuityRunner {
         adapter,
         resolved,
         commander,
+        readOnlyWorktree?.worktreePath ?? null,
       );
     } finally {
       if (commander) this.commanderAuth?.revoke(commander);
+      await this.discardReadOnlyWorktree(readOnlyWorktree);
     }
+  }
+
+  /**
+   * A disposable read-only checkout for one Leader turn of an `always` Agent.
+   * It is never committed, so it can never produce a ChangeSet; the caller
+   * discards it in its `finally`.
+   */
+  private async provisionReadOnlyWorktree(
+    mission: MissionRecord,
+    project: ProjectBinding,
+    agent: AgentDefinition,
+  ): Promise<WorktreeProvision | null> {
+    if (agent.worktreePreference !== "always" || this.worktrees === null) {
+      return null;
+    }
+    return this.worktrees.provision({
+      repoPath: project.path,
+      missionId: mission.id,
+      workerRunId: `leader-turn-${this.idFactory()}`,
+      ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+    });
+  }
+
+  /** Best-effort removal of a read-only turn checkout and its branch. */
+  private async discardReadOnlyWorktree(
+    provision: WorktreeProvision | null,
+  ): Promise<void> {
+    if (provision === null || this.worktrees === null) return;
+    await this.worktrees
+      .discard({
+        repoPath: provision.repoPath,
+        worktreePath: provision.worktreePath,
+        branch: provision.branch,
+      })
+      .catch(() => {
+        // Cleanup is best effort: the turn's own outcome is authoritative.
+      });
   }
 
   /**
@@ -220,6 +291,7 @@ export class ContinuityRunner {
     adapter: HarnessAdapter,
     resolved: ReturnType<typeof resolveMode>,
     commander: CommanderSession | null,
+    workspacePath: string | null,
   ): Promise<MissionTurnResult> {
     if (commander !== null) this.workerDispatch?.reopenAdmission(mission.id);
     const baseUrl = this.commanderBaseUrl();
@@ -257,6 +329,7 @@ export class ContinuityRunner {
       mode: resolved.mode,
       handoff: resolved.handoff,
       excludeTurnId: userTurn.id,
+      workspacePath: workspacePath ?? project.path,
     });
 
     let request = this.buildRequest(
@@ -276,6 +349,7 @@ export class ContinuityRunner {
         reason: resolved.handoff?.reason ?? null,
       },
       mcpServers,
+      workspacePath,
     );
 
     let attempt = await this.dispatch(adapter, request, userTurn);
@@ -309,6 +383,7 @@ export class ContinuityRunner {
         mode: finalMode,
         handoff,
         excludeTurnId: userTurn.id,
+        workspacePath: workspacePath ?? project.path,
       });
       request = this.buildRequest(
         mission,
@@ -326,6 +401,7 @@ export class ContinuityRunner {
           reason: handoff.reason,
         },
         mcpServers,
+        workspacePath,
       );
       attempt = await this.dispatch(adapter, request, userTurn);
     }
@@ -390,6 +466,7 @@ export class ContinuityRunner {
     contextPrompt: string,
     continuity: HarnessContinuity,
     mcpServers?: readonly HarnessMcpServer[],
+    workspacePath?: string | null,
   ): HarnessRunRequest {
     return {
       missionId: mission.id,
@@ -397,7 +474,7 @@ export class ContinuityRunner {
       workerRunId: null,
       turnId: turn.id,
       projectId: project.id,
-      projectPath: project.path,
+      projectPath: workspacePath ?? project.path,
       agentId: agent.id,
       agentRole: agent.role,
       agentInstructions: agent.instructions,

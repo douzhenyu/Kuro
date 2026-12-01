@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Copy,
   Lock,
@@ -10,6 +10,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { harnessTuningFlags } from "@kuro/core";
 import type {
   AgentDefinition,
   AgentPermissionMode,
@@ -24,7 +25,9 @@ import { cn } from "../lib/cn";
 import {
   EMPTY_AGENT_FORM,
   EMPTY_SQUAD_FORM,
+  StudioRefreshGuard,
   addArgument,
+  agentFormArgsError,
   agentFormFromDefinition,
   agentInputFromForm,
   applyPermissionMode,
@@ -32,10 +35,11 @@ import {
   createSquadInputFromForm,
   loadSquadStudioAssets,
   pruneSquadDraft,
+  refreshAgentForm,
+  refreshSquadForm,
   removeArgument,
   squadFormFromDefinition,
   squadInputFromForm,
-  submittedArguments,
   toggleMember,
   toggleSkill,
   updateArgument,
@@ -59,30 +63,39 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Only the newest in-flight refresh may write state: an out-of-order stale
+  // response must never resurrect a deleted Agent or overwrite newer state.
+  const refreshGuard = useRef<StudioRefreshGuard>(new StudioRefreshGuard());
 
   // Squad Studio reads exactly the four assets it renders. Loading the whole
   // Home Repo snapshot here also scanned Skills twice and let an unrelated
   // Project note error block the Studio entirely.
   const load = useCallback(async () => {
+    const token = refreshGuard.current.begin();
     try {
       setError(null);
-      const { agents: agentList, squads: squadList, skills: skillList, harnesses: harnessList } =
-        await loadSquadStudioAssets(api);
+      const {
+        agents: agentList,
+        squads: squadList,
+        skills: skillList,
+        harnesses: harnessList,
+      } = await loadSquadStudioAssets(api);
+      if (!refreshGuard.current.isCurrent(token)) return;
       setAgents(agentList);
       setSquads(squadList);
       setHarnesses(harnessList);
       setSkills(skillList);
-      setSquadForm((current) => pruneSquadDraft(current, agentList));
-      setAgentForm((current) => {
-        if (!current.editingId) return current;
-        const fresh = agentList.find((agent) => agent.id === current.editingId);
-        if (!fresh) return EMPTY_AGENT_FORM;
-        return { ...current, revision: fresh.revision };
-      });
+      setSquadForm((current) =>
+        refreshSquadForm(pruneSquadDraft(current, agentList), squadList).form,
+      );
+      // A clean form adopts the server revision; a dirty one keeps both its
+      // edits and its original expectedRevision so a save conflicts honestly.
+      setAgentForm((current) => refreshAgentForm(current, agentList).form);
     } catch (cause) {
+      if (!refreshGuard.current.isCurrent(token)) return;
       setError(describeError(cause));
     } finally {
-      setLoading(false);
+      if (refreshGuard.current.isCurrent(token)) setLoading(false);
     }
   }, [api]);
 
@@ -94,6 +107,27 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
     () => harnesses.filter((harness) => harness.installed),
     [harnesses],
   );
+
+  // A dirty draft whose server document moved must be surfaced: saving it will
+  // return 409 document_conflict instead of silently overwriting the other edit.
+  const agentRefresh = useMemo(
+    () => refreshAgentForm(agentForm, agents),
+    [agentForm, agents],
+  );
+  const squadRefresh = useMemo(
+    () => refreshSquadForm(squadForm, squads),
+    [squadForm, squads],
+  );
+
+  const reloadAgent = () => {
+    const fresh = agents.find((agent) => agent.id === agentForm.editingId);
+    if (fresh) setAgentForm(agentFormFromDefinition(fresh));
+  };
+
+  const reloadSquad = () => {
+    const fresh = squads.find((squad) => squad.id === squadForm.editingId);
+    if (fresh) setSquadForm(squadFormFromDefinition(fresh));
+  };
 
   const showNotice = (text: string) => {
     setNotice(text);
@@ -241,6 +275,22 @@ export function SquadStudioView({ api }: SquadStudioViewProps) {
       {error && (
         <div className="border-b border-[#F5D4D4] bg-[#FEF4F4] px-6 py-2 text-[12px] text-[#B3261E]">
           {error}
+        </div>
+      )}
+
+      {(agentRefresh.remoteChanged || squadRefresh.remoteChanged) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#FDE68A] bg-[#FFFBEB] px-6 py-2 text-[12px] text-[#92400E]">
+          <span>
+            远端文档已在你编辑期间被修改。你的草稿与原始 revision 都会保留；保存会得到
+            409 document_conflict，而不是覆盖对方的修改。
+          </span>
+          <button
+            type="button"
+            onClick={agentRefresh.remoteChanged ? reloadAgent : reloadSquad}
+            className="rounded-lg border border-[#92400E] bg-white px-2.5 py-1 text-[11px] font-medium text-[#92400E]"
+          >
+            载入最新版本
+          </button>
         </div>
       )}
 
@@ -445,6 +495,7 @@ export function AgentForm({
   onSubmit: (event: React.FormEvent) => void;
   onToggleSkill: (skillId: string) => void;
 }) {
+  const argsError = agentFormArgsError(form);
   return (
     <form onSubmit={onSubmit} className="mt-4 space-y-3 border-t border-[#ECECE9] pt-4">
       <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#1D1D1F]">
@@ -508,6 +559,23 @@ export function AgentForm({
           args={form.args}
           onChange={(args) => setForm((current) => ({ ...current, args }))}
         />
+        <div className="sm:col-span-2 space-y-1">
+          <span className="block text-[10.5px] leading-snug text-[#86868B]">
+            {form.harness} 允许的调优参数：
+            {harnessTuningFlags(form.harness).length > 0
+              ? harnessTuningFlags(form.harness).join("、")
+              : "（无，任何参数都会被拒绝）"}
+            。其它任何 flag（沙箱、权限、MCP、hooks、扩展、位置参数）都会被拒绝。
+          </span>
+          {argsError && (
+            <span
+              role="alert"
+              className="block text-[10.5px] font-medium text-[#B3261E]"
+            >
+              参数不合法：{argsError}（保存时 Daemon 会以 400 拒绝，绝不会静默丢弃）
+            </span>
+          )}
+        </div>
         <Field label="Permission Mode">
           <select
             value={form.permissionMode}
@@ -809,9 +877,9 @@ export function ArgumentEditor({
               当前没有额外参数；每个参数单独一行，空格原样保留。
             </span>
           )}
-          {submittedArguments(args).length !== args.length && (
+          {args.some((argument) => argument.trim().length === 0) && (
             <span className="block pl-1 text-[10.5px] text-[#B3261E]">
-              空参数不会被发送。
+              存在空参数：它不会被悄悄丢弃；请填写完整或删除该行，否则保存会被 Daemon 拒绝。
             </span>
           )}
         </div>
@@ -872,7 +940,7 @@ export function describeError(cause: unknown): string {
       return "该文档在你读取之后已被修改（revision 过期）。请刷新后重新编辑，未发送任何写入。";
     }
     if (cause.code === "document_dirty") {
-      return "该文档在磁盘上有未提交的修改；请先提交或撤销这些修改，再切换锁定状态。";
+      return "该文档在磁盘上有未提交的修改（或尚未提交到 Git）；请先提交或撤销这些修改，再重试。";
     }
     const issues = cause.issues
       .map((issue) => `${issue.path}: ${issue.message}`)

@@ -158,6 +158,24 @@ async function gitAbsoluteGitDir(cwd: string): Promise<string> {
 }
 
 /**
+ * The Git directory that owns `cwd`'s index and refs, resolved to an absolute
+ * path. In a linked worktree `.git` is a *file* holding `gitdir: …`, and Git
+ * answers the real per-worktree directory here — so a caller that locks Git
+ * state never skips locking merely because `.git` is not a directory.
+ */
+export async function gitGitDirectory(cwd: string): Promise<string | null> {
+  let output: string;
+  try {
+    output = await git(cwd, ["rev-parse", "--git-dir"], { trim: false });
+  } catch {
+    return null;
+  }
+  const raw = stripLineTerminator(output);
+  if (raw.length === 0) return null;
+  return path.resolve(cwd, raw);
+}
+
+/**
  * How `target` belongs to a repository. A `worktree` is a checkout whose files
  * are versioned; a `git-dir` is Git's own metadata directory (`<repo>/.git`) or
  * a bare repository — neither may ever receive Kuro's documentation files.
@@ -476,15 +494,70 @@ export async function gitTrackedPaths(
   return paths.filter((candidate) => known.has(candidate));
 }
 
-export async function gitResetPaths(
+/**
+ * One path's exact Git index entry: the POSIX mode and the blob it points at.
+ * A caller that mutates a document snapshots this before touching disk so a
+ * rollback can restore the user's own staged version instead of discarding it.
+ */
+export interface GitIndexEntry {
+  mode: string;
+  sha: string;
+}
+
+/**
+ * Reads the index entry for exactly one path, or `null` when Git does not track
+ * it. `--literal-pathspecs` keeps a hand-authored name such as `notes/[a].md`
+ * from matching a sibling, and `-z` keeps non-ASCII names byte-identical.
+ */
+export async function gitIndexEntry(
   cwd: string,
-  paths: readonly string[],
+  relativePath: string,
+): Promise<GitIndexEntry | null> {
+  const output = await git(
+    cwd,
+    [LITERAL_PATHSPECS, "ls-files", "--stage", "-z", "--", relativePath],
+    { trim: false },
+  );
+  const entry = splitNulSeparated(output)[0];
+  if (!entry) return null;
+  const tab = entry.indexOf("\t");
+  if (tab === -1) return null;
+  // `<mode> <sha> <stage>`; only stage 0 is ever written by a Home Repo mutation.
+  const [mode, sha, stage] = entry.slice(0, tab).split(" ");
+  if (!mode || !sha || stage !== "0") return null;
+  return { mode, sha };
+}
+
+/**
+ * Restores exactly one path's prior index entry.
+ *
+ * `git reset HEAD -- <path>` is deliberately never used: it resets the path to
+ * `HEAD`, which silently destroys a staged version the user had already built
+ * up before Kuro touched the file. `update-index --cacheinfo` puts the exact
+ * blob back, and a path Git did not track is removed from the index again.
+ */
+export async function gitRestoreIndexEntry(
+  cwd: string,
+  relativePath: string,
+  entry: GitIndexEntry | null,
 ): Promise<void> {
-  try {
-    await git(cwd, [LITERAL_PATHSPECS, "reset", "--", ...paths]);
-  } catch {
-    // Best-effort rollback of a failed Home Repo write.
+  if (entry === null) {
+    await git(cwd, [
+      LITERAL_PATHSPECS,
+      "rm",
+      "--cached",
+      "--ignore-unmatch",
+      "--",
+      relativePath,
+    ]);
+    return;
   }
+  await git(cwd, [
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `${entry.mode},${entry.sha},${relativePath}`,
+  ]);
 }
 
 export interface GitWorkspaceState {

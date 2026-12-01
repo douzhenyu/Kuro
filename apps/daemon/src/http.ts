@@ -385,6 +385,10 @@ export function createHttpApp(deps: HttpDependencies): Hono {
   app.patch("/api/projects/:projectId/notes/:noteId{.+}", async (c) => {
     const parsed = await readJson(c, setProjectNoteLockedInputSchema);
     if (!parsed.ok) return parsed.response;
+    // The note id is a POSIX relative path that keeps its `.md` extension
+    // (`notes/arch.md`, `.md`, `..md`), encoded segment-by-segment by the
+    // Desktop client. Hono decodes the path parameter once, so the value matched
+    // here is exactly the discovered `ProjectNoteDocument.id`.
     const note = await deps.homeRepo.setProjectNoteLocked(
       c.req.param("projectId"),
       c.req.param("noteId"),
@@ -728,6 +732,18 @@ function expectedRevisionFromRequest(c: Context): string | undefined {
   return unquoted.length > 0 && unquoted !== "*" ? unquoted : undefined;
 }
 
+/** True when `hostname` names this machine's loopback interface. */
+function isLoopbackHostname(hostname: string): boolean {
+  if (hostname === "localhost" || hostname === "::1") return true;
+  // The whole `127.0.0.0/8` block is loopback (RFC 6890), not only `127.0.0.1`:
+  // a Daemon deliberately bound to `127.0.0.2` is still reachable only from
+  // this machine, and its own `Host` header names that address.
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!match) return false;
+  const octets = match.slice(1).map((octet) => Number.parseInt(octet, 10));
+  return octets.every((octet) => octet >= 0 && octet <= 255) && octets[0] === 127;
+}
+
 /** A `Host` header is trusted only when it names this machine's loopback. */
 function isLoopbackHost(host: string | undefined): boolean {
   if (!host) return false;
@@ -749,11 +765,7 @@ function isLoopbackHost(host: string | undefined): boolean {
       hostname = value.slice(0, colon);
     }
   }
-  return (
-    hostname === "127.0.0.1" ||
-    hostname === "localhost" ||
-    hostname === "::1"
-  );
+  return isLoopbackHostname(hostname);
 }
 
 function normalizeOrigin(origin: string): string {

@@ -137,15 +137,18 @@ export class MissionContextService {
   async prepare(
     input: PrepareMissionContextInput,
   ): Promise<PreparedMissionContext> {
-    const [homeCommit, habitDocuments, workspaceState, availableSkills] =
-      await Promise.all([
-        this.homeRepo.headCommit(),
-        this.homeRepo.listHabits(),
-        gitWorkspaceState(input.workspacePath ?? input.project.path),
-        // The merged Home Repo + read-only external Skill pool, discovered once
-        // per context build. Home Repo entries already shadow external ones.
-        this.homeRepo.listSkills(),
-      ]);
+    const [homeCommit, habitDocuments, workspaceState] = await Promise.all([
+      this.homeRepo.headCommit(),
+      this.homeRepo.listHabits(),
+      gitWorkspaceState(input.workspacePath ?? input.project.path),
+    ]);
+    // An Agent with no attached Skills never needs the merged Home Repo +
+    // external Skill pool, so discovery (which reads every external root) is not
+    // run at all. A broken external root therefore cannot fail such a Mission.
+    const availableSkills =
+      input.agent.skills.length === 0
+        ? []
+        : await this.homeRepo.listSkills();
     const existingBrief = this.ensureBrief(input.mission);
     const brief = this.store.upsertMissionBrief({
       missionId: existingBrief.missionId,
@@ -252,6 +255,17 @@ export class MissionContextService {
 }
 
 /**
+ * The folder (`review/SKILL.md` → `review`) or file (`review.md` → `review`)
+ * stem a legacy Agent binding may name instead of the declared Skill name.
+ */
+function skillStem(skill: SkillDocument): string {
+  const parts = skill.relativePath.split("/");
+  const last = parts[parts.length - 1] ?? "";
+  if (last === "SKILL.md") return parts[parts.length - 2] ?? skill.id;
+  return last.replace(/\.md$/, "");
+}
+
+/**
  * Resolves one attached Skill reference against the merged Skill pool.
  *
  * An Agent may name a Skill by its document `id` or its declared `name`, and
@@ -266,9 +280,13 @@ function resolveSkill(
   reference: string,
   homeCommit: string | null,
 ): ContextSkill {
+  // Strict precedence: the declared name first (the merged pool already lets a
+  // Home Repo Skill shadow an external one of the same name), then the document
+  // id, then the legacy directory/file stem a hand-written binding may use.
   const skill =
+    availableSkills.find((candidate) => candidate.name === reference) ??
     availableSkills.find((candidate) => candidate.id === reference) ??
-    availableSkills.find((candidate) => candidate.name === reference);
+    availableSkills.find((candidate) => skillStem(candidate) === reference);
   if (!skill) {
     return {
       id: reference,

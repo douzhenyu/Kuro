@@ -23,13 +23,18 @@ import {
 import {
   EMPTY_AGENT_FORM,
   EMPTY_SQUAD_FORM,
+  StudioRefreshGuard,
   addArgument,
+  agentFormArgsError,
   agentFormFromDefinition,
   agentInputFromForm,
   applyPermissionMode,
   loadSquadStudioAssets,
   pruneSquadDraft,
+  refreshAgentForm,
+  refreshSquadForm,
   removeArgument,
+  squadFormFromDefinition,
   updateArgument,
   worktreePreferenceOptions,
 } from "../src/components/squadStudioState.ts";
@@ -313,7 +318,7 @@ test("Habit and Project-note lock toggles drive the live Daemon client with revi
   await gitCommit(homeRepoPath, "test: add a committed project note");
 
   const notes = await api.getProjectNotes(project.id);
-  const note = notes.find((entry: ProjectNoteDocument) => entry.id === "notes/design");
+  const note = notes.find((entry: ProjectNoteDocument) => entry.id === "notes/design.md");
   assert.ok(note);
   assert.equal(note.locked, false);
   const lockedNote = await toggleProjectNoteLock(api, note);
@@ -332,4 +337,147 @@ test("Habit and Project-note lock toggles drive the live Daemon client with revi
   assert.ok(staleError instanceof KuroApiError);
   assert.equal(staleError.code, "document_conflict");
   assert.match(describeHomeRepoError(staleError), /revision 过期/);
+});
+
+test("P1/S5: empty args are never dropped, the harness allowlist is shown, and invalid args are flagged inline", () => {
+  const form = {
+    ...EMPTY_AGENT_FORM,
+    harness: "claude" as const,
+    args: ["--effort", "high", ""],
+  };
+  // The exact array is what the API and the CLI builder receive: the empty row
+  // is a validation error, never something the UI silently removes.
+  assert.deepEqual(agentInputFromForm(form).args, ["--effort", "high", ""]);
+  assert.match(agentFormArgsError(form) ?? "", /may not be empty/);
+
+  const markup = renderToStaticMarkup(
+    createElement(AgentForm, {
+      form,
+      setForm: () => {},
+      skills: [],
+      harnesses: [],
+      saving: false,
+      onSubmit: () => {},
+      onToggleSkill: () => {},
+    }),
+  );
+  assert.match(markup, /--effort/, "the selected Harness's tuning flags are shown");
+  assert.match(markup, /参数不合法/);
+  assert.match(markup, /不会被悄悄丢弃/);
+
+  const unknownFlag = renderToStaticMarkup(
+    createElement(AgentForm, {
+      form: { ...form, args: ["--sandbox=danger"] },
+      setForm: () => {},
+      skills: [],
+      harnesses: [],
+      saving: false,
+      onSubmit: () => {},
+      onToggleSkill: () => {},
+    }),
+  );
+  assert.match(unknownFlag, /--sandbox is not an allowed claude tuning flag/);
+});
+
+test("P1/S7 + Spec #8: a deleted Agent is pruned, stale refreshes are ignored, and a dirty draft conflicts instead of clobbering", async (t) => {
+  const { api } = await setup(t);
+  const create = (id: string, name: string) =>
+    api.createAgent({
+      id,
+      name,
+      role: "Reviews diffs",
+      harness: "claude",
+      skills: [],
+      permissionMode: "read-only",
+      locked: false,
+      args: [],
+      worktreePreference: "auto",
+      instructions: "Review the diff.",
+    });
+  const a1 = await create("draft-agent", "Draft Agent");
+  const a2 = await create("member-two", "Member Two");
+  const a3 = await create("member-three", "Member Three");
+  const squad = await api.createSquad({
+    name: "Draft Squad",
+    leader: a1.id,
+    members: [],
+    description: "Draft Squad.",
+  });
+
+  // A dirty Squad draft references a3, which another client then deletes.
+  const squadDraft = {
+    ...squadFormFromDefinition(squad),
+    members: [a2.id, a3.id],
+  };
+  await api.deleteAgent(a3.id);
+  const afterDelete = await loadSquadStudioAssets(api);
+  const pruned = refreshSquadForm(
+    pruneSquadDraft(squadDraft, afterDelete.agents),
+    afterDelete.squads,
+  );
+  assert.deepEqual(pruned.form.members, [a2.id]);
+  assert.ok(!afterDelete.agents.some((agent) => agent.id === a3.id));
+
+  // An out-of-order stale response still containing a3 is discarded.
+  const guard = new StudioRefreshGuard();
+  const staleToken = guard.begin();
+  const freshToken = guard.begin();
+  assert.equal(guard.isCurrent(staleToken), false);
+  const staleAssets = {
+    agents: [...afterDelete.agents, a3],
+    squads: afterDelete.squads,
+    skills: [],
+    harnesses: [],
+  };
+  let visibleAgents = afterDelete.agents;
+  if (guard.isCurrent(staleToken)) visibleAgents = staleAssets.agents;
+  if (guard.isCurrent(freshToken)) visibleAgents = afterDelete.agents;
+  assert.ok(
+    !visibleAgents.some((agent) => agent.id === a3.id),
+    "a stale refresh never resurrects a deleted Agent",
+  );
+
+  // A dirty Agent draft keeps its original expectedRevision across a refresh
+  // performed after another client edited the same document.
+  const agentDraft = {
+    ...agentFormFromDefinition(a1),
+    role: "Unsaved local role",
+  };
+  const otherClient = await api.updateAgent(a1.id, {
+    ...agentInputFromForm(agentFormFromDefinition(a1)),
+    role: "Other client role",
+  });
+  assert.notEqual(otherClient.revision, agentDraft.revision);
+
+  const refreshedAssets = await loadSquadStudioAssets(api);
+  const refreshed = refreshAgentForm(agentDraft, refreshedAssets.agents);
+  assert.equal(refreshed.remoteChanged, true);
+  assert.equal(refreshed.form.role, "Unsaved local role");
+  assert.equal(
+    refreshed.form.revision,
+    agentDraft.revision,
+    "the original expectedRevision is preserved, never silently bumped",
+  );
+
+  // Saving the dirty draft therefore fails as a conflict, not a silent overwrite.
+  const conflict = await api
+    .updateAgent(a1.id, agentInputFromForm(refreshed.form))
+    .then(
+      () => null,
+      (error: unknown) => error,
+    );
+  assert.ok(conflict instanceof KuroApiError);
+  assert.equal(conflict.code, "document_conflict");
+  assert.equal(
+    (await api.listAgents()).find((agent) => agent.id === a1.id)?.role,
+    "Other client role",
+    "the other client's write survives",
+  );
+
+  // A CLEAN form adopts the server's newest revision on refresh.
+  const clean = refreshAgentForm(agentFormFromDefinition(otherClient), [
+    otherClient,
+  ]);
+  assert.equal(clean.remoteChanged, false);
+  assert.equal(clean.form.revision, otherClient.revision);
 });

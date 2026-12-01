@@ -104,12 +104,16 @@ fallback). Existing Agent documents are never rewritten.
 | GET | `/api/missions/:id/events` | SSE replay + live structured events |
 
 All request bodies are validated with Zod. `404`/`400`/`409` responses use a consistent
-`{ error: { code, message, issues? } }` shape. Every `/api/*` request that carries
-an `Origin` header must come from a loopback origin (`http://localhost[:port]`,
-`http://127.0.0.1[:port]`, or `http://[::1][:port]`); anything else is rejected
-with `403 forbidden_origin`. A loopback origin receives CORS headers and an
-`OPTIONS` preflight, so the Vite dev UI can talk to the Daemon directly. Requests
-without `Origin` (the desktop app, CLI clients, tests) are unaffected.
+`{ error: { code, message, issues? } }` shape. Every request must carry a **loopback**
+`Host` header — any `127.0.0.0/8` address (not only `127.0.0.1`), `localhost`, or
+`[::1]`, with an optional valid port — otherwise it is rejected with
+`403 forbidden_host` for DNS-rebinding defence. A browser request that carries an
+`Origin` header must come from the explicit Desktop allowlist
+(`http://localhost:1420`, `http://127.0.0.1:1420`, `http://[::1]:1420`, the Tauri
+origins, and anything added through `KURO_ALLOWED_ORIGINS`); anything else is
+rejected with `403 forbidden_origin`. An allowed origin receives CORS headers and
+an `OPTIONS` preflight, so the Vite dev UI can talk to the Daemon directly.
+Requests without `Origin` (the desktop app, CLI clients, tests) are unaffected.
 
 Agent, Squad, and Habit mutations are serialized through one Home Repo write
 queue. Each mutation writes one document atomically and commits **only that

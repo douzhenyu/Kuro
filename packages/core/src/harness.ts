@@ -89,105 +89,192 @@ export interface HarnessContinuity {
 }
 
 /**
- * Harness CLI flags an Agent may never supply itself. Agent `args` are user
- * authored, so the Daemon validates them against this denylist at the schema
- * boundary AND again right before an invocation is built: a saved document can
- * never widen the sandbox, change the permission mode, load MCP servers or
- * hooks, or point at different settings (ADR-0007).
+ * Every extra CLI flag an Agent may author, per Harness (ADR-0007). Agent `args`
+ * are user-authored, so the Daemon enforces a strict ALLOWLIST — not a denylist
+ * of known-bad flags — at the Zod schema boundary AND again right before an
+ * invocation is built. A flag Kuro does not explicitly list here (a sandbox,
+ * permission, MCP, hook, settings, tool, or extension switch) is rejected even
+ * if it was invented after this allowlist was written.
  */
-export const RESERVED_AGENT_ARG_FLAGS = [
-  "-p",
-  "-t",
-  "-c",
-  "--add-dir",
-  "--agent",
-  "--allowed-tools",
-  "--allowedTools",
-  "--append-system-prompt",
-  "--approval-mode",
-  "--auto",
-  "--auto-approve",
-  "--bypass-approvals",
-  "--config",
-  "--continue",
-  "--dangerously-bypass-approvals-and-sandbox",
-  "--dangerously-skip-permissions",
-  "--disallowed-tools",
-  "--disallowedTools",
-  "--full-auto",
-  "--hooks",
-  "--mcp-config",
-  "--model",
-  "--no-sandbox",
-  "--no-session-persistence",
-  "--permission-mode",
-  "--permission-prompt-tool",
-  "--print",
-  "--profile",
-  "--resume",
-  "--safe-mode",
-  "--sandbox",
-  "--setting-sources",
-  "--settings",
-  "--strict-mcp-config",
-  "--system-prompt",
-  "--tools",
-] as const;
+type HarnessArgValueSpec =
+  | { kind: "boolean" }
+  | { kind: "non-empty" }
+  | { kind: "positive-int" }
+  | { kind: "positive-number" }
+  | { kind: "enum"; values: readonly string[] };
+
+export interface HarnessArgSpec {
+  flag: string;
+  value: HarnessArgValueSpec;
+}
+
+export const SAFE_HARNESS_ARG_SPECS: Readonly<
+  Record<HarnessId, readonly HarnessArgSpec[]>
+> = {
+  claude: [
+    { flag: "--effort", value: { kind: "non-empty" } },
+    { flag: "--max-turns", value: { kind: "positive-int" } },
+    { flag: "--max-budget-usd", value: { kind: "positive-number" } },
+    { flag: "--fallback-model", value: { kind: "non-empty" } },
+  ],
+  codex: [
+    { flag: "--color", value: { kind: "enum", values: ["always", "never", "auto"] } },
+  ],
+  opencode: [
+    { flag: "--variant", value: { kind: "non-empty" } },
+    // A bare boolean flag: `--thinking` takes no value at all.
+    { flag: "--thinking", value: { kind: "boolean" } },
+    {
+      flag: "--log-level",
+      value: { kind: "enum", values: ["DEBUG", "INFO", "WARN", "ERROR"] },
+    },
+  ],
+  pi: [
+    {
+      flag: "--thinking",
+      value: {
+        kind: "enum",
+        values: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      },
+    },
+    { flag: "--provider", value: { kind: "non-empty" } },
+  ],
+};
+
+const MAX_AGENT_ARG_VALUE_LENGTH = 200;
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 
 /**
- * Prefixes of reserved flags. Git-style `--flag=value` forms are matched on the
- * flag name only, so `--sandbox=danger-full-access` is caught too.
+ * Validates one value against its allowlisted spec. Empty strings,
+ * whitespace-only tokens, control characters, and anything that looks like
+ * another flag are refused so a value can never smuggle in an option.
  */
-export const RESERVED_AGENT_ARG_PREFIXES = [
-  "--allowed",
-  "--append-system-prompt",
-  "--approval",
-  "--auto",
-  "--bypass",
-  "--config",
-  "--dangerous",
-  "--disallowed",
-  "--hook",
-  "--mcp",
-  "--no-sandbox",
-  "--permission",
-  "--profile",
-  "--safe-mode",
-  "--sandbox",
-  "--setting",
-  "--strict-mcp",
-  "--system-prompt",
-  "--tool",
-  "mcp__",
-] as const;
-
-const RESERVED_AGENT_ARG_FLAG_SET: ReadonlySet<string> = new Set(
-  RESERVED_AGENT_ARG_FLAGS,
-);
-
-/** True when one Agent-authored CLI argument would override Kuro's safety setup. */
-export function isReservedAgentArg(argument: string): boolean {
-  const flag = argument.split("=", 1)[0]?.trim() ?? "";
-  if (flag.length === 0) return false;
-  if (RESERVED_AGENT_ARG_FLAG_SET.has(flag)) return true;
-  return RESERVED_AGENT_ARG_PREFIXES.some((prefix) => flag.startsWith(prefix));
+function agentArgValueError(
+  spec: HarnessArgSpec,
+  value: string,
+): string | null {
+  if (value.length === 0) return `${spec.flag} requires a non-empty value`;
+  if (CONTROL_CHARACTERS.test(value)) {
+    return `${spec.flag} value contains a control character`;
+  }
+  if (value.trim().length === 0) {
+    return `${spec.flag} value may not be whitespace`;
+  }
+  if (value.startsWith("-")) return `${spec.flag} value may not be a flag`;
+  if (value.length > MAX_AGENT_ARG_VALUE_LENGTH) {
+    return `${spec.flag} value is too long`;
+  }
+  switch (spec.value.kind) {
+    case "non-empty":
+    case "boolean":
+      return null;
+    case "positive-int":
+      return /^[1-9]\d*$/.test(value) && Number(value) <= 1_000_000
+        ? null
+        : `${spec.flag} value must be a positive integer`;
+    case "positive-number":
+      return /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value) && Number(value) > 0
+        ? null
+        : `${spec.flag} value must be a positive number`;
+    case "enum":
+      return spec.value.values.includes(value)
+        ? null
+        : `${spec.flag} value must be one of ${spec.value.values.join(", ")}`;
+  }
 }
 
 /**
- * Refuses Agent arguments that could escalate permissions or load executable
- * configuration. Called by the Zod schemas and by every CLI invocation builder,
- * so a document written before this check existed is still rejected at run time.
+ * Returns the first allowlist violation in `args`, or `null` when every token
+ * is a permitted tuning flag for `harness`.
+ *
+ * Both `["--flag", "value"]` and `["--flag=value"]` are supported for value
+ * flags; a boolean flag must stand alone. Anything else — a positional
+ * argument, `--`, a short flag, an unknown/removed flag, or a missing/invalid
+ * value — is rejected.
+ */
+export function agentArgsError(
+  harness: HarnessId,
+  args: readonly string[] | undefined,
+): string | null {
+  const specs = SAFE_HARNESS_ARG_SPECS[harness] as
+    | readonly HarnessArgSpec[]
+    | undefined;
+  if (!specs) return `Harness ${harness} accepts no Agent arguments`;
+  const tokens = args ?? [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (typeof token !== "string") return "Agent arguments must be strings";
+    if (token.length === 0) return "Agent arguments may not be empty strings";
+    if (CONTROL_CHARACTERS.test(token)) {
+      return `Agent argument ${JSON.stringify(token)} contains a control character`;
+    }
+    if (token.trim().length === 0) {
+      return "Agent arguments may not be whitespace";
+    }
+    if (token !== token.trim()) {
+      return `Agent argument ${JSON.stringify(token)} has surrounding whitespace`;
+    }
+    if (token === "--") {
+      return "The `--` separator is not an Agent argument";
+    }
+    if (!token.startsWith("--")) {
+      return `Agent argument ${JSON.stringify(token)} is not a long flag`;
+    }
+    const equals = token.indexOf("=");
+    const flag = equals === -1 ? token : token.slice(0, equals);
+    let value = equals === -1 ? null : token.slice(equals + 1);
+    const spec = specs.find((candidate) => candidate.flag === flag);
+    if (!spec) {
+      return `${flag} is not an allowed ${harness} tuning flag`;
+    }
+    if (spec.value.kind === "boolean") {
+      if (value !== null) return `${flag} does not take a value`;
+      continue;
+    }
+    if (value === null) {
+      const next = tokens[index + 1];
+      // A separate value may not itself look like a flag: that would mean the
+      // value is missing and the next option was silently swallowed.
+      if (next === undefined || next.startsWith("-")) {
+        return `${flag} requires a value`;
+      }
+      value = next;
+      index += 1;
+    }
+    const valueError = agentArgValueError(spec, value);
+    if (valueError !== null) return valueError;
+  }
+  return null;
+}
+
+/** True when every Agent-authored argument is on this Harness's allowlist. */
+export function agentArgsAreSafe(
+  harness: HarnessId,
+  args: readonly string[] | undefined,
+): boolean {
+  return agentArgsError(harness, args) === null;
+}
+
+/**
+ * Refuses Agent arguments outside the per-Harness allowlist. Called by the Zod
+ * schemas and by every CLI invocation builder, so a document written under an
+ * older rule set is still rejected at run time.
  */
 export function assertAgentArgsSafe(
+  harness: HarnessId,
   args: readonly string[] | undefined,
 ): void {
-  for (const argument of args ?? []) {
-    if (isReservedAgentArg(argument)) {
-      throw new Error(
-        `Agent argument ${JSON.stringify(argument)} is reserved by Kuro and may never override the sandbox, permission mode, MCP servers, hooks, settings, or tool allowlist`,
-      );
-    }
+  const error = agentArgsError(harness, args);
+  if (error !== null) {
+    throw new Error(
+      `Agent args for ${harness} are not allowed: ${error}`,
+    );
   }
+}
+
+/** Human-readable tuning flags the Studio shows for the selected Harness. */
+export function harnessTuningFlags(harness: HarnessId): readonly string[] {
+  return (SAFE_HARNESS_ARG_SPECS[harness] ?? []).map((spec) => spec.flag);
 }
 
 /** Everything a Harness needs to execute one Worker Run or Leader turn. */

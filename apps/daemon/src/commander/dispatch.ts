@@ -10,6 +10,7 @@ import {
   type MissionEventType,
   type MissionRecord,
   type ProjectBinding,
+  type SquadDefinition,
   type SquadListResult,
   type TaskRecord,
   type WorkerCancelResult,
@@ -343,7 +344,7 @@ export class WorkerDispatchService {
   async squadList(missionId: string): Promise<SquadListResult> {
     const mission = this.requireMission(missionId);
     const project = await this.homeRepo.requireProject(mission.projectId);
-    const squad = await this.homeRepo.findSquad(mission.squadId);
+    const squad = await this.resolveMissionSquad(mission, project);
     if (!squad) throw new Error(`Unknown Squad in Home Repo: ${mission.squadId}`);
 
     const agentIds = [...new Set([squad.leader, ...squad.members])];
@@ -370,6 +371,23 @@ export class WorkerDispatchService {
       leaderAgentId: squad.leader,
       members,
     };
+  }
+
+  /**
+   * The Squad a Mission actually delegates through. A Mission keeps the
+   * `squadId` it started with; if that Squad was deleted after the Project was
+   * rebound, the Project's current Squad is the live Commander surface. A
+   * Project rebound to Solo has none, so dispatch is refused honestly.
+   */
+  private async resolveMissionSquad(
+    mission: MissionRecord,
+    project: ProjectBinding,
+  ): Promise<SquadDefinition | null> {
+    const original = await this.homeRepo.findSquad(mission.squadId);
+    if (original) return original;
+    return project.mode === "squad"
+      ? await this.homeRepo.findSquad(project.squad)
+      : null;
   }
 
   /**
@@ -406,7 +424,7 @@ export class WorkerDispatchService {
       throw new SquadDispatchError(missionId, "only Squad Missions delegate");
     }
     const project = await this.homeRepo.requireProject(mission.projectId);
-    const squad = await this.homeRepo.findSquad(mission.squadId);
+    const squad = await this.resolveMissionSquad(mission, project);
     if (!squad) {
       throw new SquadDispatchError(
         missionId,

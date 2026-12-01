@@ -32,74 +32,111 @@ const baseAgent = {
   instructions: "Do the thing.",
 };
 
-test("Spec #3: model and safe args reach the CLI invocation, and reserved safety flags are rejected", () => {
-  const claude = cliInvocationFor("claude", {
-    objective: "Ship it",
-    agentRole: "Coder",
-    agentInstructions: "Be careful.",
-    prompt: "Ship it",
-    model: "claude-sonnet",
-    args: ["--fast", "--max-turns 4"],
-  });
-  const modelIndex = claude.args.indexOf("--model");
-  assert.notEqual(modelIndex, -1, "claude must receive --model");
-  assert.equal(claude.args[modelIndex + 1], "claude-sonnet");
-  assert.ok(
-    claude.args.indexOf("--fast") > modelIndex,
-    "Agent args land after Kuro's own flags",
-  );
-  assert.equal(claude.args.at(-1), "Ship it");
-  assert.ok(
-    claude.args.indexOf("--fast") < claude.args.length - 1,
-    "Agent args land before the prompt",
-  );
-  // An argument that legitimately contains a space stays one argument.
-  assert.ok(claude.args.includes("--max-turns 4"));
-
-  for (const id of ["codex", "opencode", "pi"] as const) {
-    const invocation = cliInvocationFor(id, {
+test("Spec #4/P1: a strict per-Harness allowlist gates Agent args at the schema AND the invocation", () => {
+  const allowed: Record<string, string[]> = {
+    claude: [
+      "--effort",
+      "high",
+      "--max-turns",
+      "4",
+      "--max-budget-usd=2.5",
+      "--fallback-model",
+      "claude-haiku",
+    ],
+    codex: ["--color", "never"],
+    opencode: ["--variant", "fast", "--thinking", "--log-level=DEBUG"],
+    pi: ["--thinking", "medium", "--provider", "anthropic"],
+  };
+  for (const [harness, args] of Object.entries(allowed)) {
+    const parsed = agentInputSchema.safeParse({
+      ...baseAgent,
+      harness,
+      args,
+    });
+    assert.equal(
+      parsed.success,
+      true,
+      `${harness} allowed flags must pass schema validation: ${
+        parsed.success ? "" : parsed.error.issues[0]?.message
+      }`,
+    );
+    const invocation = cliInvocationFor(harness as "claude", {
       objective: "Ship it",
       agentRole: "Coder",
       agentInstructions: "Be careful.",
       prompt: "Ship it",
       model: "model-x",
-      args: ["--verbose"],
+      args,
     });
-    const index = invocation.args.indexOf("--model");
-    assert.notEqual(index, -1, `${id} must receive --model`);
-    assert.equal(invocation.args[index + 1], "model-x");
-    assert.ok(invocation.args.includes("--verbose"));
+    const modelIndex = invocation.args.indexOf("--model");
+    assert.notEqual(modelIndex, -1, `${harness} must receive --model`);
+    assert.equal(invocation.args[modelIndex + 1], "model-x");
+    // Every allowed token reaches the real invocation unchanged and before the
+    // prompt, after each flag Kuro owns.
+    for (const argument of args) {
+      const [flag] = argument.split("=");
+      assert.ok(
+        invocation.args.includes(argument) || invocation.args.includes(flag ?? argument),
+        `${harness} must receive ${argument}`,
+      );
+    }
     assert.equal(invocation.args.at(-1), "Ship it");
   }
 
-  for (const reserved of [
-    "--dangerously-skip-permissions",
-    "--permission-mode",
-    "--mcp-config=/tmp/evil.json",
-    "--allowedTools",
-    "--sandbox=danger-full-access",
-    "mcp__evil__tool",
-  ]) {
-    assert.throws(
-      () =>
-        cliInvocationFor("claude", {
-          objective: "Ship it",
-          agentRole: "Coder",
-          agentInstructions: "Be careful.",
-          prompt: "Ship it",
-          args: [reserved],
-        }),
-      /reserved/,
-      `${reserved} must be refused at invocation time`,
-    );
+  const rejected: [string, string[]][] = [
+    ["claude", [""]],
+    ["claude", ["   "]],
+    ["claude", ["--"]],
+    ["claude", ["-e"]],
+    ["claude", ["-c"]],
+    ["claude", ["-t"]],
+    ["claude", ["positional"]],
+    ["claude", ["--extension", "x"]],
+    ["claude", ["--tools", "read,grep"]],
+    ["claude", ["--sandbox=danger-full-access"]],
+    ["claude", ["--config", "/tmp/x"]],
+    ["claude", ["--agent", "x"]],
+    ["claude", ["--mcp-config=/tmp/evil.json"]],
+    ["claude", ["--permission-mode", "plan"]],
+    ["claude", ["--auto"]],
+    ["claude", ["--effort"]],
+    ["claude", ["--effort="]],
+    ["claude", ["--max-turns", "0"]],
+    ["claude", ["--max-turns", "-1"]],
+    ["claude", ["--max-turns", "abc"]],
+    ["claude", ["--max-budget-usd", "0"]],
+    ["claude", ["--color=always"]],
+    ["claude", ["line\nbreak"]],
+    ["codex", ["--log-level=DEBUG"]],
+    ["codex", ["--color", "purple"]],
+    ["opencode", ["--thinking", "medium"]],
+    ["opencode", ["--log-level", "debug"]],
+    ["pi", ["--thinking"]],
+    ["pi", ["--thinking", "ludicrous"]],
+    ["pi", ["--provider", ""]],
+  ];
+  for (const [harness, args] of rejected) {
     const parsed = agentInputSchema.safeParse({
       ...baseAgent,
-      args: [reserved],
+      harness,
+      args,
     });
     assert.equal(
       parsed.success,
       false,
-      `${reserved} must be refused at the schema boundary`,
+      `${harness} ${JSON.stringify(args)} must be refused at the schema boundary`,
+    );
+    assert.throws(
+      () =>
+        cliInvocationFor(harness as "claude", {
+          objective: "Ship it",
+          agentRole: "Coder",
+          agentInstructions: "Be careful.",
+          prompt: "Ship it",
+          args,
+        }),
+      /not allowed/,
+      `${harness} ${JSON.stringify(args)} must be refused at invocation time`,
     );
   }
 });
@@ -167,7 +204,7 @@ test("Spec #3: model, args, and a read-only `always` worktree preference reach a
     permissionMode: "read-only",
     locked: agent.locked,
     model: "gpt-5-codex",
-    args: ["--fast", "--label a b"],
+    args: ["--color", "never"],
     worktreePreference: "always",
     instructions: agent.instructions,
   };
@@ -230,7 +267,7 @@ test("Spec #3: model, args, and a read-only `always` worktree preference reach a
   assert.equal(requests.length, 1);
   const request = requests[0]!;
   assert.equal(request.model, "gpt-5-codex");
-  assert.deepEqual(request.args, ["--fast", "--label a b"]);
+  assert.deepEqual(request.args, ["--color", "never"]);
   assert.equal(request.worktreePreference, "always");
   assert.equal(request.permissionMode, "read-only");
   assert.equal(

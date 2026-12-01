@@ -270,10 +270,11 @@ export function cliInvocationFor(
 ): CliInvocation {
   const prompt = input.prompt ?? promptWithRoleAndInstructions(input);
   // Re-validated here, not only at the Zod boundary: an Agent document saved
-  // before this rule existed must still be unable to widen its own sandbox,
-  // permission mode, MCP servers, hooks, settings, or tool allowlist.
-  assertAgentArgsSafe(input.args);
-  const extraArgs = (input.args ?? []).filter((argument) => argument.length > 0);
+  // under an older rule set must still be unable to widen its own sandbox,
+  // permission mode, MCP servers, hooks, settings, or tool allowlist, and an
+  // empty/unknown entry is rejected rather than silently dropped.
+  assertAgentArgsSafe(id, input.args);
+  const extraArgs = [...(input.args ?? [])];
   const modelArgs = input.model ? ["--model", input.model] : [];
   switch (id) {
     case "claude": {

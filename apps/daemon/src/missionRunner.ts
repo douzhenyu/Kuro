@@ -20,6 +20,10 @@ import {
 import type { CommanderSessionAuth } from "./commander/auth.ts";
 import { commanderMcpUrl } from "./commander/mcp.ts";
 import type { WorkerDispatchService } from "./commander/dispatch.ts";
+import type {
+  WorktreeManager,
+  WorktreeProvision,
+} from "./commander/worktree.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "./harness/consume.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
@@ -80,6 +84,8 @@ export interface MissionRunnerOptions {
   commanderBaseUrl?: () => string | null;
   /** Mints and revokes the per-Leader-Session Commander bearer token. */
   commanderAuth?: CommanderSessionAuth;
+  /** Provisions the disposable read-only checkout of an `always` Agent. */
+  worktrees?: WorktreeManager;
   idFactory?: () => string;
   now?: () => Date;
 }
@@ -116,6 +122,7 @@ export class MissionRunner {
   private readonly dispatch: WorkerDispatchService | null;
   private readonly commanderBaseUrl: () => string | null;
   private readonly commanderAuth: CommanderSessionAuth | null;
+  private readonly worktrees: WorktreeManager | null;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
   private readonly executions = new Map<string, Promise<void>>();
@@ -131,6 +138,7 @@ export class MissionRunner {
     this.dispatch = options.dispatch ?? null;
     this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
     this.commanderAuth = options.commanderAuth ?? null;
+    this.worktrees = options.worktrees ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date());
   }
@@ -203,6 +211,7 @@ export class MissionRunner {
     this.controllers.set(created.id, controller);
     let userTurnId: string | null = null;
     let contextSnapshotId: string | null = null;
+    let readOnlyWorktree: WorktreeProvision | null = null;
 
     try {
       const squad = await this.homeRepo.findSquad(project.squad);
@@ -217,7 +226,22 @@ export class MissionRunner {
             `Project ${project.id} is bound to Squad ${squad.id} with no subordinate members; bind a Solo Agent instead`,
           );
         }
-        await this.executeSquad(created, project, agent, squad, controller.signal);
+        // An `always` Leader Session gets a disposable read-only checkout too;
+        // it is discarded by the `finally` below and never becomes a ChangeSet.
+        readOnlyWorktree = await this.provisionReadOnlyWorktree(
+          created,
+          project,
+          agent,
+          `leader-session-${this.idFactory()}`,
+        );
+        await this.executeSquad(
+          created,
+          project,
+          agent,
+          squad,
+          controller.signal,
+          readOnlyWorktree?.worktreePath ?? project.path,
+        );
         return;
       }
       if (squad.members.length > 0) {
@@ -255,6 +279,18 @@ export class MissionRunner {
         harnessId: agent.harness,
       });
 
+      // An `always` Agent runs this turn in a disposable read-only checkout,
+      // even when the turn itself never writes: the Project's own checkout is
+      // then never even readable by the Harness. Nothing is committed here, so
+      // no ChangeSet is produced and the checkout is discarded afterwards.
+      readOnlyWorktree = await this.provisionReadOnlyWorktree(
+        created,
+        project,
+        agent,
+        workerRun.id,
+      );
+      const projectPath = readOnlyWorktree?.worktreePath ?? project.path;
+
       // The canonical transcript exists before the Harness is invoked, so even
       // a broken run leaves an inspectable user turn behind.
       const userTurn = this.store.appendMissionTurn({
@@ -279,6 +315,7 @@ export class MissionRunner {
         mode: "fresh",
         handoff: null,
         excludeTurnId: userTurn.id,
+        workspacePath: projectPath,
       });
       contextSnapshotId = prepared.snapshot.id;
       this.store.setWorkerRunWorkspace(workerRun.id, { contextSnapshotId });
@@ -295,7 +332,7 @@ export class MissionRunner {
         workerRunId: workerRun.id,
         turnId: userTurn.id,
         projectId: project.id,
-        projectPath: project.path,
+        projectPath,
         agentId: agent.id,
         agentRole: agent.role,
         agentInstructions: agent.instructions,
@@ -347,8 +384,47 @@ export class MissionRunner {
       }
       await this.fail(created.id, error);
     } finally {
+      await this.discardReadOnlyWorktree(readOnlyWorktree);
       this.controllers.delete(created.id);
     }
+  }
+
+  /**
+   * A disposable read-only checkout for one turn of an `always` Agent. It is
+   * never committed, so it can never become a ChangeSet; the caller discards it
+   * in its `finally`.
+   */
+  private async provisionReadOnlyWorktree(
+    mission: MissionRecord,
+    project: ProjectBinding,
+    agent: AgentDefinition,
+    runId: string,
+  ): Promise<WorktreeProvision | null> {
+    if (agent.worktreePreference !== "always" || this.worktrees === null) {
+      return null;
+    }
+    return this.worktrees.provision({
+      repoPath: project.path,
+      missionId: mission.id,
+      workerRunId: runId,
+      ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+    });
+  }
+
+  /** Best-effort removal of a read-only turn checkout and its branch. */
+  private async discardReadOnlyWorktree(
+    provision: WorktreeProvision | null,
+  ): Promise<void> {
+    if (provision === null || this.worktrees === null) return;
+    await this.worktrees
+      .discard({
+        repoPath: provision.repoPath,
+        worktreePath: provision.worktreePath,
+        branch: provision.branch,
+      })
+      .catch(() => {
+        // Cleanup is best effort: the turn's own outcome is authoritative.
+      });
   }
 
   /**
@@ -362,6 +438,7 @@ export class MissionRunner {
     leader: AgentDefinition,
     squad: SquadDefinition,
     signal: AbortSignal,
+    workspacePath: string,
   ): Promise<void> {
     if (!this.dispatch) {
       throw new MissionExecutionError(
@@ -411,6 +488,7 @@ export class MissionRunner {
       mode: "fresh",
       handoff: null,
       excludeTurnId: userTurn.id,
+      workspacePath,
     });
     this.store.updateMissionTurnContinuity(userTurn.id, {
       resumeMode: "fresh",
@@ -432,7 +510,7 @@ export class MissionRunner {
         workerRunId: null,
         turnId: userTurn.id,
         projectId: project.id,
-        projectPath: project.path,
+        projectPath: workspacePath,
         agentId: leader.id,
         agentRole: leader.role,
         agentInstructions: leader.instructions,

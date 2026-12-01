@@ -14,7 +14,7 @@ import {
   missionPinRecordSchema,
   missionTurnRecordSchema,
 } from "./continuity.ts";
-import { isReservedAgentArg } from "./harness.ts";
+import { agentArgsError } from "./harness.ts";
 import {
   agentFrontmatterSchema,
   agentWorktreePreferenceSchema,
@@ -26,6 +26,7 @@ import {
   squadFrontmatterSchema,
 } from "./workspace.ts";
 import type { HarnessDescriptor } from "./harness.ts";
+import type { HarnessId } from "./domain.ts";
 import type { MissionRecord } from "./mission.ts";
 import type { ProjectBinding } from "./workspace.ts";
 
@@ -137,11 +138,6 @@ export const squadDefinitionSchema = z.object({
   revision: z.string().min(1),
 });
 
-/** A reserved safety flag in `args` is refused before a document is written. */
-function argsAreSafe(agent: { args: string[] }): boolean {
-  return !agent.args.some(isReservedAgentArg);
-}
-
 /** ADR-0007: a writable Agent may not opt out of worktree isolation. */
 function worktreeIsSafe(agent: {
   permissionMode: "read-only" | "workspace-write";
@@ -153,8 +149,21 @@ function worktreeIsSafe(agent: {
   );
 }
 
-const ARGS_SAFETY_MESSAGE =
-  "Agent args may not contain reserved safety, sandbox, permission, MCP, hook, settings, or tool flags";
+/**
+ * Agent `args` are checked against the strict per-Harness tuning allowlist. An
+ * empty entry is NOT silently dropped: it is a validation error, so the UI, the
+ * HTTP API, and the CLI builder all agree on exactly which tokens are sent.
+ */
+function refineAgentArgs<T extends { harness: HarnessId; args: string[] }>(
+  schema: z.ZodType<T>,
+): z.ZodType<T> {
+  return schema.superRefine((agent, context) => {
+    const error = agentArgsError(agent.harness, agent.args);
+    if (error !== null) {
+      context.addIssue({ code: "custom", message: error, path: ["args"] });
+    }
+  }) as z.ZodType<T>;
+}
 
 const WORKTREE_SAFETY_MESSAGE =
   "A workspace-write Agent must use a Daemon-managed worktree; worktreePreference \"never\" is refused (ADR-0007)";
@@ -177,26 +186,25 @@ const agentInputShape = z.object({
 });
 
 /** The fields required to create or fully replace a reusable Agent document. */
-export const agentInputSchema = agentInputShape
-  .refine(argsAreSafe, { message: ARGS_SAFETY_MESSAGE, path: ["args"] })
-  .refine(worktreeIsSafe, {
+export const agentInputSchema = refineAgentArgs(agentInputShape).refine(
+  worktreeIsSafe,
+  {
     message: WORKTREE_SAFETY_MESSAGE,
     path: ["worktreePreference"],
-  });
+  },
+);
 
 export type AgentInput = z.infer<typeof agentInputSchema>;
 
-export const updateAgentInputSchema = agentInputShape
-  .omit({ id: true })
-  .extend({
+export const updateAgentInputSchema = refineAgentArgs(
+  agentInputShape.omit({ id: true }).extend({
     /** Rejects the write when the on-disk document no longer matches. */
     expectedRevision: z.string().trim().min(1).optional(),
-  })
-  .refine(argsAreSafe, { message: ARGS_SAFETY_MESSAGE, path: ["args"] })
-  .refine(worktreeIsSafe, {
-    message: WORKTREE_SAFETY_MESSAGE,
-    path: ["worktreePreference"],
-  });
+  }),
+).refine(worktreeIsSafe, {
+  message: WORKTREE_SAFETY_MESSAGE,
+  path: ["worktreePreference"],
+});
 export type UpdateAgentInput = z.infer<typeof updateAgentInputSchema>;
 
 export const duplicateAgentInputSchema = z.object({

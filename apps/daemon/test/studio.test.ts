@@ -158,7 +158,7 @@ const validAgent = {
   permissionMode: "read-only",
   locked: false,
   model: "claude-sonnet",
-  args: ["--fast"],
+  args: ["--effort", "high"],
   worktreePreference: "never",
   instructions: "Review only. Report findings with file paths.",
 };
@@ -182,7 +182,7 @@ test("Agent CRUD and duplicate persist one clean Home Repo document per mutation
   assert.equal(created.body.agent.id, "review-agent");
   assert.equal(created.body.agent.name, "Review Agent");
   assert.equal(created.body.agent.model, "claude-sonnet");
-  assert.deepEqual(created.body.agent.args, ["--fast"]);
+  assert.deepEqual(created.body.agent.args, ["--effort", "high"]);
   assert.equal(created.body.agent.worktreePreference, "never");
   assert.match(created.body.agent.rawMarkdown ?? "", /worktreePreference: never/);
   assert.equal(await runGit(homeRepoPath, ["status", "--porcelain"]), "");
@@ -623,7 +623,7 @@ test("Project notes are exposed in the Home Repo snapshot and never written to t
     notes: { id: string; rawMarkdown: string }[];
   }>(`${url}/api/projects/${project.body.id}/notes`);
   assert.equal(fetched.status, 200);
-  assert.equal(fetched.body.notes[0]?.id, "notes/decisions");
+  assert.equal(fetched.body.notes[0]?.id, "notes/decisions.md");
 
   assert.equal(await runGit(businessRepo, ["status", "--porcelain"]), "");
 });
