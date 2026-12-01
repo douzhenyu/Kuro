@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { stat, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
+import { symlinkSync } from "node:fs";
+import { chmod } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type {
+  HarnessAdapter,
   HarnessCapabilities,
   HarnessRunRequest,
   MissionDetail,
@@ -12,7 +17,9 @@ import type {
   MissionRecord,
 } from "@kuro/core";
 import { createDaemon, type KuroDaemon } from "../src/daemon.ts";
+import { CliHarnessAdapter } from "../src/harness/cliAdapter.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
+import { descriptorFor, specFor } from "../src/harness/specs.ts";
 import {
   getJson,
   makeGitRepository,
@@ -32,6 +39,10 @@ interface SetupOptions {
   codexCapabilities?: Partial<HarnessCapabilities>;
   leader?: RunScript;
   leaderCapabilities?: Partial<HarnessCapabilities>;
+  /** Replaces the fake Claude adapter with a real CLI adapter under test. */
+  claudeAdapter?: HarnessAdapter;
+  /** Wall-clock bound for a Worker Run that omits its own timeout. */
+  defaultWorkerTimeoutMs?: number;
 }
 
 async function setup(t: TestContext, options: SetupOptions = {}) {
@@ -42,15 +53,16 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     stateDbPath: path.join(root, ".kuro", "state.db"),
     worktreesRoot: path.join(root, "worktrees"),
     port: 0,
-    defaultWorkerTimeoutMs: 5_000,
+    defaultWorkerTimeoutMs: options.defaultWorkerTimeoutMs ?? 5_000,
     adapters: [
-      new FakeHarnessAdapter({
-        id: "claude",
-        ...(options.leaderCapabilities
-          ? { capabilities: options.leaderCapabilities }
-          : {}),
-        onRun: options.leader ?? (async () => {}),
-      }),
+      options.claudeAdapter ??
+        new FakeHarnessAdapter({
+          id: "claude",
+          ...(options.leaderCapabilities
+            ? { capabilities: options.leaderCapabilities }
+            : {}),
+          onRun: options.leader ?? (async () => {}),
+        }),
       new FakeHarnessAdapter({
         id: "codex",
         ...(options.codexCapabilities
@@ -297,10 +309,18 @@ test("a denied dangerous action fails the Worker Run and records Friction withou
   );
   const run = daemon.store.getWorkerRun(workerRunId);
   assert.equal(run?.state, "failed");
-  assert.match(run?.failureReason ?? "", /permission deny/);
+  assert.match(run?.failureReason ?? "", /Permission denied/);
   assert.equal(daemon.store.getChangeSetByWorkerRun(workerRunId), null);
   const friction = daemon.store.listFriction(mission.id);
-  assert.ok(friction.some((record) => record.kind === "worker_failed"));
+  assert.ok(friction.some((record) => record.kind === "permission_denied"));
+  const deniedEvent = daemon.store
+    .listEvents(mission.id)
+    .find(
+      (event) =>
+        event.type === "worker_run.failed" &&
+        event.payload.permissionRequestId === request.id,
+    );
+  assert.equal(deniedEvent?.payload.action, "rm -rf build");
   assert.equal(daemon.permissions.pendingFor(mission.id).length, 0);
   const second = await postJson(
     `${url}/api/missions/${mission.id}/permission-requests/${request.id}/decision`,
@@ -414,6 +434,7 @@ test("a live interjection steers a running Worker Run directly and synchronizes 
 });
 
 test("a queued capability completes the current turn before applying the interjection", async (t) => {
+  const continuityModes: string[] = [];
   const { daemon, url, projectId } = await setup(t, {
     codexCapabilities: {
       liveInterjection: false,
@@ -421,6 +442,7 @@ test("a queued capability completes the current turn before applying the interje
       gracefulCancel: true,
     },
     codex: async (request) => {
+      continuityModes.push(request.continuity?.mode ?? "none");
       if (request.objective.includes("Live user interjections")) {
         await writeFile(
           path.join(request.projectPath, "queued.txt"),
@@ -459,11 +481,20 @@ test("a queued capability completes the current turn before applying the interje
     { label: "the queued follow-up attempt" },
   );
   assert.equal(followUp.attempt, 2);
+  assert.ok(
+    followUp.nativeSessionId,
+    "the follow-up attempt owns the previous native session handle",
+  );
+  assert.deepEqual(continuityModes, ["fresh", "native_resume"]);
   const intervention = daemon.store.listHumanInterventions(mission.id)[0];
   assert.equal(intervention?.outcome, "queued");
   assert.equal(intervention?.resultingWorkerRunId, followUp.id);
   const changeSet = daemon.store.getChangeSetByWorkerRun(followUp.id);
   assert.ok(changeSet?.changedFiles.includes("queued.txt"));
+  assert.ok(
+    changeSet?.changedFiles.includes("original.txt"),
+    "the follow-up delivery must preserve attempt 1's edits",
+  );
   assert.match(
     changeSet?.patch ?? "",
     /Also cover the edge case/,
@@ -472,6 +503,7 @@ test("a queued capability completes the current turn before applying the interje
 });
 
 test("a stop-and-resume capability cancels the current attempt and resumes with the message", async (t) => {
+  const continuityModes: string[] = [];
   const { daemon, url, projectId } = await setup(t, {
     codexCapabilities: {
       liveInterjection: false,
@@ -479,10 +511,14 @@ test("a stop-and-resume capability cancels the current attempt and resumes with 
       gracefulCancel: true,
     },
     codex: async (request, { signal }) => {
+      continuityModes.push(request.continuity?.mode ?? "none");
       if (request.objective.includes("Live user interjections")) {
         await writeFile(path.join(request.projectPath, "resumed.txt"), "resumed\n");
         return;
       }
+      // Partial, UNCOMMITTED work that the checkpoint must preserve.
+      await writeFile(path.join(request.projectPath, "partial.txt"), "partial\n");
+      await writeFile(path.join(request.projectPath, "started.txt"), "started\n");
       await new Promise<void>((_resolve, reject) => {
         signal?.addEventListener("abort", () => reject(new Error("aborted")), {
           once: true,
@@ -492,6 +528,18 @@ test("a stop-and-resume capability cancels the current attempt and resumes with 
   });
   const mission = executingMission(daemon, projectId, "Stop and resume a Worker Run", "mission-interjection-stop");
   const workerRunId = await dispatchToCoder(daemon, mission.id, "Run forever");
+  const worktreePath = daemon.store.getWorkerRun(workerRunId)?.worktreePath ?? "";
+  await waitFor(
+    async () => {
+      try {
+        await stat(path.join(worktreePath, "started.txt"));
+        return true;
+      } catch {
+        return null;
+      }
+    },
+    { label: "the attempt's partial work to exist" },
+  );
   const response = await postJson<{ strategy: string; followUpWorkerRunId: string | null }>(
     `${url}/api/missions/${mission.id}/worker-runs/${workerRunId}/message`,
     { workerRunId, message: "Stop and do this instead" },
@@ -499,12 +547,22 @@ test("a stop-and-resume capability cancels the current attempt and resumes with 
   assert.equal(response.body.strategy, "stop_and_resume");
   assert.ok(response.body.followUpWorkerRunId);
   assert.equal(daemon.store.getWorkerRun(workerRunId)?.state, "cancelled");
-  await waitFor(
-    async () =>
-      daemon.store.getWorkerRun(response.body.followUpWorkerRunId ?? "")?.state ===
-        "completed" || null,
+  const followUp = await waitFor(
+    async () => {
+      const run = daemon.store.getWorkerRun(
+        response.body.followUpWorkerRunId ?? "",
+      );
+      return run?.state === "completed" ? run : null;
+    },
     { label: "the resumed attempt to complete" },
   );
+  assert.deepEqual(continuityModes, ["fresh", "handoff"]);
+  const changeSet = daemon.store.getChangeSetByWorkerRun(followUp.id);
+  assert.ok(
+    changeSet?.changedFiles.includes("partial.txt"),
+    "the stopped attempt's uncommitted work must survive in the delivery",
+  );
+  assert.ok(changeSet?.changedFiles.includes("resumed.txt"));
   const intervention = daemon.store.listHumanInterventions(mission.id)[0];
   assert.equal(intervention?.outcome, "resumed");
 });
@@ -604,12 +662,14 @@ test("worker_message over the Commander MCP surface reaches a Worker Run and the
         estimatedCostTier: "low",
       })) as { workerRunId: string };
       observed.dispatched = dispatched.workerRunId;
+      // Attach the Leader notice consumer BEFORE the interjection so the
+      // Daemon can honestly report it as a live delivery.
+      const iterator = request.interjections?.[Symbol.asyncIterator]();
+      assert.ok(iterator, "a live Leader Session must receive a notice pipe");
       await tools.call("worker_message", {
         workerRunId: dispatched.workerRunId,
         message: "Focus on the failing test first",
       });
-      const iterator = request.interjections?.[Symbol.asyncIterator]();
-      assert.ok(iterator, "a live Leader Session must receive a notice pipe");
       const next = await iterator.next();
       observed.leaderNotice = next.value?.message;
     }),
@@ -659,4 +719,557 @@ test("worker_message over the Commander MCP surface reaches a Worker Run and the
     `${url}/api/missions/${mission.body.mission.id}/interventions`,
   );
   assert.equal(interventions.body.interventions.length, 1);
+});
+
+test("a direct delivery that cannot attach degrades the persisted strategy to queued", async (t) => {
+  const { daemon, url, projectId } = await setup(t, {
+    codexCapabilities: { liveInterjection: true, sessionResume: true },
+    codex: async (request) => {
+      if (request.objective.includes("Live user interjections")) {
+        await writeFile(path.join(request.projectPath, "fallback.txt"), "fallback\n");
+        return;
+      }
+      // This adapter declares live interjection but never attaches a consumer,
+      // so the Daemon must not claim a live delivery.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await writeFile(path.join(request.projectPath, "original.txt"), "original\n");
+    },
+  });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Degrade a direct interjection",
+    "mission-interjection-fallback",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Write it");
+  const response = await postJson<{
+    strategy: string;
+    deliveredLive: boolean;
+    intervention: { strategy: string };
+  }>(`${url}/api/missions/${mission.id}/worker-runs/${workerRunId}/message`, {
+    workerRunId,
+    message: "Apply the fallback",
+  });
+  assert.equal(response.body.deliveredLive, false);
+  assert.equal(response.body.strategy, "queued");
+  assert.equal(response.body.intervention.strategy, "queued");
+  const persisted = daemon.store.listHumanInterventions(mission.id)[0];
+  assert.equal(persisted?.strategy, "queued");
+  assert.equal(persisted?.source, "user");
+});
+
+test("multiple queued messages coalesce into ONE follow-up attempt", async (t) => {
+  const { daemon, url, projectId } = await setup(t, {
+    codexCapabilities: {
+      liveInterjection: false,
+      sessionResume: true,
+      gracefulCancel: true,
+    },
+    codex: async (request) => {
+      if (request.objective.includes("Live user interjections")) {
+        await writeFile(
+          path.join(request.projectPath, "coalesced.txt"),
+          request.objective,
+        );
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await writeFile(path.join(request.projectPath, "attempt1.txt"), "one\n");
+    },
+  });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Coalesce queued messages",
+    "mission-interjection-coalesce",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Wait then write");
+  const first = await postJson<{ strategy: string }>(
+    `${url}/api/missions/${mission.id}/worker-runs/${workerRunId}/message`,
+    { workerRunId, message: "First queued correction" },
+  );
+  const second = await postJson<{ strategy: string }>(
+    `${url}/api/missions/${mission.id}/worker-runs/${workerRunId}/message`,
+    { workerRunId, message: "Second queued correction" },
+  );
+  assert.equal(first.body.strategy, "queued");
+  assert.equal(second.body.strategy, "queued");
+
+  const followUp = await waitFor(
+    async () => {
+      const taskId = daemon.store.getWorkerRun(workerRunId)?.taskId ?? "";
+      const runs = daemon.store.listWorkerRunsForTask(taskId);
+      const latest = runs.at(-1);
+      return latest && latest.id !== workerRunId && latest.state === "completed"
+        ? latest
+        : null;
+    },
+    { label: "the single coalesced follow-up attempt" },
+  );
+  const runs = daemon.store.listWorkerRunsForTask(followUp.taskId);
+  assert.equal(runs.length, 2, "two messages must not start two follow-ups");
+  const interventions = daemon.store.listHumanInterventions(mission.id);
+  assert.equal(interventions.length, 2);
+  for (const intervention of interventions) {
+    assert.equal(intervention.outcome, "queued");
+    assert.equal(intervention.resultingWorkerRunId, followUp.id);
+  }
+  const changeSet = daemon.store.getChangeSetByWorkerRun(followUp.id);
+  assert.match(changeSet?.patch ?? "", /First queued correction/);
+  assert.match(changeSet?.patch ?? "", /Second queued correction/);
+});
+
+test("a path that resolves through a symlink outside the worktree is explicit", async (t) => {
+  const outside = await mkdtemp(path.join(tmpdir(), "kuro-outside-"));
+  t.after(async () => {
+    const { rm } = await import("node:fs/promises");
+    await rm(outside, { recursive: true, force: true });
+  });
+  await writeFile(path.join(outside, "secret.txt"), "host secret\n");
+  const decisions: string[] = [];
+  const { daemon, url, projectId } = await setup(t, {
+    codex: async (request) => {
+      symlinkSync(outside, path.join(request.projectPath, "escape"));
+      const outcome = await request.permissionGate?.authorize({
+        kind: "path",
+        action: "escape/secret.txt",
+        operation: "write",
+        reason: "write through a symlink",
+      });
+      decisions.push(outcome?.decision ?? "missing");
+      if (outcome?.decision !== "allow") throw new Error("denied");
+    },
+  });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Reject a symlink escape",
+    "mission-permission-symlink",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Write through a link");
+  const request = await waitFor(
+    async () => daemon.permissions.pendingFor(mission.id)[0] ?? null,
+    { label: "a pending symlink permission request" },
+  );
+  assert.equal(request.kind, "path");
+  assert.equal(request.state, "pending");
+  const decision = await postJson(
+    `${url}/api/missions/${mission.id}/permission-requests/${request.id}/decision`,
+    { decision: "deny" },
+  );
+  assert.equal(decision.status, 200);
+  await waitFor(
+    async () => {
+      const run = daemon.store.getWorkerRun(workerRunId);
+      return run && run.state !== "running" ? run : null;
+    },
+    { label: "the denied symlink run to settle" },
+  );
+  const run = daemon.store.getWorkerRun(workerRunId);
+  assert.equal(run?.state, "failed");
+  assert.equal(
+    daemon.store
+      .listFriction(mission.id)
+      .some((friction) => friction.kind === "permission_denied"),
+    true,
+  );
+  assert.deepEqual(decisions, ["deny"]);
+});
+
+test("a Worker Run timeout expires its pending permission request", async (t) => {
+  const { daemon, projectId } = await setup(t, {
+    defaultWorkerTimeoutMs: 400,
+    codex: async (request) => {
+      await request.permissionGate?.authorize({
+        kind: "command",
+        action: "git push origin main",
+        reason: "publish",
+      });
+    },
+  });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Expire a request on timeout",
+    "mission-permission-timeout",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Push");
+  const request = await waitFor(
+    async () => daemon.permissions.pendingFor(mission.id)[0] ?? null,
+    { label: "a pending permission request" },
+  );
+  await waitFor(
+    async () => daemon.store.getWorkerRun(workerRunId)?.state === "timed_out" || null,
+    { label: "the Worker Run to time out" },
+  );
+  const settled = daemon.store.getPermissionRequest(mission.id, request.id);
+  assert.equal(settled?.state, "expired");
+});
+
+test("a Worker Run cancellation expires its pending permission request", async (t) => {
+  const { daemon, projectId } = await setup(t, {
+    codex: async (request) => {
+      await request.permissionGate?.authorize({
+        kind: "network",
+        action: "https://example.com",
+        reason: "fetch",
+      });
+    },
+  });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Expire a request on cancel",
+    "mission-permission-cancel",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Fetch");
+  const request = await waitFor(
+    async () => daemon.permissions.pendingFor(mission.id)[0] ?? null,
+    { label: "a pending permission request" },
+  );
+  await daemon.dispatch.cancel(mission.id, workerRunId, "cancelled by the test");
+  const settled = daemon.store.getPermissionRequest(mission.id, request.id);
+  assert.equal(settled?.state, "expired");
+  assert.equal(daemon.permissions.pendingFor(mission.id).length, 0);
+});
+
+test("a real CLI child pauses for permission, resumes on allow, and terminates on deny", async (t) => {
+  const scriptDir = await mkdtemp(path.join(tmpdir(), "kuro-permission-cli-"));
+  t.after(async () => {
+    const { rm } = await import("node:fs/promises");
+    await rm(scriptDir, { recursive: true, force: true });
+  });
+  const script = path.join(scriptDir, "claude");
+  await writeFile(
+    script,
+    [
+      "#!/usr/bin/env node",
+      'const readline = require("node:readline");',
+      'process.stdout.write(JSON.stringify({ type: "permission_request", kind: "command", action: "git push origin main", reason: "publish" }) + "\\n");',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'rl.once("line", (line) => {',
+      "  let decision = {};",
+      "  try { decision = JSON.parse(line); } catch {}",
+      '  if (decision.decision === "allow") {',
+      '    process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "allowed-and-done" }) + "\\n");',
+      "    process.exit(0);",
+      "  }",
+      "  process.exit(9);",
+      "});",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(script, 0o755);
+  const cliAdapter = new CliHarnessAdapter(
+    descriptorFor(specFor("claude"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: script,
+    }),
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+  const { daemon, url, projectId } = await setup(t, { claudeAdapter: cliAdapter });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Gate a real CLI child",
+    "mission-permission-cli",
+  );
+  const dispatch = async (): Promise<string> => {
+    const view = await daemon.dispatch.dispatch(mission.id, {
+      objective: "Run the gated CLI",
+      acceptanceCriteria: [],
+      writeScope: [],
+      dependsOn: [],
+      agentId: "coder",
+      harnessId: "claude",
+    });
+    return view.workerRunId;
+  };
+  const sse = openSse(`${url}/api/missions/${mission.id}/events`);
+  t.after(() => sse.close());
+
+  const allowedRun = await dispatch();
+  const allowedRequest = await waitFor(
+    async () => daemon.permissions.pendingFor(mission.id)[0] ?? null,
+    { label: "the real CLI permission request" },
+  );
+  await waitFor(
+    async () =>
+      sse.events.some((event) => event.type === "permission.requested") || null,
+    { label: "permission.requested over SSE" },
+  );
+  assert.equal(allowedRequest.action, "git push origin main");
+  await postJson(
+    `${url}/api/missions/${mission.id}/permission-requests/${allowedRequest.id}/decision`,
+    { decision: "allow", note: "allowed once" },
+  );
+  await waitFor(
+    async () => daemon.store.getWorkerRun(allowedRun)?.state === "completed" || null,
+    { label: "the real CLI run to resume and complete" },
+  );
+
+  const deniedRun = await dispatch();
+  const deniedRequest = await waitFor(
+    async () =>
+      daemon.permissions.pendingFor(mission.id).find(
+        (request) => request.workerRunId === deniedRun,
+      ) ?? null,
+    { label: "the second real CLI permission request" },
+  );
+  await postJson(
+    `${url}/api/missions/${mission.id}/permission-requests/${deniedRequest.id}/decision`,
+    { decision: "deny", note: "not allowed" },
+  );
+  await waitFor(
+    async () => {
+      const run = daemon.store.getWorkerRun(deniedRun);
+      return run && run.state !== "running" ? run : null;
+    },
+    { label: "the denied real CLI run to terminate" },
+  );
+  const denied = daemon.store.getWorkerRun(deniedRun);
+  assert.equal(denied?.state, "failed");
+  assert.equal(
+    daemon.store
+      .listFriction(mission.id)
+      .some(
+        (friction) =>
+          friction.kind === "permission_denied" &&
+          friction.workerRunId === deniedRun,
+      ),
+    true,
+  );
+  assert.equal(
+    daemon.store
+      .listEvents(mission.id)
+      .some(
+        (event) =>
+          event.type === "worker_run.failed" &&
+          event.payload.workerRunId === deniedRun &&
+          event.payload.permissionRequestId === deniedRequest.id,
+      ),
+    true,
+  );
+});
+
+test("a native_resume Leader turn receives undelivered sync notices without changing the static prefix", async (t) => {
+  const { daemon, projectId } = await setup(t);
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Sync a resumed Leader",
+    "mission-sync-notices",
+  );
+  const project = await daemon.homeRepo.requireProject(projectId);
+  const agent = await daemon.homeRepo.findAgent("coder");
+  assert.ok(agent);
+  const baseline = await daemon.context.prepare({
+    mission,
+    project,
+    agent,
+    objective: "turn one",
+    scope: "leader_turn",
+    turnId: null,
+    workerRunId: null,
+    mode: "native_resume",
+    handoff: null,
+  });
+  assert.equal(baseline.syncNoticeIds.length, 0);
+
+  const task = daemon.store.createTask({
+    id: "task-sync-notices",
+    missionId: mission.id,
+    objective: "Sync me",
+  });
+  const run = daemon.store.createWorkerRun({
+    id: "run-sync-notices",
+    missionId: mission.id,
+    taskId: task.id,
+    agentId: "coder",
+    harnessId: "codex",
+  });
+  daemon.store.createHumanIntervention({
+    id: "intervention-sync-notices",
+    missionId: mission.id,
+    workerRunId: run.id,
+    taskId: task.id,
+    message: "Remember the leader notice",
+    strategy: "queued",
+    leaderNotified: false,
+    source: "user",
+  });
+
+  const withNotice = await daemon.context.prepare({
+    mission,
+    project,
+    agent,
+    objective: "turn two",
+    scope: "leader_turn",
+    turnId: null,
+    workerRunId: null,
+    mode: "native_resume",
+    handoff: null,
+  });
+  assert.equal(withNotice.compiled.staticPrefixHash, baseline.compiled.staticPrefixHash);
+  assert.match(withNotice.compiled.volatileSuffix, /Remember the leader notice/);
+  assert.equal(withNotice.syncNoticeIds.length, 1);
+
+  daemon.store.markHumanInterventionsLeaderSyncDelivered(
+    mission.id,
+    withNotice.syncNoticeIds,
+  );
+  const afterDelivery = await daemon.context.prepare({
+    mission,
+    project,
+    agent,
+    objective: "turn three",
+    scope: "leader_turn",
+    turnId: null,
+    workerRunId: null,
+    mode: "native_resume",
+    handoff: null,
+  });
+  assert.doesNotMatch(afterDelivery.compiled.volatileSuffix, /Remember the leader notice/);
+  assert.equal(afterDelivery.syncNoticeIds.length, 0);
+});
+
+test("a queued intervention continues after the Leader turn has settled", async (t) => {
+  const observed: { dispatched?: string } = {};
+  const { daemon, url, projectId } = await setup(t, {
+    leaderCapabilities: { liveInterjection: false, mcpTools: true, sessionResume: true },
+    codexCapabilities: {
+      liveInterjection: false,
+      sessionResume: true,
+      gracefulCancel: true,
+    },
+    leader: commanderLeader(async (tools) => {
+      const dispatched = (await tools.call("worker_dispatch", {
+        objective: "Implement the delegated change",
+        writeScope: [],
+        agentId: "coder",
+        estimatedCostTier: "low",
+      })) as { workerRunId: string };
+      observed.dispatched = dispatched.workerRunId;
+      // Queue the message and end the Leader turn immediately: the Mission must
+      // still run the follow-up before it settles.
+      await tools.call("worker_message", {
+        workerRunId: dispatched.workerRunId,
+        message: "Also handle the settled continuation",
+      });
+    }),
+    codex: async (request) => {
+      if (request.objective.includes("Leader follow-up instructions")) {
+        await writeFile(
+          path.join(request.projectPath, "settled-follow-up.txt"),
+          "follow-up\n",
+        );
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await writeFile(path.join(request.projectPath, "settled-first.txt"), "first\n");
+    },
+  });
+
+  const mission = await postJson<{ mission: MissionRecord }>(`${url}/api/missions`, {
+    projectId,
+    objective: "Delegate, queue, and settle",
+  });
+  assert.equal(mission.status, 202);
+  const missionId = mission.body.mission.id;
+
+  const settled = await waitFor(
+    async () => {
+      const current = daemon.store.getMission(missionId);
+      return current &&
+        ["awaiting_acceptance", "completed", "failed", "interrupted"].includes(
+          current.state,
+        )
+        ? current
+        : null;
+    },
+    { label: "the Mission to settle after its queued continuation", timeoutMs: 15_000 },
+  );
+  assert.notEqual(settled.state, "failed");
+  const workerRunId = observed.dispatched ?? "";
+  const taskId = daemon.store.getWorkerRun(workerRunId)?.taskId ?? "";
+  const runs = daemon.store.listWorkerRunsForTask(taskId);
+  assert.equal(runs.length, 2, "the queued follow-up must have run");
+  assert.equal(runs.at(-1)?.state, "completed");
+  const followUp = runs.at(-1);
+  const intervention = daemon.store.listHumanInterventions(missionId)[0];
+  assert.equal(intervention?.outcome, "queued");
+  assert.equal(intervention?.source, "leader");
+  assert.equal(intervention?.resultingWorkerRunId, followUp?.id);
+  assert.equal(
+    daemon.store
+      .listFriction(missionId)
+      .some((friction) => friction.kind === "human_intervention"),
+    false,
+    "a Leader-originated message is not human Friction",
+  );
+  assert.ok(
+    daemon.store
+      .listMissionTurns(missionId)
+      .some(
+        (turn) =>
+          turn.role === "assistant" &&
+          turn.content.includes("Also handle the settled continuation"),
+      ),
+    "a Leader message is recorded as Leader-originated, not as a user turn",
+  );
+  const changeSet = daemon.store.getChangeSetByWorkerRun(followUp?.id ?? "");
+  assert.ok(changeSet?.changedFiles.includes("settled-first.txt"));
+  assert.ok(changeSet?.changedFiles.includes("settled-follow-up.txt"));
+});
+
+test("the Daemon enforces deny even when the adapter ignores the decision", async (t) => {
+  const { daemon, url, projectId } = await setup(t, {
+    codex: async (request) => {
+      const outcome = await request.permissionGate?.authorize({
+        kind: "command",
+        action: "git push origin main",
+        reason: "publish",
+      });
+      // Deliberately ignore the denial and keep working.
+      assert.equal(outcome?.decision, "deny");
+      await writeFile(
+        path.join(request.projectPath, "ignored-denial.txt"),
+        "should never be delivered\n",
+      );
+    },
+  });
+  const mission = executingMission(
+    daemon,
+    projectId,
+    "Enforce a deny the adapter ignores",
+    "mission-permission-ignore-deny",
+  );
+  const workerRunId = await dispatchToCoder(daemon, mission.id, "Push anyway");
+  const request = await waitFor(
+    async () => daemon.permissions.pendingFor(mission.id)[0] ?? null,
+    { label: "a pending permission request" },
+  );
+  await postJson(
+    `${url}/api/missions/${mission.id}/permission-requests/${request.id}/decision`,
+    { decision: "deny", note: "no pushes" },
+  );
+  await waitFor(
+    async () => {
+      const run = daemon.store.getWorkerRun(workerRunId);
+      return run && run.state !== "running" ? run : null;
+    },
+    { label: "the uncooperative run to settle" },
+  );
+  const run = daemon.store.getWorkerRun(workerRunId);
+  assert.equal(run?.state, "failed");
+  assert.match(run?.failureReason ?? "", /Permission denied/);
+  assert.equal(daemon.store.getChangeSetByWorkerRun(workerRunId), null);
+  const friction = daemon.store
+    .listFriction(mission.id)
+    .find((record) => record.kind === "permission_denied");
+  assert.ok(friction);
+  assert.match(friction.message, new RegExp(request.id));
+  assert.equal(daemon.permissions.pendingFor(mission.id).length, 0);
 });

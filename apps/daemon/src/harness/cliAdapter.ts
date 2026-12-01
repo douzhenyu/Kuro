@@ -5,6 +5,7 @@ import type {
   HarnessRunRequest,
   HarnessStreamEvent,
 } from "@kuro/core";
+import { PERMISSION_PROMPT_TOOL_NAME } from "@kuro/core";
 import { sanitizeGitEnv } from "../git.ts";
 import { createProcessGroupController } from "../processGroup.ts";
 import { JsonlLineBuffer, parseHarnessLine } from "./events.ts";
@@ -87,6 +88,16 @@ export class CliHarnessAdapter implements HarnessAdapter {
         args: request.args,
         worktreePreference: request.worktreePreference,
         mcpServers: request.mcpServers,
+        ...(request.permissionGate?.promptServer
+          ? {
+              permissionPrompt: {
+                server: request.permissionGate.promptServer,
+                toolName:
+                  request.permissionGate.promptToolName ??
+                  PERMISSION_PROMPT_TOOL_NAME,
+              },
+            }
+          : {}),
       },
       this.env,
     );
@@ -98,8 +109,14 @@ export class CliHarnessAdapter implements HarnessAdapter {
     const child = this.spawnImpl(executable, invocation.args, {
       cwd: request.projectPath,
       env: sanitizeGitEnv({ ...this.env, ...invocation.env }),
-      stdio: ["ignore", "pipe", "pipe"],
+      // stdin stays piped only when a permission gate may answer a structured
+      // mid-turn request; otherwise it stays closed so no CLI waits on it.
+      stdio: [request.permissionGate ? "pipe" : "ignore", "pipe", "pipe"],
       detached,
+    });
+    // A CLI that exits while a decision is being written must not crash the run.
+    child.stdin?.on("error", () => {
+      // EPIPE after a denied run terminated the child is expected.
     });
 
     let stderr = "";
@@ -264,11 +281,49 @@ export class CliHarnessAdapter implements HarnessAdapter {
 
     // Terminal events are captured here instead of yielded so the caller never
     // observes `completed`/`failed` while the CLI might still be running.
-    const consume = function* (
+    const consume = async function* (
       lines: string[],
-    ): Generator<HarnessStreamEvent, HarnessStreamEvent | null> {
+    ): AsyncGenerator<HarnessStreamEvent, HarnessStreamEvent | null> {
       for (const line of lines) {
         for (const event of parseHarnessLine(harnessId, line)) {
+          if (event.type === "permission_request") {
+            const gate = request.permissionGate;
+            if (!gate) {
+              return {
+                type: "failed",
+                reason: `Harness ${harnessId} requested permission but no permission gate is configured`,
+              };
+            }
+            // Pause stream processing until the Daemon's authoritative gate
+            // answers. The CLI may have no other way to reach the user.
+            const outcome = await gate.authorize(event.request);
+            const decision = {
+              type: "permission_decision",
+              requestId: outcome.requestId,
+              decision: outcome.decision,
+              note: outcome.note,
+            };
+            child.stdin?.write(`${JSON.stringify(decision)}\n`);
+            if (outcome.decision === "allow") {
+              yield {
+                type: "tool",
+                tool: "permission",
+                label: `allow ${event.request.kind}: ${event.request.action}`,
+                status: "done",
+              };
+              continue;
+            }
+            // A denied action ends the run: the child is terminated even if it
+            // ignored the decision line.
+            aborted = true;
+            terminate();
+            return {
+              type: "failed",
+              reason:
+                outcome.note ??
+                `Permission denied for ${event.request.kind} ${event.request.action}`,
+            };
+          }
           if (event.type === "session_started") sawSessionStarted = true;
           if (event.type === "output") {
             sawOutput = true;

@@ -843,19 +843,29 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.equal(
     claudeArgs[claudeArgs.indexOf("--tools") + 1],
     "Read,Edit,Write,Glob,Grep,Bash",
-    "a writable Claude worker may edit and run routine shell commands",
+    "a writable Claude worker may edit and run sandboxed shell commands",
   );
-  const allowedIndex = claudeArgs.indexOf("--allowedTools");
-  assert.ok(allowedIndex > 0, "writable Claude must pre-approve routine shell tools");
-  const allowedTools = (claudeArgs[allowedIndex + 1] ?? "").split(",");
-  assert.ok(
-    allowedTools.includes("Bash(pnpm test:*)"),
-    "the routine test command must be non-interactively approved",
+  assert.equal(
+    claudeArgs[claudeArgs.indexOf("--permission-prompts") + 1],
+    "none",
+    "without a prompt tool, -p must never wait on stdin",
   );
-  assert.ok(
-    allowedTools.every((tool) => !tool.includes("*:*")),
-    "no wildcard shell approval may be granted",
+  assert.equal(
+    claudeArgs.includes("--allowedTools"),
+    false,
+    "writable Claude must not rely on unisolated Bash(prefix:*) wildcards",
   );
+  const settingsIndex = claudeArgs.indexOf("--settings");
+  assert.ok(settingsIndex > 0);
+  const writableSettings = JSON.parse(claudeArgs[settingsIndex + 1] ?? "{}") as {
+    sandbox?: Record<string, unknown>;
+  };
+  assert.deepEqual(writableSettings.sandbox, {
+    enabled: true,
+    failIfUnavailable: true,
+    allowUnsandboxedCommands: false,
+    autoAllowBashIfSandboxed: true,
+  });
 
   const claudeReadOnly = fakeSpawn({
     stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
@@ -911,13 +921,11 @@ test("every Harness switches between read-only and workspace-write invocations h
   assert.equal(writablePermission.grep, "allow");
   assert.equal(writablePermission.list, "allow");
   const writableBash = writablePermission.bash as Record<string, string>;
-  assert.equal(writableBash["*"], "deny");
-  assert.equal(
-    writableBash["pnpm test*"],
-    "allow",
-    "the routine test command runs without an interactive prompt",
+  assert.deepEqual(
+    writableBash,
+    { "*": "deny" },
+    "OpenCode has no subprocess sandbox, so Bash is denied entirely",
   );
-  assert.equal(writableBash["git push*"], undefined);
   assert.equal(writablePermission.external_directory, "deny");
 
   const opencodeReadOnly = fakeSpawn({ stdout: lines({ type: "step_finish" }) });
@@ -959,6 +967,52 @@ test("every Harness switches between read-only and workspace-write invocations h
     piReadOnlyCall.args[piReadOnlyCall.args.indexOf("--tools") + 1],
     "read,grep,find,ls",
   );
+});
+
+test("a writable Claude run wires the Daemon's OS sandbox permission prompt", async () => {
+  const fake = fakeSpawn({
+    stdout: lines({ type: "result", subtype: "success", is_error: false, result: "ok" }),
+  });
+  const promptServer = {
+    name: "kuro-permission-gate",
+    url: "http://127.0.0.1:4317/mcp/permission-prompts/token-1",
+    headers: { Authorization: "Bearer token-1" },
+  };
+  await collect(adapterFor("claude", fake.spawnImpl), {
+    ...requestFor("claude"),
+    permissionMode: "workspace-write",
+    permissionGate: {
+      authorize: async () => ({
+        decision: "allow",
+        requestId: null,
+        note: null,
+        autoApproved: true,
+      }),
+      promptServer,
+      promptToolName: "permission_prompt",
+    },
+  });
+  const args = fake.calls[0]?.args ?? [];
+  assert.equal(
+    args[args.indexOf("--permission-prompts") + 1],
+    "host",
+    "the prompt tool must be answered by the Daemon, not stdin",
+  );
+  assert.equal(
+    args[args.indexOf("--permission-prompt-tool") + 1],
+    "mcp__kuro-permission-gate__permission_prompt",
+  );
+  assert.ok(args.includes("--strict-mcp-config"));
+  const config = JSON.parse(args[args.indexOf("--mcp-config") + 1] ?? "{}") as {
+    mcpServers: Record<string, { type: string; url: string }>;
+  };
+  assert.deepEqual(config.mcpServers["kuro-permission-gate"], {
+    type: "http",
+    url: promptServer.url,
+    headers: { Authorization: "Bearer token-1" },
+  });
+  const allowed = (args[args.indexOf("--allowedTools") + 1] ?? "").split(",");
+  assert.ok(allowed.includes("mcp__kuro-permission-gate__permission_prompt"));
 });
 
 test("a Claude Leader Session receives an authenticated Commander --mcp-config and pre-approved tools", async () => {

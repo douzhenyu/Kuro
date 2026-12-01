@@ -158,6 +158,12 @@ export interface CompileMissionContextInput {
   recentTurns: ContextTurn[];
   /** Continuity delivery mode; `native_resume` keeps the volatile suffix lean. */
   mode?: MissionResumeMode;
+  /**
+   * Undelivered Leader synchronization notices. They are always rendered in the
+   * VOLATILE suffix, including for `native_resume`, so a resumed Leader still
+   * sees an interjection without perturbing the byte-stable static prefix.
+   */
+  syncNotices?: readonly string[];
   handoff: {
     fromHarness: HarnessId;
     toHarness: HarnessId;
@@ -261,6 +267,7 @@ export function compileMissionContext(
     volatileSections.push(renderPins(input.pins));
     volatileSections.push(renderTurns(input.recentTurns));
   }
+  volatileSections.push(renderSyncNotices(input.syncNotices));
   volatileSections.push(renderObjective(input.objective));
 
   const volatileSuffix = volatileSections
@@ -447,4 +454,16 @@ function renderObjective(objective: string): string {
   const trimmed = objective.trim();
   if (!trimmed) return "";
   return ["## Current request", "", trimmed].join("\n");
+}
+
+function renderSyncNotices(notices: readonly string[] | undefined): string {
+  const delivered = (notices ?? [])
+    .map((notice) => notice.trim())
+    .filter((notice) => notice.length > 0);
+  if (delivered.length === 0) return "";
+  return [
+    "## Leader synchronization notices (delivered since the last Leader turn)",
+    "",
+    ...delivered.map((notice) => `- ${notice.replace(/\n/g, "\n  ")}`),
+  ].join("\n");
 }

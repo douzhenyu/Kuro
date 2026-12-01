@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   classifyHarnessAction,
-  claudeRoutineBashTools,
+  harnessActionPathCandidates,
   isPathInsideWorktree,
-  openCodeBashPermission,
   permissionRequestRecordSchema,
 } from "@kuro/core";
 
@@ -107,17 +106,70 @@ test("paths are routine only inside the isolated worktree", () => {
   assert.equal(classify("push origin main", { kind: "git" }).risk, "explicit");
 });
 
-test("the native non-interactive allowlists are derived from the same routine command list", () => {
-  const bash = openCodeBashPermission("allow");
-  assert.equal(bash["*"], "deny");
-  assert.equal(bash["pnpm test*"], "allow");
-  assert.equal(bash["git push*"], undefined);
-  assert.equal(openCodeBashPermission("deny")["pnpm test*"], undefined);
+test("flag-attached, home, and environment path arguments are never routine", () => {
+  const cases: [string, string][] = [
+    ["tsc -C/etc", "/etc"],
+    ["npx tsc --cwd=../outside", "../outside"],
+    ["cat -f/etc/passwd", "-f /etc/passwd"],
+    ["npx tsc -o=/etc/out.js", "-o=/etc/out.js"],
+    ["node -I../out", "node -I../out"],
+    ["cat ~/secrets.env", "~/secrets.env"],
+    ["cat $HOME/secrets.env", ""],
+  ];
+  for (const [command, _token] of cases) {
+    const result = classify(command);
+    assert.equal(result.risk, "explicit", command);
+  }
+  assert.deepEqual(harnessActionPathCandidates("git", "-C /etc status"), [
+    "/etc",
+  ]);
+});
 
-  const claude = claudeRoutineBashTools();
-  assert.ok(claude.includes("Bash(pnpm test:*)"));
-  assert.ok(claude.includes("Bash(git status:*)"));
-  assert.ok(!claude.some((tool) => tool.includes("git push")));
+test("a Git action is checked for shell metacharacters and path arguments", () => {
+  const composed = classify("status; rm -rf /", { kind: "git" });
+  assert.equal(composed.risk, "explicit");
+  assert.match(composed.reason, /Shell composition/);
+
+  const escaping = classify("-C /etc status", { kind: "git" });
+  assert.equal(escaping.risk, "explicit");
+
+  const outside = classify("--git-dir=/etc/git status", { kind: "git" });
+  assert.equal(outside.risk, "explicit");
+});
+
+test("path read/write intent is enforced in read-only vs workspace-write mode", () => {
+  assert.equal(
+    classify("src/index.ts", { kind: "path", operation: "read" }).risk,
+    "routine",
+  );
+  assert.equal(
+    classify("src/index.ts", { kind: "path", operation: "write" }).risk,
+    "routine",
+  );
+  assert.equal(
+    classify("src/index.ts", {
+      kind: "path",
+      operation: "write",
+      permissionMode: "read-only",
+    }).risk,
+    "explicit",
+  );
+  assert.equal(
+    classify("src/index.ts", {
+      kind: "path",
+      permissionMode: "read-only",
+    }).risk,
+    "explicit",
+    "an omitted operation must default conservatively to write",
+  );
+  assert.equal(
+    classify("src/index.ts", {
+      kind: "path",
+      operation: "read",
+      permissionMode: "read-only",
+    }).risk,
+    "routine",
+  );
 });
 
 test("a permission request record is Zod-validated before it reaches SQLite", () => {

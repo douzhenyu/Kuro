@@ -278,7 +278,7 @@ export class CommanderMcpEndpoint {
       {
         title: "Send a live message to a Worker Run",
         description:
-          "Delivers a user interjection to a running Worker Run. The Daemon records a HumanIntervention and Friction signal, synchronizes the Mission's Leader Session, and degrades delivery to direct steering, next-turn queueing, stop-and-resume, or cancel-and-redispatch according to the Harness's declared capabilities.",
+          "Delivers a Leader follow-up instruction to a running Worker Run. The Daemon records a HumanIntervention attributed to the Leader, synchronizes the Mission's Leader Session, and degrades delivery to direct steering, next-turn queueing, stop-and-resume, or cancel-and-redispatch according to the Harness's declared capabilities.",
         inputSchema: workerMessageInputSchema.shape,
       },
       async (args) => {
@@ -288,6 +288,7 @@ export class CommanderMcpEndpoint {
           missionId,
           input.workerRunId,
           input.message,
+          "leader",
         );
         return toolResult(result);
       },

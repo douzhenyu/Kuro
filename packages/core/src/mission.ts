@@ -260,6 +260,13 @@ export interface WorkerRunRecord {
   permissionMode: AgentPermissionMode;
   /** The attempt's own closing summary, persisted so status stays historical. */
   summary: string | null;
+  /** Native Harness session handle this attempt produced, for a later resume. */
+  nativeSessionId: string | null;
+  /**
+   * The commit this attempt's ChangeSet diffs from. A follow-up attempt keeps
+   * the original base so its delivery includes BOTH attempts' work.
+   */
+  baseCommit: string | null;
   startedAt: string;
   finishedAt: string | null;
   failureReason: string | null;
@@ -278,6 +285,8 @@ export const workerRunRecordSchema = z.object({
   branch: z.string().min(1).nullable().default(null),
   permissionMode: agentPermissionModeSchema.default("read-only"),
   summary: z.string().nullable().default(null),
+  nativeSessionId: z.string().min(1).nullable().default(null),
+  baseCommit: z.string().min(1).nullable().default(null),
   startedAt: z.string().min(1),
   finishedAt: z.string().min(1).nullable(),
   failureReason: z.string().min(1).nullable(),

@@ -86,6 +86,8 @@ interface WorkerRunRow {
   branch: string | null;
   permission_mode: string;
   summary: string | null;
+  native_session_id: string | null;
+  base_commit: string | null;
   started_at: string;
   finished_at: string | null;
   failure_reason: string | null;
@@ -249,6 +251,8 @@ interface HumanInterventionRow {
   outcome: string;
   resulting_worker_run_id: string | null;
   leader_notified: number;
+  source: string;
+  leader_sync_delivered: number;
   created_at: string;
 }
 
@@ -328,6 +332,8 @@ export interface WorkerRunWorkspaceInput {
   contextSnapshotId?: string | null;
   worktreePath?: string | null;
   branch?: string | null;
+  /** The commit this attempt's ChangeSet diffs from. */
+  baseCommit?: string | null;
 }
 
 export interface CreateChangeSetInput {
@@ -414,12 +420,17 @@ export interface CreateHumanInterventionInput {
   message: string;
   strategy: HumanInterventionStrategy;
   leaderNotified: boolean;
+  /** `user` for HTTP interjections, `leader` for Commander `worker_message`. */
+  source?: HumanInterventionRecord["source"];
 }
 
 export interface UpdateHumanInterventionInput {
   outcome: HumanInterventionOutcome;
   resultingWorkerRunId?: string | null;
   leaderNotified?: boolean;
+  /** Corrected after a `direct` delivery degrades to a queued continuation. */
+  strategy?: HumanInterventionStrategy;
+  leaderSyncDelivered?: boolean;
 }
 
 export interface CreatePermissionRequestInput {
@@ -539,6 +550,8 @@ CREATE TABLE IF NOT EXISTS worker_runs (
   branch TEXT,
   permission_mode TEXT NOT NULL DEFAULT 'read-only',
   summary TEXT,
+  native_session_id TEXT,
+  base_commit TEXT,
   started_at TEXT NOT NULL,
   finished_at TEXT,
   failure_reason TEXT
@@ -718,6 +731,8 @@ CREATE TABLE IF NOT EXISTS human_interventions (
   outcome TEXT NOT NULL,
   resulting_worker_run_id TEXT REFERENCES worker_runs(id),
   leader_notified INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'user',
+  leader_sync_delivered INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 
@@ -831,6 +846,10 @@ const COLUMN_MIGRATIONS: readonly {
   { table: "worker_runs", column: "branch", definition: "TEXT" },
   { table: "worker_runs", column: "permission_mode", definition: "TEXT NOT NULL DEFAULT 'read-only'" },
   { table: "worker_runs", column: "summary", definition: "TEXT" },
+  { table: "worker_runs", column: "native_session_id", definition: "TEXT" },
+  { table: "worker_runs", column: "base_commit", definition: "TEXT" },
+  { table: "human_interventions", column: "source", definition: "TEXT NOT NULL DEFAULT 'user'" },
+  { table: "human_interventions", column: "leader_sync_delivered", definition: "INTEGER NOT NULL DEFAULT 0" },
 ];
 
 function migrateColumns(db: DatabaseSync): void {
@@ -1228,15 +1247,30 @@ export class RuntimeStore {
         `UPDATE worker_runs
             SET context_snapshot_id = COALESCE(?, context_snapshot_id),
                 worktree_path = COALESCE(?, worktree_path),
-                branch = COALESCE(?, branch)
+                branch = COALESCE(?, branch),
+                base_commit = COALESCE(?, base_commit)
           WHERE id = ?`,
       )
       .run(
         input.contextSnapshotId ?? null,
         input.worktreePath ?? null,
         input.branch ?? null,
+        input.baseCommit ?? null,
         workerRunId,
       );
+    const workerRun = this.getWorkerRun(workerRunId);
+    if (!workerRun) throw new Error(`Worker Run not found: ${workerRunId}`);
+    return workerRun;
+  }
+
+  /** Records the native Harness session this attempt produced, for a resume. */
+  setWorkerRunNativeSession(
+    workerRunId: string,
+    nativeSessionId: string | null,
+  ): WorkerRunRecord {
+    this.db
+      .prepare("UPDATE worker_runs SET native_session_id = ? WHERE id = ?")
+      .run(nativeSessionId, workerRunId);
     const workerRun = this.getWorkerRun(workerRunId);
     if (!workerRun) throw new Error(`Worker Run not found: ${workerRunId}`);
     return workerRun;
@@ -1736,8 +1770,10 @@ export class RuntimeStore {
       }
 
       // A pending authorization request has no live adapter waiting for it
-      // after a restart, so it must not look answerable forever.
+      // after a restart, so it must not look answerable forever. The same is
+      // true of a queued intervention whose continuation died with the Daemon.
       this.expirePendingPermissionRequests("daemon_restart");
+      this.expirePendingHumanInterventions("daemon_restart");
 
       for (const missionId of affected) {
         this.appendEvent({
@@ -2053,8 +2089,9 @@ export class RuntimeStore {
       .prepare(
         `INSERT INTO human_interventions
           (id, mission_id, worker_run_id, task_id, message, strategy, outcome,
-           resulting_worker_run_id, leader_notified, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+           resulting_worker_run_id, leader_notified, source,
+           leader_sync_delivered, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, 0, ?)`,
       )
       .run(
         input.id,
@@ -2064,6 +2101,7 @@ export class RuntimeStore {
         input.message,
         input.strategy,
         input.leaderNotified ? 1 : 0,
+        input.source ?? "user",
         this.timestamp(),
       );
     return this.getHumanIntervention(
@@ -2117,13 +2155,21 @@ export class RuntimeStore {
         `UPDATE human_interventions
             SET outcome = ?,
                 resulting_worker_run_id = COALESCE(?, resulting_worker_run_id),
-                leader_notified = COALESCE(?, leader_notified)
+                leader_notified = COALESCE(?, leader_notified),
+                strategy = COALESCE(?, strategy),
+                leader_sync_delivered = COALESCE(?, leader_sync_delivered)
           WHERE mission_id = ? AND id = ?`,
       )
       .run(
         input.outcome,
         input.resultingWorkerRunId ?? null,
         input.leaderNotified === undefined ? null : input.leaderNotified ? 1 : 0,
+        input.strategy ?? null,
+        input.leaderSyncDelivered === undefined
+          ? null
+          : input.leaderSyncDelivered
+            ? 1
+            : 0,
         missionId,
         interventionId,
       );
@@ -2132,6 +2178,61 @@ export class RuntimeStore {
       throw new Error(`Human intervention not found: ${interventionId}`);
     }
     return updated;
+  }
+
+  /**
+   * Synchronization notices the Leader has not consumed yet, oldest first. A
+   * notice is delivered only once: the next Leader turn injects it into the
+   * volatile context suffix and then marks it delivered.
+   */
+  listUndeliveredHumanInterventions(
+    missionId: string,
+  ): HumanInterventionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM human_interventions
+          WHERE mission_id = ? AND leader_sync_delivered = 0
+          ORDER BY created_at, rowid`,
+      )
+      .all(missionId) as unknown as HumanInterventionRow[];
+    return rows.map(toHumanIntervention);
+  }
+
+  /**
+   * Marks synchronization notices as consumed by a Leader turn. Called only
+   * after the turn actually ran, so a crash during preparation replays them.
+   */
+  markHumanInterventionsLeaderSyncDelivered(
+    missionId: string,
+    interventionIds: readonly string[],
+  ): void {
+    if (interventionIds.length === 0) return;
+    const statement = this.db.prepare(
+      `UPDATE human_interventions
+          SET leader_sync_delivered = 1
+        WHERE mission_id = ? AND id = ?`,
+    );
+    this.withTransaction(() => {
+      for (const interventionId of interventionIds) {
+        statement.run(missionId, interventionId);
+      }
+    });
+  }
+
+  /**
+   * Crash recovery: an intervention that was still `pending` has no live
+   * continuation to settle it, so it must not look answerable forever.
+   */
+  expirePendingHumanInterventions(reason: string): number {
+    const result = this.db
+      .prepare(
+        `UPDATE human_interventions
+            SET outcome = 'expired'
+          WHERE outcome = 'pending'`,
+      )
+      .run();
+    void reason;
+    return Number(result.changes);
   }
 
   createPermissionRequest(
@@ -2310,6 +2411,8 @@ function toWorkerRun(row: WorkerRunRow): WorkerRunRecord {
     branch: row.branch,
     permissionMode: row.permission_mode as AgentPermissionMode,
     summary: row.summary,
+    nativeSessionId: row.native_session_id,
+    baseCommit: row.base_commit,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
     failureReason: row.failure_reason,
@@ -2494,6 +2597,8 @@ function toHumanIntervention(row: HumanInterventionRow): HumanInterventionRecord
     outcome: row.outcome as HumanInterventionOutcome,
     resultingWorkerRunId: row.resulting_worker_run_id,
     leaderNotified: row.leader_notified === 1,
+    source: row.source === "leader" ? "leader" : "user",
+    leaderSyncDelivered: row.leader_sync_delivered === 1,
     createdAt: row.created_at,
   };
 }

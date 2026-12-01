@@ -554,6 +554,15 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     return deps.commander.handle(c.req.param("missionId"), c.req.raw);
   });
 
+  // The per-Worker-Run permission-prompt MCP endpoint. The path token is minted
+  // for exactly one run and released when that run settles.
+  app.all("/mcp/permission-prompts/:token", async (c) => {
+    return deps.permissions.handlePromptRequest(
+      c.req.param("token"),
+      c.req.raw,
+    );
+  });
+
   app.get("/api/missions/:missionId/worker-runs", (c) =>
     withMission(c, (missionId) =>
       c.json({ workerRuns: deps.store.listWorkerRuns(missionId) }),

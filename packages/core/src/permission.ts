@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { AgentPermissionMode } from "./harness.ts";
+import type { AgentPermissionMode, HarnessMcpServer } from "./harness.ts";
 
 /**
  * Explicit permission gating and live Worker Run interjection (ADR-0007).
@@ -29,12 +29,19 @@ export interface HarnessPermissionRequest {
   action: string;
   /** Why the adapter considers the action necessary; shown to the user. */
   reason: string;
+  /**
+   * For `kind: "path"`: whether the adapter intends to read or write it. Omitted
+   * values are treated conservatively as `"write"`, so a read-only run never
+   * auto-approves a path operation it cannot prove is a read.
+   */
+  operation?: "read" | "write";
 }
 
 export const harnessPermissionRequestSchema = z.object({
   kind: harnessPermissionKindSchema,
   action: z.string().trim().min(1).max(2000),
   reason: z.string().trim().min(1).max(2000),
+  operation: z.enum(["read", "write"]).optional(),
 });
 
 /** The Daemon's answer to one permission request. */
@@ -54,6 +61,12 @@ export const harnessPermissionOutcomeSchema = z.object({
   autoApproved: z.boolean(),
 });
 
+/** The MCP server name a CLI sees for the Daemon's permission-prompt tool. */
+export const PERMISSION_PROMPT_MCP_SERVER_NAME = "kuro-permission-gate";
+
+/** The single tool an interactive CLI may call to raise a permission prompt. */
+export const PERMISSION_PROMPT_TOOL_NAME = "permission_prompt";
+
 /**
  * The single permission seam between the authoritative Daemon and a Harness
  * adapter (ADR-0008). Tests drive it through `FakeHarnessAdapter`; a real
@@ -61,6 +74,16 @@ export const harnessPermissionOutcomeSchema = z.object({
  */
 export interface HarnessPermissionGate {
   authorize(request: HarnessPermissionRequest): Promise<HarnessPermissionOutcome>;
+  /**
+   * A scoped, authenticated MCP endpoint an interactive CLI can call to raise a
+   * permission prompt mid-turn (Claude Code's `--permission-prompt-tool`).
+   * Absent when the Daemon cannot expose one.
+   */
+  readonly promptServer?: HarnessMcpServer;
+  /** The tool name under `promptServer`; defaults to `permission_prompt`. */
+  readonly promptToolName?: string;
+  /** Releases the scoped prompt token once the run is over. */
+  release?(): void;
 }
 
 /** A live user message delivered to a running Worker Run or Leader Session. */
@@ -161,6 +184,14 @@ export const humanInterventionOutcomeSchema = z.enum(
 );
 
 /** Structured evidence of one user interjection into a running Worker Run. */
+/** Who actually authored an interjection. */
+export const HUMAN_INTERVENTION_SOURCES = ["user", "leader"] as const;
+
+export type HumanInterventionSource =
+  (typeof HUMAN_INTERVENTION_SOURCES)[number];
+
+export const humanInterventionSourceSchema = z.enum(HUMAN_INTERVENTION_SOURCES);
+
 export interface HumanInterventionRecord {
   id: string;
   missionId: string;
@@ -173,6 +204,10 @@ export interface HumanInterventionRecord {
   resultingWorkerRunId: string | null;
   /** True when the notice reached an active Leader Session live. */
   leaderNotified: boolean;
+  /** True for an HTTP user interjection; `leader` for Commander `worker_message`. */
+  source: HumanInterventionSource;
+  /** True once the Leader turn consumed this synchronization notice. */
+  leaderSyncDelivered: boolean;
   createdAt: string;
 }
 
@@ -186,6 +221,8 @@ export const humanInterventionRecordSchema = z.object({
   outcome: humanInterventionOutcomeSchema,
   resultingWorkerRunId: z.string().min(1).nullable(),
   leaderNotified: z.boolean(),
+  source: humanInterventionSourceSchema.default("user"),
+  leaderSyncDelivered: z.boolean().default(false),
   createdAt: z.string().min(1),
 });
 
@@ -334,9 +371,14 @@ function explicitAction(reason: string): HarnessActionClassification {
   return { risk: "explicit", reason };
 }
 
-/** True for an absolute POSIX path or a Windows drive-qualified path. */
+/** True for an absolute POSIX path, a Windows drive path, or a home/shell reference. */
 export function isAbsoluteWorkspacePath(value: string): boolean {
-  return value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value);
+  return (
+    value.startsWith("/") ||
+    value.startsWith("~") ||
+    value.startsWith("$") ||
+    /^[A-Za-z]:[\\/]/.test(value)
+  );
 }
 
 /**
@@ -372,6 +414,9 @@ export function isPathInsideWorktree(
 ): boolean {
   const trimmed = candidate.trim();
   if (trimmed.length === 0 || worktreePath.trim().length === 0) return false;
+  // `~` and `$VAR` resolve against the host's home/environment, never against
+  // the worktree, so they always require an explicit decision.
+  if (trimmed.startsWith("~") || trimmed.startsWith("$")) return false;
   const root = resolveWorkspaceSegments(worktreePath);
   if (isAbsoluteWorkspacePath(trimmed)) {
     const target = resolveWorkspaceSegments(trimmed);
@@ -386,18 +431,139 @@ export function isPathInsideWorktree(
   return !relative.escapes;
 }
 
-/** True when a command token looks like a workspace path that escapes the run. */
-function commandArgumentEscapesWorktree(
-  token: string,
-  worktreePath: string,
-): boolean {
-  if (token.length === 0 || token.startsWith("-")) return false;
-  const candidate = token.includes("=") ? (token.split("=").at(-1) ?? "") : token;
-  if (candidate.length === 0) return false;
-  if (!isAbsoluteWorkspacePath(candidate) && !candidate.includes("..")) {
-    return false;
+/** Long flags whose value names a filesystem location. */
+const PATH_TAKING_LONG_FLAGS: ReadonlySet<string> = new Set([
+  "--git-dir",
+  "--work-tree",
+  "--cwd",
+  "--chdir",
+  "--prefix",
+  "--file",
+  "--file-path",
+  "--output",
+  "--output-dir",
+  "--out-dir",
+  "--input",
+  "--config",
+  "--config-file",
+  "--directory",
+  "--path",
+  "--repo",
+  "--repository",
+  "--root",
+  "--target",
+  "--source",
+  "--src",
+  "--dest",
+  "--destination",
+  "--include",
+  "--exclude",
+  "--project",
+  "--build-dir",
+  "--cache-dir",
+  "--temp-dir",
+  "--tmp-dir",
+  "--home",
+  "--manifest-path",
+  "--lockfile-path",
+  "--log-file",
+  "--test-results-dir",
+  "--coverage-dir",
+]);
+
+/** Short flags whose attached or following value names a filesystem location. */
+const PATH_TAKING_SHORT_FLAGS: ReadonlySet<string> = new Set([
+  "-C",
+  "-f",
+  "-F",
+  "-o",
+  "-I",
+  "-d",
+  "-e",
+  "-t",
+  "-p",
+  "-L",
+  "-geo",
+]);
+
+/** True when a raw token names a location rather than a plain word. */
+function looksPathLike(value: string): boolean {
+  return (
+    value.startsWith("/") ||
+    value.startsWith("~") ||
+    value.startsWith("$") ||
+    value.includes("..") ||
+    /^[A-Za-z]:[\\/]/.test(value)
+  );
+}
+
+/**
+ * Every token in an adapter action that can name a filesystem location. This is
+ * the one parser shared by the lexical classifier and the Daemon's realpath
+ * check, so a flag-attached path (`-C/etc`, `--cwd=../out`, `-f/etc/passwd`)
+ * can never slip past one of them while the other accepts it.
+ */
+export function harnessActionPathCandidates(
+  kind: HarnessPermissionKind,
+  action: string,
+): string[] {
+  const trimmed = action.trim();
+  if (trimmed.length === 0) return [];
+  if (kind === "path") return [trimmed];
+  if (kind === "network") return [];
+  const tokens =
+    kind === "git" ? ["git", ...trimmed.split(/\s+/)] : trimmed.split(/\s+/);
+  const candidates: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] ?? "";
+    if (token.length === 0 || token === "--") continue;
+    if (token.startsWith("--")) {
+      const equals = token.indexOf("=");
+      if (equals > 0) {
+        const flag = token.slice(0, equals);
+        const value = token.slice(equals + 1);
+        if (PATH_TAKING_LONG_FLAGS.has(flag) || looksPathLike(value)) {
+          if (value.length > 0) candidates.push(value);
+        }
+      } else if (PATH_TAKING_LONG_FLAGS.has(token)) {
+        const value = tokens[index + 1];
+        if (value !== undefined && !value.startsWith("-")) {
+          candidates.push(value);
+          index += 1;
+        }
+      }
+      continue;
+    }
+    if (token.startsWith("-") && token.length > 1) {
+      const short = token.slice(0, 2);
+      if (!PATH_TAKING_SHORT_FLAGS.has(short)) continue;
+      if (token.length > 2) {
+        const attached = token.slice(2);
+        candidates.push(attached.startsWith("=") ? attached.slice(1) : attached);
+      } else {
+        const value = tokens[index + 1];
+        if (value !== undefined && !value.startsWith("-")) {
+          candidates.push(value);
+          index += 1;
+        }
+      }
+      continue;
+    }
+    if (looksPathLike(token)) candidates.push(token);
   }
-  return !isPathInsideWorktree(candidate, worktreePath);
+  return candidates;
+}
+
+/** The first path candidate that leaves the isolated worktree, if any. */
+function escapingPathArgument(
+  kind: HarnessPermissionKind,
+  action: string,
+  worktreePath: string,
+): string | null {
+  for (const candidate of harnessActionPathCandidates(kind, action)) {
+    if (!isPathInsideWorktree(candidate, worktreePath)) return candidate;
+  }
+  return null;
 }
 
 function dangerousCommandReason(command: string): string | null {
@@ -440,11 +606,19 @@ export function classifyHarnessAction(input: {
   worktreePath: string;
   kind: HarnessPermissionKind;
   action: string;
+  /** For `kind: "path"`; omitted means the conservative `"write"`. */
+  operation?: "read" | "write";
 }): HarnessActionClassification {
   const action = input.action.trim();
   if (action.length === 0) return explicitAction("An empty action cannot be authorized");
+  const operation = input.operation ?? "write";
 
   if (input.kind === "path") {
+    if (input.permissionMode === "read-only" && operation !== "read") {
+      return explicitAction(
+        "A read-only Agent may not write to the workspace",
+      );
+    }
     return isPathInsideWorktree(action, input.worktreePath)
       ? ROUTINE
       : explicitAction("The path escapes the isolated worktree");
@@ -454,22 +628,31 @@ export function classifyHarnessAction(input: {
     return explicitAction("Network access leaves the isolated worktree");
   }
 
-  if (input.kind === "git") {
-    const routine = matchesRoutinePrefix(`git ${action}`);
-    return routine !== null
-      ? ROUTINE
-      : explicitAction("This Git operation can mutate or publish the repository");
-  }
-
-  // kind === "command"
+  // Shell composition and dangerous commands are checked for Git actions too,
+  // not only `kind: "command"`: `git status; rm -rf /` must never be considered
+  // a routine Git operation because its first words look safe.
+  const commandText = input.kind === "git" ? `git ${action}` : action;
   if (SHELL_CONTROL_CHARACTERS.test(action)) {
     return explicitAction(
       "Shell composition is not auto-approved; run one allowlisted command at a time",
     );
   }
-  const dangerous = dangerousCommandReason(action);
+  const dangerous = dangerousCommandReason(commandText);
   if (dangerous !== null) return explicitAction(dangerous);
 
+  if (input.kind === "git") {
+    const routine = matchesRoutinePrefix(commandText);
+    if (routine === null) {
+      return explicitAction("This Git operation can mutate or publish the repository");
+    }
+    const escaping = escapingPathArgument("git", action, input.worktreePath);
+    if (escaping !== null) {
+      return explicitAction(`${escaping} points outside the isolated worktree`);
+    }
+    return ROUTINE;
+  }
+
+  // kind === "command"
   if (input.permissionMode === "read-only") {
     const routine = matchesRoutinePrefix(action);
     const readOnly =
@@ -492,39 +675,10 @@ export function classifyHarnessAction(input: {
       `${invocation.head} is not on the routine workspace-command allowlist`,
     );
   }
-  const tokens = action.split(/\s+/).slice(1);
-  for (const token of tokens) {
-    if (commandArgumentEscapesWorktree(token, input.worktreePath)) {
-      return explicitAction(
-        `${token} points outside the isolated worktree`,
-      );
-    }
+  const escaping = escapingPathArgument("command", action, input.worktreePath);
+  if (escaping !== null) {
+    return explicitAction(`${escaping} points outside the isolated worktree`);
   }
   return ROUTINE;
 }
 
-/**
- * The Claude Code / OpenCode shell allowlist derived from the single routine
- * command list, so the native sandbox and the Daemon classifier cannot drift.
- */
-export function routineShellPatterns(): readonly string[] {
-  return ROUTINE_WORKSPACE_COMMANDS;
-}
-
-/** A glob permission map an OpenCode run can enforce non-interactively. */
-export function openCodeBashPermission(
-  decision: "allow" | "deny",
-): Record<string, string> {
-  const map: Record<string, string> = { "*": "deny" };
-  if (decision === "allow") {
-    for (const prefix of ROUTINE_WORKSPACE_COMMANDS) {
-      map[`${prefix}*`] = "allow";
-    }
-  }
-  return map;
-}
-
-/** Claude Code `--allowedTools` entries for the routine shell allowlist. */
-export function claudeRoutineBashTools(): readonly string[] {
-  return ROUTINE_WORKSPACE_COMMANDS.map((prefix) => `Bash(${prefix}:*)`);
-}

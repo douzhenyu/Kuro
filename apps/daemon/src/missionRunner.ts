@@ -611,6 +611,13 @@ export class MissionRunner {
       contextSnapshotId: prepared.snapshot.id,
     });
 
+    // The notices were part of this turn's volatile context, so they will not
+    // be replayed into another Leader turn.
+    this.store.markHumanInterventionsLeaderSyncDelivered(
+      mission.id,
+      prepared.syncNoticeIds,
+    );
+
     // The Leader turn is over, so no further dispatch may be admitted; a Leader
     // that reported completion must never leave a still-deciding tool call
     // starting work under a Mission that is already completing.

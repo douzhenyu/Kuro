@@ -3,9 +3,9 @@ import path from "node:path";
 import {
   COMMANDER_MCP_SERVER_NAME,
   COMMANDER_TOOL_NAMES,
+  PERMISSION_PROMPT_MCP_SERVER_NAME,
+  PERMISSION_PROMPT_TOOL_NAME,
   assertAgentArgsSafe,
-  claudeRoutineBashTools,
-  openCodeBashPermission,
   type AgentPermissionMode,
   type AgentWorktreePreference,
   type HarnessCapabilities,
@@ -112,6 +112,8 @@ export interface CliInvocationInput {
   worktreePreference?: AgentWorktreePreference;
   /** Mission-scoped Commander MCP endpoints for a Leader Session. */
   mcpServers?: readonly HarnessMcpServer[];
+  /** A scoped MCP endpoint an interactive CLI can call for a permission prompt. */
+  permissionPrompt?: { server: HarnessMcpServer; toolName: string };
 }
 
 export interface CliInvocation {
@@ -137,9 +139,10 @@ const OPENCODE_READ_ONLY_PERMISSION = {
 
 /**
  * A writable Worker Run is already inside a disposable Daemon worktree, so
- * OpenCode may edit files there. Host-authority shell execution, network access,
- * sub-agents, and writes outside the worktree stay denied: Issue #7 introduces
- * explicit command/permission gating before any shell tool is exposed.
+ * OpenCode may edit files there. OpenCode has NO OS-level subprocess sandbox for
+ * `bash`: a permitted script such as `npm test` would run unsandboxed on the
+ * host. Bash is therefore denied entirely; file tools stay allowed inside the
+ * worktree and every write outside it is denied.
  */
 const OPENCODE_WRITABLE_PERMISSION = {
   read: "allow",
@@ -148,9 +151,7 @@ const OPENCODE_WRITABLE_PERMISSION = {
   list: "allow",
   edit: "allow",
   write: "allow",
-  // Only the routine test/lint/build allowlist runs without a prompt; every
-  // other Bash command is denied natively rather than waiting on terminal stdin.
-  bash: openCodeBashPermission("allow"),
+  bash: { "*": "deny" },
   webfetch: "deny",
   websearch: "deny",
   task: "deny",
@@ -176,18 +177,23 @@ export const CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob";
 
 /**
  * Tools a writable Worker Run may use inside its disposable Daemon worktree.
- * Bash is available only through the routine-command allowlist below, which is
- * what lets a worker run tests, lint, and typecheck non-interactively while
- * anything outside that list still needs the Daemon's explicit gate.
+ * Bash is enabled but only authorized through Claude's OS-level sandbox below:
+ * a sandboxed command may run non-interactively, while an unsandboxed one is
+ * refused instead of escalating to a terminal prompt.
  */
 export const CLAUDE_WRITABLE_TOOLS = "Read,Edit,Write,Glob,Grep,Bash";
 
 /**
- * Non-interactive Bash approval list for a writable Claude Worker Run. Claude
- * Code denies any Bash command outside these entries in `-p` mode instead of
- * waiting on a terminal `y/n` prompt, so a background run can never hang.
+ * Claude Code's native OS sandbox for a writable Worker Run, fail-closed. When
+ * the Seatbelt/Bubblewrap sandbox is unavailable the run fails instead of
+ * silently executing routine commands unsandboxed on the host.
  */
-export const CLAUDE_WRITABLE_ALLOWED_TOOLS = claudeRoutineBashTools().join(",");
+export const CLAUDE_WRITABLE_SANDBOX = {
+  enabled: true,
+  failIfUnavailable: true,
+  allowUnsandboxedCommands: false,
+  autoAllowBashIfSandboxed: true,
+} as const;
 
 /**
  * Every Commander tool a Squad Leader Session may call. They are passed as
@@ -224,11 +230,16 @@ export function commanderMcpConfig(
   });
 }
 
-/** Settings applied on top of user-level settings for a read-only run. */
+/** Settings applied on top of user-level settings for one Claude run. */
 export function claudeSettingsJson(
-  plansDirectory: string = CLAUDE_PLANS_DIRECTORY,
+  options: { plansDirectory?: string; writable?: boolean } = {},
 ): string {
-  return JSON.stringify({ disableAllHooks: true, plansDirectory });
+  const plansDirectory = options.plansDirectory ?? CLAUDE_PLANS_DIRECTORY;
+  return JSON.stringify({
+    disableAllHooks: true,
+    plansDirectory,
+    ...(options.writable ? { sandbox: CLAUDE_WRITABLE_SANDBOX } : {}),
+  });
 }
 
 /** Prompt for CLIs that have no separate system-prompt flag. */
@@ -289,8 +300,24 @@ export function cliInvocationFor(
   const modelArgs = input.model ? ["--model", input.model] : [];
   switch (id) {
     case "claude": {
-      const commander = commanderMcpConfig(input.mcpServers);
       const writable = input.permissionMode === "workspace-write";
+      const promptTool = input.permissionPrompt ?? null;
+      const servers = [
+        ...(input.mcpServers ?? []),
+        ...(promptTool ? [promptTool.server] : []),
+      ];
+      const mcpConfig = commanderMcpConfig(servers);
+      const hasCommander = (input.mcpServers ?? []).some(
+        (server) => server.name === COMMANDER_MCP_SERVER_NAME,
+      );
+      const allowedTools = [
+        ...(hasCommander ? [CLAUDE_COMMANDER_TOOLS] : []),
+        ...(promptTool
+          ? [
+              `mcp__${PERMISSION_PROMPT_MCP_SERVER_NAME}__${promptTool.toolName}`,
+            ]
+          : []),
+      ];
       return {
         args: [
           "-p",
@@ -305,36 +332,41 @@ export function cliInvocationFor(
           // writable Worker Run is already inside a disposable Daemon worktree.
           "--tools",
           writable ? CLAUDE_WRITABLE_TOOLS : CLAUDE_READ_ONLY_TOOLS,
-          // A writable run pre-approves only routine test/lint/build shell
-          // commands; anything else is denied non-interactively instead of
-          // blocking on a `y/n` prompt. A Commander Leader Session (read-only)
-          // keeps its own pre-approved tool list below.
-          ...(writable
-            ? ["--allowedTools", CLAUDE_WRITABLE_ALLOWED_TOOLS]
-            : []),
-          // `--safe-mode` prevents every MCP server from loading, so a Commander
-          // Leader Session instead pins exactly Kuro's server with
-          // `--strict-mcp-config` and pre-approves its tools. Those runs
-          // also skip the blanket MCP deny, which would otherwise block them.
-          ...(commander
+          // An interactive prompt endpoint (or the Commander) is pinned with
+          // `--strict-mcp-config`; every other run disables MCP entirely so a
+          // policy-managed server can never become reachable.
+          ...(mcpConfig
             ? [
                 "--strict-mcp-config",
                 "--mcp-config",
-                commander,
-                "--allowedTools",
-                CLAUDE_COMMANDER_TOOLS,
+                mcpConfig,
+                ...(allowedTools.length > 0
+                  ? ["--allowedTools", allowedTools.join(",")]
+                  : []),
               ]
             : [
                 "--safe-mode",
                 // Belt and braces: deny every MCP tool so a policy-managed
-                // server can never become reachable during a read-only run.
+                // server can never become reachable during the run.
                 "--disallowedTools",
                 CLAUDE_DISALLOWED_TOOLS,
               ]),
+          // A writable run's Bash is governed by the OS sandbox, never by
+          // unisolated `Bash(prefix:*)` wildcards. Without a prompt tool `-p`
+          // must not wait on stdin, so prompting is disabled explicitly.
+          ...(promptTool
+            ? [
+                "--permission-prompts",
+                "host",
+                "--permission-prompt-tool",
+                `mcp__${PERMISSION_PROMPT_MCP_SERVER_NAME}__${promptTool.toolName}`,
+              ]
+            : ["--permission-prompts", "none"]),
           // A user-level `plansDirectory` would let plan-mode writes land in the
-          // business repository; pin it outside and disable all hooks.
+          // business repository; pin it outside, disable all hooks, and (for a
+          // writable run) require Claude's fail-closed OS sandbox.
           "--settings",
-          claudeSettingsJson(),
+          claudeSettingsJson({ writable }),
           // Keep the run read-only beyond the plan permission mode: no project
           // slash commands/skills. A Harness that declares `sessionResume` keeps
           // its own session files so the next turn can resume natively; the

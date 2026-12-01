@@ -4,6 +4,7 @@ import type { HarnessId } from "./domain.ts";
 import type {
   HarnessInterjection,
   HarnessPermissionGate,
+  HarnessPermissionRequest,
 } from "./permission.ts";
 import type { AgentWorktreePreference } from "./workspace.ts";
 
@@ -339,6 +340,7 @@ export type HarnessStreamEvent =
   | { type: "session_started"; sessionId: string }
   | { type: "tool"; tool: string; label: string; status: "running" | "done" }
   | { type: "token_usage"; inputTokens: number; outputTokens: number }
+  | { type: "permission_request"; request: HarnessPermissionRequest }
   | { type: "completed"; summary?: string }
   | { type: "failed"; reason: string; resumeFailed?: boolean };
 

@@ -394,6 +394,14 @@ export class WorktreeManager {
     workerRunId: string;
     setupHook?: string;
     signal?: AbortSignal;
+    /** Commit to branch from; defaults to the repository's current HEAD. */
+    startPoint?: string | null;
+    /**
+     * Commit this attempt's ChangeSet diffs from. A follow-up attempt passes the
+     * ORIGINAL base commit so its delivery still includes the first attempt.
+     * Defaults to `startPoint`.
+     */
+    baseCommit?: string | null;
   }): Promise<WorktreeProvision> {
     const worktreePath = this.worktreePathFor(input.missionId, input.workerRunId);
     const branch = this.branchFor(input.missionId, input.workerRunId);
@@ -406,12 +414,14 @@ export class WorktreeManager {
     await this.assertProvisionableWorktreePath(worktreePath, repoRoot);
     await this.ensureManagedRoot();
 
-    const baseCommit = (await gitHead(repoRoot)) ?? null;
-    if (baseCommit === null) {
+    const headCommit = (await gitHead(repoRoot)) ?? null;
+    if (headCommit === null) {
       throw new Error(
         `Project repository has no HEAD commit to branch a worktree from: ${repoRoot}`,
       );
     }
+    const startPoint = input.startPoint ?? headCommit;
+    const baseCommit = input.baseCommit ?? startPoint;
 
     await mkdir(path.dirname(worktreePath), { recursive: true });
     // A reused workerRunId (restored runtime store) must never inherit a
@@ -429,7 +439,7 @@ export class WorktreeManager {
         "-b",
         branch,
         worktreePath,
-        baseCommit,
+        startPoint,
       ]);
     } catch (error) {
       // A partial `worktree add` can leave the checkout directory and the branch

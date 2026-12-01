@@ -820,6 +820,16 @@ test("crash recovery expires a pending permission request that no run can answer
       reason: "publish",
     });
     assert.equal(request.state, "pending");
+    const intervention = store.createHumanIntervention({
+      id: "intervention-recovery",
+      missionId: "mission-permission-recovery",
+      workerRunId: workerRun.id,
+      taskId: task.id,
+      message: "queued while the Daemon crashed",
+      strategy: "queued",
+      leaderNotified: false,
+    });
+    assert.equal(intervention.outcome, "pending");
 
     store.markInflightAsInterrupted("daemon_restart");
 
@@ -830,6 +840,11 @@ test("crash recovery expires a pending permission request that no run can answer
     assert.equal(expired?.state, "expired");
     assert.match(expired?.decisionNote ?? "", /daemon_restart/);
     assert.equal(store.listPendingPermissionRequests().length, 0);
+    const expiredIntervention = store.getHumanIntervention(
+      "mission-permission-recovery",
+      "intervention-recovery",
+    );
+    assert.equal(expiredIntervention?.outcome, "expired");
   } finally {
     store.close();
   }

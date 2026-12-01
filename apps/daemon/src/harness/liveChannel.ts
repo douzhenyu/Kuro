@@ -11,8 +11,43 @@ export class LiveInterjectionChannel {
     result: IteratorResult<HarnessInterjection>,
   ) => void)[] = [];
   private closed = false;
+  /** Number of consumers currently iterating this channel. */
+  private attached = 0;
+  /** Resolved when a consumer attaches, or the channel closes. */
+  private readonly attachmentWaiters: (() => void)[] = [];
 
-  /** Pushes one message; false when the run already finished. */
+  /** True while an active adapter consumer is reading this channel. */
+  get isAttached(): boolean {
+    return this.attached > 0 && !this.closed;
+  }
+
+  /**
+   * Waits briefly for an adapter consumer to attach. Real runs start their
+   * iterator moments after dispatch, so this closes the startup race without
+   * ever reporting a delivery nobody is reading as live.
+   */
+  async waitForAttachment(timeoutMs: number): Promise<boolean> {
+    if (this.isAttached) return true;
+    if (this.closed) return false;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      this.attachmentWaiters.push(finish);
+    });
+    return this.isAttached;
+  }
+
+  /**
+   * Pushes one message. False when the run already finished OR no consumer is
+   * attached: claiming a live delivery nobody is reading would be dishonest.
+   */
   push(interjection: HarnessInterjection): boolean {
     if (this.closed) return false;
     const waiter = this.waiters.shift();
@@ -20,13 +55,16 @@ export class LiveInterjectionChannel {
       waiter({ done: false, value: interjection });
       return true;
     }
+    // No consumer is reading right now. The message is still queued for the
+    // turn's message loop, but it is NOT reported as a live delivery.
     this.queue.push(interjection);
-    return true;
+    return this.attached > 0;
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    for (const resolve of this.attachmentWaiters.splice(0)) resolve();
     for (const waiter of this.waiters.splice(0)) {
       waiter({ done: true, value: undefined });
     }
@@ -34,6 +72,14 @@ export class LiveInterjectionChannel {
 
   readonly messages: AsyncIterable<HarnessInterjection> = {
     [Symbol.asyncIterator]: () => {
+      this.attached += 1;
+      for (const resolve of this.attachmentWaiters.splice(0)) resolve();
+      let finished = false;
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        this.attached = Math.max(0, this.attached - 1);
+      };
       return {
         next: (): Promise<IteratorResult<HarnessInterjection>> => {
           const queued = this.queue.shift();
@@ -41,13 +87,18 @@ export class LiveInterjectionChannel {
             return Promise.resolve({ done: false, value: queued });
           }
           if (this.closed) {
+            finish();
             return Promise.resolve({ done: true, value: undefined });
           }
           return new Promise<IteratorResult<HarnessInterjection>>((resolve) => {
-            this.waiters.push(resolve);
+            this.waiters.push((result) => {
+              if (result.done) finish();
+              resolve(result);
+            });
           });
         },
         return: (): Promise<IteratorResult<HarnessInterjection>> => {
+          finish();
           this.close();
           return Promise.resolve({ done: true, value: undefined });
         },

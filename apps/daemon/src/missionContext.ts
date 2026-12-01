@@ -59,6 +59,8 @@ export interface PreparedMissionContext {
   compiled: CompiledMissionContext;
   snapshot: ContextSnapshotRecord;
   handoffPacket: HandoffPacketRecord | null;
+  /** Undelivered synchronization notices injected into this Leader turn. */
+  syncNoticeIds: string[];
 }
 
 /** Initial workspace state before the first read-only Git probe runs. */
@@ -162,6 +164,14 @@ export class MissionContextService {
       workspaceState: brief.workspaceState,
     };
     const pins = this.store.listMissionPins(input.mission.id);
+    // Undelivered interjection notices reach the NEXT Leader turn, including a
+    // `native_resume` turn whose static prefix must stay byte-identical. They
+    // are marked delivered after the turn actually runs.
+    const undelivered =
+      input.scope === "leader_turn"
+        ? this.store.listUndeliveredHumanInterventions(input.mission.id)
+        : [];
+    const syncNotices = undelivered.map(syncNoticeFor);
     const recentTurns = this.store
       .listMissionTurns(input.mission.id)
       .filter((turn) => turn.id !== input.excludeTurnId)
@@ -204,6 +214,7 @@ export class MissionContextService {
       recentTurns,
       mode: input.mode,
       handoff: input.handoff,
+      syncNotices,
       capTokens: this.capTokens,
     });
 
@@ -250,8 +261,22 @@ export class MissionContextService {
       return { snapshot, handoffPacket };
     });
 
-    return { compiled, ...persisted };
+    return { compiled, ...persisted, syncNoticeIds: undelivered.map((i) => i.id) };
   }
+}
+
+/** The volatile notice one undelivered interjection contributes to a Leader turn. */
+function syncNoticeFor(intervention: {
+  source: string;
+  workerRunId: string;
+  taskId: string;
+  message: string;
+}): string {
+  const label =
+    intervention.source === "leader"
+      ? "Leader follow-up instruction"
+      : "Human intervention";
+  return `${label} in Worker Run ${intervention.workerRunId} (Task ${intervention.taskId}): ${intervention.message}`;
 }
 
 /**

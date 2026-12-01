@@ -443,6 +443,13 @@ export class ContinuityRunner {
       contextSnapshotId: finalPrepared.snapshot.id,
     });
 
+    // The notices were part of this turn's volatile context; a later Leader turn
+    // must not receive them again.
+    this.store.markHumanInterventionsLeaderSyncDelivered(
+      mission.id,
+      finalPrepared.syncNoticeIds,
+    );
+
     const assistantTurn = this.store.appendMissionTurn({
       id: this.idFactory(),
       missionId: mission.id,

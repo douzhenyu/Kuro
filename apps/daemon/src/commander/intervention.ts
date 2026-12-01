@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import {
   isInflightWorkerRunState,
+  isTerminalMissionState,
   type HarnessCapabilities,
   type HarnessInterjection,
   type HumanInterventionRecord,
+  type HumanInterventionSource,
   type HumanInterventionStrategy,
   type MissionEventType,
   type MissionRecord,
@@ -15,7 +17,7 @@ import type { MissionEventBus } from "../eventBus.ts";
 import type { LeaderInterjectionChannels } from "../harness/liveChannel.ts";
 import type { HarnessAdapterRegistry } from "../harness/registry.ts";
 import type { RuntimeStore } from "../store.ts";
-import type { WorkerDispatchService } from "./dispatch.ts";
+import type { WorkerDispatchService, WorkerFollowUp } from "./dispatch.ts";
 import { WorkerRunNotFoundError } from "./dispatch.ts";
 
 /** A message can only be injected into a still-running Worker Run attempt. */
@@ -53,11 +55,18 @@ export interface WorkerInterventionServiceOptions {
   idFactory?: () => string;
 }
 
+/** One workerRun's pending queued interventions, coalesced into one follow-up. */
+interface QueuedBatch {
+  missionId: string;
+  previous: WorkerRunRecord;
+  interventionIds: string[];
+}
+
 /**
  * Live Worker Run interjection (ADR-0007, ADR-0008). Every message is recorded
- * as a `HumanIntervention` and a `Friction` signal, synchronized into the
- * Mission's Leader Session, and then applied through the strongest strategy the
- * target Harness actually supports.
+ * as a `HumanIntervention` and attributed honestly to its author, synchronized
+ * into the Mission's Leader Session, and then applied through the strongest
+ * strategy the target Harness actually supports.
  */
 export class WorkerInterventionService {
   private readonly store: RuntimeStore;
@@ -66,6 +75,7 @@ export class WorkerInterventionService {
   private readonly adapters: HarnessAdapterRegistry;
   private readonly leaderChannels: LeaderInterjectionChannels;
   private readonly idFactory: () => string;
+  private readonly queued = new Map<string, QueuedBatch>();
   private shuttingDown = false;
 
   constructor(options: WorkerInterventionServiceOptions) {
@@ -85,6 +95,7 @@ export class WorkerInterventionService {
     missionId: string,
     workerRunId: string,
     message: string,
+    source: HumanInterventionSource = "user",
   ): Promise<WorkerMessageResult> {
     const mission = this.requireMission(missionId);
     const workerRun = this.store.getWorkerRun(workerRunId);
@@ -101,8 +112,8 @@ export class WorkerInterventionService {
         ? "cancel_and_redispatch"
         : interjectionStrategyFor(adapter.descriptor.capabilities);
 
-    const { intervention } = this.commit(mission.id, (append) => {
-      const notice = leaderSyncNotice(mission, workerRun, message);
+    const { intervention, notice } = this.commit(mission.id, (append) => {
+      const notice = leaderSyncNotice(mission, workerRun, message, source);
       const brief = this.store.getMissionBrief(mission.id);
       this.store.upsertMissionBrief({
         missionId: mission.id,
@@ -117,12 +128,14 @@ export class WorkerInterventionService {
           statusSummary: "uninspected",
         },
       });
-      // A canonical turn makes the notice part of the transcript every later
-      // compile and Handoff Packet replays; the Leader is not the only reader.
+      // The canonical turn makes the notice part of the transcript every later
+      // compile and Handoff Packet replays. A user interjection is a real user
+      // turn; a Commander `worker_message` is recorded as Leader-originated so
+      // it never masquerades as a human override.
       this.store.appendMissionTurn({
         id: this.idFactory(),
         missionId: mission.id,
-        role: "user",
+        role: source === "leader" ? "assistant" : "user",
         content: notice,
         harnessId: null,
       });
@@ -134,6 +147,7 @@ export class WorkerInterventionService {
         message,
         strategy,
         leaderNotified: false,
+        source,
       });
       append("human.intervention", {
         interventionId: intervention.id,
@@ -141,20 +155,23 @@ export class WorkerInterventionService {
         taskId: workerRun.taskId,
         message,
         strategy,
+        source,
       });
-      const friction = this.store.addFriction({
-        id: this.idFactory(),
-        missionId: mission.id,
-        workerRunId: workerRun.id,
-        kind: "human_intervention",
-        message: `User interjected into Worker Run ${workerRun.id}: ${message}`,
-      });
-      append("friction.recorded", {
-        frictionId: friction.id,
-        workerRunId: workerRun.id,
-        kind: friction.kind,
-        message: friction.message,
-      });
+      if (source === "user") {
+        const friction = this.store.addFriction({
+          id: this.idFactory(),
+          missionId: mission.id,
+          workerRunId: workerRun.id,
+          kind: "human_intervention",
+          message: `User interjected into Worker Run ${workerRun.id}: ${message}`,
+        });
+        append("friction.recorded", {
+          frictionId: friction.id,
+          workerRunId: workerRun.id,
+          kind: friction.kind,
+          message: friction.message,
+        });
+      }
       return { intervention, notice };
     });
 
@@ -165,7 +182,7 @@ export class WorkerInterventionService {
       id: intervention.id,
       missionId: mission.id,
       workerRunId: null,
-      message: leaderSyncNotice(mission, workerRun, message),
+      message: notice,
       createdAt: intervention.createdAt,
     };
     const leaderNotified = this.leaderChannels.deliver(
@@ -184,21 +201,19 @@ export class WorkerInterventionService {
         taskId: workerRun.taskId,
         deliveredLive: leaderNotified,
         notice: leaderInterjection.message,
+        source,
       });
       return updated;
     });
 
     if (strategy === "direct") {
-      const delivered = this.dispatch.deliverLiveInterjection(
-        workerRun.id,
-        {
-          id: synced.id,
-          missionId: mission.id,
-          workerRunId: workerRun.id,
-          message,
-          createdAt: synced.createdAt,
-        },
-      );
+      const delivered = await this.dispatch.deliverLiveInterjection(workerRun.id, {
+        id: synced.id,
+        missionId: mission.id,
+        workerRunId: workerRun.id,
+        message,
+        createdAt: synced.createdAt,
+      });
       if (delivered) {
         const updated = this.finish(mission.id, synced.id, {
           outcome: "delivered",
@@ -209,10 +224,23 @@ export class WorkerInterventionService {
           leaderNotified,
         });
       }
+      // The live channel closed between the capability check and delivery. The
+      // persisted row (and the returned result) must report the degraded
+      // strategy honestly instead of claiming `direct` with `deliveredLive: false`.
+      const requeued = this.finish(mission.id, synced.id, {
+        outcome: "pending",
+        strategy: "queued",
+        leaderNotified,
+      });
+      this.enqueue(mission.id, workerRun, requeued.id);
+      return this.result(mission.id, workerRun.id, requeued, {
+        deliveredLive: false,
+        leaderNotified,
+      });
     }
 
-    if (strategy === "queued" || strategy === "direct") {
-      this.scheduleContinuation(mission, workerRun, synced.id, "queued");
+    if (strategy === "queued") {
+      this.enqueue(mission.id, workerRun, synced.id);
       return this.result(mission.id, workerRun.id, synced, {
         deliveredLive: false,
         leaderNotified,
@@ -221,12 +249,17 @@ export class WorkerInterventionService {
 
     const outcome =
       strategy === "stop_and_resume" ? "resumed" : "redispatched";
-    const followUpWorkerRunId = await this.continueWithFollowUp(
+    const continuation = this.continueWithFollowUp(
       mission.id,
       workerRun,
       synced.id,
       outcome,
+      strategy === "stop_and_resume",
     );
+    // A Leader turn may be settling while this interjection stops and restarts
+    // the attempt; settlement must wait for the continuation's own admission.
+    this.dispatch.trackContinuation(mission.id, continuation);
+    const followUpWorkerRunId = await continuation;
     const latest = this.store.getHumanIntervention(mission.id, synced.id) ??
       synced;
     return this.result(mission.id, workerRun.id, latest, {
@@ -261,33 +294,76 @@ export class WorkerInterventionService {
   }
 
   /**
-   * Queued delivery waits for the current attempt to settle, then starts the
-   * next attempt. Its objective is rebuilt from the Task plus every recorded
-   * intervention, so the message survives the attempt boundary.
+   * Registers one queued message. Multiple messages for the same running Worker
+   * Run coalesce into ONE continuation watcher and ONE follow-up attempt, so a
+   * burst of interjections can never start a race of parallel retries.
    */
-  private scheduleContinuation(
-    mission: MissionRecord,
-    workerRun: WorkerRunRecord,
+  private enqueue(
+    missionId: string,
+    previous: WorkerRunRecord,
     interventionId: string,
-    outcome: "queued",
   ): void {
-    void (async () => {
-      try {
-        await this.dispatch.waitFor(mission.id, workerRun.id);
-        if (this.shuttingDown) return;
-        const followUp = await this.startFollowUpAttempt(
-          mission.id,
-          workerRun,
-        );
-        this.finish(mission.id, interventionId, {
-          outcome,
+    const existing = this.queued.get(previous.id);
+    if (existing) {
+      existing.interventionIds.push(interventionId);
+      return;
+    }
+    const batch: QueuedBatch = {
+      missionId,
+      previous,
+      interventionIds: [interventionId],
+    };
+    this.queued.set(previous.id, batch);
+    this.dispatch.trackContinuation(
+      missionId,
+      this.runQueuedBatch(batch),
+    );
+  }
+
+  /**
+   * Waits for the current attempt to settle, then starts exactly one follow-up
+   * attempt carrying every queued message. A Mission that can no longer run a
+   * follow-up expires the batch instead of leaving it `pending` forever.
+   */
+  private async runQueuedBatch(batch: QueuedBatch): Promise<void> {
+    try {
+      await this.dispatch.waitFor(batch.missionId, batch.previous.id);
+      if (this.shuttingDown) {
+        this.expireBatch(batch, "daemon_shutdown");
+        return;
+      }
+      const previous =
+        this.store.getWorkerRun(batch.previous.id) ?? batch.previous;
+      const followUp = await this.startFollowUpAttempt(
+        batch.missionId,
+        previous,
+        "queued",
+        null,
+      );
+      for (const interventionId of batch.interventionIds) {
+        this.finish(batch.missionId, interventionId, {
+          outcome: "queued",
           resultingWorkerRunId: followUp,
         });
-      } catch {
-        // The current attempt's own terminal row already records why no
-        // follow-up could start; the intervention stays visibly pending.
       }
-    })();
+    } catch {
+      // A follow-up refused because the Mission is terminal, aborted, no longer
+      // executing, or shutting down can never be applied.
+      this.expireBatch(batch, "no_runnable_follow_up");
+    } finally {
+      this.queued.delete(batch.previous.id);
+    }
+  }
+
+  private expireBatch(batch: QueuedBatch, _reason: string): void {
+    for (const interventionId of batch.interventionIds) {
+      const current = this.store.getHumanIntervention(
+        batch.missionId,
+        interventionId,
+      );
+      if (!current || current.outcome !== "pending") continue;
+      this.finish(batch.missionId, interventionId, { outcome: "expired" });
+    }
   }
 
   private async continueWithFollowUp(
@@ -295,21 +371,37 @@ export class WorkerInterventionService {
     workerRun: WorkerRunRecord,
     interventionId: string,
     outcome: "resumed" | "redispatched",
+    checkpointFirst: boolean,
   ): Promise<string | null> {
     try {
+      // A stop-and-resume interjection preserves whatever the attempt had in
+      // its working tree by committing a checkpoint BEFORE the run is stopped.
+      const checkpoint = checkpointFirst
+        ? await this.dispatch.checkpoint(missionId, workerRun.id)
+        : null;
       await this.dispatch.cancel(
         missionId,
         workerRun.id,
         `stopped for a live user interjection (${outcome})`,
       );
-      if (this.shuttingDown) return null;
-      const followUp = await this.startFollowUpAttempt(missionId, workerRun);
+      if (this.shuttingDown) {
+        this.finish(missionId, interventionId, { outcome: "expired" });
+        return null;
+      }
+      const previous = this.store.getWorkerRun(workerRun.id) ?? workerRun;
+      const followUp = await this.startFollowUpAttempt(
+        missionId,
+        previous,
+        checkpointFirst ? "stop_and_resume" : "cancel_and_redispatch",
+        checkpoint,
+      );
       this.finish(missionId, interventionId, {
         outcome,
         resultingWorkerRunId: followUp,
       });
       return followUp;
     } catch {
+      this.finish(missionId, interventionId, { outcome: "expired" });
       return null;
     }
   }
@@ -318,21 +410,63 @@ export class WorkerInterventionService {
   private async startFollowUpAttempt(
     missionId: string,
     previous: WorkerRunRecord,
+    strategy: "queued" | "stop_and_resume" | "cancel_and_redispatch",
+    checkpoint: string | null,
   ): Promise<string> {
     const mission = this.requireMission(missionId);
-    if (mission.state !== "executing") {
+    if (mission.state !== "executing" || isTerminalMissionState(mission.state)) {
       throw new Error(`Mission ${missionId} is ${mission.state}, not executing`);
     }
     const task = this.requireTask(previous.taskId);
-    const view = await this.dispatch.dispatch(missionId, {
-      taskId: task.id,
-      objective: task.objective,
-      acceptanceCriteria: task.acceptanceCriteria,
-      writeScope: task.writeScope,
-      dependsOn: task.dependsOn,
-      agentId: previous.agentId,
-      harnessId: previous.harnessId,
-    });
+    const changeSet = this.store.getChangeSetByWorkerRun(previous.id);
+    const baseCommit = previous.baseCommit ?? changeSet?.baseCommit ?? null;
+
+    let followUp: WorkerFollowUp;
+    if (strategy === "cancel_and_redispatch") {
+      // A fresh attempt from project HEAD: attempt 1's partial work is discarded
+      // with its worktree and the Task objective carries the interjection.
+      followUp = {
+        mode: "fresh",
+        nativeSessionId: null,
+        startPoint: null,
+        baseCommit: null,
+        fromHarness: previous.harnessId,
+        handoffReason: null,
+      };
+    } else {
+      const adapter = this.adapters.find(previous.harnessId);
+      const canResume =
+        (adapter?.descriptor.capabilities.sessionResume ?? false) &&
+        previous.nativeSessionId !== null;
+      const startPoint =
+        strategy === "stop_and_resume"
+          ? checkpoint ?? changeSet?.headCommit ?? baseCommit
+          : changeSet?.headCommit ?? baseCommit;
+      followUp = {
+        mode: canResume ? "native_resume" : "handoff",
+        nativeSessionId: canResume ? previous.nativeSessionId : null,
+        startPoint,
+        // Keep the ORIGINAL base so the follow-up ChangeSet includes attempt 1.
+        baseCommit,
+        fromHarness: previous.harnessId,
+        handoffReason: canResume ? null : "resume_unavailable",
+      };
+    }
+
+    const view = await this.dispatch.dispatch(
+      missionId,
+      {
+        taskId: task.id,
+        objective: task.objective,
+        acceptanceCriteria: task.acceptanceCriteria,
+        writeScope: task.writeScope,
+        dependsOn: task.dependsOn,
+        agentId: previous.agentId,
+        harnessId: previous.harnessId,
+      },
+      null,
+      followUp,
+    );
     return view.workerRunId;
   }
 
@@ -343,6 +477,8 @@ export class WorkerInterventionService {
       outcome: HumanInterventionRecord["outcome"];
       resultingWorkerRunId?: string | null;
       leaderNotified?: boolean;
+      strategy?: HumanInterventionStrategy;
+      leaderSyncDelivered?: boolean;
     },
   ): HumanInterventionRecord {
     return this.commit(missionId, (append) => {
@@ -357,12 +493,19 @@ export class WorkerInterventionService {
           ...(update.leaderNotified !== undefined
             ? { leaderNotified: update.leaderNotified }
             : {}),
+          ...(update.strategy !== undefined
+            ? { strategy: update.strategy }
+            : {}),
+          ...(update.leaderSyncDelivered !== undefined
+            ? { leaderSyncDelivered: update.leaderSyncDelivered }
+            : {}),
         },
       );
       append("human.intervention.applied", {
         interventionId,
         outcome: intervention.outcome,
         resultingWorkerRunId: intervention.resultingWorkerRunId,
+        strategy: intervention.strategy,
       });
       return intervention;
     });
@@ -403,7 +546,15 @@ export function leaderSyncNotice(
   mission: MissionRecord,
   workerRun: WorkerRunRecord,
   message: string,
+  source: HumanInterventionSource = "user",
 ): string {
+  if (source === "leader") {
+    return [
+      `[Leader follow-up] Leader instruction for Worker Run ${workerRun.id} (Task ${workerRun.taskId}) on Mission ${mission.id}.`,
+      `Leader message: ${message}`,
+      "Reassess sibling Tasks and the dispatch plan in light of this instruction; do not restart Tasks that already completed.",
+    ].join("\n");
+  }
   return [
     `[Leader synchronization] Human intervention in Worker Run ${workerRun.id} (Task ${workerRun.taskId}) on Mission ${mission.id}.`,
     `User message: ${message}`,

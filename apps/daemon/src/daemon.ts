@@ -405,6 +405,7 @@ export async function createDaemon(
       store,
       bus,
       idFactory: options.idFactory,
+      promptBaseUrl: () => daemon?.url() ?? null,
     });
     const context = new MissionContextService({
       store,
