@@ -949,6 +949,14 @@ export class MissionDeliveryService {
       strategy === "merge",
     );
     const primary = await readPrimaryState(project.path);
+    // Re-verify immediately before the strategy runs: the review target and the
+    // branch ref must still be the reviewed ones.
+    await this.assertAcceptancePinned(
+      project,
+      integration,
+      input.expectedHeadCommit,
+      strategy === "merge",
+    );
     let commit: string | null = null;
     let pullRequest: PullRequestHandoff | null = null;
 
@@ -966,12 +974,13 @@ export class MissionDeliveryService {
         if (locked.dirty) {
           throw new PrimaryCheckoutDirtyError(project.path, locked.modifiedFiles);
         }
-        await this.mergeIntoPrimary(
+        await this.assertAcceptancePinned(
           project,
           integration,
-          input.message,
           input.expectedHeadCommit,
+          true,
         );
+        await this.mergeIntoPrimary(project, integration, input.message);
         return gitHead(project.path);
       });
     } else if (strategy === "pr_handoff") {
@@ -1026,6 +1035,7 @@ export class MissionDeliveryService {
       project,
       missionId,
       strategy === "merge",
+      integration,
     );
 
     return {
@@ -1071,6 +1081,7 @@ export class MissionDeliveryService {
     project: ProjectBinding,
     missionId: string,
     deleteIntegrationBranch: boolean,
+    integration: MissionIntegrationRecord,
   ): Promise<{ worktreeRemoved: boolean; branchDeleted: boolean }> {
     let worktreeRemoved = true;
     try {
@@ -1078,6 +1089,9 @@ export class MissionDeliveryService {
         repoPath: project.path,
         missionId,
         deleteBranch: deleteIntegrationBranch,
+        ...(deleteIntegrationBranch
+          ? { expectedHeadCommit: integration.headCommit }
+          : {}),
       });
     } catch (error) {
       worktreeRemoved = false;
@@ -1135,7 +1149,6 @@ export class MissionDeliveryService {
       `${branchRef}^{commit}`,
     ]).catch(() => null);
     if (
-      (branchHead === null || branchHead !== integration.headCommit) &&
       allowAlreadyMerged &&
       (await git(project.path, [
         "merge-base",
@@ -1146,9 +1159,14 @@ export class MissionDeliveryService {
         .then(() => true)
         .catch(() => false))
     ) {
-      // The reviewed commit is already in the primary branch; a missing/moved
-      // integration ref is post-merge cleanup, not an unreviewed delivery.
-      return;
+      // The reviewed commit is already in the primary branch. A missing ref is
+      // post-merge cleanup; an exact ref is the normal retry. A ref that MOVED
+      // ahead carries unmerged commits and must never be deleted silently.
+      if (branchHead === null || branchHead === integration.headCommit) return;
+      throw new IntegrationUnavailableError(
+        integration.missionId,
+        `integration branch ${integration.branch} gained new commits (${branchHead}) after the reviewed HEAD ${integration.headCommit}; refusing to delete unmerged work.`,
+      );
     }
     if (branchHead === null) {
       throw new IntegrationUnavailableError(
@@ -1168,24 +1186,25 @@ export class MissionDeliveryService {
     project: ProjectBinding,
     integration: MissionIntegrationRecord,
     message?: string,
-    expectedHeadCommit?: string,
   ): Promise<void> {
     const repoPath = project.path;
-    // A stale review target is refused EVEN when the merge already landed: a
-    // caller that names a different commit must never be told it succeeded.
-    if (
-      expectedHeadCommit !== undefined &&
-      expectedHeadCommit !== integration.headCommit
-    ) {
-      throw new IntegrationUnavailableError(
-        integration.missionId,
-        `the reviewed integration commit ${expectedHeadCommit} is stale; the current integrated HEAD is ${integration.headCommit}. Re-run mission_integrate and review it again.`,
-      );
-    }
+    // A primary-checkout Git operation must not execute the target repo's
+    // fsmonitor/untracked-cache helpers either.
+    const safety = [
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.untrackedCache=false",
+      "-c",
+      `core.hooksPath=${devNull}`,
+    ];
+    // The reviewed HEAD was already pinned by assertAcceptancePinned (which also
+    // runs before the already-merged fast path), so no duplicate check here.
     // A retried acceptance must not merge twice. When the recorded integration
     // head is already an ancestor of the primary HEAD the merge has landed —
     // even when a crashed cleanup already deleted the branch ref.
     const alreadyMerged = await git(repoPath, [
+      ...safety,
       "merge-base",
       "--is-ancestor",
       integration.headCommit,
@@ -1216,6 +1235,7 @@ export class MissionDeliveryService {
     const mergeMessage =
       message ?? `chore(mission): accept ${integration.missionId}`;
     const fastForwardable = await git(repoPath, [
+      ...safety,
       "merge-base",
       "--is-ancestor",
       "HEAD",
@@ -1226,6 +1246,7 @@ export class MissionDeliveryService {
     try {
       if (fastForwardable) {
         await git(repoPath, [
+          ...safety,
           "-c",
           DISABLED_HOOKS,
           "merge",
@@ -1235,6 +1256,7 @@ export class MissionDeliveryService {
         return;
       }
       await git(repoPath, [
+        ...safety,
         "-c",
         DISABLED_HOOKS,
         "merge",
@@ -1245,7 +1267,7 @@ export class MissionDeliveryService {
         integration.headCommit,
       ]);
     } catch (error) {
-      await git(repoPath, ["merge", "--abort"]).catch(() => {
+      await git(repoPath, [...safety, "merge", "--abort"]).catch(() => {
         // A fast-forward failure has no in-progress merge to abort.
       });
       throw new PrimaryMergeConflictError(
@@ -1556,15 +1578,33 @@ interface PrimaryState {
  * refuse a merge that would clobber the developer's own unsaved changes.
  */
 async function readPrimaryState(repoPath: string): Promise<PrimaryState> {
+  // Reading the primary checkout must never execute a target repository's
+  // fsmonitor hook (or populate its untracked cache): the acceptance view is a
+  // read-only HTTP surface.
+  const safety = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    `core.hooksPath=${devNull}`,
+  ];
   let branch: string | null = null;
   try {
-    branch = await git(repoPath, ["symbolic-ref", "--short", "HEAD"]);
+    branch = await git(repoPath, [...safety, "symbolic-ref", "--short", "HEAD"]);
   } catch {
     branch = null;
   }
   const status = await git(
     repoPath,
-    ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"],
+    [
+      ...safety,
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "-uall",
+      "--ignore-submodules=none",
+    ],
     { trim: false },
   );
   const modifiedFiles = [

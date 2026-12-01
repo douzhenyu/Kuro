@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type {
@@ -1514,4 +1514,198 @@ test("the Windows PATH lookup never double-appends an executable suffix", async 
   assert.equal(finder("Code"), canonical);
   const found = finder("Code.exe");
   assert.ok(found !== null && !found.endsWith(".exe.exe"));
+});
+
+test("an already-merged acceptance retry refuses a branch that moved ahead and preserves it", async (t) => {
+  const { daemon, url, businessRepo, worktreesRoot } = await setup(t);
+  const project = await registerProject(url, businessRepo);
+  const mission = daemon.store.createMission({
+    id: "mission-retry-moved",
+    projectId: project.id,
+    objective: "Retry a moved branch",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  for (const state of ["planning", "executing", "verifying"] as const) {
+    daemon.store.updateMissionState(mission.id, state);
+  }
+  const integrationPath = path.join(worktreesRoot, "retry-moved-integration");
+  const baseCommit = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+  await runGit(businessRepo, [
+    "worktree",
+    "add",
+    "-b",
+    "kuro/mission-retry-moved/integration",
+    integrationPath,
+    "HEAD",
+  ]);
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 54;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: retry moved integration");
+  const headCommit = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+  daemon.store.recordMissionIntegration({
+    id: "integration-retry-moved",
+    missionId: mission.id,
+    branch: "kuro/mission-retry-moved/integration",
+    baseCommit,
+    headCommit,
+    state: "merged",
+    mergedChangeSetIds: [],
+    changedFiles: ["src.ts"],
+    conflicts: [],
+    crossMissionOverlaps: [],
+    worktreePath: integrationPath,
+  });
+  daemon.store.updateMissionState(mission.id, "awaiting_acceptance");
+
+  // The reviewed merge already landed in the primary branch.
+  await runGit(businessRepo, ["merge", "--ff-only", headCommit]);
+
+  // A concurrent commit moves the integration branch ahead of the review.
+  await writeFile(
+    path.join(integrationPath, "src.ts"),
+    "export const answer = 55;\n",
+    "utf8",
+  );
+  await runGit(integrationPath, ["add", "--all"]);
+  await gitCommit(integrationPath, "feat: unmerged moved-ahead commit");
+  const movedHead = await runGit(integrationPath, ["rev-parse", "HEAD"]);
+  assert.notEqual(movedHead, headCommit);
+
+  const refused = await postJson<{ error: { code: string; message: string } }>(
+    `${url}/api/missions/${mission.id}/acceptance/merge`,
+    { expectedHeadCommit: headCommit },
+  );
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error.code, "integration_unavailable");
+  assert.match(refused.body.error.message, /gained new commits/);
+  assert.equal(
+    daemon.store.getMission(mission.id)?.state,
+    "awaiting_acceptance",
+  );
+  // The moved branch is untouched: no force-delete of unmerged work.
+  assert.equal(
+    await runGit(businessRepo, [
+      "rev-parse",
+      "--verify",
+      "refs/heads/kuro/mission-retry-moved/integration",
+    ]),
+    movedHead,
+  );
+});
+
+test("the acceptance view never executes a repository fsmonitor hook", async (t) => {
+  const { daemon, url, root, businessRepo } = await setup(t);
+  const project = await registerProject(url, businessRepo);
+  const mission = daemon.store.createMission({
+    id: "mission-acceptance-fsmonitor",
+    projectId: project.id,
+    objective: "Read acceptance safely",
+    mode: "squad",
+    squadId: "starter-squad",
+    leaderAgentId: "solo-engineer",
+  });
+  daemon.store.updateMissionState(mission.id, "planning");
+  daemon.store.updateMissionState(mission.id, "executing");
+
+  const marker = path.join(root, "acceptance-fsmonitor-marker.log");
+  const script = path.join(root, "acceptance-fsmonitor.sh");
+  const { chmod, rm } = await import("node:fs/promises");
+  const { existsSync } = await import("node:fs");
+  await writeFile(
+    script,
+    `#!/bin/sh\necho executed >> "${marker}"\nexit 0\n`,
+    "utf8",
+  );
+  await chmod(script, 0o755);
+  await runGit(businessRepo, ["config", "--local", "core.fsmonitor", script]);
+  await rm(marker, { force: true });
+
+  // Control: a plain status DOES execute the configured hook.
+  await runGit(businessRepo, ["status", "--porcelain"]).catch(() => "");
+  assert.equal(existsSync(marker), true, "the fsmonitor hook runs plainly");
+  await rm(marker, { force: true });
+
+  const acceptance = await getJson<{ missionState: string }>(
+    `${url}/api/missions/${mission.id}/acceptance`,
+  );
+  assert.equal(acceptance.status, 200);
+  assert.equal(
+    existsSync(marker),
+    false,
+    "the acceptance view never executes the target repository's fsmonitor",
+  );
+});
+
+test("untracked inline diffs enforce the total byte cap and refuse symlinks", async (t) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  void release;
+  const { daemon, url, root, businessRepo } = await setup(t, {
+    codexAdapter: new GatedCodexAdapter(gate),
+  });
+  const { existsSync } = await import("node:fs");
+  const project = await registerProject(url, businessRepo);
+  const mission = executingMission(daemon, project.id, "mission-untracked-caps");
+  const dispatched = await daemon.dispatch.dispatch(mission.id, {
+    objective: "Write many untracked files",
+    acceptanceCriteria: [],
+    writeScope: ["src.ts", "notes.md"],
+    dependsOn: [],
+    agentId: "coder",
+  });
+  const ready = await waitFor(
+    async () => {
+      const workerRun = daemon.store.getWorkerRun(dispatched.workerRunId);
+      if (
+        typeof workerRun?.worktreePath !== "string" ||
+        workerRun.baseCommit === null
+      ) {
+        return null;
+      }
+      return existsSync(path.join(workerRun.worktreePath, "src.ts"))
+        ? workerRun
+        : null;
+    },
+    { label: "the provisioned worker worktree" },
+  );
+  const worktree = ready.worktreePath as string;
+
+  // Three 200 KB files exceed the 512 KB total cap on the third file.
+  const big = "A".repeat(200_000);
+  for (const name of ["big1.md", "big2.md", "big3.md"]) {
+    await writeFile(path.join(worktree, name), `${big}\n`, "utf8");
+  }
+  // A symlink escaping the worktree must never be read.
+  const secret = path.join(root, "inline-secret.txt");
+  await writeFile(secret, "SECRET CONTENT\n", "utf8");
+  await symlink(secret, path.join(worktree, "leak.md"));
+
+  const diff = await daemon.workbench.workerRunDiff(
+    mission.id,
+    dispatched.workerRunId,
+  );
+  assert.equal(diff.source, "worktree");
+  assert.match(diff.patch, /diff --git a\/big1\.md b\/big1\.md/);
+  assert.match(diff.patch, /diff --git a\/big2\.md b\/big2\.md/);
+  assert.doesNotMatch(diff.patch, /diff --git a\/big3\.md b\/big3\.md/);
+  assert.doesNotMatch(diff.patch, /diff --git a\/leak\.md b\/leak\.md/);
+  assert.doesNotMatch(diff.patch, /SECRET CONTENT/);
+  for (const file of ["big1.md", "big2.md", "big3.md", "leak.md"]) {
+    assert.ok(diff.untrackedFiles.includes(file), `${file} is reported`);
+  }
+
+  const cancelled = await postJson<{ action: string }>(
+    `${url}/api/missions/${mission.id}/worker-runs/${dispatched.workerRunId}/control`,
+    { action: "cancel" },
+    controlHeaders(daemon),
+  );
+  assert.equal(cancelled.status, 200);
 });

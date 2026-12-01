@@ -3,6 +3,7 @@ import { Plus, Wifi, WifiOff, X } from "lucide-react";
 import type { KuroApiClient } from "../lib/api";
 import { cn } from "../lib/cn";
 import { AcceptancePanel } from "./AcceptancePanel";
+import { inspectPatch } from "./DiffView";
 import { MissionComposer } from "./MissionComposer";
 import { MissionHeader } from "./MissionHeader";
 import { MissionInspector, type InspectorMode } from "./MissionInspectors";
@@ -73,6 +74,13 @@ export function WorkbenchView({
   const plan = pendingPlan(state.mission);
   const permissions = pendingPermissionRequests(state.mission);
   const integrationHead = state.mission?.integration?.headCommit ?? null;
+  const diffInspection = useMemo(
+    () =>
+      state.integrationDiff !== null
+        ? inspectPatch(state.integrationDiff.patch)
+        : null,
+    [state.integrationDiff],
+  );
   const acceptanceBlockedReason =
     state.integrationDiffError !== null
       ? `整合 Diff 加载失败：${state.integrationDiffError}`
@@ -82,7 +90,9 @@ export function WorkbenchView({
           ? "Integration HEAD 未知，无法验收。"
           : state.integrationDiff.headCommit !== integrationHead
             ? "整合 Diff 与当前 Integration HEAD 不一致，请重新集成并审阅。"
-            : null;
+            : diffInspection !== null && !diffInspection.ok
+              ? "整合 Diff 解析失败，无法完整审阅，验收已禁用。"
+              : null;
 
   useEffect(() => {
     const element = streamRef.current;

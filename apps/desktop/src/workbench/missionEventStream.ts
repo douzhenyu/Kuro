@@ -35,7 +35,6 @@ interface StreamHandle {
   lastSequence: number;
   closed: boolean;
   terminal: boolean;
-  hadError: boolean;
   close: () => void;
 }
 
@@ -51,6 +50,9 @@ export function createMissionEventStream(
   let epoch = 0;
   let reconnectAttempts = 0;
   let reconnectTimer: number | null = null;
+  // Survives reconnect attempts: a stream that failed must report recovery on
+  // the first event after a successful reconnect.
+  let streamHadError = false;
 
   const clearReconnect = (): void => {
     if (reconnectTimer !== null) {
@@ -67,6 +69,7 @@ export function createMissionEventStream(
     handle?.close();
     handle = null;
     clearReconnect();
+    streamHadError = false;
   };
 
   const scheduleReconnect = (missionId: string): void => {
@@ -95,7 +98,6 @@ export function createMissionEventStream(
       lastSequence: after,
       closed: false,
       terminal: false,
-      hadError: false,
       close: () => {},
     };
     handle = entry;
@@ -112,8 +114,8 @@ export function createMissionEventStream(
         if (event.sequence > entry.lastSequence) {
           entry.lastSequence = event.sequence;
         }
-        if (entry.hadError) {
-          entry.hadError = false;
+        if (streamHadError) {
+          streamHadError = false;
           options.onRecovered?.();
         }
         options.onEvent(event);
@@ -124,7 +126,7 @@ export function createMissionEventStream(
         // A drop is retried silently; only an exhausted retry budget surfaces an
         // error banner, so a recovered stream leaves the Workbench calm.
         entry.closed = true;
-        entry.hadError = true;
+        streamHadError = true;
         scheduleReconnect(missionId);
       },
       onClose: (reason) => {

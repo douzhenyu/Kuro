@@ -12,7 +12,7 @@
     "start": "node src/main.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test --test-concurrency=1 --test-force-exit test/*.test.ts",
     "test:cli": "node --test test/cli/*.test.ts"
   },
   "dependencies": {

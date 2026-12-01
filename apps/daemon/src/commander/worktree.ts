@@ -318,13 +318,27 @@ export class WorktreeManager {
     repoPath: string;
     missionId: string;
     deleteBranch: boolean;
+    /**
+     * When set, the branch is deleted with an atomic compare-and-delete pinned to
+     * this commit. A branch that moved concurrently is preserved (never force
+     * deleted), so post-acceptance cleanup can never discard unmerged work.
+     */
+    expectedHeadCommit?: string;
   }): Promise<void> {
     const repoRoot = await this.assertRepositoryIdentity(input.repoPath);
     const worktreePath = this.integrationWorktreePathFor(input.missionId);
     const branch = this.integrationBranchFor(input.missionId);
     await this.removeCheckoutPath(repoRoot, worktreePath);
     if (input.deleteBranch) {
-      await this.deleteBranchIfPresent(repoRoot, branch);
+      if (input.expectedHeadCommit !== undefined) {
+        await this.deleteBranchPinned(
+          repoRoot,
+          branch,
+          input.expectedHeadCommit,
+        );
+      } else {
+        await this.deleteBranchIfPresent(repoRoot, branch);
+      }
     }
   }
 
@@ -1183,6 +1197,34 @@ export class WorktreeManager {
     await git(repoPath, ["branch", "-D", branch]).catch(() => {
       // The branch did not exist (first attempt) or is already gone.
     });
+  }
+
+  /**
+   * Deletes exactly `expectedHeadCommit`, atomically. If the ref moved (or was
+   * already deleted) the compare-and-delete fails; a moved branch is re-checked
+   * and preserved, never force-deleted.
+   */
+  private async deleteBranchPinned(
+    repoPath: string,
+    branch: string,
+    expectedHeadCommit: string,
+  ): Promise<void> {
+    try {
+      await git(repoPath, [
+        "update-ref",
+        "-d",
+        `refs/heads/${branch}`,
+        expectedHeadCommit,
+      ]);
+    } catch (error) {
+      const current = await git(repoPath, [
+        "rev-parse",
+        "--verify",
+        `refs/heads/${branch}^{commit}`,
+      ]).catch(() => null);
+      if (current === null) return;
+      throw error;
+    }
   }
 
   /**

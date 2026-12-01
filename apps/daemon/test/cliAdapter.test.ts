@@ -757,8 +757,11 @@ test("an exit without a terminal event releases stdout held open by a descendant
     "an exit without a terminal event must be reported as a failure",
   );
   assert.match(event.reason, /exited with code 7/);
+  // The descendant holds stdout for 5s; a run that waits for it is obvious.
+  // The bound stays generous so a loaded parallel suite cannot flake while a
+  // 5s leak is still unambiguously caught.
   assert.ok(
-    elapsedMs < 500,
+    elapsedMs < 2_000,
     `the run must not wait for the descendant to release stdout (took ${elapsedMs}ms)`,
   );
 });

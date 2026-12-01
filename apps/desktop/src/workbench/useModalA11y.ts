@@ -8,7 +8,13 @@ const FOCUSABLE =
  * trap Tab, so two simultaneously mounted dialogs never fight over the keyboard
  * or close each other.
  */
-const modalStack: symbol[] = [];
+interface ModalEntry {
+  id: symbol;
+  dialog: HTMLElement;
+  focusFirst: () => void;
+}
+
+const modalStack: ModalEntry[] = [];
 
 /**
  * Modal focus management for a dialog that is mounted while open: focus moves
@@ -24,11 +30,23 @@ export function useModalA11y(onClose: () => void) {
 
   useEffect(() => {
     const id = idRef.current;
-    modalStack.push(id);
-    const isTopmost = (): boolean =>
-      modalStack[modalStack.length - 1] === id;
     const dialog = ref.current;
     if (dialog === null) return;
+    const focusFirst = (): void => {
+      const fields = [
+        ...dialog.querySelectorAll<HTMLElement>(FOCUSABLE),
+      ];
+      const first =
+        fields.find((element) =>
+          ["INPUT", "SELECT", "TEXTAREA"].includes(element.tagName),
+        ) ??
+        fields[0] ??
+        dialog;
+      first.focus();
+    };
+    modalStack.push({ id, dialog, focusFirst });
+    const isTopmost = (): boolean =>
+      modalStack[modalStack.length - 1]?.id === id;
     const previous =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
@@ -37,14 +55,7 @@ export function useModalA11y(onClose: () => void) {
       [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)];
     // Prefer the first form field so the user can type immediately; the close
     // button is still reachable with Shift+Tab.
-    const fields = focusables();
-    const first =
-      fields.find((element) =>
-        ["INPUT", "SELECT", "TEXTAREA"].includes(element.tagName),
-      ) ??
-      fields[0] ??
-      dialog;
-    first.focus();
+    focusFirst();
 
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!isTopmost()) return;
@@ -77,11 +88,19 @@ export function useModalA11y(onClose: () => void) {
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
-      const index = modalStack.indexOf(id);
+      const index = modalStack.findIndex((entry) => entry.id === id);
+      const wasTopmost = index === modalStack.length - 1;
       if (index !== -1) modalStack.splice(index, 1);
-      // Only restore focus when the LAST modal closes: a background modal's
-      // cleanup must never steal focus from the modal still on top.
-      if (modalStack.length === 0) previous?.focus();
+      if (modalStack.length === 0) {
+        previous?.focus();
+        return;
+      }
+      const top = modalStack[modalStack.length - 1]!;
+      // Closing the topmost modal returns focus into the new topmost modal;
+      // closing a background modal never steals focus from the active one.
+      if (wasTopmost || !top.dialog.contains(document.activeElement)) {
+        top.focusFirst();
+      }
     };
   }, []);
 

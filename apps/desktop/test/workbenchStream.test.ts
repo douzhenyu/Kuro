@@ -15,7 +15,6 @@ import {
   pendingPermissionRequests,
   squadRoster,
 } from "../src/workbench/missionStream";
-import { createSseDecoder } from "../src/lib/api";
 import { pendingPlan } from "../src/workbench/types";
 
 let sequence = 0;
@@ -181,22 +180,6 @@ const HARNESSES: HarnessDescriptor[] = [
     },
   },
 ];
-
-test("the SSE decoder reassembles split frames, multi-line data, and comments", () => {
-  const decoder = createSseDecoder();
-  assert.deepEqual(decoder.push(": keep-alive\n\n"), []);
-  assert.deepEqual(decoder.push('id: 7\nevent: mission-event\ndata: {"a":'), []);
-  const frames = decoder.push('1}\n\nid: 8\nevent: mission-event\ndata: line1\ndata: line2\n\n');
-  assert.deepEqual(frames, [
-    { id: "7", event: "mission-event", data: '{"a":1}' },
-    { id: "8", event: "mission-event", data: "line1\nline2" },
-  ]);
-  // A CRLF pair split across two reads is normalized, never two line breaks.
-  assert.deepEqual(decoder.push("id: 9\r"), []);
-  assert.deepEqual(decoder.push("\nevent: mission-event\r\ndata: x\r\n\r\n"), [
-    { id: "9", event: "mission-event", data: "x" },
-  ]);
-});
 
 test("live events merge with persisted detail events, ordered and de-duplicated", () => {
   const persisted = event("mission.created");

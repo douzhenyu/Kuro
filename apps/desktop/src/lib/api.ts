@@ -1,3 +1,4 @@
+import { createParser } from "eventsource-parser";
 import { isTerminalMissionEventType, missionEventSchema } from "@kuro/core";
 import type {
   AgentDefinition,
@@ -610,26 +611,34 @@ export function createKuroApiClient(
           }
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
-          const frames = createSseDecoder();
           let terminal = false;
           let cleanEnd = false;
+          // ADR-0010: a maintained SSE parser instead of hand-rolled framing.
+          const parser = createParser({
+            onEvent: (message) => {
+              if (message.event === "mission-stream-end") {
+                cleanEnd = true;
+                return;
+              }
+              if (
+                message.event !== "mission-event" ||
+                message.data.length === 0
+              ) {
+                return;
+              }
+              const parsed = parseMissionEventFrame(message.data);
+              if (parsed === null) return;
+              if (isTerminalMissionEventType(parsed.type)) terminal = true;
+              handlers.onEvent(parsed);
+            },
+          });
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
-            for (const frame of frames.push(decoder.decode(value, { stream: true }))) {
-              if (frame.event === "mission-stream-end") {
-                cleanEnd = true;
-                continue;
-              }
-              if (frame.event !== "mission-event" || frame.data.length === 0) {
-                continue;
-              }
-              const parsed = parseMissionEventFrame(frame.data);
-              if (parsed === null) continue;
-              if (isTerminalMissionEventType(parsed.type)) terminal = true;
-              handlers.onEvent(parsed);
-            }
+            parser.feed(decoder.decode(value, { stream: true }));
           }
+          // Flush any trailing multibyte character from the decoder.
+          parser.feed(decoder.decode());
           if (!closed) {
             handlers.onClose?.(terminal || cleanEnd ? "terminal" : "ended");
           }
@@ -793,56 +802,4 @@ function parseMissionEventFrame(data: string): MissionEvent | null {
   }
   const result = missionEventSchema.safeParse(parsed);
   return result.success ? result.data : null;
-}
-
-export interface SseFrame {
-  id: string | null;
-  event: string | null;
-  data: string;
-}
-
-/**
- * A streaming Server-Sent Events decoder. It never throws on a partial frame:
- * the caller feeds decoded chunks and receives only complete frames, so a
- * multi-byte character or a half-written `data:` line split across TCP reads is
- * reassembled instead of corrupting the Mission stream.
- */
-export function createSseDecoder(): { push(chunk: string): SseFrame[] } {
-  let buffer = "";
-  return {
-    push(chunk) {
-      buffer += chunk;
-      // Normalize CRLF once the whole chunk is in the buffer, so a split
-      // `\r\n` pair is never mistaken for two line breaks.
-      buffer = buffer.replace(/\r\n/g, "\n");
-      const frames: SseFrame[] = [];
-      let boundary = buffer.indexOf("\n\n");
-      while (boundary >= 0) {
-        const raw = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        const frame = parseFrame(raw);
-        if (frame !== null) frames.push(frame);
-        boundary = buffer.indexOf("\n\n");
-      }
-      return frames;
-    },
-  };
-}
-
-function parseFrame(raw: string): SseFrame | null {
-  let id: string | null = null;
-  let event: string | null = null;
-  const data: string[] = [];
-  for (const line of raw.split("\n")) {
-    if (line.length === 0 || line.startsWith(":")) continue;
-    const colon = line.indexOf(":");
-    const field = colon === -1 ? line : line.slice(0, colon);
-    const rawValue = colon === -1 ? "" : line.slice(colon + 1);
-    const value = rawValue.startsWith(" ") ? rawValue.slice(1) : rawValue;
-    if (field === "id") id = value;
-    else if (field === "event") event = value;
-    else if (field === "data") data.push(value);
-  }
-  if (data.length === 0) return null;
-  return { id, event, data: data.join("\n") };
 }
