@@ -1557,35 +1557,62 @@ test("the sandbox refuses untrusted real-mode runs without OS-level isolation", 
   }
 });
 
-test("macOS Seatbelt denies outside reads, writes, and TCP even WITHOUT --permission", async (t) => {
-  const { seatbeltAvailable, seatbeltProfile } = await import(
+test("macOS Seatbelt denies arbitrary outside reads, writes, and TCP even WITHOUT --permission", async (t) => {
+  const { bwrapArgs, seatbeltAvailable, seatbeltProfile } = await import(
     "../src/benchmark/sandbox.ts"
   );
+  // Also assert Linux bwrap builds a default-deny --tmpfs / mount namespace (never --ro-bind / /).
+  const linuxArgs = bwrapArgs("/tmp/kuro-verify-sample", ["--version"]);
+  assert.ok(linuxArgs.includes("--tmpfs"), "bwrap must mount an empty root tmpfs");
+  assert.ok(linuxArgs.includes("--unshare-net"), "bwrap must isolate network namespace");
+  const roBindAllIndex = linuxArgs.findIndex(
+    (arg, i) => arg === "--ro-bind" && linuxArgs[i + 1] === "/" && linuxArgs[i + 2] === "/",
+  );
+  assert.equal(roBindAllIndex, -1, "bwrap must never expose the entire host root via --ro-bind / /");
+
   if (!seatbeltAvailable()) {
     t.skip("Seatbelt is only available on macOS");
     return;
   }
   const { spawn } = await import("node:child_process");
   const { once } = await import("node:events");
+  const net = await import("node:net");
   const root = await makeTempDir("seatbelt-kernel-denial");
+  const outside = await makeTempDir("seatbelt-outside-secret");
+  t.after(() => removeDir(outside));
   t.after(() => removeDir(root));
+  const outsideSecret = path.join(outside, "secret.txt");
+  await writeFile(outsideSecret, "do-not-read", "utf8");
   const profile = path.join(root, ".kuro-seatbelt.sb");
-  await writeFile(
-    profile,
-    seatbeltProfile({ ...(process.env.HOME ? { home: process.env.HOME } : {}) }),
-    "utf8",
-  );
+  const profileText = seatbeltProfile({ root });
+  assert.ok(!profileText.includes("(allow file-read*)"), "Seatbelt profile must not contain a global read wildcard");
+  await writeFile(profile, profileText, "utf8");
+
+  let connections = 0;
+  const server = net.createServer((socket) => {
+    connections += 1;
+    socket.destroy();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const addr = server.address();
+  assert.ok(addr !== null && typeof addr !== "string");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
   const probe = path.join(root, "probe.mjs");
   await writeFile(
     probe,
     `import fs from "node:fs";
      const out = {};
-     try { fs.readFileSync("/etc/passwd"); out.read = "ALLOWED"; } catch (error) { out.read = error.code; }
+     try { fs.readFileSync("/etc/passwd"); out.etcRead = "ALLOWED"; } catch (error) { out.etcRead = error.code; }
+     try { fs.readFileSync(${JSON.stringify(outsideSecret)}); out.outsideRead = "ALLOWED"; } catch (error) { out.outsideRead = error.code; }
      try { fs.writeFileSync(${JSON.stringify(path.join(root, "written.txt"))}, "x"); out.write = "ALLOWED"; } catch (error) { out.write = error.code; }
      try {
        const net = await import("node:net");
        out.tcp = await new Promise((resolve) => {
-         const socket = net.connect({ host: "127.0.0.1", port: 9 });
+         const socket = net.connect({ host: "127.0.0.1", port: ${addr.port} });
          const timer = setTimeout(() => { socket.destroy(); resolve("timeout"); }, 3000);
          socket.once("connect", () => { clearTimeout(timer); socket.destroy(); resolve("ALLOWED"); });
          socket.once("error", (error) => { clearTimeout(timer); resolve(error.code); });
@@ -1595,7 +1622,7 @@ test("macOS Seatbelt denies outside reads, writes, and TCP even WITHOUT --permis
     "utf8",
   );
 
-  // No `--permission` here: the OS layer alone must deny all three.
+  // No `--permission` here: the OS Seatbelt layer alone must deny all four.
   const child = spawn(
     "/usr/bin/sandbox-exec",
     ["-f", profile, process.execPath, probe],
@@ -1615,9 +1642,11 @@ test("macOS Seatbelt denies outside reads, writes, and TCP even WITHOUT --permis
   assert.ok(line, `the probe must report: ${stdout} ${stderr}`);
   const observed = JSON.parse(line.slice("KERNEL ".length)) as Record<string, string>;
   // Kernel-level denials: EPERM from Seatbelt, not a Node permission error.
-  assert.equal(observed.read, "EPERM", "an outside read must be kernel-denied");
+  assert.equal(observed.etcRead, "EPERM", "/etc/passwd must be kernel-denied");
+  assert.equal(observed.outsideRead, "EPERM", "arbitrary outside host files must be kernel-denied");
   assert.equal(observed.write, "EPERM", "a write inside the verify dir must be denied");
-  assert.notEqual(observed.tcp, "ALLOWED", "TCP must never connect");
+  assert.equal(observed.tcp, "EPERM", "live loopback TCP must be kernel-denied (not timeout)");
+  assert.equal(connections, 0, "Seatbelt must prevent any connection to the live listener");
   assert.equal(
     await (await import("node:fs/promises")).stat(path.join(root, "written.txt")).then(
       () => true,

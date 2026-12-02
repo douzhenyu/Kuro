@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,28 +14,28 @@ import path from "node:path";
  * nothing in a delivered module should ever be able to touch either.
  *
  * Every verification therefore runs in a separate `node` process, behind FOUR
- * layers, each of which independently denies the same class of access:
+ * layers:
  *
  * 1. **A minimal environment** — no `KURO_*`, no provider API keys, no tokens.
  * 2. **`--permission`** — read access to the throwaway verification directory and
- *    nothing else. No write, child-process, or worker permission is granted, and
- *    Node's network permission is not granted either (a `net.connect` or `fetch`
- *    is refused with `ERR_ACCESS_DENIED`).
- * 3. **A preloaded runtime guard** — `fetch`, `WebSocket`, and `EventSource` are
- *    replaced with throwing stubs, so even a future Node that relaxes the
- *    permission model still cannot reach the network by the common APIs.
- * 4. **macOS Seatbelt** (when `/usr/bin/sandbox-exec` exists) — a profile that
- *    denies `network*` and `file-write*` at the OS level, so a native addon or an
- *    API the runtime guard misses is still confined. Host READS are intentionally
- *    NOT denied here: Node may itself live under `$HOME` (nvm/volta), so denying
- *    every read below `$HOME` would break Node's own startup. Reads are the
- *    Node `--permission` layer's job, and that layer is platform-independent.
- *
- * Only layer 2 is available on every platform; layers 3 and 4 are defense in
- * depth, and `sandboxIsolationReport()` records which ones were active for a run.
- * None of these is a general-purpose hostile-code sandbox against the same OS
- * user (that is out of scope, as in ADR-0012), but a delivered benchmark module
- * can neither read host files, nor write, nor spawn a process, nor open a socket.
+ *    nothing else; no write or worker permission is granted (child processes only
+ *    where `node --test` requires them). Node 24's `--permission` is defense in
+ *    depth for trusted code, not an OS network or hostile-code boundary.
+ * 3. **A preloaded runtime guard** — `fetch`, `WebSocket`, `EventSource`, and the
+ *    shared `net`/`tls`/`dgram`/`http`/`https`/`dns` entry points throw before
+ *    opening a socket on every platform (including Linux CI).
+ * 4. **An OS-level default-deny sandbox** —
+ *    - **macOS (`sandbox-exec`)**: a `(deny default)` Seatbelt profile with no
+ *      wildcard read allow; it permits only the system libraries, Node's own
+ *      runtime prefix, and the canonical verification directory (read-only),
+ *      while kernel-denying `network*`, all filesystem writes outside `/dev`,
+ *      and every other host file read (`$HOME`, `/etc/passwd`, other temp dirs).
+ *    - **Linux (`bwrap` / bubblewrap)**: `--tmpfs /` with explicit read-only
+ *      system/Node/`<verifyDir>` binds plus `--unshare-net --unshare-pid`, so
+ *      host files outside `<verifyDir>` do not exist in the mount namespace,
+ *      nothing is writable, and the network namespace is empty.
+ *    Untrusted (`--real`) verification **fails closed** (`SandboxUnavailableError`)
+ *    when neither OS sandbox is available.
  *
  * A hard wall-clock timeout escalates to a process-group SIGKILL.
  *
@@ -55,12 +55,11 @@ export function seatbeltAvailable(): boolean {
 let bwrapProbe: boolean | undefined;
 
 /**
- * True when `bubblewrap` can build a filesystem + network sandbox.
+ * True when `bubblewrap` can build a default-deny mount + network sandbox.
  *
- * `bwrap --unshare-net --ro-bind / / --tmpfs /tmp` gives the child a read-only
- * view of the host filesystem and an EMPTY network namespace. That is real kernel
- * isolation for BOTH filesystem and network, which bare `unshare -r -n` is not
- * (it only isolates the network).
+ * `--tmpfs /` with explicit read-only system/runtime binds plus `--unshare-net`
+ * gives real kernel isolation for BOTH host filesystem reads/writes and network.
+ * Bare `unshare -r -n` isolates only the network and is not accepted.
  */
 export function bwrapAvailable(): boolean {
     if (bwrapProbe !== undefined) return bwrapProbe;
@@ -71,7 +70,26 @@ export function bwrapAvailable(): boolean {
     try {
         const probe = spawnSync(
             "bwrap",
-            ["--unshare-net", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true"],
+            [
+                "--unshare-net",
+                "--unshare-pid",
+                "--die-with-parent",
+                "--tmpfs",
+                "/",
+                "--ro-bind-try",
+                "/usr",
+                "/usr",
+                "--ro-bind-try",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+                "--ro-bind-try",
+                "/bin",
+                "/bin",
+                "/bin/true",
+            ],
             { stdio: "ignore", timeout: 3_000 },
         );
         bwrapProbe = probe.status === 0;
@@ -88,14 +106,7 @@ export function bwrapAvailable(): boolean {
  */
 let unshareProbe: boolean | undefined;
 
-/**
- * True when `unshare -r -n` can create a user + network namespace.
- *
- * `-r` maps the caller to root inside a new user namespace (no root required on
- * hosts that allow unprivileged user namespaces, which is the Ubuntu CI default),
- * and `-n` gives the child an EMPTY network namespace: no interfaces at all, not
- * even loopback. That is kernel-enforced network isolation on Linux.
- */
+/** True when bare `unshare -r -n` works (probed only for diagnostics; never accepted as OS sandbox). */
 export function unshareAvailable(): boolean {
     if (unshareProbe !== undefined) return unshareProbe;
     if (process.platform !== "linux") {
@@ -133,92 +144,132 @@ export class SandboxUnavailableError extends Error {
         super(
             "Refusing to execute model-written benchmark code without OS-level isolation: " +
                 "this host has neither macOS `sandbox-exec` nor a working Linux " +
-                "`unshare -r -n`. Install/enable one (on Linux, allow unprivileged user " +
-                "namespaces), or run the deterministic `fake` mode instead.",
+                "`bwrap` (bubblewrap) mount+network sandbox. Install/enable one, " +
+                "or run the deterministic `fake` mode instead.",
         );
         this.name = "SandboxUnavailableError";
     }
 }
 
-/**
- * The Seatbelt profile used on macOS: allow everything (Node must load its
- * libraries) except network access and filesystem writes.
- */
-/**
- * Paths a verification child must never read, even though Node needs broad read
- * access to start (dyld caches, ICU data, and — for an nvm/volta install — the
- * Node runtime itself under `$HOME`).
- *
- * Seatbelt's rule resolution makes a "deny everything except <verifyDir>" read
- * policy impossible to combine with Node's own startup reads, so read confinement
- * for arbitrary host files is Node `--permission --allow-fs-read=<verifyDir>`'s
- * job. Seatbelt additionally denies NETWORK and WRITES outright, and these
- * credential/system paths at the kernel level as defense in depth.
- */
-export function seatbeltDeniedReadPaths(home?: string): string[] {
-    const paths = [
-        "/etc/passwd",
-        "/etc/shadow",
-        "/etc/hosts",
-        "/etc/ssh",
-        "/private/etc/passwd",
-    ];
-    if (home !== undefined) {
-        for (const relative of [".ssh", ".aws", ".gnupg", ".config", ".netrc", ".npmrc"]) {
-            paths.push(`${home}/${relative}`);
-        }
+function resolvedNodePrefixes(): string[] {
+    const prefixes = new Set<string>();
+    prefixes.add(path.dirname(path.dirname(process.execPath)));
+    try {
+        prefixes.add(path.dirname(path.dirname(realpathSync(process.execPath))));
+    } catch {
+        // Keep the unresolved prefix when realpath fails.
     }
-    return paths;
+    return [...prefixes];
 }
 
 /**
  * The macOS Seatbelt profile.
  *
- * `(deny default)` with explicit allows for exactly what a Node process needs to
- * start (its own runtime, dyld caches, system libraries, mach/ipc services, and
- * writes to `/dev`), plus `(deny network*)` and `(deny file-write*)`. The
- * credential/system read denies are appended LAST-but-before-the-generic-read
- * allow? No: a `deny` beats a `subpath` allow in Seatbelt, so they are emitted
- * before the generic read allow and win for those paths.
+ * Strictly `(deny default)` with NO global `(allow file-read*)` wildcard:
+ * only the system runtime directories, Node's own prefix, and the canonical
+ * verification `root` are readable; writes outside `/dev`, all `network*`, and
+ * all arbitrary host reads (`$HOME`, `/etc/passwd`, other temp dirs, repos) are
+ * kernel-denied with `EPERM`.
  */
-export function seatbeltProfile(options: { home?: string } = {}): string {
-    const home = options.home;
-    const denied = seatbeltDeniedReadPaths(home);
-    const nodePrefix = path.dirname(path.dirname(process.execPath));
-    const allows = [
+export function seatbeltProfile(options: { root?: string } = {}): string {
+    const readSubpaths = [
+        "/System",
+        "/usr/lib",
+        "/usr/share",
+        "/Library",
+        "/dev",
+        "/private/var/db",
+        "/opt/homebrew",
+        "/usr/local",
+        ...resolvedNodePrefixes(),
+    ];
+    if (options.root !== undefined) {
+        readSubpaths.push(options.root);
+        try {
+            const canonical = realpathSync(options.root);
+            if (canonical !== options.root) readSubpaths.push(canonical);
+        } catch {
+            // Keep provided root when not yet materialized.
+        }
+    }
+    const uniqueSubpaths = [...new Set(readSubpaths)];
+    return [
+        "(version 1)",
+        "(deny default)",
         "(allow process*)",
         "(allow sysctl*)",
         "(allow mach*)",
         "(allow ipc*)",
+        "(allow file-read-metadata)",
+        "(allow file-map-executable)",
+        "(allow file-ioctl (subpath \"/dev\"))",
+        `(allow file-read* ${uniqueSubpaths.map((entry) => `(subpath ${JSON.stringify(entry)})`).join(" ")} (literal "/") (literal "/private/etc/localtime"))`,
         "(allow file-write-data (subpath \"/dev\"))",
-        // Node's own runtime (Homebrew, /usr/local, or an nvm prefix).
-        `(allow file-read* (subpath ${JSON.stringify(nodePrefix)}))`,
-        ...denied.map((entry) => `(deny file-read-data (literal ${JSON.stringify(entry)}))`),
-        ...denied
-            .filter((entry) => !entry.endsWith(".ssh"))
-            .map((entry) => `(deny file-read-data (subpath ${JSON.stringify(entry)}))`),
-        // Everything else Node may read (system libraries, ICU data, dyld cache).
-        "(allow file-read*)",
-    ];
-    return [
-        "(version 1)",
-        "(deny default)",
-        ...allows,
         "(deny network*)",
         "",
     ].join("\n");
 }
 
 /**
+ * Builds the `bwrap` argv for a Linux default-deny mount + network sandbox.
+ *
+ * Starts from an empty `--tmpfs /` and read-only binds ONLY the minimal system
+ * runtime directories, Node's own prefix, and the canonical verification `root`,
+ * so `$HOME`, `/etc/passwd`, other temp dirs, and host repos do not exist inside
+ * the child's mount namespace.
+ */
+export function bwrapArgs(root: string, nodeArgs: readonly string[]): string[] {
+    const systemBinds = [
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/bin",
+        "/sbin",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+        "/etc/localtime",
+    ];
+    const args: string[] = [
+        "--unshare-net",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--tmpfs",
+        "/",
+    ];
+    for (const target of systemBinds) {
+        args.push("--ro-bind-try", target, target);
+    }
+    for (const prefix of resolvedNodePrefixes()) {
+        if (!systemBinds.some((base) => prefix === base || prefix.startsWith(`${base}/`))) {
+            args.push("--ro-bind-try", prefix, prefix);
+        }
+    }
+    args.push(
+        "--ro-bind",
+        root,
+        root,
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--chdir",
+        root,
+        process.execPath,
+        ...nodeArgs,
+    );
+    return args;
+}
+
+/**
  * The runtime guard preloaded into every verification child (ALL platforms).
  *
- * Node's `--permission` model denies network on Node 24+, but that alone is not a
- * documented hostile-code boundary and it is not the only way to reach a socket.
- * This guard patches the SHARED CommonJS exports of the network modules — which
- * ESM `import` sees, because a Node builtin's ESM namespace forwards to the same
- * exports object — so `net.connect`, `tls.connect`, `http/https.request`,
- * `dgram` sockets, and `dns` lookups all throw BEFORE opening a socket, on macOS
- * and on Linux CI alike.
+ * Node 24's `--permission` model does NOT deny network access and is not a
+ * hostile-code boundary. This guard patches the SHARED CommonJS exports of the
+ * network modules — which ESM `import` sees, because a Node builtin's ESM
+ * namespace forwards to the same exports object — so `net.connect`, `tls.connect`,
+ * `http/https.request`, `dgram` sockets, and `dns` lookups all throw BEFORE
+ * opening a socket, on macOS and on Linux CI alike.
  */
 export const NETWORK_GUARD_SOURCE = `import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
@@ -403,15 +454,10 @@ export async function runInSandbox(
       throw new SandboxUnavailableError();
     }
     if (osSandbox === "seatbelt") {
-      // Layer 4a (macOS): OS-level denial of network, writes, and credential reads.
+      // Layer 4a (macOS): default-deny OS Seatbelt confining reads to system/Node/root,
+      // denying all writes outside /dev, and denying all network*.
       const profileFile = path.join(root, ".kuro-seatbelt.sb");
-      await writeFile(
-        profileFile,
-        seatbeltProfile({
-          ...(process.env.HOME ? { home: process.env.HOME } : {}),
-        }),
-        "utf8",
-      );
+      await writeFile(profileFile, seatbeltProfile({ root }), "utf8");
       // The wrapped run is the run: if Seatbelt itself refuses, the evidence
       // says so instead of silently falling back to the weaker layers.
       return await runNode({
@@ -423,28 +469,12 @@ export async function runInSandbox(
       });
     }
     if (osSandbox === "bwrap") {
-      // Layer 4b (Linux): read-only host filesystem, private writable /tmp, and
-      // an empty network namespace.
+      // Layer 4b (Linux): empty --tmpfs / with explicit read-only system/Node/root
+      // binds, private PID namespace, and an empty network namespace.
       return await runNode({
         cwd: root,
         executable: "bwrap",
-        args: [
-          // An empty network namespace, a read-only view of the whole host
-          // filesystem (so the verification directory stays visible and nothing
-          // can be written), and a private PID namespace.
-          "--unshare-net",
-          "--unshare-pid",
-          "--die-with-parent",
-          "--ro-bind",
-          "/",
-          "/",
-          "--dev",
-          "/dev",
-          "--proc",
-          "/proc",
-          process.execPath,
-          ...nodeArgs,
-        ],
+        args: bwrapArgs(root, nodeArgs),
         timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
         reportViaIpc: options.reportViaIpc ?? false,
       });
