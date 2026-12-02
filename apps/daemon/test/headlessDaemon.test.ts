@@ -300,7 +300,7 @@ test("a headless Daemon starts without Tauri, serves HTTP and SSE, and shuts dow
   await waitForStdout(daemon, "Control token file:");
   // `Harnesses:` is a LATER banner line: wait for it before asserting on it so
   // the check never races the pipe.
-  await waitForStdout(daemon, "Harnesses:");
+  await waitForStdout(daemon, /Harnesses:[^\n]*\n/);
   // `KURO_HARNESS_DISCOVERY=none` really means no host probe ran: no Harness
   // reports a version, so the deterministic suite may spawn this real entry
   // point without ever executing a host coding CLI (ADR-0014).

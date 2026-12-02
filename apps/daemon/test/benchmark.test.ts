@@ -771,7 +771,10 @@ test("barrel sum", () => {
     ]),
   );
   assert.equal(zeroTestResult.passed, false, zeroTestResult.detail);
-  assert.match(zeroTestResult.detail, /at least one passing case|failed/i);
+  assert.match(
+    zeroTestResult.detail,
+    /at least one passing case|passed test case|failed|proves nothing/i,
+  );
 
   // A test that HANGS on the broken helper must not count as catching the mutant.
   const hangingOnWrong = `import test from "node:test";
@@ -788,6 +791,53 @@ test("hangs", () => {
     ]),
   );
   assert.equal(hungResult.passed, false, hungResult.detail);
+
+  // A JSDoc block attached to `function add` that is exported AS `sum` is the
+  // same documented export (the AST follows the local identifier).
+  const aliasedExport = `/**
+ * Adds two numbers.
+ */
+function add(a: number, b: number): number {
+  return a + b;
+}
+export { add as sum };
+`;
+  const aliasedResult = await helper.verify(
+    new Map([["src/math.ts", aliasedExport]]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(aliasedResult.passed, true, aliasedResult.detail);
+
+  // A test that registers a case and then THROWS at module load is rejected: its
+  // registration never became a verified assertion.
+  const registersThenThrows = `import test from "node:test";
+test("looks fine", () => {});
+throw new Error("boom at module load");
+`;
+  const registersThenThrowsResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", registersThenThrows],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(registersThenThrowsResult.passed, false, registersThenThrowsResult.detail);
+
+  // An assertion-free test that only "fails" on the mutant through a dynamic
+  // import error is not catching the mutant.
+  const importOnlyFailure = `import test from "node:test";
+test("imports something optional", async () => {
+  await import("../src/does-not-exist.ts");
+});
+`;
+  const importOnlyResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", importOnlyFailure],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(importOnlyResult.passed, false, importOnlyResult.detail);
 
   // A JSDoc block attached to `function sum` when `sum` is exported SEPARATELY is
   // the same documented export and must pass.
@@ -891,7 +941,7 @@ test("never runs", () => {});
   assert.equal(crashingResult.passed, false, crashingResult.detail);
   assert.match(
     crashingResult.detail,
-    /at least one passing case|without a failing test case|does not fail|failed:/i,
+    /at least one passing case|passed test case|without a failing test case|does not fail|failed/i,
   );
 
   // A subprocess that prints a success report and then exits non-zero is NOT a
@@ -1131,13 +1181,20 @@ test("task assignment is global-priority and exclusive", async () => {
   assert.equal(ambiguous.get("sum-helper"), undefined);
   assert.equal(ambiguous.get("sum-surface"), "daemon-ambiguous");
 
-  // A Task whose files belong exclusively to another spec cannot be claimed by a
-  // mere id mention.
-  const conflicting = assign([
-    task("daemon-stolen", "Task sum-helper: but actually the surface", ["src/index.ts"]),
-  ]);
-  assert.equal(conflicting.get("sum-helper"), undefined);
-  assert.equal(conflicting.get("sum-surface"), "daemon-stolen");
+  // Delivered evidence outranks a declaration: the Task that DELIVERED
+  // `src/index.ts` takes `sum-surface`, even though this earlier Task declared
+  // that path and the `sum-helper` id (and delivered nothing).
+  const conflicting = assign(
+    [
+      task("daemon-stolen", "Task sum-helper: but actually the surface", ["src/index.ts"]),
+      task("daemon-real", "Do the surface", ["src/index.ts"]),
+    ],
+    { "daemon-real": ["src/index.ts"] },
+  );
+  assert.equal(conflicting.get("sum-surface"), "daemon-real");
+  // The undelivered Task may still take the id it actually declared, in the
+  // fallback phase, so no suite Task is left unassigned by a mere declaration.
+  assert.equal(conflicting.get("sum-helper"), "daemon-stolen");
 
   // (g) A Task that only DECLARED a file it never delivered must not steal it
   // from the Task that actually delivered that file.
@@ -1473,7 +1530,7 @@ test("the sandbox refuses untrusted real-mode runs without OS-level isolation", 
   // The detected OS sandbox on this host is reported honestly, and a real-mode
   // run through the real detection path succeeds wherever one exists.
   const detected = detectOsSandbox();
-  assert.ok(detected === null || detected === "seatbelt" || detected === "unshare");
+  assert.ok(detected === null || detected === "seatbelt" || detected === "bwrap");
   if (detected !== null) {
     const hardened = await runInSandbox({
       files,
@@ -1489,6 +1546,84 @@ test("the sandbox refuses untrusted real-mode runs without OS-level isolation", 
   }
 
   // The Linux path uses `unshare -r -n`; on a macOS host it must not be claimed.
-  const { unshareAvailable } = await import("../src/benchmark/sandbox.ts");
-  if (process.platform !== "linux") assert.equal(unshareAvailable(), false);
+  const { bwrapAvailable, unshareAvailable } = await import(
+    "../src/benchmark/sandbox.ts"
+  );
+  // Only a REAL sandbox (macOS Seatbelt / Linux bubblewrap) counts as the OS
+  // layer; bare `unshare -r -n` isolates only the network and is not used.
+  if (process.platform !== "linux") {
+    assert.equal(bwrapAvailable(), false);
+    assert.equal(unshareAvailable(), false);
+  }
+});
+
+test("macOS Seatbelt denies outside reads, writes, and TCP even WITHOUT --permission", async (t) => {
+  const { seatbeltAvailable, seatbeltProfile } = await import(
+    "../src/benchmark/sandbox.ts"
+  );
+  if (!seatbeltAvailable()) {
+    t.skip("Seatbelt is only available on macOS");
+    return;
+  }
+  const { spawn } = await import("node:child_process");
+  const { once } = await import("node:events");
+  const root = await makeTempDir("seatbelt-kernel-denial");
+  t.after(() => removeDir(root));
+  const profile = path.join(root, ".kuro-seatbelt.sb");
+  await writeFile(
+    profile,
+    seatbeltProfile({ ...(process.env.HOME ? { home: process.env.HOME } : {}) }),
+    "utf8",
+  );
+  const probe = path.join(root, "probe.mjs");
+  await writeFile(
+    probe,
+    `import fs from "node:fs";
+     const out = {};
+     try { fs.readFileSync("/etc/passwd"); out.read = "ALLOWED"; } catch (error) { out.read = error.code; }
+     try { fs.writeFileSync(${JSON.stringify(path.join(root, "written.txt"))}, "x"); out.write = "ALLOWED"; } catch (error) { out.write = error.code; }
+     try {
+       const net = await import("node:net");
+       out.tcp = await new Promise((resolve) => {
+         const socket = net.connect({ host: "127.0.0.1", port: 9 });
+         const timer = setTimeout(() => { socket.destroy(); resolve("timeout"); }, 3000);
+         socket.once("connect", () => { clearTimeout(timer); socket.destroy(); resolve("ALLOWED"); });
+         socket.once("error", (error) => { clearTimeout(timer); resolve(error.code); });
+       });
+     } catch (error) { out.tcp = error.code; }
+     console.log("KERNEL " + JSON.stringify(out));`,
+    "utf8",
+  );
+
+  // No `--permission` here: the OS layer alone must deny all three.
+  const child = spawn(
+    "/usr/bin/sandbox-exec",
+    ["-f", profile, process.execPath, probe],
+    { cwd: root, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", (chunk: Buffer | string) => {
+    stdout += chunk.toString();
+  });
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    stderr += chunk.toString();
+  });
+  const [code] = await once(child, "exit");
+  assert.equal(code, 0, `${stdout} ${stderr}`);
+  const line = stdout.split("\n").find((entry) => entry.startsWith("KERNEL "));
+  assert.ok(line, `the probe must report: ${stdout} ${stderr}`);
+  const observed = JSON.parse(line.slice("KERNEL ".length)) as Record<string, string>;
+  // Kernel-level denials: EPERM from Seatbelt, not a Node permission error.
+  assert.equal(observed.read, "EPERM", "an outside read must be kernel-denied");
+  assert.equal(observed.write, "EPERM", "a write inside the verify dir must be denied");
+  assert.notEqual(observed.tcp, "ALLOWED", "TCP must never connect");
+  assert.equal(
+    await (await import("node:fs/promises")).stat(path.join(root, "written.txt")).then(
+      () => true,
+      () => false,
+    ),
+    false,
+    "nothing may have been written",
+  );
 });

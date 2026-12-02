@@ -1,5 +1,7 @@
+import ts from "typescript";
 import {
   REPORT_PREFIX,
+  TEST_EVENT_MESSAGE,
   parseReport,
   runInSandbox,
   type SandboxFile,
@@ -118,155 +120,131 @@ const SUM_BROKEN = `export function sum(a: number, b: number): number {
 }
 `;
 
-/** One lexical comment found by `analyzeSource`. */
-interface SourceComment {
-  start: number;
-  end: number;
-  /** True for a block comment whose body starts with `*` (i.e. `/**`). */
-  doc: boolean;
-  /** The comment's raw text without its delimiters. */
-  text: string;
-}
-
 /**
- * Lexes a TypeScript/JavaScript source into "code with comments blanked out".
+ * True when `node` carries a `/** ... *\/` block comment as its leading comment.
  *
- * A regex over the raw text cannot tell a real JSDoc block from the same
- * characters inside `// /** ... */` or inside a string literal. This scanner
- * walks the source once, removes line comments, string/template literals, and
- * block comments from the code skeleton, and records every block comment with its
- * exact span. Only a block comment that the lexer recognises as `/**` counts as
- * documentation.
+ * TypeScript's own comment scanner is used, so the same characters inside a
+ * `//` line comment or a string literal can never count as documentation.
  */
-export function analyzeSource(source: string): {
-  skeleton: string;
-  comments: SourceComment[];
-} {
-  const skeleton = source.split("");
-  const comments: SourceComment[] = [];
-  const blank = (from: number, to: number): void => {
-    for (let index = from; index < to; index += 1) skeleton[index] = " ";
-  };
-
-  let index = 0;
-  while (index < source.length) {
-    const char = source[index];
-    const next = source[index + 1];
-    if (char === "/" && next === "/") {
-      const lineEnd = source.indexOf("\n", index);
-      const end = lineEnd === -1 ? source.length : lineEnd;
-      blank(index, end);
-      index = end;
-      continue;
-    }
-    if (char === "/" && next === "*") {
-      const close = source.indexOf("*/", index + 2);
-      const end = close === -1 ? source.length : close + 2;
-      const text = source.slice(index + 2, Math.max(index + 2, end - 2));
-      comments.push({ start: index, end, doc: text.startsWith("*"), text });
-      // Keep ONE sentinel at the comment start so a "previous non-space token"
-      // walk can find it, and blank the rest of the comment.
-      skeleton[index] = "\u0000";
-      blank(index + 1, end);
-      index = end;
-      continue;
-    }
-    if (char === '"' || char === "'" || char === "`") {
-      // Consume the literal, honouring escapes. A template literal's `${...}` may
-      // contain code, but for this validator's purpose (looking for `export` and
-      // JSDoc) treating the whole literal as opaque is the conservative choice:
-      // nothing inside a string can document or declare an export.
-      let cursor = index + 1;
-      while (cursor < source.length) {
-        const current = source[cursor];
-        if (current === "\\") {
-          cursor += 2;
-          continue;
-        }
-        if (current === char) {
-          cursor += 1;
-          break;
-        }
-        cursor += 1;
-      }
-      blank(index, cursor);
-      index = cursor;
-      continue;
-    }
-    index += 1;
-  }
-  return { skeleton: skeleton.join(""), comments };
+function hasJsDocLeading(
+  sourceFile: ts.SourceFile,
+  source: string,
+  node: ts.Node,
+): boolean {
+  const ranges = ts.getLeadingCommentRanges(source, node.getFullStart()) ?? [];
+  return ranges.some((range) => {
+    if (range.kind !== ts.SyntaxKind.MultiLineCommentTrivia) return false;
+    const text = source.slice(range.pos, range.end);
+    return text.startsWith("/**") && !text.startsWith("/**/");
+  });
 }
 
-/** True when `text` (a code skeleton) is whitespace only. */
-function isBlank(text: string): boolean {
-  return text.trim().length === 0;
+/** True when a declaration carries the `export` modifier. */
+function hasExportModifier(node: ts.Node): boolean {
+  const modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+  return (modifiers ?? []).some(
+    (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword,
+  );
+}
+
+/** The identifiers a top-level declaration binds. */
+function declaredNames(node: ts.Node): string[] {
+  if (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) {
+    return node.name === undefined ? [] : [node.name.text];
+  }
+  if (ts.isVariableStatement(node)) {
+    return node.declarationList.declarations.flatMap((declaration) =>
+      ts.isIdentifier(declaration.name) ? [declaration.name.text] : [],
+    );
+  }
+  return [];
 }
 
 /**
- * A real JSDoc block attached DIRECTLY to the declaration that exports `name`.
+ * A real JSDoc block attached to the declaration that is exported as `name`.
  *
- * The comment must be a `/**` block comment (never the same characters inside a
- * line comment or a string) and the only thing between it and the `export`
- * statement may be whitespace.
+ * Uses the TypeScript AST (ADR-0010) so every export form is handled:
+ * `export function sum`, `export const sum = ...`, `export { add as sum }`,
+ * `export { add as "sum" }`, and a declaration exported separately.
  */
 export function hasDocumentedExport(source: string, name: string): boolean {
-  const { skeleton, comments } = analyzeSource(source);
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const exportPattern = new RegExp(
-    `\\bexport\\s+(?:async\\s+)?(?:function|const|let|var|class)\\s+${escaped}\\b`,
-    "g",
+  const sourceFile = ts.createSourceFile(
+    "verify.ts",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
   );
-  /** True when a doc block is attached directly to the declaration at `index`. */
-  const documentedAt = (index: number): boolean => {
-    let cursor = index - 1;
-    while (
-      cursor >= 0 &&
-      (skeleton[cursor] === " " ||
-        skeleton[cursor] === "\t" ||
-        skeleton[cursor] === "\n" ||
-        skeleton[cursor] === "\r")
-    ) {
-      cursor -= 1;
-    }
-    if (cursor < 0 || skeleton[cursor] !== "\u0000") return false;
-    const comment = comments.find((candidate) => candidate.start === cursor);
-    if (!comment?.doc) return false;
-    return isBlank(source.slice(comment.end, index));
-  };
+  const documentedDeclaration = (localName: string): boolean =>
+    sourceFile.statements.some(
+      (statement) =>
+        declaredNames(statement).includes(localName) &&
+        hasJsDocLeading(sourceFile, source, statement),
+    );
 
-  // The common shape: an inline `export function|const ... sum`.
-  for (const match of skeleton.matchAll(exportPattern)) {
-    if (documentedAt(match.index ?? 0)) return true;
-  }
-  // A declaration exported separately (`function sum(...) {}` +
-  // `export { sum };`) is the same documented export, so a doc block attached to
-  // the declaration counts as well.
-  const separatelyExported = new RegExp(
-    `\\bexport\\s*\\{[^}]*\\b${escaped}\\b[^}]*\\}`,
-  ).test(skeleton);
-  if (!separatelyExported) return false;
-  const declarationPattern = new RegExp(
-    `\\b(?:async\\s+)?(?:function|const|let|var|class)\\s+${escaped}\\b`,
-    "g",
-  );
-  for (const match of skeleton.matchAll(declarationPattern)) {
-    if (documentedAt(match.index ?? 0)) return true;
+  for (const statement of sourceFile.statements) {
+    // `export function sum(...) {}` / `export const sum = ...`
+    if (hasExportModifier(statement)) {
+      if (declaredNames(statement).includes(name)) {
+        if (hasJsDocLeading(sourceFile, source, statement)) return true;
+      }
+    }
+    // `export { add as sum }`, `export { sum }`, `export { add as "sum" }`
+    if (ts.isExportDeclaration(statement) && statement.exportClause) {
+      if (!ts.isNamedExports(statement.exportClause)) continue;
+      for (const element of statement.exportClause.elements) {
+        if (element.name.text !== name) continue;
+        const local = element.propertyName?.text ?? element.name.text;
+        if (documentedDeclaration(local)) return true;
+        // `export { sum }` after a documented local declaration.
+        if (
+          element.propertyName === undefined &&
+          hasJsDocLeading(sourceFile, source, statement)
+        ) {
+          return true;
+        }
+      }
+    }
   }
   return false;
 }
 
 /**
- * True when the module has a default export (`export default ...` or
- * `export { something as default }`). The mutated/canary shim must forward it, or
- * a test that imports `default` would fail for a reason unrelated to `sum`.
+ * True when the module has ANY default export: `export default ...`,
+ * `export default function/class`, `export { x as default }`, and the quoted
+ * `export { x as "default" }` form.
  */
 export function hasDefaultExport(source: string): boolean {
-  const { skeleton } = analyzeSource(source);
-  return (
-    /\bexport\s+default\b/.test(skeleton) ||
-    /\bexport\s*\{[^}]*\bas\s+default\b[^}]*\}/.test(skeleton)
+  const sourceFile = ts.createSourceFile(
+    "verify.ts",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
   );
+  for (const statement of sourceFile.statements) {
+    if (ts.isExportAssignment(statement)) return true;
+    if (
+      (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) &&
+      hasExportModifier(statement)
+    ) {
+      const modifiers = ts.getModifiers(statement) ?? [];
+      if (modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword)) {
+        return true;
+      }
+    }
+    if (ts.isExportDeclaration(statement) && statement.exportClause) {
+      if (!ts.isNamedExports(statement.exportClause)) continue;
+      if (
+        statement.exportClause.elements.some(
+          (element) => element.name.text === "default",
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** The shim body that re-exports everything from the original, then shadows `sum`. */
@@ -281,16 +259,36 @@ function shadowSumShim(original: string, replacement: string): string {
 
 /** True when a real JSDoc block documents the module's exported surface. */
 export function hasDocumentedSurface(source: string): boolean {
-  const { skeleton, comments } = analyzeSource(source);
-  for (const match of skeleton.matchAll(/\bexport\b/g)) {
-    const exportIndex = match.index ?? 0;
-    let cursor = exportIndex - 1;
-    while (cursor >= 0 && (skeleton[cursor] === " " || skeleton[cursor] === "\t" || skeleton[cursor] === "\n" || skeleton[cursor] === "\r")) {
-      cursor -= 1;
+  const sourceFile = ts.createSourceFile(
+    "verify.ts",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  for (const statement of sourceFile.statements) {
+    const exported =
+      hasExportModifier(statement) ||
+      ts.isExportDeclaration(statement) ||
+      ts.isExportAssignment(statement);
+    if (!exported) continue;
+    if (hasJsDocLeading(sourceFile, source, statement)) return true;
+    // `export { sum }` where `sum`'s own declaration is documented.
+    if (
+      ts.isExportDeclaration(statement) &&
+      statement.exportClause &&
+      ts.isNamedExports(statement.exportClause)
+    ) {
+      for (const element of statement.exportClause.elements) {
+        const local = element.propertyName?.text ?? element.name.text;
+        const documented = sourceFile.statements.some(
+          (candidate) =>
+            declaredNames(candidate).includes(local) &&
+            hasJsDocLeading(sourceFile, source, candidate),
+        );
+        if (documented) return true;
+      }
     }
-    if (cursor < 0 || skeleton[cursor] !== "\u0000") continue;
-    const comment = comments.find((candidate) => candidate.start === cursor);
-    if (comment?.doc && isBlank(source.slice(comment.end, exportIndex))) return true;
   }
   return false;
 }
@@ -570,28 +568,26 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       // (`../src/index.ts`); both resolve inside the sandbox.
       const deliveredTree = [...files.entries()];
 
-      // (a) The delivered test must PASS against the delivered helper, and really
-      // execute at least one case. A zero-test file (no `test()` call, or every
-      // registration commented out) exits 0 with `pass 0`, which must NOT pass.
+      // (a) The delivered test must LOAD cleanly, exit 0, and really execute at
+      // least one passing case. A file that throws at load time (even after
+      // registering a test) or registers zero tests must NOT pass.
       const positive = await runSandboxedTests({
         files: deliveredTree,
         label: "the delivered test against the delivered helper",
         mode: context.mode,
       });
       if (!positive.verification.passed) return positive.verification;
-      if (positive.passed < 1 || positive.failed !== 0) {
+      if (positive.passedNames.length < 1) {
         return {
           passed: false,
-          detail: `test/math.test.ts executed ${positive.passed} passing and ${positive.failed} failing case(s); it must execute at least one passing case`,
+          detail:
+            "test/math.test.ts executed no passing test case, so it proves nothing",
         };
       }
 
-      // (b) It must FAIL against a deliberately broken helper. A test file with
-      // no assertions (or only comments) passes both runs, which is exactly the
-      // spoofing this rejects. A TIMEOUT does not count as catching the mutant.
+      // (b) It must FAIL against a deliberately broken helper, and the failure
+      // must be a REAL failing test case — never a module-load/import crash.
       const negative = await runSandboxedTests({
-        // The delivered helper is passed through so the mutant can re-export its
-        // other exports and shadow only `sum`.
         files: deliveredTree,
         helper: SUM_BROKEN,
         label: "the delivered test against a broken helper",
@@ -604,6 +600,12 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
             "test/math.test.ts timed out against a broken helper, so it does not prove its assertions",
         };
       }
+      if (negative.loadError !== null) {
+        return {
+          passed: false,
+          detail: `test/math.test.ts failed to load against a broken helper instead of failing an assertion: ${negative.loadError}`,
+        };
+      }
       if (negative.ok) {
         return {
           passed: false,
@@ -611,37 +613,61 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
             "test/math.test.ts does not fail when sum is broken, so it contains no real assertion",
         };
       }
-      if (negative.failed < 1) {
-        // A non-zero exit can also be a crash (a broken import, a syntax error).
-        // Only a REAL failing test case proves the file contains an assertion.
+      if (negative.failures.length < 1) {
         return {
           passed: false,
           detail:
             "test/math.test.ts exited non-zero against a broken helper without a failing test case, so its failure is not an assertion",
         };
       }
+      // At least one previously-passing case must now fail.
+      const previouslyPassingNowFailing = negative.failures.some((failure) =>
+        positive.passedNames.some((name) => failure.startsWith(`${name}:`)),
+      );
+      if (!previouslyPassingNowFailing) {
+        return {
+          passed: false,
+          detail:
+            "test/math.test.ts fails against a broken helper only through a case that never passed, so its assertions are not what caught the mutant",
+        };
+      }
       return {
         passed: true,
-        detail: `test/math.test.ts executed ${positive.passed} passing case(s) and fails when sum is broken`,
+        detail: `test/math.test.ts executed ${positive.passedNames.length} passing case(s) and a passing case fails when sum is broken`,
       };
     },
   },
 ];
 
 interface SandboxedTestRun {
+  /** True when every executed test passed (used only for the positive run). */
   ok: boolean;
   timedOut: boolean;
-  passed: number;
-  failed: number;
-  /** Present only when the POSITIVE run is acceptable (>=1 pass, 0 fail). */
+  /** Names of the individual test cases that PASSED. */
+  passedNames: string[];
+  /** Failure messages of the individual test cases that FAILED. */
+  failures: string[];
+  /** A file-level load error (the module threw before/while registering). */
+  loadError: string | null;
   verification: TaskVerification;
 }
 
+/** One individual test event forwarded by the sandboxed reporter. */
+interface TestEvent {
+  type?: unknown;
+  name?: unknown;
+  nesting?: unknown;
+  ok?: unknown;
+  message?: unknown;
+}
+
 /**
- * Runs a delivered `node:test` file in the sandbox.
+ * Runs a delivered `node:test` file in the sandbox with the STRUCTURED runner.
  *
- * `files` is the whole delivered tree; `helper` (optional) REPLACES `src/math.ts`
- * so the same test can be run against a mutated helper.
+ * `node --test` executes the file and a custom reporter forwards every individual
+ * `test:pass` / `test:fail` over the IPC channel, so the report never travels
+ * through stdout (which delivered code can print to) and every assertion is
+ * attributed to its own test case.
  */
 async function runSandboxedTests(input: {
   files: readonly (readonly [string, string])[];
@@ -653,10 +679,6 @@ async function runSandboxedTests(input: {
     .filter(([relativePath]) => relativePath !== "src/math.ts" || input.helper === undefined)
     .map(([relativePath, content]) => ({ path: relativePath, content }));
   if (input.helper !== undefined) {
-    // The delivered helper may export MORE than `sum` (a test can use them). The
-    // mutated module therefore re-exports the original from a private name and
-    // shadows only `sum`, so every other export still resolves and the mutant is
-    // attributed to `sum` alone.
     const delivered = input.files.find(
       ([relativePath]) => relativePath === "src/math.ts",
     );
@@ -666,48 +688,79 @@ async function runSandboxedTests(input: {
       files.push({ path: "src/__kuro_orig_sum.ts", content: delivered[1] });
       files.push({
         path: "src/math.ts",
-        content: shadowSumShim(delivered[1], input.helper ?? ""),
+        content: shadowSumShim(delivered[1], input.helper),
       });
     }
   }
   const result = await runInSandbox({
     files,
+    script: "",
+    testFile: "test/math.test.ts",
+    reportViaIpc: true,
+    // `node --test` spawns a child per file; the OS layer and `--permission`
+    // still confine both processes.
+    allowChildProcess: true,
     ...(input.mode === "real" ? { requireOsSandbox: true } : {}),
-    // Importing the delivered test file executes it with node:test's in-process
-    // runner: no child process, so the sandbox grants no spawn permission.
-    script: `
-      let importError = null;
-      try {
-        await import("./test/math.test.ts");
-      } catch (error) {
-        importError = error instanceof Error ? error.message : String(error);
-      }
-      if (importError !== null) console.error(importError);
-    `,
   });
-  // The spec reporter prints `ℹ pass N` / `ℹ fail N`; TAP prints `# pass N`.
-  const count = (label: string): number => {
-    const match = new RegExp(`(?:^|\\s)${label}\\s+(\\d+)`, "m").exec(result.stdout);
-    return match === null ? 0 : Number.parseInt(match[1] ?? "0", 10);
-  };
-  const passed = count("pass");
-  const failed = count("fail");
-  const timedOut = result.timedOut;
-  const ok = result.code === 0 && !timedOut;
-  const evidence = timedOut
-    ? "the test run timed out"
-    : `${result.stderr.trim() || result.stdout.trim()}`.slice(0, 400);
+  const events = result.messages
+    .map((message) => message as TestEvent)
+    .filter((message) => message?.type === TEST_EVENT_MESSAGE);
+  if (events.length === 0) {
+    const evidence = result.timedOut
+      ? "the test runner timed out"
+      : `${result.stderr.trim() || result.stdout.trim() || "no IPC report"}`;
+    return {
+      ok: false,
+      timedOut: result.timedOut,
+      passedNames: [],
+      failures: [],
+      loadError: evidence.slice(0, 300),
+      verification: {
+        passed: false,
+        detail: `${input.label} produced no structured test report: ${evidence.slice(0, 300)}`,
+      },
+    };
+  }
+
+  // A FILE-level entry names the file itself (`test/math.test.ts` or its path):
+  // that is a load/compile failure, not a test case.
+  const isFileLevel = (name: string): boolean =>
+    /(^|\/)math\.test\.ts$/.test(name) || name.includes("/");
+  const loadFailure = events.find(
+    (event) => event.ok !== true && isFileLevel(String(event.name ?? "")),
+  );
+  const loadError =
+    loadFailure === undefined
+      ? null
+      : String(loadFailure.message ?? "the test file failed to load");
+  // A `test:pass` event naming the FILE itself is the runner's file-level
+  // entry, not an executed test case: it must never satisfy "at least one test".
+  const passedNames = events
+    .filter(
+      (event) => event.ok === true && !isFileLevel(String(event.name ?? "")),
+    )
+    .map((event) => String(event.name ?? "unknown"));
+  const failures = events
+    .filter((event) => event.ok !== true && !isFileLevel(String(event.name ?? "")))
+    .map((event) => `${String(event.name ?? "unknown")}: ${String(event.message ?? "failed")}`);
+  const ok =
+    !result.timedOut &&
+    result.code === 0 &&
+    loadError === null &&
+    failures.length === 0;
   return {
     ok,
-    timedOut,
-    passed,
-    failed,
+    timedOut: result.timedOut,
+    passedNames,
+    failures,
+    loadError,
     verification: {
-      passed: ok && passed >= 1 && failed === 0,
-      detail:
-        ok && passed >= 1 && failed === 0
-          ? `${input.label} ran ${passed} passing case(s)`
-          : `${input.label} failed: ${evidence}`,
+      passed: ok,
+      detail: ok
+        ? `${input.label} ran ${passedNames.length} passing case(s)`
+        : `${input.label} failed: ${
+            loadError ?? failures[0] ?? result.stderr.trim() ?? "no passing test"
+          }`.slice(0, 400),
     },
   };
 }

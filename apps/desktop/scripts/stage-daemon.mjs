@@ -13,7 +13,7 @@
  *
  *   node scripts/stage-daemon.mjs [--out <dir>]
  */
-import { lstat, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { lstat, readFile, realpath, rm, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { build } from "esbuild";
 
@@ -40,6 +40,7 @@ const unsafeOutDir = (candidate) => {
   const resolved = path.resolve(candidate);
   if (resolved === path.parse(resolved).root) return "a filesystem root";
   if (resolved === REPO_ROOT || resolved === DESKTOP_DIR) return "a source directory";
+  if (path.resolve(REPO_ROOT) === resolved) return "a source directory";
   if (REPO_ROOT.startsWith(`${resolved}${path.sep}`)) {
     return "an ancestor of the repository";
   }
@@ -48,7 +49,45 @@ const unsafeOutDir = (candidate) => {
   }
   return null;
 };
-const unsafe = unsafeOutDir(outDir);
+// `--out` itself must be a real directory, not a symlink: a symlinked
+// destination (or a symlinked ancestor) would let a write escape it, and could
+// also make the source-directory guard compare the WRONG path. Existing
+// ancestors are canonicalized before validation.
+async function resolveOutDir(candidate) {
+  let resolved = path.resolve(candidate);
+  // Canonicalize the nearest existing ancestor so a symlinked parent cannot
+  // disguise the real destination.
+  const missing = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const stats = await lstat(current);
+      if (stats.isSymbolicLink()) {
+        throw new Error(
+          `stage-daemon: refusing to stage into symlink ${current}. ` +
+            `Point --out at a real directory.`,
+        );
+      }
+      const real = await realpath(current);
+      resolved = missing.length === 0 ? real : path.join(real, ...missing.reverse());
+      break;
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        missing.push(path.basename(current));
+        current = parent;
+        continue;
+      }
+      throw error;
+    }
+  }
+  return resolved;
+}
+
+const canonicalOutDir = await resolveOutDir(outDir);
+const unsafeOutDirValue = unsafeOutDir(canonicalOutDir);
+const unsafe = unsafeOutDirValue;
 if (unsafe !== null) {
   console.error(
     `stage-daemon: refusing to stage into ${unsafe}: ${outDir}\n` +

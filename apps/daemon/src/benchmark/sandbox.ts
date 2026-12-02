@@ -45,13 +45,47 @@ import path from "node:path";
  */
 
 /** The OS-level confinement layer available on this host, if any. */
-export type OsSandboxKind = "seatbelt" | "unshare" | null;
+export type OsSandboxKind = "seatbelt" | "bwrap" | null;
 
 /** True when macOS Seatbelt is available on this machine. */
 export function seatbeltAvailable(): boolean {
     return process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
 }
 
+let bwrapProbe: boolean | undefined;
+
+/**
+ * True when `bubblewrap` can build a filesystem + network sandbox.
+ *
+ * `bwrap --unshare-net --ro-bind / / --tmpfs /tmp` gives the child a read-only
+ * view of the host filesystem and an EMPTY network namespace. That is real kernel
+ * isolation for BOTH filesystem and network, which bare `unshare -r -n` is not
+ * (it only isolates the network).
+ */
+export function bwrapAvailable(): boolean {
+    if (bwrapProbe !== undefined) return bwrapProbe;
+    if (process.platform !== "linux") {
+        bwrapProbe = false;
+        return false;
+    }
+    try {
+        const probe = spawnSync(
+            "bwrap",
+            ["--unshare-net", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true"],
+            { stdio: "ignore", timeout: 3_000 },
+        );
+        bwrapProbe = probe.status === 0;
+    } catch {
+        bwrapProbe = false;
+    }
+    return bwrapProbe;
+}
+
+/**
+ * Bare `unshare -r -n` is NOT a full sandbox: it isolates the network namespace
+ * but leaves the whole filesystem readable/writable. It is not used as the OS
+ * layer; real-LLM verification fails closed without `bwrap`.
+ */
 let unshareProbe: boolean | undefined;
 
 /**
@@ -87,8 +121,8 @@ export function detectOsSandbox(): OsSandboxKind {
     if (detectedOsSandbox !== undefined) return detectedOsSandbox;
     detectedOsSandbox = seatbeltAvailable()
         ? "seatbelt"
-        : unshareAvailable()
-          ? "unshare"
+        : bwrapAvailable()
+          ? "bwrap"
           : null;
     return detectedOsSandbox;
 }
@@ -110,14 +144,67 @@ export class SandboxUnavailableError extends Error {
  * The Seatbelt profile used on macOS: allow everything (Node must load its
  * libraries) except network access and filesystem writes.
  */
-export function seatbeltProfile(): string {
+/**
+ * Paths a verification child must never read, even though Node needs broad read
+ * access to start (dyld caches, ICU data, and — for an nvm/volta install — the
+ * Node runtime itself under `$HOME`).
+ *
+ * Seatbelt's rule resolution makes a "deny everything except <verifyDir>" read
+ * policy impossible to combine with Node's own startup reads, so read confinement
+ * for arbitrary host files is Node `--permission --allow-fs-read=<verifyDir>`'s
+ * job. Seatbelt additionally denies NETWORK and WRITES outright, and these
+ * credential/system paths at the kernel level as defense in depth.
+ */
+export function seatbeltDeniedReadPaths(home?: string): string[] {
+    const paths = [
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/hosts",
+        "/etc/ssh",
+        "/private/etc/passwd",
+    ];
+    if (home !== undefined) {
+        for (const relative of [".ssh", ".aws", ".gnupg", ".config", ".netrc", ".npmrc"]) {
+            paths.push(`${home}/${relative}`);
+        }
+    }
+    return paths;
+}
+
+/**
+ * The macOS Seatbelt profile.
+ *
+ * `(deny default)` with explicit allows for exactly what a Node process needs to
+ * start (its own runtime, dyld caches, system libraries, mach/ipc services, and
+ * writes to `/dev`), plus `(deny network*)` and `(deny file-write*)`. The
+ * credential/system read denies are appended LAST-but-before-the-generic-read
+ * allow? No: a `deny` beats a `subpath` allow in Seatbelt, so they are emitted
+ * before the generic read allow and win for those paths.
+ */
+export function seatbeltProfile(options: { home?: string } = {}): string {
+    const home = options.home;
+    const denied = seatbeltDeniedReadPaths(home);
+    const nodePrefix = path.dirname(path.dirname(process.execPath));
+    const allows = [
+        "(allow process*)",
+        "(allow sysctl*)",
+        "(allow mach*)",
+        "(allow ipc*)",
+        "(allow file-write-data (subpath \"/dev\"))",
+        // Node's own runtime (Homebrew, /usr/local, or an nvm prefix).
+        `(allow file-read* (subpath ${JSON.stringify(nodePrefix)}))`,
+        ...denied.map((entry) => `(deny file-read-data (literal ${JSON.stringify(entry)}))`),
+        ...denied
+            .filter((entry) => !entry.endsWith(".ssh"))
+            .map((entry) => `(deny file-read-data (subpath ${JSON.stringify(entry)}))`),
+        // Everything else Node may read (system libraries, ICU data, dyld cache).
+        "(allow file-read*)",
+    ];
     return [
         "(version 1)",
-        "(allow default)",
+        "(deny default)",
+        ...allows,
         "(deny network*)",
-        "(deny file-write*)",
-        // `/dev/null` is opened for writing by ordinary library code.
-        '(allow file-write* (literal "/dev/null"))',
         "",
     ].join("\n");
 }
@@ -219,6 +306,21 @@ export interface SandboxRunOptions {
   requireOsSandbox?: boolean;
   /** Test seam: overrides the detected OS sandbox (never used in production). */
   osSandbox?: OsSandboxKind;
+  /**
+   * Delivers the verification report over Node's IPC channel instead of stdout,
+   * so delivered code cannot spoof it by printing.
+   */
+  reportViaIpc?: boolean;
+  /**
+   * Allows the child to spawn processes. `node:test`'s runner needs it; every
+   * other permission and the OS layer still apply.
+   */
+  allowChildProcess?: boolean;
+  /**
+   * Runs this file with `node --test` and a reporter that streams every
+   * individual test event over IPC, instead of executing `script`.
+   */
+  testFile?: string;
   /** Files to materialize inside the isolated verification directory. */
   files: readonly SandboxFile[];
   /** ESM source the child runs with `node -e` (may use top-level `await`). */
@@ -227,6 +329,10 @@ export interface SandboxRunOptions {
 }
 
 export interface SandboxResult {
+  /** The last IPC message the driver sent, when `reportViaIpc` was requested. */
+  report?: unknown;
+  /** Every IPC message, in order (a test run sends one per test event). */
+  messages: unknown[];
   code: number | null;
   signal: NodeJS.Signals | null;
   stdout: string;
@@ -258,18 +364,35 @@ export async function runInSandbox(
     const guardFile = path.join(root, ".kuro-network-guard.mjs");
     await writeFile(guardFile, NETWORK_GUARD_SOURCE, "utf8");
 
+    const testRunner =
+      options.testFile === undefined
+        ? null
+        : (() => {
+            const reporterFile = path.join(root, ".kuro-reporter.mjs");
+            return { reporterFile };
+          })();
+    if (testRunner !== null) {
+      await writeFile(testRunner.reporterFile, TEST_REPORTER_SOURCE, "utf8");
+    }
     const nodeArgs = [
-      // Layer 2: no write/child/worker/network permission is granted; the
-      // delivered code may read only the verification directory.
+      // Layer 2: no write/worker/network permission is granted; the delivered
+      // code may read only the verification directory. Child processes are only
+      // allowed where the caller explicitly needs them (node:test's runner).
       "--permission",
       `--allow-fs-read=${root}`,
-      "--no-warnings",
+      ...(options.allowChildProcess === true ? ["--allow-child-process"] : []),
       // Layer 3: preloaded throw-on-use network stubs.
       "--import",
       guardFile,
-      "--input-type=module",
-      "-e",
-      options.script,
+      ...(testRunner !== null
+        ? [
+            // `--test` must come BEFORE its positional file argument.
+            "--test",
+            "--test-reporter=./.kuro-reporter.mjs",
+            "--test-reporter-destination=stdout",
+            `./${options.testFile}`,
+          ]
+        : ["--no-warnings", "--input-type=module", "-e", options.script]),
     ];
 
     const osSandbox =
@@ -280,9 +403,15 @@ export async function runInSandbox(
       throw new SandboxUnavailableError();
     }
     if (osSandbox === "seatbelt") {
-      // Layer 4a (macOS): OS-level denial of network and filesystem writes.
+      // Layer 4a (macOS): OS-level denial of network, writes, and credential reads.
       const profileFile = path.join(root, ".kuro-seatbelt.sb");
-      await writeFile(profileFile, seatbeltProfile(), "utf8");
+      await writeFile(
+        profileFile,
+        seatbeltProfile({
+          ...(process.env.HOME ? { home: process.env.HOME } : {}),
+        }),
+        "utf8",
+      );
       // The wrapped run is the run: if Seatbelt itself refuses, the evidence
       // says so instead of silently falling back to the weaker layers.
       return await runNode({
@@ -290,21 +419,41 @@ export async function runInSandbox(
         executable: "/usr/bin/sandbox-exec",
         args: ["-f", profileFile, process.execPath, ...nodeArgs],
         timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+        reportViaIpc: options.reportViaIpc ?? false,
       });
     }
-    if (osSandbox === "unshare") {
-      // Layer 4b (Linux): a user + network namespace with zero interfaces.
+    if (osSandbox === "bwrap") {
+      // Layer 4b (Linux): read-only host filesystem, private writable /tmp, and
+      // an empty network namespace.
       return await runNode({
         cwd: root,
-        executable: "unshare",
-        args: ["-r", "-n", process.execPath, ...nodeArgs],
+        executable: "bwrap",
+        args: [
+          // An empty network namespace, a read-only view of the whole host
+          // filesystem (so the verification directory stays visible and nothing
+          // can be written), and a private PID namespace.
+          "--unshare-net",
+          "--unshare-pid",
+          "--die-with-parent",
+          "--ro-bind",
+          "/",
+          "/",
+          "--dev",
+          "/dev",
+          "--proc",
+          "/proc",
+          process.execPath,
+          ...nodeArgs,
+        ],
         timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+        reportViaIpc: options.reportViaIpc ?? false,
       });
     }
     return await runNode({
       cwd: root,
       args: nodeArgs,
       timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+      reportViaIpc: options.reportViaIpc ?? false,
     });
   } finally {
     await rm(created, { recursive: true, force: true });
@@ -316,12 +465,17 @@ function runNode(input: {
   args: readonly string[];
   timeoutMs: number;
   executable?: string;
+  reportViaIpc?: boolean;
 }): Promise<SandboxResult> {
   return new Promise((resolve) => {
     const child = spawn(input.executable ?? process.execPath, [...input.args], {
       cwd: input.cwd,
       env: sandboxEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
+      // The IPC channel is a fourth stdio slot: the report travels there instead
+      // of stdout, which delivered code can print to.
+      stdio: input.reportViaIpc === true
+        ? ["ignore", "pipe", "pipe", "ipc"]
+        : ["ignore", "pipe", "pipe"],
       // Its own group, so the timeout can kill it AND anything it somehow
       // started, and nothing is left behind.
       detached: process.platform !== "win32",
@@ -330,6 +484,11 @@ function runNode(input: {
     let stderr = "";
     let timedOut = false;
     let settled = false;
+    const messages: unknown[] = [];
+
+    child.on("message", (message: unknown) => {
+      messages.push(message);
+    });
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -352,6 +511,8 @@ function runNode(input: {
       settled = true;
       clearTimeout(timer);
       resolve({
+        ...(messages.length === 0 ? {} : { report: messages.at(-1) }),
+        messages,
         code,
         signal,
         stdout: stdout.slice(0, OUTPUT_LIMIT),
@@ -392,6 +553,29 @@ export interface VerificationReport {
 }
 
 export const REPORT_PREFIX = "KURO_VERIFY:";
+
+/** The IPC message a test event uses. */
+export const TEST_EVENT_MESSAGE = "kuro-test-event";
+
+/**
+ * The `node --test` reporter that forwards EVERY individual test event over the
+ * IPC channel. The report therefore never travels through stdout, which
+ * delivered code can print to.
+ */
+export const TEST_REPORTER_SOURCE = `export default async function* reporter(source) {
+  for await (const event of source) {
+    if (event.type !== "test:pass" && event.type !== "test:fail") continue;
+    const error = event.data?.details?.error ?? null;
+    process.send?.({
+      type: ${JSON.stringify(TEST_EVENT_MESSAGE)},
+      name: event.data?.name ?? "unknown",
+      nesting: event.data?.nesting ?? 0,
+      ok: event.type === "test:pass",
+      message: error?.message ?? error?.cause?.message ?? null,
+    });
+  }
+}
+`;
 
 /** Renders the driver's final line (as a statement the driver can print). */
 export function formatReport(report: VerificationReport): string {

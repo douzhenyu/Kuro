@@ -767,12 +767,19 @@ export function assignDaemonTasks(
         (left, right) =>
           Number(delivered(right.id)) - Number(delivered(left.id)),
       );
-  /** True when the candidate's files belong exclusively to a DIFFERENT spec. */
+  /**
+   * True when the files the candidate ACTUALLY DELIVERED belong exclusively to a
+   * DIFFERENT suite Task.
+   *
+   * Only the ChangeSet's files count: a wide declared `writeScope` says what a
+   * Task was allowed to touch, never what it delivered, so mixing the two would
+   * let a Task that only delivered `src/index.ts` steal `sum-helper`.
+   */
   const conflicts = (
     spec: BenchmarkTaskSpec,
     candidate: MissionDetail["tasks"][number],
   ): boolean => {
-    const files = [...candidate.writeScope, ...changedFiles(candidate.id)];
+    const files = changedFiles(candidate.id);
     if (files.length === 0) return false;
     const ownedByThis = files.some((file) => spec.writeScope.includes(file));
     const ownedByOther = files.some((file) =>
@@ -811,8 +818,10 @@ export function assignDaemonTasks(
     (spec, candidate) =>
       delivered(candidate.id) &&
       spec.writeScope.some((file) => changedFiles(candidate.id).includes(file)),
-    // 2b. A declared write scope (only a fallback).
+    // 2b. A declared write scope (only a fallback, and only for a Task that
+    // delivered nothing at all — a delivered ChangeSet is the stronger evidence).
     (spec, candidate) =>
+      !delivered(candidate.id) &&
       spec.writeScope.some((file) => candidate.writeScope.includes(file)),
     // 3. The full objective or the display name.
     (spec, candidate) =>
@@ -820,15 +829,27 @@ export function assignDaemonTasks(
       candidate.objective.includes(spec.name),
   ];
 
-  for (const matches of passes) {
-    for (const spec of specs) {
-      if (assigned.has(spec.id)) continue;
-      const match = unclaimed().find((candidate) => matches(spec, candidate));
-      if (!match) continue;
-      claimed.add(match.id);
-      assigned.set(spec.id, match.id);
+  /**
+   * Runs every pass over ONE candidate class. Delivered candidates are resolved
+   * first, so a Task that never produced a ChangeSet can never shadow — in any
+   * tier — a Task that actually delivered.
+   */
+  const runPhases = (candidateClass: (taskId: string) => boolean): void => {
+    for (const matches of passes) {
+      for (const spec of specs) {
+        if (assigned.has(spec.id)) continue;
+        const match = unclaimed().find(
+          (candidate) =>
+            candidateClass(candidate.id) && matches(spec, candidate),
+        );
+        if (!match) continue;
+        claimed.add(match.id);
+        assigned.set(spec.id, match.id);
+      }
     }
-  }
+  };
+  runPhases((taskId) => delivered(taskId));
+  runPhases((taskId) => !delivered(taskId));
   return assigned;
 }
 
