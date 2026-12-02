@@ -899,11 +899,11 @@ export async function verifyDelivery(input: {
     return daemonTaskId === undefined ? undefined : byTaskId.get(daemonTaskId);
   };
 
-  // Collect the whole delivered tree first: materialize every committed file
-  // from each matched ChangeSet (including helper/dependency modules such as
-  // `src/extra.ts`), then read each Task's required files from the ChangeSet
-  // that owns that Task so required deliverables take precedence.
-  const deliveredFiles = new Map<string, string>();
+  // Collect the whole delivered tree first: materialize every committed file as
+  // raw bytes from each matched ChangeSet (preserving binary fixtures and helper
+  // modules such as `src/extra.ts`), then read each Task's required files from
+  // the ChangeSet that owns that Task so required deliverables take precedence.
+  const deliveredFiles = new Map<string, Buffer>();
   const missingByTask = new Map<string, string[]>();
   const isSafeRelativeRepoPath = (relativePath: string): boolean => {
     if (relativePath.length === 0 || relativePath.startsWith("/")) return false;
@@ -992,18 +992,23 @@ async function readCommitFile(
   repo: string,
   commit: string,
   relativePath: string,
-): Promise<string | null> {
+): Promise<Buffer | null> {
   try {
     const { stdout } = await execFileAsync(
       "git",
       [...HERMETIC_GIT_ARGS, "-C", repo, "show", `${commit}:${relativePath}`],
-      { maxBuffer: 8 * 1024 * 1024, env: sanitizedGitEnv() },
+      {
+        encoding: "buffer",
+        maxBuffer: 8 * 1024 * 1024,
+        env: sanitizedGitEnv(),
+      },
     );
     return stdout;
   } catch (error) {
-    const stderr = String(
-      (error as { stderr?: unknown }).stderr ?? "",
-    );
+    const rawStderr = (error as { stderr?: unknown }).stderr;
+    const stderr = Buffer.isBuffer(rawStderr)
+      ? rawStderr.toString("utf8")
+      : String(rawStderr ?? "");
     if (isMissingCommitPath(stderr)) return null;
     throw new BenchmarkGitError(`show ${commit}:${relativePath}`, stderr);
   }

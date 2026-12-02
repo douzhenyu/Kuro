@@ -36,9 +36,19 @@ if (outIndex !== -1 && !process.argv[outIndex + 1]) {
 // The destination is only ever WRITTEN TO (see below): it is never recursively
 // deleted, so a mistyped `--out` cannot destroy unrelated files. These guards
 // additionally refuse the obviously wrong destinations up front.
+const UNSAFE_SYSTEM_DIRS = new Set([
+  "/tmp",
+  "/var",
+  "/etc",
+  "/private/tmp",
+  "/private/var",
+  "/private/etc",
+]);
+
 const unsafeOutDir = (candidate) => {
   const resolved = path.resolve(candidate);
   if (resolved === path.parse(resolved).root) return "a filesystem root";
+  if (UNSAFE_SYSTEM_DIRS.has(resolved)) return "a shared system directory";
   if (resolved === REPO_ROOT || resolved === DESKTOP_DIR) return "a source directory";
   if (path.resolve(REPO_ROOT) === resolved) return "a source directory";
   if (REPO_ROOT.startsWith(`${resolved}${path.sep}`)) {

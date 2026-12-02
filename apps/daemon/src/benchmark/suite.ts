@@ -61,9 +61,13 @@ export interface BenchmarkTaskSpec {
    * Task that re-exports another Task's module can really be imported and called.
    */
   verify(
-    files: ReadonlyMap<string, string>,
+    files: ReadonlyMap<string, string | Uint8Array>,
     context?: VerificationContext,
   ): Promise<TaskVerification>;
+}
+
+function asUtf8(content: string | Uint8Array): string {
+  return typeof content === "string" ? content : Buffer.from(content).toString("utf8");
 }
 
 const SUM_DOCUMENTED = `/**
@@ -310,13 +314,25 @@ export function hasDocumentedSurface(source: string): boolean {
         const runtimeElements = clause.elements.filter((element) => !element.isTypeOnly);
         if (runtimeElements.length === 0) continue;
         if (hasJsDocLeading(sourceFile, source, statement)) return true;
+        // A re-export from another module (`export { sum } from "./math.ts"`) does
+        // NOT bind a local declaration in this file, so never borrow JSDoc from an
+        // unrelated local (or ambient `declare`) binding of the same name.
+        if (statement.moduleSpecifier !== undefined) continue;
         for (const element of runtimeElements) {
           const local = element.propertyName?.text ?? element.name.text;
-          const documented = sourceFile.statements.some(
-            (candidate) =>
+          const documented = sourceFile.statements.some((candidate) => {
+            const candidateMods = ts.canHaveModifiers(candidate)
+              ? (ts.getModifiers(candidate) ?? [])
+              : [];
+            const isAmbientCandidate = candidateMods.some(
+              (modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword,
+            );
+            if (isAmbientCandidate) return false;
+            return (
               declaredNames(candidate).includes(local) &&
-              hasJsDocLeading(sourceFile, source, candidate),
-          );
+              hasJsDocLeading(sourceFile, source, candidate)
+            );
+          });
           if (documented) return true;
         }
       }
@@ -512,10 +528,11 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       "src/math.ts": documentedExports ? SUM_DOCUMENTED : SUM_UNDOCUMENTED,
     }),
     async verify(files, context = { mode: "fake" }) {
-      const source = files.get("src/math.ts");
-      if (source === undefined) {
+      const rawSource = files.get("src/math.ts");
+      if (rawSource === undefined) {
         return { passed: false, detail: "src/math.ts was not delivered" };
       }
+      const source = asUtf8(rawSource);
       if (!hasDocumentedExport(source, "sum")) {
         return {
           passed: false,
@@ -545,17 +562,19 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       "src/index.ts": documentedExports ? INDEX_DOCUMENTED : INDEX_UNDOCUMENTED,
     }),
     async verify(files, context = { mode: "fake" }) {
-      const index = files.get("src/index.ts");
-      if (index === undefined) {
+      const rawIndex = files.get("src/index.ts");
+      if (rawIndex === undefined) {
         return { passed: false, detail: "src/index.ts was not delivered" };
       }
-      const helper = files.get("src/math.ts");
-      if (helper === undefined) {
+      const rawHelper = files.get("src/math.ts");
+      if (rawHelper === undefined) {
         return {
           passed: false,
           detail: "src/index.ts cannot be exercised: src/math.ts was never delivered",
         };
       }
+      const index = asUtf8(rawIndex);
+      const helper = asUtf8(rawHelper);
       if (!hasDocumentedSurface(index)) {
         return {
           passed: false,
@@ -727,7 +746,10 @@ interface TestEvent {
   todo?: unknown;
   ok?: unknown;
   failureType?: unknown;
+  errorName?: unknown;
+  causeName?: unknown;
   errorCode?: unknown;
+  errorSummary?: unknown;
   message?: unknown;
 }
 
@@ -742,12 +764,30 @@ function testEventIdentityKey(event: TestEvent): string {
 }
 
 function isTimeoutOrCancelFailure(event: TestEvent): boolean {
-  const failureType = typeof event.failureType === "string" ? event.failureType : "";
-  if (failureType === "testTimeoutFailure" || failureType === "cancelledByParent") {
+  const failureType = typeof event.failureType === "string" ? event.failureType : null;
+  // Every genuine assertion or thrown error inside a test body carries
+  // `failureType: "testCodeFailure"`. Runner-level aborts (`testTimeoutFailure`,
+  // `cancelledByParent`, or `{ signal: AbortSignal.timeout(...) }` DOMException)
+  // do not, and must never count as an assertion catching the mutant.
+  if (failureType !== "testCodeFailure") {
     return true;
   }
-  const message = typeof event.message === "string" ? event.message : "";
-  return /\btimed out after\b/i.test(message);
+  const errorName = typeof event.errorName === "string" ? event.errorName : "";
+  const causeName = typeof event.causeName === "string" ? event.causeName : "";
+  if (
+    errorName === "TimeoutError" ||
+    causeName === "TimeoutError" ||
+    errorName === "AbortError" ||
+    causeName === "AbortError"
+  ) {
+    return true;
+  }
+  const errorCode = typeof event.errorCode === "string" ? event.errorCode : "";
+  if (errorCode === "ABORT_ERR") return true;
+  const text = `${typeof event.message === "string" ? event.message : ""} ${typeof event.errorSummary === "string" ? event.errorSummary : ""}`;
+  return /\bTimeoutError\b|\bAbortError\b|\btimed out after\b|\baborted due to timeout\b|\boperation was aborted\b/i.test(
+    text,
+  );
 }
 
 /**
@@ -759,7 +799,7 @@ function isTimeoutOrCancelFailure(event: TestEvent): boolean {
  * attributed to its own hierarchical test path.
  */
 async function runSandboxedTests(input: {
-  files: readonly (readonly [string, string])[];
+  files: readonly (readonly [string, string | Uint8Array])[];
   helper?: string;
   label: string;
   mode: "fake" | "real";
@@ -774,10 +814,11 @@ async function runSandboxedTests(input: {
     if (delivered === undefined) {
       files.push({ path: "src/math.ts", content: input.helper });
     } else {
+      const deliveredText = asUtf8(delivered[1]);
       files.push({ path: "src/__kuro_orig_sum.ts", content: delivered[1] });
       files.push({
         path: "src/math.ts",
-        content: shadowSumShim(delivered[1], input.helper),
+        content: shadowSumShim(deliveredText, input.helper),
       });
     }
   }

@@ -1306,6 +1306,134 @@ if (sum(2, 3) === 5) { regA(); } else { regB(); }
     await removeDir(depRepoRoot);
   }
 
+  const ambientReexportBarrel = `/**
+ * Docs attached only to an unrelated local ambient declare.
+ */
+declare const sum: unknown;
+export { sum } from "./math.ts";
+`;
+  const ambientReexportResult = await surface.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["src/index.ts", ambientReexportBarrel],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(ambientReexportResult.passed, false, ambientReexportResult.detail);
+
+  // `AbortSignal.timeout()` abort on mutant must NOT count as an assertion catching the mutant.
+  const abortSignalTimeoutTest = `import assert from "node:assert/strict";
+import test from "node:test";
+import { sum } from "../src/math.ts";
+test("aborts via AbortSignal.timeout", { signal: AbortSignal.timeout(40) }, async () => {
+  if (sum(2, 3) !== 5) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  assert.equal(1, 1);
+});
+`;
+  const abortSignalTimeoutResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", abortSignalTimeoutTest],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(abortSignalTimeoutResult.passed, false, abortSignalTimeoutResult.detail);
+
+  // Real Git commit entry point (`verifyDelivery`) must preserve raw binary fixture
+  // bytes verbatim (never mangling non-UTF-8 bytes via UTF-8 decoding).
+  const binRepoRoot = await makeTempDir("verify-delivery-binary-dep");
+  try {
+    const binRepo = await makeGitRepository(binRepoRoot);
+    await mkdir(path.join(binRepo, "src"), { recursive: true });
+    const rawBytes = Buffer.from([0xff, 0x00, 0xfe, 0x80, 0x05]);
+    const binHelper = `import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const bytes = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixture.bin"));
+if (bytes.length !== 5 || bytes[0] !== 0xff || bytes[1] !== 0x00 || bytes[2] !== 0xfe || bytes[3] !== 0x80 || bytes[4] !== 0x05) {
+  throw new Error("binary fixture bytes were corrupted: " + bytes.toString("hex"));
+}
+/**
+ * Adds two numbers after verifying raw binary fixture bytes.
+ */
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+`;
+    await writeFile(path.join(binRepo, "src/fixture.bin"), rawBytes);
+    await writeFile(path.join(binRepo, "src/math.ts"), binHelper, "utf8");
+    await runGit(binRepo, ["add", "."]);
+    await gitCommit(binRepo, "feat: add helper depending on raw binary fixture");
+    const binHead = (await runGit(binRepo, ["rev-parse", "HEAD"])).trim();
+    const binOutcomes = await verifyDelivery({
+      repo: binRepo,
+      solo: true,
+      mode: "fake",
+      tasks: [helper],
+      detail: {
+        mission: {
+          id: "m-bin",
+          projectId: "p-bin",
+          title: "Binary dep test",
+          objective: "Test binary dep",
+          state: "completed",
+          failureReason: null,
+          integrationBranch: null,
+          baseCommit: binHead,
+          squadId: "solo",
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+        tasks: [
+          {
+            id: "t-bin",
+            missionId: "m-bin",
+            title: "Solo binary delivery",
+            objective: "Deliver helper + binary fixture",
+            state: "completed",
+            assignedAgentId: "solo-engineer",
+            writeScope: ["src/fixture.bin", "src/math.ts"],
+            dependsOn: [],
+            acceptanceCriteria: [],
+            attemptCount: 1,
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+        workerRuns: [],
+        changeSets: [
+          {
+            id: "cs-bin",
+            missionId: "m-bin",
+            taskId: "t-bin",
+            workerRunId: "wr-bin",
+            branchName: "kuro/m-bin/t-bin",
+            baseCommit: binHead,
+            headCommit: binHead,
+            commitCount: 1,
+            changedFiles: ["src/fixture.bin", "src/math.ts"],
+            diffSummary: "2 files",
+            createdAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+        permissionRequests: [],
+        interventions: [],
+        reviewFindings: [],
+        dispatchPlan: null,
+        pins: [],
+        friction: [],
+        events: [],
+        missionBrief: null,
+      } as unknown as MissionDetail,
+    });
+    assert.equal(binOutcomes.length, 1);
+    assert.equal(binOutcomes[0]?.passed, true, binOutcomes[0]?.detail);
+  } finally {
+    await removeDir(binRepoRoot);
+  }
+
   // The honest deliveries still pass, so the negative checks are not vacuous.
   const honestHelper = await helper.verify(
     new Map([["src/math.ts", helper.content({ documentedExports: true })["src/math.ts"] ?? ""]]),

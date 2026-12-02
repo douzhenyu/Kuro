@@ -52,52 +52,109 @@ export function seatbeltAvailable(): boolean {
     return process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
 }
 
+let bwrapBinaryCache: string | null | undefined;
 let bwrapProbe: boolean | undefined;
+
+/** Resolves the absolute `bwrap` executable once so probe and launch use the same binary. */
+export function resolveBwrapBinary(): string | null {
+    if (bwrapBinaryCache !== undefined) return bwrapBinaryCache;
+    if (process.platform !== "linux") {
+        bwrapBinaryCache = null;
+        return null;
+    }
+    const candidates = [
+        "/usr/bin/bwrap",
+        "/bin/bwrap",
+        "/usr/local/bin/bwrap",
+        ...(process.env.PATH ?? "")
+            .split(path.delimiter)
+            .filter(Boolean)
+            .map((dir) => path.join(dir, "bwrap")),
+    ];
+    for (const candidate of candidates) {
+        if (existsSync(candidate)) {
+            bwrapBinaryCache = candidate;
+            return candidate;
+        }
+    }
+    bwrapBinaryCache = null;
+    return null;
+}
 
 /**
  * True when `bubblewrap` can build a default-deny mount + network sandbox.
  *
- * `--tmpfs /` with explicit read-only system/runtime binds plus `--unshare-net`
- * gives real kernel isolation for BOTH host filesystem reads/writes and network.
- * Bare `unshare -r -n` isolates only the network and is not accepted.
+ * Probes the exact resolved `bwrap` binary under the same `sandboxEnv()` and
+ * narrow read-only mount args that `runInSandbox()` uses, so probe and launch
+ * never diverge on PATH or mount permissions.
  */
 export function bwrapAvailable(): boolean {
     if (bwrapProbe !== undefined) return bwrapProbe;
-    if (process.platform !== "linux") {
+    const binary = resolveBwrapBinary();
+    if (binary === null) {
         bwrapProbe = false;
         return false;
     }
     try {
-        const probe = spawnSync(
-            "bwrap",
-            [
-                "--unshare-net",
-                "--unshare-pid",
-                "--die-with-parent",
-                "--tmpfs",
-                "/",
-                "--ro-bind-try",
-                "/usr/lib",
-                "/usr/lib",
-                "--ro-bind-try",
-                "/usr/lib64",
-                "/usr/lib64",
-                "--ro-bind-try",
-                "/usr/bin",
-                "/usr/bin",
-                "--ro-bind-try",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
-                "--ro-bind-try",
-                "/bin",
-                "/bin",
-                "/bin/true",
-            ],
-            { stdio: "ignore", timeout: 3_000 },
-        );
+        const probeArgs = [
+            "--unshare-net",
+            "--unshare-pid",
+            "--die-with-parent",
+            "--tmpfs",
+            "/",
+            "--ro-bind-try",
+            "/usr/lib",
+            "/usr/lib",
+            "--ro-bind-try",
+            "/usr/lib64",
+            "/usr/lib64",
+            "--ro-bind-try",
+            "/usr/share",
+            "/usr/share",
+            "--ro-bind-try",
+            "/usr/bin",
+            "/usr/bin",
+            "--ro-bind-try",
+            "/usr/local/lib",
+            "/usr/local/lib",
+            "--ro-bind-try",
+            "/usr/local/bin",
+            "/usr/local/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind-try",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/sbin",
+            "/sbin",
+            "--ro-bind-try",
+            "/etc/ld.so.cache",
+            "/etc/ld.so.cache",
+            "--ro-bind-try",
+            "/etc/ld.so.conf",
+            "/etc/ld.so.conf",
+            "--ro-bind-try",
+            "/etc/ld.so.conf.d",
+            "/etc/ld.so.conf.d",
+            "--ro-bind-try",
+            "/etc/localtime",
+            "/etc/localtime",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "/bin/true",
+        ];
+        const probe = spawnSync(binary, probeArgs, {
+            env: sandboxEnv(),
+            stdio: "ignore",
+            timeout: 3_000,
+        });
         bwrapProbe = probe.status === 0;
     } catch {
         bwrapProbe = false;
@@ -402,7 +459,8 @@ export function sandboxEnv(): NodeJS.ProcessEnv {
 export interface SandboxFile {
   /** POSIX path relative to the verification root, e.g. `src/math.ts`. */
   path: string;
-  content: string;
+  /** UTF-8 source text or raw binary bytes (preserved byte-for-byte on disk). */
+  content: string | Uint8Array;
 }
 
 export interface SandboxRunOptions {
@@ -465,7 +523,11 @@ export async function runInSandbox(
     for (const file of options.files) {
       const absolute = path.join(root, file.path);
       await mkdir(path.dirname(absolute), { recursive: true });
-      await writeFile(absolute, file.content, "utf8");
+      if (typeof file.content === "string") {
+        await writeFile(absolute, file.content, "utf8");
+      } else {
+        await writeFile(absolute, file.content);
+      }
     }
     // Layer 3: the network guard is part of the verification directory.
     const guardFile = path.join(root, ".kuro-network-guard.mjs");
@@ -529,7 +591,7 @@ export async function runInSandbox(
       // binds, private PID namespace, and an empty network namespace.
       return await runNode({
         cwd: root,
-        executable: "bwrap",
+        executable: resolveBwrapBinary() ?? "bwrap",
         args: bwrapArgs(root, nodeArgs),
         timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
         reportViaIpc: options.reportViaIpc ?? false,
@@ -698,12 +760,15 @@ export default async function* reporter(source) {
       todo: Boolean(event.data?.todo),
       ok: event.type === "test:pass",
       failureType: typeof error?.failureType === "string" ? error.failureType : null,
+      errorName: typeof error?.name === "string" ? error.name : null,
+      causeName: typeof error?.cause?.name === "string" ? error.cause.name : null,
       errorCode:
         typeof error?.code === "string"
           ? error.code
           : typeof error?.cause?.code === "string"
             ? error.cause.code
             : null,
+      errorSummary: error === null ? null : String(error?.stack ?? error).split("\\n")[0] ?? null,
       message: error?.message ?? error?.cause?.message ?? null,
     });
   }
