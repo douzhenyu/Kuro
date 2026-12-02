@@ -206,20 +206,41 @@ export function hasDocumentedExport(source: string, name: string): boolean {
     `\\bexport\\s+(?:async\\s+)?(?:function|const|let|var|class)\\s+${escaped}\\b`,
     "g",
   );
-  for (const match of skeleton.matchAll(exportPattern)) {
-    const exportIndex = match.index ?? 0;
-    // Walk back over whitespace/blanked regions is NOT valid here (a blanked
-    // comment body would be skipped); find the nearest sentinel instead.
-    let cursor = exportIndex - 1;
-    while (cursor >= 0 && (skeleton[cursor] === " " || skeleton[cursor] === "\t" || skeleton[cursor] === "\n" || skeleton[cursor] === "\r")) {
+  /** True when a doc block is attached directly to the declaration at `index`. */
+  const documentedAt = (index: number): boolean => {
+    let cursor = index - 1;
+    while (
+      cursor >= 0 &&
+      (skeleton[cursor] === " " ||
+        skeleton[cursor] === "\t" ||
+        skeleton[cursor] === "\n" ||
+        skeleton[cursor] === "\r")
+    ) {
       cursor -= 1;
     }
-    if (cursor < 0 || skeleton[cursor] !== "\u0000") continue;
+    if (cursor < 0 || skeleton[cursor] !== "\u0000") return false;
     const comment = comments.find((candidate) => candidate.start === cursor);
-    if (!comment || !comment.doc) continue;
-    // Everything between the comment's end and the export must be whitespace.
-    if (!isBlank(source.slice(comment.end, exportIndex))) continue;
-    return true;
+    if (!comment?.doc) return false;
+    return isBlank(source.slice(comment.end, index));
+  };
+
+  // The common shape: an inline `export function|const ... sum`.
+  for (const match of skeleton.matchAll(exportPattern)) {
+    if (documentedAt(match.index ?? 0)) return true;
+  }
+  // A declaration exported separately (`function sum(...) {}` +
+  // `export { sum };`) is the same documented export, so a doc block attached to
+  // the declaration counts as well.
+  const separatelyExported = new RegExp(
+    `\\bexport\\s*\\{[^}]*\\b${escaped}\\b[^}]*\\}`,
+  ).test(skeleton);
+  if (!separatelyExported) return false;
+  const declarationPattern = new RegExp(
+    `\\b(?:async\\s+)?(?:function|const|let|var|class)\\s+${escaped}\\b`,
+    "g",
+  );
+  for (const match of skeleton.matchAll(declarationPattern)) {
+    if (documentedAt(match.index ?? 0)) return true;
   }
   return false;
 }
@@ -240,14 +261,33 @@ export function hasDocumentedSurface(source: string): boolean {
   return false;
 }
 
-/** Runs a driver in the isolated verifier and returns its parsed report. */
-async function verifyInSandbox(input: {
+/**
+ * Runs a driver in the isolated verifier and returns its parsed report.
+ *
+ * Exported for tests: the exit-status gate (a report is only accepted from a
+ * process that exited 0) is a security property worth asserting directly.
+ */
+export async function verifyInSandbox(input: {
   files: readonly SandboxFile[];
   script: string;
   /** What a `null` report means in a failure message. */
   label: string;
 }): Promise<{ report: TaskVerification; raw: string }> {
   const result = await runInSandbox({ files: input.files, script: input.script });
+  // A driver that prints a success report and then crashes is NOT a pass: the
+  // exit status is evidence the report alone cannot override.
+  if (result.code !== 0 || result.timedOut) {
+    const evidence = result.timedOut
+      ? "the verifier timed out"
+      : result.stderr.trim() || `the verifier exited with ${result.code ?? "no status"}`;
+    return {
+      report: {
+        passed: false,
+        detail: `${input.label} could not be verified: ${evidence.slice(0, 300)}`,
+      },
+      raw: result.stdout,
+    };
+  }
   const parsed = parseReport(result.stdout);
   if (parsed === null) {
     const evidence = result.timedOut
@@ -505,7 +545,9 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       // no assertions (or only comments) passes both runs, which is exactly the
       // spoofing this rejects. A TIMEOUT does not count as catching the mutant.
       const negative = await runSandboxedTests({
-        files: deliveredTree.filter(([relativePath]) => relativePath !== "src/math.ts"),
+        // The delivered helper is passed through so the mutant can re-export its
+        // other exports and shadow only `sum`.
+        files: deliveredTree,
         helper: SUM_BROKEN,
         label: "the delivered test against a broken helper",
       });
@@ -555,7 +597,22 @@ async function runSandboxedTests(input: {
     .filter(([relativePath]) => relativePath !== "src/math.ts" || input.helper === undefined)
     .map(([relativePath, content]) => ({ path: relativePath, content }));
   if (input.helper !== undefined) {
-    files.push({ path: "src/math.ts", content: input.helper });
+    // The delivered helper may export MORE than `sum` (a test can use them). The
+    // mutated module therefore re-exports the original from a private name and
+    // shadows only `sum`, so every other export still resolves and the mutant is
+    // attributed to `sum` alone.
+    const delivered = input.files.find(
+      ([relativePath]) => relativePath === "src/math.ts",
+    );
+    if (delivered === undefined) {
+      files.push({ path: "src/math.ts", content: input.helper });
+    } else {
+      files.push({ path: "src/__kuro_orig_sum.ts", content: delivered[1] });
+      files.push({
+        path: "src/math.ts",
+        content: `export * from "./__kuro_orig_sum.ts";\n${input.helper}`,
+      });
+    }
   }
   const result = await runInSandbox({
     files,

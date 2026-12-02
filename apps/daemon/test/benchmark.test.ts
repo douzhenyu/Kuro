@@ -786,6 +786,61 @@ test("hangs", () => {
   );
   assert.equal(hungResult.passed, false, hungResult.detail);
 
+  // A JSDoc block attached to `function sum` when `sum` is exported SEPARATELY is
+  // the same documented export and must pass.
+  const separateExport = `/**
+ * Adds two numbers.
+ */
+function sum(a: number, b: number): number {
+  return a + b;
+}
+export { sum };
+`;
+  const separateResult = await helper.verify(
+    new Map([["src/math.ts", separateExport]]),
+  );
+  assert.equal(separateResult.passed, true, separateResult.detail);
+
+  // A test that uses an EXTRA export of the helper must still pass, and the mutant
+  // run must keep that export alive (it shadows only `sum`).
+  const richerHelper = `/**
+ * Adds two numbers.
+ */
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+export const THREE = 3;
+`;
+  const richerTest = `import assert from "node:assert/strict";
+import test from "node:test";
+import { sum, THREE } from "../src/math.ts";
+test("sum with the exported constant", () => {
+  assert.equal(sum(2, THREE), 5);
+});
+`;
+  const richerResult = await tests.verify(
+    new Map([
+      ["src/math.ts", richerHelper],
+      ["test/math.test.ts", richerTest],
+    ]),
+  );
+  assert.equal(richerResult.passed, true, richerResult.detail);
+  assert.match(richerResult.detail, /fails when sum is broken/);
+
+  // A subprocess that prints a success report and then exits non-zero is NOT a
+  // pass: the exit status outranks the report.
+  const { parseReport } = await import("../src/benchmark/sandbox.ts");
+  const { verifyInSandbox } = await import("../src/benchmark/suite.ts");
+  const lying = await verifyInSandbox({
+    files: [{ path: "src/x.mts", content: "export const x = 1;\n" }],
+    script: `console.log("KURO_VERIFY:" + JSON.stringify({ ok: true, detail: "looks fine" })); process.exitCode = 1;`,
+    label: "a lying verifier",
+  });
+  assert.equal(lying.report.passed, false, lying.report.detail);
+  assert.match(lying.report.detail, /could not be verified|exited with 1/);
+  // The report itself parsed fine, which is exactly why the exit gate matters.
+  assert.equal(parseReport(lying.raw)?.ok, true);
+
   // The honest deliveries still pass, so the negative checks are not vacuous.
   const honestHelper = await helper.verify(
     new Map([["src/math.ts", helper.content({ documentedExports: true })["src/math.ts"] ?? ""]]),
@@ -797,42 +852,73 @@ test("the sandbox denies host reads, writes, spawning, and every network API", a
   const { runInSandbox, seatbeltAvailable } = await import(
     "../src/benchmark/sandbox.ts"
   );
-  const result = await runInSandbox({
-    files: [{ path: "src/placeholder.mts", content: "export const placeholder = 1;\n" }],
-    script: `
-      const out = {};
-      try { (await import("node:fs")).readFileSync("/etc/passwd"); out.read = "ALLOWED"; }
-      catch (error) { out.read = error.code ?? "denied"; }
-      try { (await import("node:fs")).writeFileSync("escape.txt", "x"); out.write = "ALLOWED"; }
-      catch (error) { out.write = error.code ?? "denied"; }
-      try { (await import("node:child_process")).execSync("true"); out.spawn = "ALLOWED"; }
-      catch (error) { out.spawn = error.code ?? "denied"; }
-      try { await fetch("https://example.com"); out.fetch = "ALLOWED"; }
-      catch (error) { out.fetch = "denied"; }
-      try {
-        const net = await import("node:net");
-        out.net = await new Promise((resolve) => {
-          const socket = net.connect({ host: "1.1.1.1", port: 80 });
-          const timer = setTimeout(() => { socket.destroy(); resolve("timeout"); }, 3000);
-          socket.once("connect", () => { clearTimeout(timer); socket.destroy(); resolve("ALLOWED"); });
-          socket.once("error", (error) => { clearTimeout(timer); resolve(error.code ?? "denied"); });
-        });
-      } catch (error) { out.net = error.code ?? "denied"; }
-      console.log("SANDBOX " + JSON.stringify(out));
-    `,
+  const net = await import("node:net");
+
+  // A REAL loopback listener proves denial rather than unreachability: the probe
+  // is given a live local port, and the server must observe zero connections.
+  let connections = 0;
+  const server = net.createServer((socket) => {
+    connections += 1;
+    socket.destroy();
   });
-  assert.equal(result.timedOut, false, result.stderr);
-  const line = result.stdout.split("\n").find((entry) => entry.startsWith("SANDBOX "));
-  assert.ok(line, `the probe must report: ${result.stdout} ${result.stderr}`);
-  const observed = JSON.parse(line.slice("SANDBOX ".length)) as Record<string, string>;
-  assert.notEqual(observed.read, "ALLOWED", "a host file must never be readable");
-  assert.notEqual(observed.write, "ALLOWED", "delivered code must never write");
-  assert.notEqual(observed.spawn, "ALLOWED", "delivered code must never spawn a process");
-  assert.equal(observed.fetch, "denied", "fetch must be blocked");
-  assert.notEqual(observed.net, "ALLOWED", "a TCP connection must never succeed");
-  // The OS-level layer is present on macOS and reported honestly elsewhere.
-  if (seatbeltAvailable()) {
-    assert.equal(seatbeltAvailable(), true);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const port = address.port;
+  try {
+    const result = await runInSandbox({
+      files: [{ path: "src/placeholder.mts", content: "export const placeholder = 1;\n" }],
+      timeoutMs: 20_000,
+      script: `
+        const out = {};
+        try { (await import("node:fs")).readFileSync("/etc/passwd"); out.read = "ALLOWED"; }
+        catch (error) { out.read = error.code ?? "denied"; }
+        try { (await import("node:fs")).writeFileSync("escape.txt", "x"); out.write = "ALLOWED"; }
+        catch (error) { out.write = error.code ?? "denied"; }
+        try { (await import("node:child_process")).execSync("true"); out.spawn = "ALLOWED"; }
+        catch (error) { out.spawn = error.code ?? "denied"; }
+        try { await fetch("http://127.0.0.1:${port}/"); out.fetch = "ALLOWED"; }
+        catch (error) { out.fetch = "denied"; }
+        // The live loopback port: denial must be immediate, never a timeout.
+        const startedAt = Date.now();
+        try {
+          const net = await import("node:net");
+          net.connect({ host: "127.0.0.1", port: ${port} });
+          out.net = "ALLOWED";
+        } catch (error) { out.net = "denied"; }
+        out.netElapsedMs = Date.now() - startedAt;
+        try { (await import("node:dns")).lookup("example.com", () => {}); out.dns = "ALLOWED"; }
+        catch (error) { out.dns = "denied"; }
+        console.log("SANDBOX " + JSON.stringify(out));
+      `,
+    });
+    assert.equal(result.timedOut, false, result.stderr);
+    const line = result.stdout.split("\n").find((entry) => entry.startsWith("SANDBOX "));
+    assert.ok(line, `the probe must report: ${result.stdout} ${result.stderr}`);
+    const observed = JSON.parse(line.slice("SANDBOX ".length)) as Record<
+      string,
+      string | number
+    >;
+    assert.notEqual(observed.read, "ALLOWED", "a host file must never be readable");
+    assert.notEqual(observed.write, "ALLOWED", "delivered code must never write");
+    assert.notEqual(observed.spawn, "ALLOWED", "delivered code must never spawn");
+    assert.equal(observed.fetch, "denied", "fetch must be blocked");
+    assert.equal(observed.dns, "denied", "DNS must be blocked");
+    assert.equal(observed.net, "denied", "a TCP connection must never be attempted");
+    // Immediate refusal, not a connection timeout.
+    assert.ok(
+      typeof observed.netElapsedMs === "number" && observed.netElapsedMs < 5_000,
+      `the connection attempt must fail fast, took ${String(observed.netElapsedMs)}ms`,
+    );
+    // The live server never saw a connection.
+    assert.equal(connections, 0, "the sandboxed process must not reach the listener");
+    // The OS-level layer is present on macOS and absent elsewhere (reported).
+    if (process.platform === "darwin") assert.equal(seatbeltAvailable(), true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
 
@@ -959,7 +1045,34 @@ test("task assignment is global-priority and exclusive", async () => {
   const nearMiss = assign([task("daemon-near", "Task sum-helper-extra: unrelated work")]);
   assert.equal(nearMiss.get("sum-helper"), undefined);
 
-  // (e) An unmatched suite Task stays unassigned.
+  // (e) A non-primary mention in prose must NOT steal another Task's delivery:
+  // `sum-surface` declares itself, and its objective merely MENTIONS sum-helper.
+  const prose = assign([
+    task("daemon-surface", "Task sum-surface: re-export sum delivered by sum-helper", [
+      "src/index.ts",
+    ]),
+    task("daemon-helper", "Task sum-helper: implement summation", ["src/math.ts"]),
+  ]);
+  assert.equal(prose.get("sum-surface"), "daemon-surface");
+  assert.equal(prose.get("sum-helper"), "daemon-helper");
+
+  // A Task that only MENTIONS two ids (no primary id) is ambiguous and is left
+  // for the file pass, not guessed at.
+  const ambiguous = assign([
+    task("daemon-ambiguous", "Wire sum-helper into sum-surface", ["src/index.ts"]),
+  ]);
+  assert.equal(ambiguous.get("sum-helper"), undefined);
+  assert.equal(ambiguous.get("sum-surface"), "daemon-ambiguous");
+
+  // A Task whose files belong exclusively to another spec cannot be claimed by a
+  // mere id mention.
+  const conflicting = assign([
+    task("daemon-stolen", "Task sum-helper: but actually the surface", ["src/index.ts"]),
+  ]);
+  assert.equal(conflicting.get("sum-helper"), undefined);
+  assert.equal(conflicting.get("sum-surface"), "daemon-stolen");
+
+  // (f) An unmatched suite Task stays unassigned.
   assert.equal(assign([task("daemon-none", "nothing to do")]).size, 0);
 });
 

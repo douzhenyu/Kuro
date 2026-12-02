@@ -26,7 +26,10 @@ import path from "node:path";
  *    permission model still cannot reach the network by the common APIs.
  * 4. **macOS Seatbelt** (when `/usr/bin/sandbox-exec` exists) — a profile that
  *    denies `network*` and `file-write*` at the OS level, so a native addon or an
- *    API the runtime guard misses is still confined.
+ *    API the runtime guard misses is still confined. Host READS are intentionally
+ *    NOT denied here: Node may itself live under `$HOME` (nvm/volta), so denying
+ *    every read below `$HOME` would break Node's own startup. Reads are the
+ *    Node `--permission` layer's job, and that layer is platform-independent.
  *
  * Only layer 2 is available on every platform; layers 3 and 4 are defense in
  * depth, and `sandboxIsolationReport()` records which ones were active for a run.
@@ -62,10 +65,23 @@ export function seatbeltProfile(): string {
     ].join("\n");
 }
 
-/** The runtime guard preloaded into every verification child. */
-export const NETWORK_GUARD_SOURCE = `const deny = () => {
+/**
+ * The runtime guard preloaded into every verification child (ALL platforms).
+ *
+ * Node's `--permission` model denies network on Node 24+, but that alone is not a
+ * documented hostile-code boundary and it is not the only way to reach a socket.
+ * This guard patches the SHARED CommonJS exports of the network modules — which
+ * ESM `import` sees, because a Node builtin's ESM namespace forwards to the same
+ * exports object — so `net.connect`, `tls.connect`, `http/https.request`,
+ * `dgram` sockets, and `dns` lookups all throw BEFORE opening a socket, on macOS
+ * and on Linux CI alike.
+ */
+export const NETWORK_GUARD_SOURCE = `import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const deny = () => {
   throw new Error("KURO_VERIFY: network access is disabled in the verifier");
 };
+// Common APIs.
 for (const name of ["fetch", "WebSocket", "EventSource"]) {
   if (name in globalThis) {
     try {
@@ -75,10 +91,39 @@ for (const name of ["fetch", "WebSocket", "EventSource"]) {
         writable: true,
       });
     } catch {
-      // A non-configurable global cannot be replaced; layer 2 still applies.
+      // A non-configurable global cannot be replaced; the patches below still apply.
     }
   }
 }
+// Socket APIs. Patching the prototype (and the module entry points) covers
+// net.connect/createConnection, TLS sockets (a net.Socket subclass), and the
+// http/https agents that build on them.
+const patch = (object, keys) => {
+  if (!object) return;
+  for (const key of keys) {
+    try {
+      Reflect.set(object, key, deny);
+    } catch {
+      // A frozen export cannot be redefined; another layer still denies it.
+    }
+  }
+};
+const net = require("node:net");
+patch(net.Socket?.prototype, ["connect"]);
+patch(net, ["connect", "createConnection"]);
+const tls = require("node:tls");
+patch(tls, ["connect"]);
+patch(tls.TLSSocket?.prototype, ["connect"]);
+const dgram = require("node:dgram");
+patch(dgram.Socket?.prototype, ["bind", "send", "connect"]);
+patch(dgram, ["createSocket"]);
+const http = require("node:http");
+patch(http, ["request", "get"]);
+const https = require("node:https");
+patch(https, ["request", "get"]);
+const dns = require("node:dns");
+patch(dns, ["lookup", "resolve", "resolve4", "resolve6"]);
+patch(dns.promises, ["lookup", "resolve"]);
 `;
 
 /** Which isolation layers were active for a run (reported in evidence). */

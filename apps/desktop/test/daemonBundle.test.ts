@@ -111,6 +111,24 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
     "// -- this is another project's entry --\n",
   );
 
+  // A non-empty `.gitkeep` that is not ours is refused too, and stays identical.
+  const markerDir = path.join(root, "foreign-marker");
+  await mkdir(markerDir, { recursive: true });
+  const foreignMarker = path.join(markerDir, ".gitkeep");
+  await writeFile(foreignMarker, "another project\n", "utf8");
+  const markerRun = spawn(process.execPath, [STAGE_SCRIPT, "--out", markerDir], {
+    cwd: DESKTOP_DIR,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let markerStderr = "";
+  markerRun.stderr?.on("data", (chunk: Buffer | string) => {
+    markerStderr += chunk.toString();
+  });
+  const [markerCode] = await once(markerRun, "exit");
+  assert.notEqual(markerCode, 0, "a foreign .gitkeep must be refused");
+  assert.match(markerStderr, /refusing to overwrite a foreign/);
+  assert.equal(await readFile(foreignMarker, "utf8"), "another project\n");
+
   // Self-contained: no import of the workspace packages or source tree survives
   // bundling, so the app needs nothing but the one file.
   const source = await readFile(bundle.entry, "utf8");

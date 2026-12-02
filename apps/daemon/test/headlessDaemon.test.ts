@@ -98,6 +98,30 @@ function cleanDaemonEnv(
   };
 }
 
+/**
+ * Waits until the spawned process has actually written `needle` to stdout.
+ *
+ * The ready handshake and the startup banner travel on different channels (a file
+ * and a pipe), and the pipe is consumed asynchronously by this process. Asserting
+ * on the collected buffer the instant the handshake appears therefore races the
+ * pipe; waiting for the line is what makes the check deterministic.
+ */
+async function waitForStdout(
+  daemon: { stdout: () => string },
+  needle: string | RegExp,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const matches = (): boolean =>
+    typeof needle === "string"
+      ? daemon.stdout().includes(needle)
+      : needle.test(daemon.stdout());
+  await waitFor(async () => (matches() ? true : null), {
+    label: `the Daemon banner (${String(needle)})`,
+    timeoutMs,
+    intervalMs: 10,
+  });
+}
+
 interface DaemonProcess {
   child: ChildProcess;
   url: string;
@@ -268,9 +292,12 @@ test("a headless Daemon starts without Tauri, serves HTTP and SSE, and shuts dow
 
   assert.match(daemon.url, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(daemon.ready.port > 0, true);
+  // The banner precedes the handshake, but the PIPE is consumed asynchronously:
+  // wait for the line instead of racing the buffer.
+  await waitForStdout(daemon, "Kuro Daemon listening on http");
   assert.equal(daemon.ready.controlTokenPath, path.join(root, ".kuro", "control.token"));
   assert.match(daemon.stdout(), /Kuro Daemon listening on http/);
-  assert.match(daemon.stdout(), /Control token file:/);
+  await waitForStdout(daemon, "Control token file:");
   // `KURO_HARNESS_DISCOVERY=none` really means no host probe ran: no Harness
   // reports a version, so the deterministic suite may spawn this real entry
   // point without ever executing a host coding CLI (ADR-0014).

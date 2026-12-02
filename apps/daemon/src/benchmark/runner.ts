@@ -725,14 +725,20 @@ async function waitForEvolution(
  * strongest evidence wins across the whole Mission instead of being consumed by
  * whichever suite Task happens to be graded first.
  *
- * Pass 1: the canonical suite Task id as a whole word in the objective.
- * Pass 2: a file the suite Task owns, in the Daemon Task's write scope or in the
- *         files its latest ChangeSet actually changed.
- * Pass 3: the full objective / display name.
+ * 1a. The PRIMARY declared id: `Task sum-helper: ...` — an id at the START of the
+ *     objective (or the bare id, or `<id>: ...`). An id that merely appears
+ *     later in the prose is not a declaration: `"Task sum-surface: re-export sum
+ *     delivered by sum-helper"` must stay with `sum-surface`.
+ * 1b. An objective that names exactly ONE suite id anywhere (and no primary id)
+ *     belongs to that id.
+ * 2.  A file the suite Task owns, in the Daemon Task's write scope or in the
+ *     files its latest ChangeSet actually changed.
+ * 3.  The full objective / display name.
  *
- * Every Daemon Task can be claimed by exactly ONE suite Task
- * (`claimedTaskIds`), so a delivery is never credited twice — a real Leader that
- * splits work unusually cannot make two Tasks look delivered by one ChangeSet.
+ * Every Daemon Task can be claimed by exactly ONE suite Task (`claimedTaskIds`),
+ * so a delivery is never credited twice. Passes 1a/1b also refuse a candidate
+ * whose files belong exclusively to a DIFFERENT suite Task, so a mention in prose
+ * cannot steal another Task's delivery.
  */
 export function assignDaemonTasks(
   specs: readonly BenchmarkTaskSpec[],
@@ -741,24 +747,59 @@ export function assignDaemonTasks(
 ): Map<string, string> {
   const claimed = new Set<string>();
   const assigned = new Map<string, string>();
-  const wordBoundary = (needle: string): RegExp => {
-    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`(^|[^\\w-])${escaped}([^\\w-]|$)`);
-  };
+  const escape = (value: string): string =>
+    value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wordBoundary = (needle: string): RegExp =>
+    new RegExp(`(^|[^\\w-])${escape(needle)}([^\\w-]|$)`);
   const unclaimed = (): MissionDetail["tasks"] =>
     detail.tasks.filter((candidate) => !claimed.has(candidate.id));
+  const filesOf = (candidate: MissionDetail["tasks"][number]): string[] => [
+    ...candidate.writeScope,
+    ...(changedFilesByTask.get(candidate.id) ?? []),
+  ];
+  /** True when the candidate's files belong exclusively to a DIFFERENT spec. */
+  const conflicts = (
+    spec: BenchmarkTaskSpec,
+    candidate: MissionDetail["tasks"][number],
+  ): boolean => {
+    const files = filesOf(candidate);
+    if (files.length === 0) return false;
+    const ownedByThis = files.some((file) => spec.writeScope.includes(file));
+    const ownedByOther = files.some((file) =>
+      specs.some(
+        (other) => other.id !== spec.id && other.writeScope.includes(file),
+      ),
+    );
+    return ownedByOther && !ownedByThis;
+  };
+  const primaryId = (spec: BenchmarkTaskSpec, objective: string): boolean =>
+    new RegExp(
+      // `(?![-\\w])` so `sum-helper-extra` is NOT a primary `sum-helper`.
+      `^\\s*(?:task\\s+)?${escape(spec.id)}(?![-\\w])(?:\\s*[:\\-\u2014]|$)`,
+      "i",
+    ).test(objective);
+  const mentionedIds = (objective: string): BenchmarkTaskSpec[] =>
+    specs.filter((spec) => wordBoundary(spec.id).test(objective));
 
-  const passes: ((spec: BenchmarkTaskSpec, candidate: MissionDetail["tasks"][number]) => boolean)[] = [
-    // 1. Canonical id (paraphrasing allowed, the id is preserved).
-    (spec, candidate) => wordBoundary(spec.id).test(candidate.objective),
-    // 2. An owned file, in the write scope or in the delivered ChangeSet.
+  const passes: ((
+    spec: BenchmarkTaskSpec,
+    candidate: MissionDetail["tasks"][number],
+  ) => boolean)[] = [
+    // 1a. Primary declared id, unless the Task clearly belongs to another spec.
+    (spec, candidate) =>
+      primaryId(spec, candidate.objective) && !conflicts(spec, candidate),
+    // 1b. Exactly one suite id mentioned anywhere.
     (spec, candidate) => {
-      const files = new Set([
-        ...candidate.writeScope,
-        ...(changedFilesByTask.get(candidate.id) ?? []),
-      ]);
-      return spec.writeScope.some((file) => files.has(file));
+      const mentioned = mentionedIds(candidate.objective);
+      return (
+        mentioned.length === 1 &&
+        mentioned[0]?.id === spec.id &&
+        !conflicts(spec, candidate)
+      );
     },
+    // 2. An owned file, in the write scope or in the delivered ChangeSet.
+    (spec, candidate) =>
+      spec.writeScope.some((file) => filesOf(candidate).includes(file)),
     // 3. The full objective or the display name.
     (spec, candidate) =>
       candidate.objective.includes(spec.objective) ||
