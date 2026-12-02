@@ -581,6 +581,7 @@ export function createKuroApiClient(
           method: "POST",
           body: JSON.stringify(reason === undefined ? {} : { reason }),
         },
+        { control: true },
       );
       return body.evolution;
     },

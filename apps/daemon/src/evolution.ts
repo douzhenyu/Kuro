@@ -18,7 +18,7 @@ import {
   type HumanInterventionRecord,
   type ProjectBinding,
 } from "@kuro/core";
-import { EvolutionGuardrailError } from "@kuro/core";
+import { EvolutionGuardrailError, isCorrectiveOverride } from "@kuro/core";
 import type { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
 import { gitShowCommitPatch } from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
@@ -132,6 +132,13 @@ export class EvolutionService {
   private readonly controllers = new Set<AbortController>();
   private unsubscribe: (() => void) | null = null;
   private shuttingDown = false;
+  /**
+   * ONE mutation queue for reflection, apply, manual revert, and regression
+   * detection (ADR-0009). Two `mission.completed` events, or a human click
+   * racing the automatic guardrail, must never interleave a Git commit with a
+   * SQLite write, and a second revert commit must be impossible.
+   */
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: EvolutionServiceOptions) {
     this.store = options.store;
@@ -165,9 +172,26 @@ export class EvolutionService {
     this.controllers.clear();
   }
 
-  /** Waits for every reflection pass already started. */
+  /** Waits for every reflection pass already started, including queued work. */
   async settledAll(): Promise<void> {
     await Promise.allSettled([...this.inflight]);
+    await this.queue.then(
+      () => undefined,
+      () => undefined,
+    );
+  }
+
+  /**
+   * Runs one Evolution operation strictly after the previous one. Re-entrant
+   * callers use the `*Unlocked` variants, so a queued pass never deadlocks.
+   */
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(operation, operation);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /**
@@ -217,6 +241,7 @@ export class EvolutionService {
         .map((snapshot) => ({
           id: snapshot.id,
           scope: snapshot.scope,
+          agentId: snapshot.agentId,
           homeCommit: snapshot.homeCommit,
           tokenEstimate: snapshot.tokenEstimate,
           includedRuleIds: snapshot.includedRuleIds,
@@ -238,9 +263,11 @@ export class EvolutionService {
    * A pass with no evidence, no lesson, or a rejected delta writes NOTHING.
    */
   async reflect(missionId: string): Promise<EvolutionReflectionPass> {
-    const autoReverted = await this.detectRegressions();
-    const outcome = await this.reflectMission(missionId);
-    return { missionId, outcome, autoReverted };
+    return this.enqueue(async () => {
+      const autoReverted = await this.detectRegressionsUnlocked();
+      const outcome = await this.reflectMission(missionId);
+      return { missionId, outcome, autoReverted };
+    });
   }
 
   /**
@@ -248,24 +275,7 @@ export class EvolutionService {
    * invalidated, and marks it `auto-reverted` (AC 5).
    */
   async detectRegressions(): Promise<EvolutionRecord[]> {
-    const reverted: EvolutionRecord[] = [];
-    for (const evolution of this.store.listAppliedEvolutions()) {
-      if (this.shuttingDown) break;
-      const evidence = this.findRegressionEvidence(evolution);
-      if (evidence === null) continue;
-      try {
-        reverted.push(
-          await this.revert(evolution.id, {
-            auto: true,
-            reason: `post-evolution regression: ${evidence}`,
-          }),
-        );
-      } catch {
-        // A revert that cannot apply cleanly must not stop the pass, and the
-        // Evolution stays `applied` so a human can inspect the conflict.
-      }
-    }
-    return reverted;
+    return this.enqueue(() => this.detectRegressionsUnlocked());
   }
 
   /**
@@ -276,6 +286,57 @@ export class EvolutionService {
     evolutionId: string,
     options: RevertEvolutionOptions,
   ): Promise<EvolutionRecord> {
+    return this.enqueue(() => this.revertUnlocked(evolutionId, options));
+  }
+
+  /**
+   * Rolls back the ONE Evolution a clear regression invalidated (AC 5).
+   *
+   * At most one commit is withdrawn per pass, and it is the MOST RECENT one
+   * whose target was in force for the offending run: several Habits are compiled
+   * into every Mission, so "a corrective interjection happened" alone must never
+   * sweep every learned rule. If the newest lesson is not the offender, the rest
+   * of the pass leaves the older ones untouched — they are only withdrawn when a
+   * LATER regression still matches them.
+   */
+  private async detectRegressionsUnlocked(): Promise<EvolutionRecord[]> {
+    const applied = [...this.store.listAppliedEvolutions()].sort((left, right) =>
+      right.appliedAt.localeCompare(left.appliedAt),
+    );
+    for (const evolution of applied) {
+      if (this.shuttingDown) return [];
+      const evidence = this.findRegressionEvidence(evolution);
+      if (evidence === null) continue;
+      try {
+        return [
+          await this.revertUnlocked(evolution.id, {
+            auto: true,
+            reason: `post-evolution regression: ${evidence}`,
+          }),
+        ];
+      } catch (error) {
+        // Never silent: a rollback that could not be applied leaves the
+        // Evolution in force and broadcasts why, so the Timeline can show it.
+        this.bus.publish({
+          type: "evolution.revert-failed",
+          missionId: evolution.missionId,
+          evolution: this.store.getEvolution(evolution.id) ?? evolution,
+          reason: error instanceof Error ? error.message : String(error),
+          createdAt: this.now().toISOString(),
+        });
+        return [];
+      }
+    }
+    return [];
+  }
+
+  private async revertUnlocked(
+    evolutionId: string,
+    options: RevertEvolutionOptions,
+  ): Promise<EvolutionRecord> {
+    // The authoritative status is re-read INSIDE the serialized section, so a
+    // second click (or the automatic guardrail racing a manual revert) can
+    // never create a second revert commit.
     const evolution = this.requireEvolution(evolutionId);
     if (evolution.status !== "applied") {
       throw new EvolutionNotRevertibleError(evolutionId, evolution.status);
@@ -291,7 +352,10 @@ export class EvolutionService {
       rollbackReason: options.reason,
     });
     this.bus.publish({
-      type: record.status === "auto-reverted" ? "evolution.auto-reverted" : "evolution.reverted",
+      type:
+        record.status === "auto-reverted"
+          ? "evolution.auto-reverted"
+          : "evolution.reverted",
       missionId: record.missionId,
       evolution: record,
       reason: options.reason,
@@ -373,45 +437,20 @@ export class EvolutionService {
 
     const signal = pickSignal(reflection.signal, evidence.signals);
     const id = this.idFactory();
+    const title = (reflection.title ?? reflection.lesson).slice(0, 160);
+    let applied;
     try {
-      const applied = await this.homeRepo.applyEvolution({
+      applied = await this.homeRepo.applyEvolution({
         evolutionId: id,
         missionId,
         targetKind: reflection.target.kind,
         targetId: reflection.target.id,
         delta: reflection.delta,
-        title: (reflection.title ?? reflection.lesson).slice(0, 160),
+        title,
         signal,
         frictionIds: evidence.friction.map((record) => record.id),
         contextSnapshotIds: evidence.snapshots.map((snapshot) => snapshot.id),
       });
-      const record = this.store.createEvolution({
-        id,
-        missionId,
-        projectId: mission.projectId,
-        targetKind: reflection.target.kind,
-        targetId: reflection.target.id,
-        targetTitle: applied.targetTitle,
-        targetPath: applied.relativePath,
-        action: "update",
-        title: (reflection.title ?? reflection.lesson).slice(0, 160),
-        signal,
-        rationale: reflection.rationale ?? reflection.lesson,
-        delta: reflection.delta,
-        baseCommit: applied.baseCommit,
-        commitHash: applied.commitHash,
-        evidence: evidenceFor(evidence, reflection, signal),
-        diffLines: applied.diffLines,
-        tokenDelta: applied.tokenDelta,
-      });
-      this.bus.publish({
-        type: "evolution.applied",
-        missionId,
-        evolution: record,
-        reason: null,
-        createdAt: this.now().toISOString(),
-      });
-      return { missionId, status: "applied", evolution: record, reason: null };
     } catch (error) {
       if (error instanceof EvolutionGuardrailError) {
         const codes = error.violations
@@ -432,6 +471,64 @@ export class EvolutionService {
         }`,
       );
     }
+
+    // The Home Repo commit exists at this point. If the runtime store cannot
+    // record it, the commit is undone rather than left as an orphan: a commit no
+    // Timeline row names could never be inspected or reverted from the UI.
+    let record;
+    try {
+      record = this.store.createEvolution({
+        id,
+        missionId,
+        projectId: mission.projectId,
+        targetKind: reflection.target.kind,
+        targetId: reflection.target.id,
+        targetTitle: applied.targetTitle,
+        targetPath: applied.relativePath,
+        action: "update",
+        title,
+        signal,
+        rationale: reflection.rationale ?? reflection.lesson,
+        delta: reflection.delta,
+        baseCommit: applied.baseCommit,
+        commitHash: applied.commitHash,
+        evidence: evidenceFor(evidence, reflection, signal),
+        diffLines: applied.diffLines,
+        tokenDelta: applied.tokenDelta,
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const rolledBack = await this.homeRepo
+        .revertEvolution({
+          commitHash: applied.commitHash,
+          relativePath: applied.relativePath,
+          message: [
+            `revert(evolution): withdraw unrecorded ${id}`,
+            "",
+            `Kuro-Evolution-Id: ${id}`,
+            `Kuro-Evolution-Revert-Of: ${applied.commitHash}`,
+          ].join("\n"),
+        })
+        .then(
+          () => true,
+          () => false,
+        );
+      return this.publishSkip(
+        missionId,
+        rolledBack
+          ? `the evolution commit ${applied.commitHash} could not be recorded (${detail}) and was rolled back`
+          : `the evolution commit ${applied.commitHash} could NOT be recorded (${detail}) and could NOT be rolled back — inspect the Home Repo`,
+      );
+    }
+
+    this.bus.publish({
+      type: "evolution.applied",
+      missionId,
+      evolution: record,
+      reason: null,
+      createdAt: this.now().toISOString(),
+    });
+    return { missionId, status: "applied", evolution: record, reason: null };
   }
 
   /**
@@ -466,10 +563,18 @@ export class EvolutionService {
     if (reviews.some((review) => review.verdict === "rejected")) {
       signals.push("review-rejection");
     }
+    // A manual revert is a first-class natural outcome signal (Issue #9): the
+    // user told Kuro its own lesson was wrong, so the next reflection must see
+    // it. "Recent" means since this Project's previous Mission started, which
+    // covers the window between two Missions where the user actually clicked
+    // Undo.
+    if (this.recentManualReverts(mission).length > 0) {
+      signals.push("manual-revert");
+    }
     if (friction.length > 0) signals.push("friction");
     if (acceptance !== null) signals.push("clean-acceptance");
     if (signals.length === 0) {
-      return "this Mission produced no Friction, interjection, review verdict, or acceptance to learn from";
+      return "this Mission produced no Friction, interjection, review verdict, manual revert, or acceptance to learn from";
     }
     return {
       mission,
@@ -482,6 +587,32 @@ export class EvolutionService {
       snapshots: this.store.listContextSnapshots(mission.id),
       signals,
     };
+  }
+
+  /**
+   * Manually reverted Evolutions of this Project that the coming reflection has
+   * not accounted for yet: everything withdrawn since the Project's previous
+   * Mission started (or every one of them, for the Project's first Mission).
+   */
+  private recentManualReverts(mission: MissionRecord): EvolutionRecord[] {
+    const previousStart =
+      this.store
+        .listMissions(mission.projectId)
+        .filter(
+          (candidate) =>
+            candidate.id !== mission.id && candidate.createdAt <= mission.createdAt,
+        )
+        .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+        .at(-1)?.createdAt ?? "";
+    return this.store
+      .listEvolutions()
+      .filter(
+        (evolution) =>
+          evolution.projectId === mission.projectId &&
+          evolution.status === "reverted" &&
+          evolution.revertedAt !== null &&
+          evolution.revertedAt >= previousStart,
+      );
   }
 
   /**
@@ -567,7 +698,17 @@ export class EvolutionService {
     return { ok: true, reflection: parsed.reflection };
   }
 
-  /** The clearest regression a later Mission observed while the rule was live. */
+  /**
+   * The clearest regression a later Mission observed while THIS Evolution was
+   * actually in force. The match is deliberately narrow, so a benign or
+   * unrelated signal never withdraws a learned rule (AC 5):
+   *
+   * - the Evolution must have been applied before the Mission started;
+   * - the Friction must be a corrective human override or a Reviewer rejection;
+   * - the compiled context IN FORCE for the offending run must have carried the
+   *   evolved Habit (`includedRuleIds`) or the evolved Agent (`agentId`), never
+   *   merely "some rule was in the Mission".
+   */
   private findRegressionEvidence(evolution: EvolutionRecord): string | null {
     const missions = this.store
       .listMissions(evolution.projectId)
@@ -577,21 +718,53 @@ export class EvolutionService {
           mission.createdAt > evolution.appliedAt,
       );
     for (const mission of missions) {
+      const snapshots = this.store.listContextSnapshots(mission.id);
       const friction = this.store
         .listFriction(mission.id)
-        .filter((record) => REGRESSION_FRICTION_KINDS.includes(record.kind));
+        .filter(
+          (record) =>
+            REGRESSION_FRICTION_KINDS.includes(record.kind) &&
+            // A user interjection only counts when it CORRECTS the work; an
+            // additive "also add a comment" is not a regression signal.
+            (record.kind !== "human_intervention" ||
+              isCorrectiveOverride(record.message)),
+        );
       if (friction.length === 0) continue;
-      // The rule must actually have been IN FORCE, or the friction says nothing
-      // about this Evolution.
-      const inForce = this.store
-        .listContextSnapshots(mission.id)
-        .some((snapshot) => snapshot.includedRuleIds.includes(evolution.targetId));
-      if (!inForce) continue;
-      const first = friction[0]!;
-      return `Mission ${mission.id} ("${mission.objective}") recorded ${first.kind}: ${first.message}`;
+      for (const record of friction) {
+        // Attribute through the run that produced the Friction when it has its
+        // own Context Snapshot, so a rule that was not in force for THAT run is
+        // never blamed.
+        const scope =
+          record.workerRunId === null
+            ? snapshots
+            : snapshots.filter(
+                (snapshot) => snapshot.workerRunId === record.workerRunId,
+              );
+        const inForce = (scope.length > 0 ? scope : snapshots).some(
+          (snapshot) => snapshotCarriesTarget(snapshot, evolution),
+        );
+        if (!inForce) continue;
+        return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
+      }
     }
     return null;
   }
+}
+
+/**
+ * Whether one Context Snapshot actually delivered the evolved target: a Habit
+ * through `includedRuleIds` (the compiler's admitted rules), an Agent through
+ * the `agentId` whose role instructions headed that compile. Agent-targeted
+ * Evolutions are attributed this way because Agent ids are never rules.
+ */
+function snapshotCarriesTarget(
+  snapshot: ContextSnapshotRecord,
+  evolution: EvolutionRecord,
+): boolean {
+  if (evolution.targetKind === "habit") {
+    return snapshot.includedRuleIds.includes(evolution.targetId);
+  }
+  return snapshot.agentId === evolution.targetId;
 }
 
 function skipped(missionId: string, reason: string): EvolutionReflectionOutcome {
@@ -774,10 +947,11 @@ function buildReflectionPrompt(input: {
     "- `content` is a single line (no line breaks, at most 500 characters). `target` for replace/remove is the exact existing rule text.",
     "- Never edit a `locked=true` document.",
     "- Never propose changes to tool permissions, the Harness/model/sandbox boundary, safety guardrails, locks, or frontmatter metadata.",
+    "- Never delete or rewrite an existing line that protects approval, confirmation, permissions, or safety, and never add a rule that skips confirmation or approval.",
     "- If nothing durable emerged, answer exactly {\"lesson\": null}.",
     "",
     "## Answer with ONE JSON object and no other text",
-    '{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|friction","title":"<short title>","rationale":"<why, citing the evidence>","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}',
+    '{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|manual-revert|friction","title":"<short title>","rationale":"<why, citing the evidence>","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}',
   );
   return lines.join("\n");
 }

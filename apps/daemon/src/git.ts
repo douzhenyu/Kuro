@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
-import { devNull } from "node:os";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { canonicalPath } from "./paths.ts";
@@ -83,6 +83,12 @@ export interface GitOptions {
    * that as "no matches" instead of treating it as a Git error.
    */
   allowedExitCodes?: readonly number[];
+  /**
+   * Extra environment for this ONE invocation, merged AFTER sanitization. Used
+   * to run Git against an isolated index file (`GIT_INDEX_FILE`) so a mutation
+   * can never touch the user's real staged state.
+   */
+  env?: NodeJS.ProcessEnv;
 }
 
 export async function git(
@@ -94,7 +100,7 @@ export async function git(
     const { stdout } = await execFileAsync("git", [...args], {
       cwd,
       maxBuffer: 10 * 1024 * 1024,
-      env: gitEnvironment(),
+      env: { ...gitEnvironment(), ...(options.env ?? {}) },
       signal: options.signal,
       killSignal: "SIGKILL",
     });
@@ -510,49 +516,102 @@ export async function gitCommitStaged(
 }
 
 /**
- * Reverts one commit in the Home Repo, creating a real revert commit with
- * Kuro's own identity and every repository hook disabled (a `post-commit` hook
- * would otherwise run arbitrary code inside the Daemon). `git revert` is used
- * instead of a hard reset so the user's history keeps BOTH the Evolution and
- * the fact that it was withdrawn, which is what the Evolution Timeline shows.
+ * Reverts one commit in the Home Repo with a REAL revert commit, without ever
+ * touching the user's staged state.
  *
- * A conflict means the refined document changed after the Evolution landed; the
- * revert is aborted (`--abort` leaves the branch exactly as it was) and the
- * failure is surfaced instead of half-applying a rollback.
+ * `git revert --no-commit` writes the reverse diff into the index AND the
+ * working tree, so running it against the real index would (a) sweep unrelated
+ * pre-staged Home Repo edits into the revert commit and (b) destroy them when a
+ * conflict forces `--abort`. The whole operation therefore runs against a
+ * throwaway index file copied from `HEAD`:
+ *
+ * - the revert and the commit only ever see the reverted paths, so a user's
+ *   staged edit to any other document is never committed and never discarded;
+ * - a conflict aborts against the throwaway index, restoring the touched path
+ *   to `HEAD` and leaving the real index byte-identical;
+ * - afterwards ONLY the reverted paths' real-index entries are re-pointed at
+ *   the new `HEAD` (`git reset <tree> -- <path>` is index-only), so the worktree
+ *   reports one clean revert instead of a phantom staged change.
  */
-export async function gitRevert(
-  cwd: string,
-  commit: string,
-  message: string,
-): Promise<string> {
-  try {
-    await git(cwd, [
-      ...COMMIT_IDENTITY,
-      "-c",
-      DISABLED_HOOKS_PATH,
-      "revert",
-      "--no-commit",
-      commit,
-    ]);
-    await git(cwd, [
-      ...COMMIT_IDENTITY,
-      "-c",
-      DISABLED_HOOKS_PATH,
-      "commit",
-      "--no-verify",
-      "-m",
-      message,
-    ]);
-  } catch (error) {
-    await git(cwd, ["revert", "--abort"]).catch(() => {
-      // Nothing to abort (the conflict was already cleaned up): the original
-      // failure is the one worth reporting.
-    });
-    throw error;
+export async function gitRevert(input: {
+  cwd: string;
+  /** The commit to revert. */
+  commit: string;
+  /** The exact paths that commit may touch (one Evolution document). */
+  paths: readonly string[];
+  message: string;
+}): Promise<string> {
+  if (input.paths.length === 0) {
+    throw new Error("git revert requires at least one path to revert");
   }
-  const head = await gitHead(cwd);
-  if (!head) throw new Error(`git revert did not produce a HEAD in ${cwd}`);
-  return head;
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-revert-"));
+  const env = { GIT_INDEX_FILE: path.join(directory, "index") };
+  try {
+    await git(input.cwd, ["read-tree", "HEAD"], { env });
+    try {
+      await git(
+        input.cwd,
+        [
+          ...COMMIT_IDENTITY,
+          "-c",
+          DISABLED_HOOKS_PATH,
+          "revert",
+          "--no-commit",
+          "--no-edit",
+          input.commit,
+        ],
+        { env },
+      );
+    } catch (error) {
+      // The throwaway index means the abort can only restore the paths the
+      // revert touched; the user's own staged work is never in it.
+      await git(input.cwd, ["revert", "--abort"], { env }).catch(() => {
+        // Nothing to abort (the conflict was already cleaned up): the original
+        // failure is the one worth reporting.
+      });
+      throw error;
+    }
+    await git(
+      input.cwd,
+      [
+        ...COMMIT_IDENTITY,
+        "-c",
+        DISABLED_HOOKS_PATH,
+        LITERAL_PATHSPECS,
+        "commit",
+        "--no-verify",
+        "--only",
+        "-m",
+        input.message,
+        "--",
+        ...input.paths,
+      ],
+      { env },
+    );
+    const head = await gitHead(input.cwd);
+    if (!head) {
+      throw new Error(`git revert did not produce a HEAD in ${input.cwd}`);
+    }
+    await git(
+      input.cwd,
+      [
+        "-c",
+        DISABLED_HOOKS_PATH,
+        LITERAL_PATHSPECS,
+        "reset",
+        "-q",
+        "HEAD",
+        "--",
+        ...input.paths,
+      ],
+      { trim: false },
+    );
+    return head;
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => {
+      // A leftover temp directory outside the repository is harmless.
+    });
+  }
 }
 
 /** The exact unified diff of one commit, with no commit header noise. */

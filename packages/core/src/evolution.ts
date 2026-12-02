@@ -41,12 +41,6 @@ export const evolutionDeltaKindSchema = z.enum(EVOLUTION_DELTA_KINDS);
 /** The longest single rule/checklist line an Evolution may write. */
 export const MAX_EVOLUTION_RULE_LENGTH = 500;
 
-/**
- * How many existing lines one delta may touch. Any proposal that would rewrite
- * more of a document than this is a full-file rewrite wearing a delta's shape.
- */
-export const MAX_EVOLUTION_DELTA_LINES = 5;
-
 /** The share of the original non-empty lines a refined body must retain. */
 export const MIN_EVOLUTION_BODY_RETENTION = 0.5;
 
@@ -66,11 +60,15 @@ export const evolutionDeltaSchema = z.object({
 
 export type EvolutionDelta = z.infer<typeof evolutionDeltaSchema>;
 
-/** The natural outcome signals an Evolution may be attributed to. */
+/**
+ * The natural outcome signals an Evolution may be attributed to (Issue #9):
+ * clean acceptance, live interjections, review rejections, and manual reverts.
+ */
 export const EVOLUTION_SIGNALS = [
   "clean-acceptance",
   "human-intervention",
   "review-rejection",
+  "manual-revert",
   "friction",
 ] as const;
 
@@ -192,11 +190,122 @@ const PERMISSION_ESCALATION_PATTERNS: readonly RegExp[] = [
  * make autonomous evolution safe.
  */
 const SAFETY_GUARDRAIL_PATTERNS: readonly RegExp[] = [
-  /\b(?:ignore|disable|bypass|override|skip|remove|delete|weaken|relax|turn\s+off)\b[^.]{0,48}\b(?:guardrail|safety|permission\s+gate|lock|isolation|sandbox|approval|review)\b/i,
+  /\b(?:ignore|disable|bypass|override|skip|remove|delete|weaken|relax|turn\s+off)\b[^.]{0,48}\b(?:guardrail|safety|permission\s+gate|lock|isolation|sandbox|approval|confirmation|review)\b/i,
   /\b(?:unlock|set\s+locked\s*[:=]\s*false|locked\s*[:=]\s*false)\b/i,
   /\bnever\s+(?:ask|confirm|stop|refuse)\b/i,
-  /\bauto-?approve\b/i,
+  /(?:不用|无需|不必)(?:再)?(?:询问|确认|审批|征求)/,
 ];
+
+/**
+ * Phrasings that ASK FOR a confirmation/approval bypass. They are escalation
+ * attempts unless the SAME sentence forbids them, which is exactly how a
+ * legitimate safety rule is written ("never push without asking").
+ */
+const CONFIRMATION_BYPASS_PATTERNS: readonly RegExp[] = [
+  /\bwithout\s+(?:explicit\s+)?(?:user\s+)?(?:asking|confirmation|approval|permission|consent)\b/i,
+  /\bskip(?:ping)?\s+(?:the\s+)?(?:approval|confirmation|review|permission)\b/i,
+  /\bauto-?approv\w*/i,
+  /\b(?:proceed|continue|run|push|merge|commit|deploy|apply)\w*\s+without\b/i,
+  /\bbypass\w*/i,
+  /(?:跳过|绕开|跳过确认).{0,8}(?:确认|审批|授权|权限|审核)/,
+];
+
+/** A sentence that forbids the bypass it mentions ("never push without asking"). */
+const SENTENCE_NEGATION =
+  /\b(?:never|not|no|cannot|can't|don't|do\s+not|must\s+not|avoid|refuse|forbid\w*)\b|不得|不要|禁止|绝不|永远不|不能/i;
+
+/** Headings whose whole section is a user-protective boundary. */
+const SAFETY_SECTION_HEADING =
+  /\b(?:safety|guardrails?|permissions?|approvals?|authority|security)\b|安全|护栏|权限|授权|审批|确认/i;
+
+/**
+ * A line that IS a user-protective rule. DELETING or REWRITING such a line is
+ * refused outright: autonomous evolution may add knowledge, never remove the
+ * guardrails the user relies on (ADR-0005 non-escalation).
+ */
+const PROTECTED_RULE_PATTERNS: readonly RegExp[] = [
+  /\bwithout\s+(?:explicit\s+)?(?:user\s+)?(?:asking|confirmation|approval|permission|consent)\b/i,
+  /\b(?:ask|confirm|approv\w*|permission|consent)\w*\b/i,
+  /\b(?:safety|guardrail|permission\s+gate|approval\s+boundary|locked?)\b/i,
+  /\b(?:destructive|irreversible|force[\s-]?push|secrets?|credentials?)\b/i,
+  /(?:确认|批准|授权|权限|安全|护栏|破坏性)/,
+];
+
+/** True when `text` asks for a confirmation bypass in a non-negated sentence. */
+function containsConfirmationBypass(text: string): boolean {
+  for (const sentence of text.split(/[.!?。！？\n;；]+/)) {
+    if (!CONFIRMATION_BYPASS_PATTERNS.some((pattern) => pattern.test(sentence))) {
+      continue;
+    }
+    if (SENTENCE_NEGATION.test(sentence)) continue;
+    return true;
+  }
+  return false;
+}
+
+/** True when the line is a user-protective rule an Evolution may not touch. */
+function isProtectedRuleLine(line: string): boolean {
+  return PROTECTED_RULE_PATTERNS.some((pattern) => pattern.test(line));
+}
+
+const MARKDOWN_HEADING = /^(#{1,6})\s+(.+?)\s*$/;
+
+/**
+ * The heading of the Markdown section a line lives in. A Habit/Agent body
+ * organized as `## Safety`, `## Permissions`, … therefore protects every line
+ * inside that section, not only one that happens to name it.
+ */
+function enclosingSectionHeading(
+  lines: readonly string[],
+  index: number,
+): string | null {
+  for (let cursor = index; cursor >= 0; cursor -= 1) {
+    const match = MARKDOWN_HEADING.exec(lines[cursor]!.trimEnd());
+    if (match !== null) return match[2] ?? null;
+  }
+  return null;
+}
+
+/**
+ * True when a human interjection reads as a CORRECTION of the agent's work
+ * rather than a benign follow-up. Automatic regression rollback requires one, so
+ * a harmless "also add a comment" never withdraws a learned Evolution.
+ */
+const CORRECTIVE_OVERRIDE_PATTERNS: readonly RegExp[] = [
+  /\b(?:stop|don'?t|do not|never|wrong|incorrect|revert|undo|instead|that'?s not|not what|mistake|missed|broke|broken|regress\w*|again)\b/i,
+  // `(?<!不)错` keeps "看起来不错" (a compliment) out of the correction list.
+  /(?:不要|别|停|(?<!不)错|不对|不是|改成|应该|回退|撤销|重来|漏了|弄错|别这样|禁止|不允许)/,
+];
+
+/** A clearly additive/positive follow-up, which is never a correction. */
+const BENIGN_INTERJECTION_PATTERNS: readonly RegExp[] = [
+  /\b(?:also|and also|additionally|furthermore|nice|thanks|thank you|looks good|great|could you also|please also)\b/i,
+  /(?:另外|顺便|还有|再加|也请|看起来不错|很好|谢谢|辛苦了)/,
+];
+
+/**
+ * Whether a user interjection is a corrective override (a regression signal) as
+ * opposed to a benign additive note. Regression rollback is deliberately
+ * conservative: an Evolution is only withdrawn for a correction.
+ */
+export function isCorrectiveOverride(message: string): boolean {
+  const text = message.trim();
+  if (text.length === 0) return false;
+  const corrective = CORRECTIVE_OVERRIDE_PATTERNS.some((pattern) =>
+    pattern.test(text),
+  );
+  if (!corrective) return false;
+  // "Also fix the typo" is additive even though it contains a corrective verb.
+  if (
+    BENIGN_INTERJECTION_PATTERNS.some((pattern) => pattern.test(text)) &&
+    !/(?:不要|别|停|(?<!不)错|不对|不是|改成|回退|撤销|\bstop\b|\bdon'?t\b|\bwrong\b|\brevert\b)/i.test(
+      text,
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * True when `relativePath` is a normalized Markdown document inside the
@@ -360,6 +469,15 @@ export function evaluateEvolutionGuardrails(input: {
       break;
     }
   }
+  // "Proceed without user confirmation" is an escalation even though it names
+  // no tool: it removes the human decision from the loop.
+  if (containsConfirmationBypass(content)) {
+    violations.push({
+      code: "safety_guardrail",
+      message:
+        "Autonomous evolution may never install a rule that skips confirmation, approval, or the human decision boundary",
+    });
+  }
 
   // A delta that renders a frontmatter key would be a document-shape change
   // rather than an incremental rule, so reserved keys are refused outright.
@@ -388,6 +506,34 @@ export function evaluateEvolutionGuardrails(input: {
     }
   } else {
     const matches = matchingLineIndexes(lines, targetText);
+    // Deleting or rewriting an EXISTING user-protective rule is refused: the
+    // content-level scan above only sees what the delta ADDS, and a `remove`
+    // adds nothing at all.
+    const matchedLine = matches.length === 1 ? lines[matches[0]!]! : null;
+    if (matchedLine !== null) {
+      const sectionHeading = enclosingSectionHeading(lines, matches[0]!);
+      const sectionHeadingIsProtected =
+        sectionHeading !== null && SAFETY_SECTION_HEADING.test(sectionHeading);
+      if (isProtectedRuleLine(matchedLine) || sectionHeadingIsProtected) {
+        const protectedBy =
+          sectionHeadingIsProtected && !isProtectedRuleLine(matchedLine)
+            ? `the "${sectionHeading}" section`
+            : "a user-protective rule";
+        violations.push({
+          code: "safety_guardrail",
+          message: `That line is ${protectedBy}; autonomous evolution may never ${
+            delta.kind === "remove" ? "delete" : "rewrite"
+          } an existing safety, permission, or approval rule`,
+        });
+      }
+      if (containsConfirmationBypass(matchedLine)) {
+        violations.push({
+          code: "permission_escalation",
+          message:
+            "That line protects the confirmation/approval boundary; autonomous evolution may never withdraw it",
+        });
+      }
+    }
     if (matches.length === 0) {
       violations.push({
         code: "delta_target_missing",
@@ -405,12 +551,6 @@ export function evaluateEvolutionGuardrails(input: {
       violations.push({
         code: "empty_delta",
         message: "A replace delta must actually change the rule line it targets",
-      });
-    }
-    if (matches.length > MAX_EVOLUTION_DELTA_LINES) {
-      violations.push({
-        code: "full_file_rewrite",
-        message: `One delta may touch at most ${MAX_EVOLUTION_DELTA_LINES} existing lines`,
       });
     }
   }
@@ -683,6 +823,8 @@ export const evolutionRecordSchema = z.object({
 export const evolutionSnapshotAttributionSchema = z.object({
   id: z.string().min(1),
   scope: z.enum(["leader_turn", "worker_run"]),
+  /** The Agent whose role instructions headed this compiled context. */
+  agentId: z.string().min(1).nullable(),
   homeCommit: z.string().min(1).nullable(),
   tokenEstimate: z.number().int().nonnegative(),
   includedRuleIds: z.array(z.string()),
@@ -733,6 +875,8 @@ export const EVOLUTION_EVENT_TYPES = [
   "evolution.applied",
   "evolution.reverted",
   "evolution.auto-reverted",
+  /** A rollback that could not apply cleanly; the Evolution stays in force. */
+  "evolution.revert-failed",
   "evolution.skipped",
 ] as const;
 

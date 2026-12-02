@@ -26,12 +26,14 @@ import {
 import { App } from "../src/App.tsx";
 import { EvolutionTimelineView } from "../src/components/EvolutionTimelineView.tsx";
 import {
+  describeEvolutionAttribution,
   evolutionSignalLabel,
   evolutionTargetLock,
   evolutionTokenSummary,
   filterEvolutions,
   formatEvolutionTime,
   shortCommit,
+  snapshotCarriesTarget,
 } from "../src/components/evolutionState.ts";
 import { createKuroApiClient, type KuroApiClient } from "../src/lib/api.ts";
 
@@ -156,7 +158,12 @@ async function setup(t: TestContext): Promise<Harness> {
   });
   assert.equal(project.status, 201);
 
-  const api = createKuroApiClient({ baseUrl: url });
+  // The revert endpoint is a human control action (ADR-0012), so the Desktop
+  // client must carry the Daemon's control token for it.
+  const api = createKuroApiClient({
+    baseUrl: url,
+    controlToken: daemon.controlToken,
+  });
   const events: EvolutionEvent[] = [];
   const close = api.streamEvolutionEvents({
     onEvent: (event) => events.push(event),
@@ -411,4 +418,57 @@ test("the Evolution Timeline view derives filters, labels, lock state, and token
     found: false,
     locked: false,
   });
+});
+
+test("Timeline attribution is honest for Habit and Agent targets", () => {
+  const snapshot = (
+    overrides: Partial<Parameters<typeof snapshotCarriesTarget>[0]> = {},
+  ) => ({
+    id: "snapshot-1",
+    scope: "worker_run" as const,
+    agentId: "solo-engineer",
+    homeCommit: "c".repeat(40),
+    tokenEstimate: 120,
+    includedRuleIds: [HABIT_ID],
+    createdAt: "2026-01-01T10:00:00.000Z",
+    ...overrides,
+  });
+
+  assert.equal(snapshotCarriesTarget(snapshot(), evolutionRecord()), true);
+  assert.equal(
+    snapshotCarriesTarget(snapshot({ includedRuleIds: [] }), evolutionRecord()),
+    false,
+  );
+
+  const habitAttribution = describeEvolutionAttribution(evolutionRecord(), [
+    snapshot(),
+  ]);
+  assert.equal(habitAttribution.ok, true);
+  assert.match(habitAttribution.label, new RegExp(HABIT_ID));
+
+  // A Habit that was filtered out of the budget is reported as absent, not as
+  // "included" merely because the Mission compiled SOME rules.
+  const filtered = describeEvolutionAttribution(evolutionRecord(), [
+    snapshot({ includedRuleIds: ["verify-before-done"] }),
+  ]);
+  assert.equal(filtered.ok, false);
+  assert.match(filtered.label, /未在任何 Context Snapshot/);
+
+  const agentEvolution = evolutionRecord({
+    targetKind: "agent",
+    targetId: "solo-engineer",
+    targetPath: "agents/solo-engineer.md",
+  });
+  assert.equal(snapshotCarriesTarget(snapshot(), agentEvolution), true);
+  const agentAttribution = describeEvolutionAttribution(agentEvolution, [
+    snapshot(),
+  ]);
+  assert.equal(agentAttribution.ok, true);
+  assert.match(agentAttribution.label, /Agent solo-engineer/);
+
+  const unattributed = describeEvolutionAttribution(agentEvolution, [
+    snapshot({ agentId: "coder" }),
+  ]);
+  assert.equal(unattributed.ok, false);
+  assert.match(unattributed.label, /未找到 Agent/);
 });

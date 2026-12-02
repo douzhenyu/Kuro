@@ -2,6 +2,7 @@ import type {
   AgentDefinition,
   EvolutionRecord,
   EvolutionSignal,
+  EvolutionSnapshotAttribution,
   HabitDocument,
 } from "@kuro/core";
 import { KuroApiError } from "../lib/api";
@@ -28,17 +29,16 @@ export function filterEvolutions(
   return [...evolutions];
 }
 
+const EVOLUTION_SIGNAL_LABELS: Record<EvolutionSignal, string> = {
+  "clean-acceptance": "顺利验收",
+  "human-intervention": "人工介入",
+  "review-rejection": "Review 驳回",
+  "manual-revert": "手动回滚",
+  friction: "执行摩擦",
+};
+
 export function evolutionSignalLabel(signal: EvolutionSignal): string {
-  switch (signal) {
-    case "clean-acceptance":
-      return "顺利验收";
-    case "human-intervention":
-      return "人工介入";
-    case "review-rejection":
-      return "Review 驳回";
-    case "friction":
-      return "执行摩擦";
-  }
+  return EVOLUTION_SIGNAL_LABELS[signal];
 }
 
 export function evolutionStatusLabel(status: EvolutionRecord["status"]): string {
@@ -90,6 +90,57 @@ export function evolutionTargetLock(
     : { found: true, locked: agent.locked };
 }
 
+/**
+ * Whether one compiled Context Snapshot actually delivered the evolved target:
+ * a Habit through the rules the compiler admitted, an Agent through the
+ * `agentId` whose role instructions headed that compile.
+ */
+export function snapshotCarriesTarget(
+  snapshot: Pick<EvolutionSnapshotAttribution, "agentId" | "includedRuleIds">,
+  evolution: Pick<EvolutionRecord, "targetKind" | "targetId">,
+): boolean {
+  if (evolution.targetKind === "habit") {
+    return snapshot.includedRuleIds.includes(evolution.targetId);
+  }
+  return snapshot.agentId === evolution.targetId;
+}
+
+/**
+ * The honest attribution line for the detail pane. It never claims a Habit is
+ * "in" the snapshot when it was filtered out, and it attributes Agent targets
+ * through the snapshot's agent rather than a rule id that cannot contain them.
+ */
+export function describeEvolutionAttribution(
+  evolution: Pick<EvolutionRecord, "targetKind" | "targetId" | "evidence">,
+  snapshots: readonly EvolutionSnapshotAttribution[],
+): { ok: boolean; label: string } {
+  const matching = snapshots.filter((snapshot) =>
+    snapshotCarriesTarget(snapshot, evolution),
+  );
+  if (evolution.targetKind === "habit") {
+    if (matching.length > 0) {
+      return {
+        ok: true,
+        label: `已确认 ${evolution.targetId} 被编译进 ${matching.length} 份 Context Snapshot`,
+      };
+    }
+    return {
+      ok: false,
+      label: `未在任何 Context Snapshot 中找到 ${evolution.targetId}（可能被运行时预算过滤）`,
+    };
+  }
+  if (matching.length > 0) {
+    return {
+      ok: true,
+      label: `${matching.length} 份 Context Snapshot 由 Agent ${evolution.targetId} 编译`,
+    };
+  }
+  return {
+    ok: false,
+    label: `未找到 Agent ${evolution.targetId} 编译的 Context Snapshot`,
+  };
+}
+
 /** `+24 tok` / `-95 tok` / `±0 tok`, the Timeline's budget telemetry. */
 export function evolutionTokenSummary(evolution: EvolutionRecord): string {
   if (evolution.tokenDelta === 0) return "±0 tok";
@@ -106,6 +157,9 @@ export function describeEvolutionError(cause: unknown): string {
     }
     if (cause.code === "evolution_not_revertible") {
       return "该进化已经被回滚过了，不会重复创建 revert 提交。";
+    }
+    if (cause.code === "unauthorized") {
+      return "回滚属于人类控制操作：需要先在会话里解锁 Daemon 的控制令牌（control.token），Kuro 没有写入任何内容。";
     }
     if (cause.code === "document_dirty") {
       return "目标文档有未提交的手工修改；Kuro 不会把回滚卷进你的编辑，请先提交或撤销。";

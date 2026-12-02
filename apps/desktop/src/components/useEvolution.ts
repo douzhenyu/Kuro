@@ -1,0 +1,283 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  AgentDefinition,
+  EvolutionRecord,
+  HabitDocument,
+} from "@kuro/core";
+import type { KuroApiClient } from "../lib/api";
+import { describeEvolutionError } from "./evolutionState";
+
+/** The calm, ignorable bottom pill the shell renders. */
+export interface MicroNotice {
+  id: string;
+  text: string;
+  tone: "info" | "success" | "warning";
+  /** A dismissible "Inspect" action, when the notice points at a commit. */
+  onInspect?: () => void;
+  /** A dismissible "Undo" action, when the notice names a reversible change. */
+  onUndo?: () => void;
+}
+
+export interface EvolutionShellState {
+  habits: HabitDocument[];
+  agents: AgentDefinition[];
+  evolutions: EvolutionRecord[];
+  loading: boolean;
+  error: string | null;
+  /** The commit a micro-notice's Inspect action asked the Timeline to open. */
+  focusedEvolutionId: string | null;
+  /** The Evolution whose rollback or lock toggle is in flight. */
+  pendingEvolutionId: string | null;
+  notice: MicroNotice | null;
+  hasRecentEvolution: boolean;
+}
+
+export interface EvolutionShellActions {
+  refresh(): Promise<void>;
+  /** Timeline row → one-click `git revert` (a human control action). */
+  revert(evolution: EvolutionRecord): Promise<void>;
+  /** Lock or unlock the refined Habit/Agent against autonomous edits. */
+  toggleTargetLock(evolution: EvolutionRecord): Promise<void>;
+  /** Clear a notice the user dismissed. */
+  dismissNotice(): void;
+  /** Acknowledge the Timeline pulse once the page has been opened. */
+  clearRecentEvolution(): void;
+}
+
+export interface EvolutionController {
+  state: EvolutionShellState;
+  actions: EvolutionShellActions;
+}
+
+export interface UseEvolutionOptions {
+  /** Called when an Inspect action should route the shell to the Timeline. */
+  onOpenTimeline?: (evolutionId: string) => void;
+}
+
+const NOTICE_DURATION_MS = 5_500;
+const APPLIED_NOTICE_DURATION_MS = 12_000;
+
+/**
+ * The autonomous-evolution slice of the app shell: the live Home Repo assets the
+ * Timeline needs, the Evolution list, the rollback/lock actions, and the quiet
+ * micro-notice driven by the Daemon's Evolution event stream.
+ *
+ * Kept out of `App.tsx` so the shell only routes between pages, exactly like
+ * `useWorkbench` owns Mission state.
+ */
+export function useEvolution(
+  api: KuroApiClient,
+  options: UseEvolutionOptions = {},
+): EvolutionController {
+  const [habits, setHabits] = useState<HabitDocument[]>([]);
+  const [agents, setAgents] = useState<AgentDefinition[]>([]);
+  const [evolutions, setEvolutions] = useState<EvolutionRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [focusedEvolutionId, setFocusedEvolutionId] = useState<string | null>(
+    null,
+  );
+  const [pendingEvolutionId, setPendingEvolutionId] = useState<string | null>(
+    null,
+  );
+  const [notice, setNotice] = useState<MicroNotice | null>(null);
+  const [hasRecentEvolution, setHasRecentEvolution] = useState(false);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const showNotice = useCallback(
+    (next: Omit<MicroNotice, "id">, durationMs = NOTICE_DURATION_MS) => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+      const id = `notice-${Date.now()}`;
+      setNotice({ id, ...next });
+      noticeTimerRef.current = window.setTimeout(() => {
+        setNotice((current) => (current?.id === id ? null : current));
+      }, durationMs);
+    },
+    [],
+  );
+
+  useEffect(
+    () => () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const refresh = useCallback(async () => {
+    try {
+      const snapshot = await api.getHomeRepo();
+      setHabits(snapshot.habits);
+      setAgents(snapshot.agents);
+      setEvolutions(await api.listEvolutions());
+      setError(null);
+    } catch (cause) {
+      setError(describeEvolutionError(cause));
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const revert = useCallback(
+    async (evolution: EvolutionRecord) => {
+      setPendingEvolutionId(evolution.id);
+      try {
+        const reverted = await api.revertEvolution(
+          evolution.id,
+          "你在 Kuro 里一键撤销了该进化",
+        );
+        await refresh();
+        showNotice(
+          {
+            text: `已 git revert ${reverted.commitHash.slice(0, 7)}：${reverted.title}`,
+            tone: "success",
+          },
+          4_000,
+        );
+      } catch (cause) {
+        showNotice(
+          { text: describeEvolutionError(cause), tone: "warning" },
+          8_000,
+        );
+      } finally {
+        setPendingEvolutionId(null);
+      }
+    },
+    [api, refresh, showNotice],
+  );
+
+  const toggleTargetLock = useCallback(
+    async (evolution: EvolutionRecord) => {
+      setPendingEvolutionId(evolution.id);
+      try {
+        if (evolution.targetKind === "habit") {
+          const habit = habits.find(
+            (candidate) => candidate.id === evolution.targetId,
+          );
+          if (!habit) return;
+          await api.setHabitLocked(habit.id, !habit.locked, habit.revision);
+          showNotice(
+            {
+              text: habit.locked
+                ? `已解锁「${habit.title}」，交回 Kuro 自动托管`
+                : `已锁定「${habit.title}」为铁律（自主 RSI 永不修改）`,
+              tone: "success",
+            },
+            3_500,
+          );
+        } else {
+          const agent = agents.find(
+            (candidate) => candidate.id === evolution.targetId,
+          );
+          if (!agent) return;
+          await api.setAgentLocked(agent.id, !agent.locked, agent.revision);
+          showNotice(
+            {
+              text: agent.locked
+                ? `已解锁 Agent「${agent.name}」，交回 Kuro 自动托管`
+                : `已锁定 Agent「${agent.name}」，自主 RSI 永不修改`,
+              tone: "success",
+            },
+            3_500,
+          );
+        }
+        await refresh();
+      } catch (cause) {
+        showNotice(
+          { text: describeEvolutionError(cause), tone: "warning" },
+          8_000,
+        );
+      } finally {
+        setPendingEvolutionId(null);
+      }
+    },
+    [agents, api, habits, refresh, showNotice],
+  );
+
+  const onOpenTimeline = options.onOpenTimeline;
+
+  /**
+   * Live Evolution events. Applying an Evolution is intentionally quiet: one
+   * dismissible notice, no modal, and no badge that demands attention.
+   */
+  useEffect(() => {
+    return api.streamEvolutionEvents({
+      onEvent: (event) => {
+        void refresh();
+        if (event.evolution === null) return;
+        const evolution = event.evolution;
+        if (event.type === "evolution.applied") {
+          setHasRecentEvolution(true);
+          showNotice(
+            {
+              text: `Kuro 自主沉淀：${evolution.title}`,
+              tone: "info",
+              onInspect: () => {
+                setFocusedEvolutionId(evolution.id);
+                setHasRecentEvolution(false);
+                onOpenTimeline?.(evolution.id);
+              },
+              onUndo: () => {
+                void revert(evolution);
+              },
+            },
+            APPLIED_NOTICE_DURATION_MS,
+          );
+          return;
+        }
+        if (event.type === "evolution.auto-reverted") {
+          showNotice(
+            {
+              text: `检测到退化，已自动 git revert：${evolution.title}`,
+              tone: "warning",
+            },
+            7_000,
+          );
+          return;
+        }
+        if (event.type === "evolution.revert-failed") {
+          showNotice(
+            {
+              text: `回滚失败，进化仍然生效：${event.reason ?? "未知原因"}`,
+              tone: "warning",
+            },
+            9_000,
+          );
+        }
+      },
+    });
+  }, [api, onOpenTimeline, refresh, revert, showNotice]);
+
+  const actions = useMemo<EvolutionShellActions>(
+    () => ({
+      refresh,
+      revert,
+      toggleTargetLock,
+      dismissNotice: () => setNotice(null),
+      clearRecentEvolution: () => setHasRecentEvolution(false),
+    }),
+    [refresh, revert, toggleTargetLock],
+  );
+
+  return {
+    state: {
+      habits,
+      agents,
+      evolutions,
+      loading,
+      error,
+      focusedEvolutionId,
+      pendingEvolutionId,
+      notice,
+      hasRecentEvolution,
+    },
+    actions,
+  };
+}

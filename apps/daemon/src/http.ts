@@ -445,6 +445,10 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     return c.json({ agent }, 201);
   });
 
+  // A lock toggle is a KNOWLEDGE-document mutation, exactly like
+  // `PATCH /api/habits/:habitId`: it needs no human control token, because it
+  // changes no execution authority. Keeping the two consistent means the
+  // Desktop can offer both from the same session state.
   app.patch("/api/agents/:agentId/lock", async (c) => {
     const parsed = await readJson(c, setAgentLockedInputSchema);
     if (!parsed.ok) return parsed.response;
@@ -1178,10 +1182,11 @@ export function createHttpApp(deps: HttpDependencies): Hono {
   });
 
   // A human decision: one-click `git revert` from the Timeline or the quiet
-  // micro-notice. It mutates only the Home Repo (a real revert commit), which is
-  // the same authorization class as locking a Habit, so it needs no control
-  // token — a Harness never learns this endpoint exists.
+  // micro-notice. Rewriting Home Repo history is human authority (ADR-0012), so
+  // a Commander or permission-prompt token can never trigger it.
   app.post("/api/evolutions/:evolutionId/revert", async (c) => {
+    const unauthorized = requireControl(c);
+    if (unauthorized !== null) return unauthorized;
     const parsed = await readJsonOrDefault(c, evolutionRevertInputSchema, {});
     if (!parsed.ok) return parsed.response;
     const evolution = await deps.evolution.revert(

@@ -1,9 +1,3 @@
-/**
- * Runtime-agnostic domain shapes shared by the Daemon, the Desktop app, and the
- * tests. The Home Repo document contracts live in `workspace.ts`, the Mission
- * state machine in `mission.ts`, and autonomous evolution in `evolution.ts`.
- */
-
 export type HarnessId = "claude" | "codex" | "opencode" | "pi";
 
 export interface HarnessInfo {
@@ -20,7 +14,59 @@ export interface HarnessInfo {
   tagline: string;
 }
 
-/** The Daemon-maintained Mission Brief (CONTEXT.md), owned by no Harness. */
+export type HabitScope = "global" | "scoped";
+export type HabitPriority = "high" | "normal";
+
+export interface Habit {
+  id: string;
+  title: string;
+  filePath: string;
+  scope: HabitScope;
+  tags: string[];
+  priority: HabitPriority;
+  body: string;
+  tokens: number;
+  /** Whether Kuro's autonomous router currently injects this Habit into active context */
+  enabled: boolean;
+  /** User-locked ironclad rule: autonomous RSI will never prune or overwrite it */
+  locked?: boolean;
+  hits7d: number;
+  health: "healthy" | "unused" | "new";
+  source?: string;
+  lastModifiedBy?: "user" | "kuro-rsi";
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  filePath: string;
+  origin: "home-repo" | "external-readonly";
+  tokens: number;
+  /** Automatically mounted by Kuro when relevant to the active thread */
+  enabled: boolean;
+  hits7d: number;
+}
+
+export interface ProjectNote {
+  id: string;
+  projectId: string;
+  filePath: string;
+  title: string;
+  updatedAt: string;
+  content: string;
+}
+
+export interface Pin {
+  id: string;
+  text: string;
+  createdAt: string;
+  origin: "auto" | "manual";
+  locked?: boolean;
+  sourceMessageId?: string;
+  evolutionId?: string;
+}
+
 export interface ThreadBrief {
   goal: string;
   settledDecisions: string[];
@@ -31,6 +77,59 @@ export interface ThreadBrief {
   };
 }
 
+export interface HandoffPacket {
+  id: string;
+  fromHarness: HarnessId;
+  toHarness: HarnessId;
+  createdAt: string;
+  brief: ThreadBrief;
+  includedPinIds: string[];
+  includedHabitIds: string[];
+  includedSkillIds: string[];
+  recentTurnsIncluded: number;
+  totalTokens: number;
+}
+
+export interface ToolChip {
+  id: string;
+  tool: string;
+  label: string;
+  status: "done" | "running";
+  durationMs?: number;
+}
+
+export interface ThreadMessage {
+  id: string;
+  role: "user" | "assistant" | "handoff";
+  harness?: HarnessId;
+  timestamp: string;
+  content: string;
+  thinkingSteps?: string[];
+  tools?: ToolChip[];
+  handoff?: HandoffPacket;
+  reanchoredPinsCount?: number;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  branch: string;
+  tags: string[];
+}
+
+export interface Thread {
+  id: string;
+  projectId: string;
+  title: string;
+  activeHarness: HarnessId;
+  updatedAt: string;
+  turnCount: number;
+  brief: ThreadBrief;
+  pins: Pin[];
+  messages: ThreadMessage[];
+}
+
 /** Whether an `Evolution` is in force, withdrawn by a human, or rolled back. */
 export type EvolutionStatus = "applied" | "reverted" | "auto-reverted";
 
@@ -38,4 +137,14 @@ export type EvolutionStatus = "applied" | "reverted" | "auto-reverted";
 export interface DiffLine {
   type: "ctx" | "add" | "del";
   text: string;
+}
+
+export interface ContextBudget {
+  habitsTokens: number;
+  skillsTokens: number;
+  pinsTokens: number;
+  briefTokens: number;
+  totalTokens: number;
+  capTokens: number;
+  percent: number;
 }

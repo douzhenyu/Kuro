@@ -36,6 +36,7 @@ import type {
   DiffLine,
   DuplicateAgentInput,
   EvolutionDelta,
+  EvolutionSignal,
   EvolutionTargetDocument,
   EvolutionTargetKind,
   HabitDocument,
@@ -738,7 +739,8 @@ export interface ApplyEvolutionInput {
   delta: EvolutionDelta;
   /** Human-readable summary committed as the Git subject. */
   title: string;
-  signal: string;
+  /** The observed outcome signal the reflection attributed this delta to. */
+  signal: EvolutionSignal;
   frictionIds: readonly string[];
   contextSnapshotIds: readonly string[];
 }
@@ -1620,8 +1622,10 @@ export class HomeRepo {
 
   /**
    * Reverts one Evolution commit with real `git revert`, leaving a traceable
-   * revert commit. The refined document must be clean, and a conflict aborts
-   * the revert so the Home Repo keeps its previous state.
+   * revert commit. The refined document must be clean (an uncommitted edit is
+   * the user's, never Kuro's to rewrite), and the revert runs against an
+   * isolated index so a pre-existing staged edit to ANY other Home Repo
+   * document is neither committed nor discarded — on success or on conflict.
    */
   async revertEvolution(
     input: RevertEvolutionInput,
@@ -1630,11 +1634,12 @@ export class HomeRepo {
       await this.assertPathClean(input.relativePath);
       const baseCommit = await gitHead(this.path);
       try {
-        const commitHash = await gitRevert(
-          this.path,
-          input.commitHash,
-          input.message,
-        );
+        const commitHash = await gitRevert({
+          cwd: this.path,
+          commit: input.commitHash,
+          paths: [input.relativePath],
+          message: input.message,
+        });
         return { baseCommit: baseCommit ?? input.commitHash, commitHash };
       } catch (error) {
         throw new EvolutionRevertConflictError(

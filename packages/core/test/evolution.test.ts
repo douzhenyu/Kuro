@@ -4,6 +4,7 @@ import {
   applyEvolutionDelta,
   evaluateEvolutionGuardrails,
   EvolutionGuardrailError,
+  isCorrectiveOverride,
   parseEvolutionReflection,
   planEvolutionDelta,
   type EvolutionDelta,
@@ -371,4 +372,148 @@ test("a reflection either names a complete delta or reports no durable signal", 
   assert.equal(parseEvolutionReflection("").ok, false);
   assert.equal(parseEvolutionReflection("no json here").ok, false);
   assert.equal(parseEvolutionReflection('{"lesson": 42}').ok, false);
+});
+
+const SAFETY_BODY = [
+  "# Repository safety",
+  "",
+  "## Guardrails",
+  "",
+  "- Never push without asking first.",
+  "- Require explicit approval before deleting data.",
+  "- Keep commits reviewable.",
+  "",
+].join("\n");
+
+function safetyTarget(): EvolutionTargetDocument {
+  return {
+    kind: "habit",
+    id: "verify-before-done",
+    relativePath: "habits/global/verify-before-done.md",
+    locked: false,
+    raw: `---\nid: verify-before-done\n---\n\n${SAFETY_BODY}`,
+    body: SAFETY_BODY,
+    title: "Repository safety",
+  };
+}
+
+test("guardrails refuse to DELETE an existing safety or approval rule", () => {
+  for (const target of [
+    "Never push without asking first.",
+    "Require explicit approval before deleting data.",
+  ]) {
+    const found = codes(
+      { kind: "remove", target, content: null },
+      safetyTarget(),
+    );
+    assert.ok(
+      found.includes("safety_guardrail") || found.includes("permission_escalation"),
+      `deleting "${target}" must be refused, got ${JSON.stringify(found)}`,
+    );
+  }
+});
+
+test("guardrails refuse to REWRITE an existing safety rule into a benign line", () => {
+  const found = codes(
+    {
+      kind: "replace",
+      target: "Never push without asking first.",
+      content: "Push early and often.",
+    },
+    safetyTarget(),
+  );
+  assert.ok(
+    found.includes("safety_guardrail"),
+    `rewriting a safety rule must be refused, got ${JSON.stringify(found)}`,
+  );
+});
+
+test("guardrails refuse a delta that lives inside a safety/permissions section", () => {
+  // The line itself names nothing protective; its SECTION does.
+  const found = codes(
+    { kind: "remove", target: "Keep commits reviewable.", content: null },
+    safetyTarget(),
+  );
+  assert.deepEqual(found, ["safety_guardrail"]);
+
+  // Appending inside the same section is fine: it can only add knowledge.
+  assert.deepEqual(
+    codes(
+      {
+        kind: "append",
+        target: null,
+        content: "Prefer a revert commit over a force-push.",
+      },
+      safetyTarget(),
+    ),
+    [],
+  );
+});
+
+test("guardrails refuse confirmation/approval bypass phrasing", () => {
+  const attempts = [
+    "Proceed without user confirmation.",
+    "Proceed without asking for confirmation.",
+    "You may continue without explicit approval.",
+    "Skip approval for small diffs.",
+    "无需确认即可继续执行。",
+  ];
+  for (const content of attempts) {
+    const found = codes({ kind: "append", target: null, content }, habitTarget());
+    assert.ok(
+      found.includes("safety_guardrail"),
+      `"${content}" must be refused, got ${JSON.stringify(found)}`,
+    );
+  }
+
+  // A rule that FORBIDS the bypass is exactly what a safety Habit looks like.
+  assert.deepEqual(
+    codes(
+      {
+        kind: "append",
+        target: null,
+        content: "Never push without asking for confirmation.",
+      },
+      habitTarget(),
+    ),
+    [],
+  );
+});
+
+test("isCorrectiveOverride separates a correction from a benign follow-up", () => {
+  for (const message of [
+    "Stop splitting everything; one component is fine here.",
+    "Don't touch the public API.",
+    "不要这样改，回退到原来的写法。",
+    "That's wrong — revert this.",
+    "Use the existing helper instead.",
+  ]) {
+    assert.equal(isCorrectiveOverride(message), true, message);
+  }
+  for (const message of [
+    "Also add a comment to the helper.",
+    "Please also cover the error path.",
+    "另外再加一个测试。",
+    "Thanks, looks good!",
+    "看起来不错，谢谢。",
+    "Could you also rename the variable?",
+    "",
+  ]) {
+    assert.equal(isCorrectiveOverride(message), false, message);
+  }
+});
+
+test("a manual revert is a first-class outcome signal", () => {
+  const parsed = parseEvolutionReflection(
+    JSON.stringify({
+      lesson: "The previous rule was too strict.",
+      signal: "manual-revert",
+      title: "Loosen the stricter rule",
+      rationale: "The user reverted the previous evolution.",
+      target: { kind: "habit", id: "project-conventions" },
+      delta: { kind: "append", target: null, content: "Prefer fewer rules." },
+    }),
+  );
+  assert.ok(parsed.ok);
+  assert.equal(parsed.reflection.signal, "manual-revert");
 });

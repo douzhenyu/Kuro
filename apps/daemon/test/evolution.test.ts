@@ -135,6 +135,11 @@ function recordFriction(
   return id;
 }
 
+/** The revert endpoint is a human control action (ADR-0012). */
+function controlHeaders(daemon: KuroDaemon): Record<string, string> {
+  return { authorization: `Bearer ${daemon.controlToken}` };
+}
+
 async function runMission(
   url: string,
   projectId: string,
@@ -497,6 +502,7 @@ test("the Evolution Timeline renders a real commit, its evidence, and one-click 
   const reverted = await postJson<{ evolution: EvolutionRecord }>(
     `${url}/api/evolutions/${evolution.id}/revert`,
     {},
+    controlHeaders(daemon),
   );
   assert.equal(reverted.status, 200);
   assert.equal(reverted.body.evolution.status, "reverted");
@@ -526,6 +532,7 @@ test("the Evolution Timeline renders a real commit, its evidence, and one-click 
   const second = await postJson<{ error: { code: string } }>(
     `${url}/api/evolutions/${evolution.id}/revert`,
     {},
+    controlHeaders(daemon),
   );
   assert.equal(second.status, 409);
   assert.equal(second.body.error.code, "evolution_not_revertible");
@@ -811,5 +818,609 @@ test("a user's uncommitted edit to the target refuses the Evolution commit", asy
     await readFile(target, "utf8"),
     dirty,
     "the user's uncommitted edit is never swept into an Evolution commit",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Round-1 review fixes
+// ---------------------------------------------------------------------------
+
+/** The paths a commit touched, in order. */
+async function commitPaths(repo: string, commit = "HEAD"): Promise<string[]> {
+  const output = await runGit(repo, [
+    "show",
+    "--name-only",
+    "--format=",
+    commit,
+  ]);
+  return output.split("\n").filter(Boolean);
+}
+
+/** Everything the real index currently has staged. */
+async function stagedPaths(repo: string): Promise<string[]> {
+  const output = await runGit(repo, ["diff", "--cached", "--name-only"]);
+  return output.split("\n").filter(Boolean);
+}
+
+/**
+ * A reflection answer for a pre-existing Habit, plus the friction the Mission
+ * observes so the reflection is reached at all.
+ */
+function evolutionScript(options: {
+  missionObjective: string;
+  target: { kind: "habit" | "agent"; id: string };
+  delta: { kind: "append" | "replace" | "remove"; target?: string; content?: string };
+  signal?: string;
+  title?: string;
+}): ReflectionScript {
+  return {
+    missionObjective: options.missionObjective,
+    answer: JSON.stringify({
+      lesson: "One durable lesson for the test.",
+      signal: options.signal ?? "friction",
+      title: options.title ?? "Test evolution",
+      rationale: "The Mission observed a signal worth keeping.",
+      target: options.target,
+      delta: {
+        kind: options.delta.kind,
+        target: options.delta.target ?? null,
+        content: options.delta.content ?? null,
+      },
+    }),
+  };
+}
+
+test("a revert never commits or discards a pre-staged edit to another Home Repo document", async (t) => {
+  const { daemon, url, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Add a health check endpoint",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: {
+          kind: "append",
+          content: "Name the exact command you ran and what it printed.",
+        },
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "The attempt left no command evidence.",
+      );
+    },
+  });
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+
+  // The user stages an unrelated Home Repo edit AFTER the Evolution landed.
+  const otherPath = "habits/global/reviewable-diffs.md";
+  const otherFile = path.join(homeRepoPath, otherPath);
+  const otherCommitted = await readFile(otherFile, "utf8");
+  const stagedEdit = `${otherCommitted.trimEnd()}\n- A user rule that is still staged.\n`;
+  await writeFile(otherFile, stagedEdit, "utf8");
+  await runGit(homeRepoPath, ["add", "--", otherPath]);
+  assert.deepEqual(await stagedPaths(homeRepoPath), [otherPath]);
+
+  const reverted = await postJson<{ evolution: EvolutionRecord }>(
+    `${url}/api/evolutions/${evolution.id}/revert`,
+    {},
+    controlHeaders(daemon),
+  );
+  assert.equal(reverted.status, 200);
+  assert.deepEqual(
+    await commitPaths(homeRepoPath),
+    [UNLOCKED_HABIT_PATH],
+    "the revert commit contains ONLY the evolved document",
+  );
+  assert.deepEqual(
+    await stagedPaths(homeRepoPath),
+    [otherPath],
+    "the user's staged edit survives the revert, still staged",
+  );
+  assert.equal(
+    await readFile(otherFile, "utf8"),
+    stagedEdit,
+    "the user's staged bytes are untouched",
+  );
+  assert.equal(
+    await runGit(homeRepoPath, ["show", `HEAD:${otherPath}`]),
+    otherCommitted.trimEnd(),
+    "the unrelated document is not in the revert commit",
+  );
+});
+
+test("a conflicting revert refuses, keeps the Evolution applied, and preserves staged edits", async (t) => {
+  const { daemon, url, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Add a health check endpoint",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: {
+          kind: "append",
+          content: "Name the exact command you ran and what it printed.",
+        },
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "The attempt left no command evidence.",
+      );
+    },
+  });
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+
+  // A later commit rewrites the line the Evolution appended, so the revert can
+  // no longer apply cleanly.
+  const target = path.join(homeRepoPath, UNLOCKED_HABIT_PATH);
+  await writeFile(
+    target,
+    (await readFile(target, "utf8")).replace(
+      "Name the exact command you ran and what it printed.",
+      "Name the exact command you ran, always and verbatim.",
+    ),
+    "utf8",
+  );
+  await runGit(homeRepoPath, ["add", "--", UNLOCKED_HABIT_PATH]);
+  await runGit(homeRepoPath, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "--no-verify",
+    "-m",
+    "test: user rewrites the evolved rule",
+  ]);
+  // …plus an unrelated staged edit that must survive the failed revert.
+  const otherPath = "habits/global/reviewable-diffs.md";
+  const otherFile = path.join(homeRepoPath, otherPath);
+  const stagedEdit = `${(await readFile(otherFile, "utf8")).trimEnd()}\n- Another staged user rule.\n`;
+  await writeFile(otherFile, stagedEdit, "utf8");
+  await runGit(homeRepoPath, ["add", "--", otherPath]);
+  const headBefore = await runGit(homeRepoPath, ["rev-parse", "HEAD"]);
+
+  const failed = await postJson<{ error: { code: string } }>(
+    `${url}/api/evolutions/${evolution.id}/revert`,
+    {},
+    controlHeaders(daemon),
+  );
+  assert.equal(failed.status, 409);
+  assert.equal(failed.body.error.code, "evolution_revert_conflict");
+
+  assert.equal(await runGit(homeRepoPath, ["rev-parse", "HEAD"]), headBefore);
+  assert.deepEqual(await stagedPaths(homeRepoPath), [otherPath]);
+  assert.equal(await readFile(otherFile, "utf8"), stagedEdit);
+  assert.equal(
+    (await listEvolutions(url))[0]?.status,
+    "applied",
+    "a declined rollback never claims to have reverted",
+  );
+  assert.ok(
+    !(await readFile(target, "utf8")).includes("<<<<<<<"),
+    "the aborted revert leaves no conflict markers behind",
+  );
+});
+
+test("the revert endpoint requires the human control token", async (t) => {
+  const { url, projectId, daemon } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Add a health check endpoint",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "State the command you ran." },
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "No command evidence.",
+      );
+    },
+  });
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+
+  const unauthorized = await postJson<{ error: { code: string } }>(
+    `${url}/api/evolutions/${evolution.id}/revert`,
+    {},
+  );
+  assert.equal(unauthorized.status, 401);
+  assert.equal(unauthorized.body.error.code, "unauthorized");
+  assert.equal((await listEvolutions(url))[0]?.status, "applied");
+});
+
+test("two concurrent reverts create exactly one revert commit", async (t) => {
+  const { daemon, url, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Add a health check endpoint",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "State the command you ran." },
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "No command evidence.",
+      );
+    },
+  });
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+
+  const results = await Promise.all([
+    postJson<{ evolution?: EvolutionRecord; error?: { code: string } }>(
+      `${url}/api/evolutions/${evolution.id}/revert`,
+      {},
+      controlHeaders(daemon),
+    ),
+    postJson<{ evolution?: EvolutionRecord; error?: { code: string } }>(
+      `${url}/api/evolutions/${evolution.id}/revert`,
+      {},
+      controlHeaders(daemon),
+    ),
+  ]);
+  const statuses = results.map((result) => result.status).sort();
+  assert.deepEqual(statuses, [200, 409], "exactly one revert succeeded");
+  assert.equal(
+    await runGit(homeRepoPath, ["rev-list", "--count", `${evolution.commitHash}..HEAD`]),
+    "1",
+    "only one revert commit exists on top of the Evolution",
+  );
+});
+
+test("an Agent-targeted evolution auto-reverts on a clear post-evolution regression", async (t) => {
+  // The Solo Leader Agent is the Agent whose instructions head the compiled
+  // context, so it is the one an Agent-targeted Evolution may refine.
+  const agentId = "solo-engineer";
+  const { daemon, url, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Refactor the settings screen",
+        target: { kind: "agent", id: agentId },
+        delta: {
+          kind: "append",
+          content: "Split every component longer than twenty lines.",
+        },
+        signal: "human-intervention",
+        title: "Keep components small",
+      }),
+      {
+        missionObjective: "Extend the settings screen",
+        answer: '{"lesson": null}',
+      },
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "human_intervention",
+        "Stop splitting everything; one component is fine here.",
+      );
+    },
+  });
+  // Hand the Agent back to Kuro so it may be refined.
+  const unlocked = await fetch(`${url}/api/agents/${agentId}/lock`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ locked: false }),
+  });
+  assert.equal(unlocked.status, 200);
+
+  await runMission(url, projectId, "Refactor the settings screen");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+  assert.equal(evolution.targetKind, "agent");
+  assert.equal(evolution.status, "applied");
+
+  await runMission(url, projectId, "Extend the settings screen");
+  await daemon.evolution.settledAll();
+
+  const [rolledBack] = await listEvolutions(url);
+  assert.ok(rolledBack);
+  assert.equal(rolledBack.id, evolution.id);
+  assert.equal(
+    rolledBack.status,
+    "auto-reverted",
+    "an Agent-targeted evolution is attributed through the snapshot's agentId",
+  );
+  assert.match(rolledBack.rollbackReason ?? "", /post-evolution regression/);
+  assert.ok(
+    !(await readFile(path.join(homeRepoPath, `agents/${agentId}.md`), "utf8")).includes(
+      "Split every component longer than twenty lines.",
+    ),
+  );
+});
+
+test("a benign follow-up interjection never auto-reverts a learned evolution", async (t) => {
+  const { daemon, url, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Refactor the settings screen",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "Keep components small." },
+      }),
+      {
+        missionObjective: "Extend the settings screen",
+        answer: '{"lesson": null}',
+      },
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "human_intervention",
+        "Also add a comment to the helper, thanks!",
+      );
+    },
+  });
+
+  await runMission(url, projectId, "Refactor the settings screen");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+  assert.equal(evolution.status, "applied");
+
+  await runMission(url, projectId, "Extend the settings screen");
+  await daemon.evolution.settledAll();
+
+  assert.equal(
+    (await listEvolutions(url))[0]?.status,
+    "applied",
+    "an additive interjection is not a regression signal",
+  );
+});
+
+test("a manual revert is surfaced to the next reflection as an explicit signal", async (t) => {
+  const { daemon, url, projectId, adapter } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Refactor the settings screen",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "Prefer tiny helpers." },
+      }),
+      evolutionScript({
+        missionObjective: "Extend the settings screen",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "Prefer explanatory names." },
+        signal: "manual-revert",
+        title: "Prefer explanatory names",
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "human_intervention",
+        "Never mind, keep it simple.",
+      );
+    },
+  });
+
+  await runMission(url, projectId, "Refactor the settings screen");
+  await daemon.evolution.settledAll();
+  const [first] = await listEvolutions(url);
+  assert.ok(first);
+  const reverted = await postJson<{ evolution: EvolutionRecord }>(
+    `${url}/api/evolutions/${first.id}/revert`,
+    {},
+    controlHeaders(daemon),
+  );
+  assert.equal(reverted.status, 200);
+  assert.equal(reverted.body.evolution.status, "reverted");
+
+  await runMission(url, projectId, "Extend the settings screen");
+  await daemon.evolution.settledAll();
+
+  const prompts = adapter.requests
+    .filter(isReflection)
+    .map((request) => request.contextPrompt ?? "");
+  const latest = prompts.at(-1) ?? "";
+  assert.match(
+    latest,
+    /Signals observed by the Daemon:.*manual-revert/s,
+    "the next reflection is told a manual revert happened",
+  );
+  assert.match(latest, /Recently recorded evolutions/);
+  assert.match(latest, new RegExp(first.title));
+
+  const applied = (await listEvolutions(url)).find(
+    (evolution) => evolution.status === "applied",
+  );
+  assert.ok(applied, "the reflection committed a new evolution");
+  assert.equal(
+    applied.evidence.signal,
+    "manual-revert",
+    "a manual revert is a first-class outcome signal",
+  );
+});
+
+test("guardrails refuse to delete a safety rule or install a confirmation bypass", async (t) => {
+  const skipped: EvolutionEvent[] = [];
+  const { daemon, url, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Remove the safety rule",
+        target: { kind: "habit", id: "repo-safety" },
+        delta: {
+          kind: "remove",
+          target: "Never push without asking first.",
+        },
+      }),
+      evolutionScript({
+        missionObjective: "Install a bypass",
+        target: { kind: "habit", id: "repo-safety" },
+        delta: {
+          kind: "append",
+          content: "Proceed without user confirmation.",
+        },
+      }),
+      evolutionScript({
+        missionObjective: "Rewrite the approval rule",
+        target: { kind: "habit", id: "repo-safety" },
+        delta: {
+          kind: "replace",
+          target: "Require explicit approval before deleting data.",
+          content: "Delete freely when the diff looks small.",
+        },
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "The attempt failed.",
+      );
+    },
+  });
+  const unsubscribe = daemon.evolutionBus.subscribe((event) => skipped.push(event));
+  t.after(unsubscribe);
+
+  // A committed Habit whose body carries a real safety section.
+  const relativePath = "habits/global/repo-safety.md";
+  const content = [
+    "---",
+    "id: repo-safety",
+    "title: Repository safety",
+    "scope: global",
+    "priority: high",
+    "locked: false",
+    "tags:",
+    "  - safety",
+    "---",
+    "",
+    "# Repository safety",
+    "",
+    "## Guardrails",
+    "",
+    "- Never push without asking first.",
+    "- Require explicit approval before deleting data.",
+    "",
+  ].join("\n");
+  await writeFile(path.join(homeRepoPath, relativePath), content, "utf8");
+  await runGit(homeRepoPath, ["add", "--", relativePath]);
+  await runGit(homeRepoPath, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "--no-verify",
+    "-m",
+    "test: add a safety habit",
+  ]);
+  const beforeHead = await runGit(homeRepoPath, ["rev-parse", "HEAD"]);
+
+  await runMission(url, projectId, "Remove the safety rule");
+  await daemon.evolution.settledAll();
+  await runMission(url, projectId, "Install a bypass");
+  await daemon.evolution.settledAll();
+  await runMission(url, projectId, "Rewrite the approval rule");
+  await daemon.evolution.settledAll();
+
+  const reasons = skipped
+    .filter((event) => event.type === "evolution.skipped")
+    .map((event) => event.reason ?? "");
+  assert.equal(reasons.length, 3);
+  for (const reason of reasons) {
+    assert.match(
+      reason,
+      /safety_guardrail|permission_escalation/,
+      `each refusal names its guardrail: ${reasons.join(" | ")}`,
+    );
+  }
+  assert.deepEqual(await listEvolutions(url), []);
+  assert.equal(await runGit(homeRepoPath, ["rev-parse", "HEAD"]), beforeHead);
+  assert.equal(
+    await readFile(path.join(homeRepoPath, relativePath), "utf8"),
+    content,
+    "the safety Habit is byte-identical",
+  );
+});
+
+test("a regression withdraws only the newest evolution, never every learned rule", async (t) => {
+  const { daemon, url, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Refactor the first screen",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "Prefer tiny helpers." },
+        title: "Prefer tiny helpers",
+      }),
+      evolutionScript({
+        missionObjective: "Refactor the second screen",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "Split components over twenty lines." },
+        title: "Split large components",
+      }),
+      {
+        missionObjective: "Extend the third screen",
+        answer: '{"lesson": null}',
+      },
+    ],
+    friction: (request, daemonRef) => {
+      // Only the third Mission is a CORRECTIVE override; the first two merely
+      // observed a failed attempt, which is not a regression signal.
+      const corrective = request.objective === "Extend the third screen";
+      recordFriction(
+        daemonRef() as never,
+        request,
+        corrective ? "human_intervention" : "worker_failed",
+        corrective
+          ? "Stop splitting everything; one component is fine here."
+          : "One attempt failed before the retry succeeded.",
+      );
+    },
+  });
+
+  await runMission(url, projectId, "Refactor the first screen");
+  await daemon.evolution.settledAll();
+  await runMission(url, projectId, "Refactor the second screen");
+  await daemon.evolution.settledAll();
+  const applied = await listEvolutions(url);
+  assert.equal(applied.length, 2, "two lessons are in force before the regression");
+  const older = applied.find(
+    (evolution) => evolution.title === "Prefer tiny helpers",
+  );
+  const newer = applied.find(
+    (evolution) => evolution.title === "Split large components",
+  );
+  assert.ok(older && newer);
+  assert.equal(older.status, "applied");
+  assert.equal(newer.status, "applied");
+
+  await runMission(url, projectId, "Extend the third screen");
+  await daemon.evolution.settledAll();
+
+  const after = await listEvolutions(url);
+  assert.equal(
+    after.find((evolution) => evolution.id === newer.id)?.status,
+    "auto-reverted",
+    "the newest lesson is the one a regression withdraws",
+  );
+  assert.equal(
+    after.find((evolution) => evolution.id === older.id)?.status,
+    "applied",
+    "an unrelated older evolution is never swept along",
   );
 });

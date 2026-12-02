@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { estimateTokens } from "@kuro/core";
 import type {
   AgentDefinition,
   EvolutionInspection,
@@ -24,6 +25,7 @@ import { HARNESSES } from "../data/seed";
 import { cn } from "../lib/cn";
 import type { KuroApiClient } from "../lib/api";
 import {
+  describeEvolutionAttribution,
   describeEvolutionError,
   evolutionSignalLabel,
   evolutionStatusLabel,
@@ -131,12 +133,21 @@ export function EvolutionTimelineView({
       (sum, evolution) => (evolution.tokenDelta < 0 ? sum + -evolution.tokenDelta : sum),
       0,
     );
-  const pinnedTokens = habits.reduce(
-    (sum, habit) => sum + Math.ceil(habit.body.length * 0.65),
+  const habitTokens = habits.reduce(
+    (sum, habit) => sum + estimateTokens(habit.body),
     0,
   );
   const lock = selected === null ? { found: false, locked: false } : evolutionTargetLock(selected, habits, agents);
   const pending = selected !== null && pendingEvolutionId === selected.id;
+  // Attribution is computed from the snapshots the Daemon actually recorded, so
+  // a Habit that was budget-filtered and an Agent target are both reported
+  // honestly instead of being asserted to be "in" `includedRuleIds`.
+  const attribution =
+    selected === null
+      ? { ok: true, label: "—" }
+      : inspection === null
+        ? { ok: true, label: "读取归因…" }
+        : describeEvolutionAttribution(selected, inspection.snapshots);
 
   return (
     <main className="flex h-full min-w-0 flex-1 flex-col bg-white">
@@ -178,7 +189,7 @@ export function EvolutionTimelineView({
         <KpiCard
           icon={<ShieldCheck className="h-3.5 w-3.5 text-[#059669]" />}
           label="规则体积"
-          value={`${pinnedTokens} tok`}
+          value={`${habitTokens} tok`}
           sub={
             savedTokens > 0
               ? `已自动精简节省 ${savedTokens} tok`
@@ -472,13 +483,9 @@ export function EvolutionTimelineView({
                     ok
                   />
                   <GuardRow
-                    title="生效规则"
-                    value={
-                      selected.evidence.includedRuleIds.length === 0
-                        ? "该 Mission 没有编译任何规则"
-                        : `包含 ${selected.targetId}，共 ${selected.evidence.includedRuleIds.length} 条规则`
-                    }
-                    ok
+                    title="目标归因"
+                    value={attribution.label}
+                    ok={attribution.ok}
                   />
                   <GuardRow
                     title="提交可追溯性"

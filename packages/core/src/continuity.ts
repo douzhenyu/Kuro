@@ -165,6 +165,12 @@ export interface ContextSnapshotRecord {
   scope: ContextSnapshotScope;
   turnId: string | null;
   workerRunId: string | null;
+  /**
+   * The Agent whose role instructions headed this compiled context. Habit
+   * Evolution attribution only needs `includedRuleIds`, but an Agent-targeted
+   * Evolution is attributed through this id (ADR-0005, ADR-0008).
+   */
+  agentId: string | null;
   homeCommit: string | null;
   includedRuleIds: string[];
   excludedRuleIds: string[];
@@ -183,6 +189,7 @@ export const contextSnapshotRecordSchema = z.object({
   scope: contextSnapshotScopeSchema,
   turnId: z.string().min(1).nullable(),
   workerRunId: z.string().min(1).nullable(),
+  agentId: z.string().min(1).nullable(),
   homeCommit: z.string().min(1).nullable(),
   includedRuleIds: z.array(z.string()),
   excludedRuleIds: z.array(z.string()),

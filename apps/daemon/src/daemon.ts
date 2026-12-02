@@ -197,7 +197,6 @@ export class KuroDaemon {
     this.interventions = params.interventions;
     this.workbench = params.workbench;
     this.leaderChannels = params.leaderChannels;
-    this.bus = params.bus;
     this.evolutionBus = params.evolutionBus;
     this.evolution = params.evolution;
     this.adapters = params.adapters;

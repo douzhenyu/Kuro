@@ -263,6 +263,7 @@ interface ContextSnapshotRow {
   scope: string;
   turn_id: string | null;
   worker_run_id: string | null;
+  agent_id: string | null;
   home_commit: string | null;
   included_rule_ids: string;
   excluded_rule_ids: string;
@@ -553,6 +554,8 @@ export interface CreateContextSnapshotInput {
   scope: ContextSnapshotScope;
   turnId: string | null;
   workerRunId: string | null;
+  /** The Agent whose instructions headed this compile (nullable for legacy rows). */
+  agentId?: string | null;
   homeCommit: string | null;
   includedRuleIds: string[];
   excludedRuleIds: string[];
@@ -738,6 +741,7 @@ CREATE TABLE IF NOT EXISTS context_snapshots (
   scope TEXT NOT NULL,
   turn_id TEXT,
   worker_run_id TEXT,
+  agent_id TEXT,
   home_commit TEXT,
   included_rule_ids TEXT NOT NULL,
   excluded_rule_ids TEXT NOT NULL,
@@ -972,6 +976,7 @@ const COLUMN_MIGRATIONS: readonly {
   { table: "worker_runs", column: "preserved_worktree", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "human_interventions", column: "source", definition: "TEXT NOT NULL DEFAULT 'user'" },
   { table: "human_interventions", column: "leader_sync_delivered", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "context_snapshots", column: "agent_id", definition: "TEXT" },
   { table: "mission_acceptances", column: "pull_request_title", definition: "TEXT" },
   { table: "mission_acceptances", column: "pull_request_body", definition: "TEXT" },
 ];
@@ -2292,10 +2297,10 @@ export class RuntimeStore {
     this.db
       .prepare(
         `INSERT INTO context_snapshots
-          (id, mission_id, scope, turn_id, worker_run_id, home_commit,
+          (id, mission_id, scope, turn_id, worker_run_id, agent_id, home_commit,
            included_rule_ids, excluded_rule_ids, skill_versions,
            token_estimate, content_hash, static_prefix_hash, prompt, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -2303,6 +2308,7 @@ export class RuntimeStore {
         input.scope,
         input.turnId,
         input.workerRunId,
+        input.agentId ?? null,
         input.homeCommit,
         JSON.stringify(input.includedRuleIds),
         JSON.stringify(input.excludedRuleIds),
@@ -2858,6 +2864,7 @@ function toSnapshot(row: ContextSnapshotRow): ContextSnapshotRecord {
     scope: row.scope as ContextSnapshotScope,
     turnId: row.turn_id,
     workerRunId: row.worker_run_id,
+    agentId: row.agent_id,
     homeCommit: row.home_commit,
     includedRuleIds: JSON.parse(row.included_rule_ids) as string[],
     excludedRuleIds: JSON.parse(row.excluded_rule_ids) as string[],
