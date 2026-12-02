@@ -5,6 +5,7 @@ import { MicroNoticePill } from "./components/MicroNotice";
 import { HomeRepoView } from "./components/HomeRepoView";
 import { SquadStudioView } from "./components/SquadStudioView";
 import { useEvolution } from "./components/useEvolution";
+import { ControlTokenPrompt } from "./workbench/ControlTokenPrompt";
 import { createKuroApiClient, type KuroApiClient } from "./lib/api";
 import { WorkbenchView } from "./workbench/WorkbenchView";
 import { useWorkbench } from "./workbench/useWorkbench";
@@ -105,6 +106,17 @@ export function App({ api: injectedApi }: { api?: KuroApiClient } = {}) {
         notice={evolutionState.notice}
         onDismiss={evolutionActions.dismissNotice}
       />
+
+      {/* A one-click rollback is a human control action (ADR-0012). On a fresh
+          session the unlock appears HERE, at the point of action, and retries
+          the same revert once the token is set. */}
+      {evolutionState.controlTokenRequired && (
+        <ControlTokenPrompt
+          pending={evolutionState.pendingEvolutionId !== null}
+          onSubmit={(token) => evolutionActions.unlockControlToken(token)}
+          onClose={evolutionActions.dismissControlTokenPrompt}
+        />
+      )}
     </div>
   );
 }

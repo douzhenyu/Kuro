@@ -4,12 +4,14 @@ import {
   parseEvolutionReflection,
   type AgentDefinition,
   type ContextSnapshotRecord,
+  type EvolutionDelta,
   type EvolutionEvidence,
   type EvolutionInspection,
   type EvolutionRecord,
   type EvolutionReflection,
   type EvolutionSignal,
   type EvolutionSnapshotAttribution,
+  type EvolutionTargetKind,
   type FrictionRecord,
   type HarnessRunRequest,
   type MissionAcceptanceRecord,
@@ -18,9 +20,13 @@ import {
   type HumanInterventionRecord,
   type ProjectBinding,
 } from "@kuro/core";
-import { EvolutionGuardrailError, isCorrectiveOverride } from "@kuro/core";
+import {
+  EvolutionGuardrailError,
+  isCorrectiveOverride,
+  snapshotCarriesTarget,
+} from "@kuro/core";
 import type { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
-import { gitShowCommitPatch } from "./git.ts";
+import { gitEvolutionCommits, gitShowCommitPatch } from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
 import type { RuntimeStore } from "./store.ts";
@@ -89,6 +95,14 @@ export interface EvolutionReflectionPass {
   autoReverted: EvolutionRecord[];
 }
 
+/** What a boot reconciliation of unrecorded Evolution commits did. */
+export interface EvolutionReconcileSummary {
+  /** Commits that were withdrawn because no SQLite row named them. */
+  withdrawn: string[];
+  /** Commits that could not be withdrawn, with the Git failure. */
+  failed: { commitHash: string; reason: string }[];
+}
+
 export interface RevertEvolutionOptions {
   /** True when a regression signal, not a human click, caused the rollback. */
   auto?: boolean;
@@ -152,12 +166,94 @@ export class EvolutionService {
     this.enabled = options.enabled ?? true;
   }
 
-  /** Subscribes to Mission completion. Called once, when the Daemon boots. */
+  /**
+   * Subscribes to Mission completion (once, when the Daemon boots) and starts
+   * the crash-safety reconciliation of Home Repo Evolution commits the runtime
+   * store never recorded.
+   */
   start(): void {
     if (!this.enabled || this.unsubscribe !== null) return;
     this.unsubscribe = this.missionBus.subscribeAll((event) => {
       if (event.type === "mission.completed") this.schedule(event.missionId);
     });
+    const reconcile = this.reconcileOrphanCommits()
+      .then(() => undefined)
+      .catch(() => undefined);
+    this.inflight.add(reconcile);
+    void reconcile.finally(() => {
+      this.inflight.delete(reconcile);
+    });
+  }
+
+  /**
+   * Withdraws Home Repo commits that carry an Evolution's trailers but have no
+   * SQLite row: a crash between the Git commit and the row insert would
+   * otherwise leave an autonomous change no Timeline row names, which could
+   * never be inspected or reverted (ADR-0009). Each such commit touched exactly
+   * one Habit/Agent document, so it is undone with a real revert commit.
+   */
+  async reconcileOrphanCommits(): Promise<EvolutionReconcileSummary> {
+    return this.enqueue(() => this.reconcileOrphanCommitsUnlocked());
+  }
+
+  private async reconcileOrphanCommitsUnlocked(): Promise<
+    EvolutionReconcileSummary
+  > {
+    const summary: EvolutionReconcileSummary = { withdrawn: [], failed: [] };
+    if (this.shuttingDown) return summary;
+    const commits = await gitEvolutionCommits(this.homeRepo.path);
+    for (const commit of commits) {
+      if (this.shuttingDown) break;
+      const evolutionId = commit.evolutionId.trim();
+      if (evolutionId.length === 0) continue;
+      // A revert commit names the Evolution it withdraws; it is never an orphan.
+      if (commit.revertOf !== null) continue;
+      if (this.store.getEvolution(evolutionId) !== null) continue;
+      const relativePath = commit.paths[0];
+      if (
+        commit.paths.length !== 1 ||
+        relativePath === undefined ||
+        !isEvolutionDocumentPath(relativePath)
+      ) {
+        continue;
+      }
+      try {
+        await this.homeRepo.revertEvolution({
+          commitHash: commit.commitHash,
+          relativePath,
+          message: [
+            `revert(evolution): withdraw unrecorded ${evolutionId}`,
+            "",
+            `Kuro-Evolution-Id: ${evolutionId}`,
+            `Kuro-Evolution-Revert-Of: ${commit.commitHash}`,
+            "Kuro-Evolution-Reason: the runtime store never recorded this evolution",
+          ].join("\n"),
+        });
+        summary.withdrawn.push(commit.commitHash);
+        if (commit.missionId !== null) {
+          this.bus.publish({
+            type: "evolution.skipped",
+            missionId: commit.missionId,
+            evolution: null,
+            reason: `recovered: an Evolution commit (${evolutionId}) was never recorded and has been withdrawn`,
+            createdAt: this.now().toISOString(),
+          });
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        summary.failed.push({ commitHash: commit.commitHash, reason });
+        if (commit.missionId !== null) {
+          this.bus.publish({
+            type: "evolution.revert-failed",
+            missionId: commit.missionId,
+            evolution: null,
+            reason: `unrecorded Evolution commit ${commit.commitHash} could not be withdrawn: ${reason}`,
+            createdAt: this.now().toISOString(),
+          });
+        }
+      }
+    }
+    return summary;
   }
 
   /**
@@ -295,9 +391,9 @@ export class EvolutionService {
    * At most one commit is withdrawn per pass, and it is the MOST RECENT one
    * whose target was in force for the offending run: several Habits are compiled
    * into every Mission, so "a corrective interjection happened" alone must never
-   * sweep every learned rule. If the newest lesson is not the offender, the rest
-   * of the pass leaves the older ones untouched — they are only withdrawn when a
-   * LATER regression still matches them.
+   * sweep every learned rule. If the newest candidate cannot be withdrawn (a
+   * conflicting later edit), the failure is broadcast and the pass CONTINUES to
+   * the next older candidate instead of starving it forever.
    */
   private async detectRegressionsUnlocked(): Promise<EvolutionRecord[]> {
     const applied = [...this.store.listAppliedEvolutions()].sort((left, right) =>
@@ -305,6 +401,7 @@ export class EvolutionService {
     );
     for (const evolution of applied) {
       if (this.shuttingDown) return [];
+      if (this.store.getEvolution(evolution.id)?.status !== "applied") continue;
       const evidence = this.findRegressionEvidence(evolution);
       if (evidence === null) continue;
       try {
@@ -324,7 +421,7 @@ export class EvolutionService {
           reason: error instanceof Error ? error.message : String(error),
           createdAt: this.now().toISOString(),
         });
-        return [];
+        // Fall through: an older Evolution may still be withdrawable.
       }
     }
     return [];
@@ -436,6 +533,20 @@ export class EvolutionService {
     }
 
     const signal = pickSignal(reflection.signal, evidence.signals);
+    // A lesson the user already withdrew is never silently re-introduced: the
+    // comparison is code-enforced (normalized delta text), not prompt-deep.
+    const withdrawn = this.previouslyWithdrawnLesson(
+      reflection.target.kind,
+      reflection.target.id,
+      reflection.delta,
+    );
+    if (withdrawn !== null) {
+      return this.publishSkip(
+        missionId,
+        `previously_reverted: ${withdrawn.targetKind}:${withdrawn.targetId} already carried this exact rule and you withdrew it (${withdrawn.id})`,
+      );
+    }
+
     const id = this.idFactory();
     const title = (reflection.title ?? reflection.lesson).slice(0, 160);
     let applied;
@@ -616,6 +727,30 @@ export class EvolutionService {
   }
 
   /**
+   * The Evolution on the same target that already carried this EXACT rule and
+   * was withdrawn by the user, if any. Re-proposing a withdrawn lesson is
+   * skipped in code so a manual Undo can never be silently undone.
+   */
+  private previouslyWithdrawnLesson(
+    targetKind: EvolutionTargetKind,
+    targetId: string,
+    delta: EvolutionDelta,
+  ): EvolutionRecord | null {
+    const key = lessonKey(delta);
+    return (
+      this.store
+        .listEvolutions()
+        .find(
+          (evolution) =>
+            evolution.targetKind === targetKind &&
+            evolution.targetId === targetId &&
+            evolution.status === "reverted" &&
+            lessonKey(evolution.delta) === key,
+        ) ?? null
+    );
+  }
+
+  /**
    * Runs the reflection turn through the ONE execution seam (`HarnessAdapter`),
    * read-only, bounded, and never recorded as a Mission turn: it observes the
    * Mission, it is not part of it.
@@ -734,16 +869,21 @@ export class EvolutionService {
         // Attribute through the run that produced the Friction when it has its
         // own Context Snapshot, so a rule that was not in force for THAT run is
         // never blamed.
+        // Attribute ONLY through the compiled context that actually produced
+        // the Friction: the offending Worker Run's own snapshot when the record
+        // names one, and the Mission's snapshots otherwise. Never fall back to
+        // "some snapshot in the Mission", which would blame a rule the run did
+        // not carry.
         const scope =
           record.workerRunId === null
             ? snapshots
             : snapshots.filter(
                 (snapshot) => snapshot.workerRunId === record.workerRunId,
               );
-        const inForce = (scope.length > 0 ? scope : snapshots).some(
-          (snapshot) => snapshotCarriesTarget(snapshot, evolution),
-        );
-        if (!inForce) continue;
+        if (scope.length === 0) continue;
+        if (!scope.some((snapshot) => snapshotCarriesTarget(snapshot, evolution))) {
+          continue;
+        }
         return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
       }
     }
@@ -752,19 +892,32 @@ export class EvolutionService {
 }
 
 /**
- * Whether one Context Snapshot actually delivered the evolved target: a Habit
- * through `includedRuleIds` (the compiler's admitted rules), an Agent through
- * the `agentId` whose role instructions headed that compile. Agent-targeted
- * Evolutions are attributed this way because Agent ids are never rules.
+ * True for the one path shape an atomic Evolution may touch: a Markdown document
+ * under `habits/` or `agents/`. Anything else is not ours to rewrite at boot.
  */
-function snapshotCarriesTarget(
-  snapshot: ContextSnapshotRecord,
-  evolution: EvolutionRecord,
-): boolean {
-  if (evolution.targetKind === "habit") {
-    return snapshot.includedRuleIds.includes(evolution.targetId);
-  }
-  return snapshot.agentId === evolution.targetId;
+function isEvolutionDocumentPath(relativePath: string): boolean {
+  const segments = relativePath.split("/");
+  return (
+    (segments[0] === "habits" || segments[0] === "agents") &&
+    segments.length >= 2 &&
+    relativePath.endsWith(".md") &&
+    segments.every((segment) => segment !== "" && segment !== "." && segment !== "..")
+  );
+}
+
+/** A rule line normalized for "is this the same lesson?" comparison. */
+function normalizeLessonLine(text: string): string {
+  return text
+    .trim()
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+/** The comparable identity of one delta: its kind plus the rule it writes. */
+function lessonKey(delta: EvolutionDelta): string {
+  const text = delta.kind === "remove" ? delta.target ?? "" : delta.content ?? "";
+  return `${delta.kind}:${normalizeLessonLine(text)}`;
 }
 
 function skipped(missionId: string, reason: string): EvolutionReflectionOutcome {

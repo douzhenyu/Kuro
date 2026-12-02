@@ -4,7 +4,7 @@ import type {
   EvolutionRecord,
   HabitDocument,
 } from "@kuro/core";
-import type { KuroApiClient } from "../lib/api";
+import { KuroApiError, type KuroApiClient } from "../lib/api";
 import { describeEvolutionError } from "./evolutionState";
 
 /** The calm, ignorable bottom pill the shell renders. */
@@ -30,6 +30,11 @@ export interface EvolutionShellState {
   pendingEvolutionId: string | null;
   notice: MicroNotice | null;
   hasRecentEvolution: boolean;
+  /**
+   * True when a rollback was refused with `401 unauthorized`: the shell must
+   * offer the in-session unlock right there and retry the SAME revert.
+   */
+  controlTokenRequired: boolean;
 }
 
 export interface EvolutionShellActions {
@@ -42,6 +47,10 @@ export interface EvolutionShellActions {
   dismissNotice(): void;
   /** Acknowledge the Timeline pulse once the page has been opened. */
   clearRecentEvolution(): void;
+  /** Unlock the Daemon's control token in memory and retry the blocked revert. */
+  unlockControlToken(token: string): Promise<void>;
+  /** Close the unlock prompt without retrying. */
+  dismissControlTokenPrompt(): void;
 }
 
 export interface EvolutionController {
@@ -82,7 +91,10 @@ export function useEvolution(
   );
   const [notice, setNotice] = useState<MicroNotice | null>(null);
   const [hasRecentEvolution, setHasRecentEvolution] = useState(false);
+  const [controlTokenRequired, setControlTokenRequired] = useState(false);
   const noticeTimerRef = useRef<number | null>(null);
+  /** The rollback a 401 interrupted, retried once the token is unlocked. */
+  const pendingRevertRef = useRef<EvolutionRecord | null>(null);
 
   const showNotice = useCallback(
     (next: Omit<MicroNotice, "id">, durationMs = NOTICE_DURATION_MS) => {
@@ -133,6 +145,7 @@ export function useEvolution(
           evolution.id,
           "你在 Kuro 里一键撤销了该进化",
         );
+        pendingRevertRef.current = null;
         await refresh();
         showNotice(
           {
@@ -142,6 +155,14 @@ export function useEvolution(
           4_000,
         );
       } catch (cause) {
+        // A fresh session holds no control token yet: open the in-context unlock
+        // and retry this exact revert after the token is set, instead of leaving
+        // the user with guidance text and no way to act.
+        if (cause instanceof KuroApiError && cause.code === "unauthorized") {
+          pendingRevertRef.current = evolution;
+          setControlTokenRequired(true);
+          return;
+        }
         showNotice(
           { text: describeEvolutionError(cause), tone: "warning" },
           8_000,
@@ -152,6 +173,33 @@ export function useEvolution(
     },
     [api, refresh, showNotice],
   );
+
+  const unlockControlToken = useCallback(
+    async (token: string) => {
+      api.setControlToken(token);
+      setControlTokenRequired(false);
+      const pending = pendingRevertRef.current;
+      // Keep the pending revert: only a successful retry clears it.
+      if (pending === null) return;
+      await revert(pending);
+    },
+    [api, revert],
+  );
+
+  const dismissControlTokenPrompt = useCallback(() => {
+    const cancelled = pendingRevertRef.current !== null;
+    pendingRevertRef.current = null;
+    setControlTokenRequired(false);
+    if (cancelled) {
+      showNotice(
+        {
+          text: "已取消回滚：该操作需要 control token，进化仍然生效。",
+          tone: "warning",
+        },
+        5_000,
+      );
+    }
+  }, [showNotice]);
 
   const toggleTargetLock = useCallback(
     async (evolution: EvolutionRecord) => {
@@ -262,8 +310,16 @@ export function useEvolution(
       toggleTargetLock,
       dismissNotice: () => setNotice(null),
       clearRecentEvolution: () => setHasRecentEvolution(false),
+      unlockControlToken,
+      dismissControlTokenPrompt,
     }),
-    [refresh, revert, toggleTargetLock],
+    [
+      dismissControlTokenPrompt,
+      refresh,
+      revert,
+      toggleTargetLock,
+      unlockControlToken,
+    ],
   );
 
   return {
@@ -277,6 +333,7 @@ export function useEvolution(
       pendingEvolutionId,
       notice,
       hasRecentEvolution,
+      controlTokenRequired,
     },
     actions,
   };

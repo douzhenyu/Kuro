@@ -1,3 +1,4 @@
+import { snapshotCarriesTarget } from "@kuro/core";
 import type {
   AgentDefinition,
   EvolutionRecord,
@@ -91,19 +92,11 @@ export function evolutionTargetLock(
 }
 
 /**
- * Whether one compiled Context Snapshot actually delivered the evolved target:
- * a Habit through the rules the compiler admitted, an Agent through the
- * `agentId` whose role instructions headed that compile.
+ * The shared core rule for "did this compiled snapshot actually deliver the
+ * evolved target?", re-exported so the Timeline, its tests, and the Daemon all
+ * judge attribution with exactly one implementation.
  */
-export function snapshotCarriesTarget(
-  snapshot: Pick<EvolutionSnapshotAttribution, "agentId" | "includedRuleIds">,
-  evolution: Pick<EvolutionRecord, "targetKind" | "targetId">,
-): boolean {
-  if (evolution.targetKind === "habit") {
-    return snapshot.includedRuleIds.includes(evolution.targetId);
-  }
-  return snapshot.agentId === evolution.targetId;
-}
+export { snapshotCarriesTarget };
 
 /**
  * The honest attribution line for the detail pane. It never claims a Habit is

@@ -472,3 +472,81 @@ test("Timeline attribution is honest for Habit and Agent targets", () => {
   assert.equal(unattributed.ok, false);
   assert.match(unattributed.label, /未找到 Agent/);
 });
+
+/** Types into a React-controlled input the way a real user would. */
+async function typeInto(input: HTMLInputElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    "value",
+  )?.set;
+  assert.ok(setter, "HTMLInputElement.value has a setter");
+  await act(async () => {
+    setter.call(input, value);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+}
+
+test("a fresh session unlocks control at the point of Undo and retries the rollback", async (t) => {
+  const harness = await setup(t);
+  const beforeFile = await readFile(
+    path.join(harness.homeRepoPath, HABIT_PATH),
+    "utf8",
+  );
+  // A brand-new Desktop session: the client holds NO control token, exactly like
+  // a user who never opened the Workbench unlock.
+  const freshApi = createKuroApiClient({ baseUrl: harness.url });
+  assert.equal(freshApi.hasControlToken, false);
+
+  const app = await mount(createElement(App, { api: freshApi }));
+  t.after(() => app.unmount());
+  await flush(30);
+
+  await harness.runMission("Add a health check endpoint");
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  await waitForDom(
+    () => app.container.textContent?.includes(`Kuro 自主沉淀：${LESSON_TITLE}`) === true,
+    "the evolution micro-notice",
+  );
+
+  await click(buttonByText(app.container, "撤销"));
+  // The unlock prompt opens in the shell, at the point of action.
+  await waitForDom(
+    () =>
+      app.container.querySelector('[data-testid="control-token-prompt"]') !== null,
+    "the in-context control token prompt",
+  );
+  assert.equal(
+    (await getJson<{ evolutions: EvolutionRecord[] }>(
+      `${harness.url}/api/evolutions`,
+    )).body.evolutions[0]?.status,
+    "applied",
+    "the 401 left the Evolution untouched",
+  );
+
+  const input = app.container.querySelector(
+    'input[aria-label="Control Token"]',
+  ) as HTMLInputElement | null;
+  assert.ok(input, "the prompt has a token field");
+  await typeInto(input, harness.daemon.controlToken);
+  await click(buttonByText(app.container, "解锁并重试"));
+
+  await waitForDom(
+    () => app.container.textContent?.includes("已 git revert") === true,
+    "the retried rollback confirmation",
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  const evolutions = (await getJson<{ evolutions: EvolutionRecord[] }>(
+    `${harness.url}/api/evolutions`,
+  )).body.evolutions;
+  assert.equal(evolutions[0]?.status, "reverted");
+  assert.equal(
+    await readFile(path.join(harness.homeRepoPath, HABIT_PATH), "utf8"),
+    beforeFile,
+    "the real Home Repo revert completed after unlocking",
+  );
+  assert.equal(freshApi.hasControlToken, true);
+});

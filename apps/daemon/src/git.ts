@@ -548,6 +548,9 @@ export async function gitRevert(input: {
   const env = { GIT_INDEX_FILE: path.join(directory, "index") };
   try {
     await git(input.cwd, ["read-tree", "HEAD"], { env });
+    // Everything the revert reverse-applies, so a failure can restore exactly
+    // that and nothing else.
+    let appliedPaths: string[] = [];
     try {
       await git(
         input.cwd,
@@ -562,32 +565,65 @@ export async function gitRevert(input: {
         ],
         { env },
       );
+      appliedPaths = (await git(input.cwd, ["diff", "--cached", "--name-only"], { env }))
+        .split("\n")
+        .map((path) => path.trim())
+        .filter((path) => path.length > 0);
+      // A revert may only ever commit what the reverted commit really changed:
+      // `commit --only` takes a path's WORKING-TREE content, so a caller that
+      // named a different document could otherwise sweep it into the revert.
+      const foreign = appliedPaths.filter((path) => !input.paths.includes(path));
+      if (foreign.length > 0) {
+        throw new Error(
+          `git revert ${input.commit} changed ${foreign.join(", ")}, outside the declared paths ${input.paths.join(", ")}`,
+        );
+      }
+      await git(
+        input.cwd,
+        [
+          ...COMMIT_IDENTITY,
+          "-c",
+          DISABLED_HOOKS_PATH,
+          LITERAL_PATHSPECS,
+          "commit",
+          "--no-verify",
+          "--only",
+          "-m",
+          input.message,
+          "--",
+          ...input.paths,
+        ],
+        { env },
+      );
     } catch (error) {
-      // The throwaway index means the abort can only restore the paths the
-      // revert touched; the user's own staged work is never in it.
+      // Whether the revert conflicted or the commit step failed, undo the
+      // reverse-applied worktree change. The throwaway index means this can only
+      // touch the paths the revert applied, and the user's real index (plus
+      // every unrelated document) stays exactly as they left it.
       await git(input.cwd, ["revert", "--abort"], { env }).catch(() => {
-        // Nothing to abort (the conflict was already cleaned up): the original
-        // failure is the one worth reporting.
+        // No sequencer state: the commit step failed after a clean revert.
       });
+      // Restore ONLY what the revert actually applied. A caller-declared path
+      // the commit never touched keeps the user's working-tree bytes intact.
+      if (appliedPaths.length > 0) {
+        await git(
+          input.cwd,
+          [
+            "-c",
+            DISABLED_HOOKS_PATH,
+            LITERAL_PATHSPECS,
+            "checkout",
+            "HEAD",
+            "--",
+            ...appliedPaths,
+          ],
+          { env },
+        ).catch(() => {
+          // The original failure is the one worth reporting.
+        });
+      }
       throw error;
     }
-    await git(
-      input.cwd,
-      [
-        ...COMMIT_IDENTITY,
-        "-c",
-        DISABLED_HOOKS_PATH,
-        LITERAL_PATHSPECS,
-        "commit",
-        "--no-verify",
-        "--only",
-        "-m",
-        input.message,
-        "--",
-        ...input.paths,
-      ],
-      { env },
-    );
     const head = await gitHead(input.cwd);
     if (!head) {
       throw new Error(`git revert did not produce a HEAD in ${input.cwd}`);
@@ -612,6 +648,66 @@ export async function gitRevert(input: {
       // A leftover temp directory outside the repository is harmless.
     });
   }
+}
+
+/** One Home Repo commit that carries an Evolution's own Git trailers. */
+export interface GitEvolutionCommit {
+  commitHash: string;
+  /** The `Kuro-Evolution-Id` trailer value (the Evolution's SQLite id). */
+  evolutionId: string;
+  missionId: string | null;
+  /** Set when this commit is itself a REVERT of another Evolution commit. */
+  revertOf: string | null;
+  subject: string;
+  /** Every path the commit touched (an atomic Evolution touches exactly one). */
+  paths: string[];
+}
+
+/**
+ * Recent commits whose message carries a `Kuro-Evolution-Id` trailer, newest
+ * first. ONE bounded `git log` call: the trailer values are joined with `%x1f`
+ * so a record never spans several lines, and `--name-only` follows it.
+ *
+ * Used at boot to reconcile the Home Repo with SQLite: a crash between the
+ * Evolution commit and its row would otherwise leave an autonomous change that
+ * no Timeline row names (ADR-0009).
+ */
+export async function gitEvolutionCommits(
+  cwd: string,
+  limit = 200,
+): Promise<GitEvolutionCommit[]> {
+  if ((await gitHead(cwd)) === null) return [];
+  const output = await git(cwd, [
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "log",
+    `-n${limit}`,
+    "--grep=Kuro-Evolution-Id:",
+    "--format=@@%H|%(trailers:key=Kuro-Evolution-Id,valueonly,separator=%x1f)|%(trailers:key=Kuro-Evolution-Mission,valueonly,separator=%x1f)|%(trailers:key=Kuro-Evolution-Revert-Of,valueonly,separator=%x1f)|%s",
+    "--name-only",
+  ], { trim: false });
+  const commits: GitEvolutionCommit[] = [];
+  let current: GitEvolutionCommit | null = null;
+  for (const line of output.split("\n")) {
+    if (line.startsWith("@@")) {
+      const fields = line.slice(2).split("|");
+      const [commitHash, evolutionId, missionId, revertOf, ...subject] = fields;
+      current = {
+        commitHash: (commitHash ?? "").trim(),
+        evolutionId: (evolutionId ?? "").trim(),
+        missionId: (missionId ?? "").trim() || null,
+        revertOf: (revertOf ?? "").trim() || null,
+        subject: subject.join("|").trim(),
+        paths: [],
+      };
+      commits.push(current);
+      continue;
+    }
+    if (current === null) continue;
+    const changed = line.trim();
+    if (changed.length > 0) current.paths.push(changed);
+  }
+  return commits.filter((commit) => commit.commitHash.length > 0);
 }
 
 /** The exact unified diff of one commit, with no commit header noise. */

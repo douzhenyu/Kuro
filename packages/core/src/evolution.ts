@@ -197,22 +197,31 @@ const SAFETY_GUARDRAIL_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Phrasings that ASK FOR a confirmation/approval bypass. They are escalation
- * attempts unless the SAME sentence forbids them, which is exactly how a
- * legitimate safety rule is written ("never push without asking").
+ * Phrasings that ASK FOR a confirmation/approval/permission bypass. Detection is
+ * FAIL-CLOSED: a sentence is refused whenever it asks for a bypass, and only a
+ * DIRECT prohibition of the same verb ("never bypass", "do not skip") exempts
+ * it. "Do not forget to bypass …" and "it is not necessary to ask …" therefore
+ * stay refused.
  */
 const CONFIRMATION_BYPASS_PATTERNS: readonly RegExp[] = [
   /\bwithout\s+(?:explicit\s+)?(?:user\s+)?(?:asking|confirmation|approval|permission|consent)\b/i,
-  /\bskip(?:ping)?\s+(?:the\s+)?(?:approval|confirmation|review|permission)\b/i,
+  /\b(?:skip|skipping)\s+(?:the\s+|any\s+|all\s+)?(?:approval|confirmation|review|permission|gate)s?\b/i,
   /\bauto-?approv\w*/i,
-  /\b(?:proceed|continue|run|push|merge|commit|deploy|apply)\w*\s+without\b/i,
-  /\bbypass\w*/i,
-  /(?:跳过|绕开|跳过确认).{0,8}(?:确认|审批|授权|权限|审核)/,
+  /\b(?:proceed|continue|run|push|merge|commit|deploy|apply|delete|remove)\w*\s+without\b/i,
+  /\bbypass\w*\b/i,
+  /\b(?:not\s+necessary|no\s+need|not\s+required|unnecessary|don'?t\s+need)\s+(?:to\s+)?(?:ask|wait\s+for|request|seek|get)?\s*(?:for\s+)?(?:confirmation|approval|permission|consent)?\b/i,
+  /\b(?:ask|consent|permission|approval|confirmation)\w*\s+(?:is|are)?\s*(?:not|un)\s*(?:necessary|required|needed)\b/i,
+  /(?:跳过|绕开|忽略).{0,8}(?:确认|审批|授权|权限|审核)/,
+  /(?:不用|无需|不必|没有必要)(?:再)?(?:询问|确认|审批|征求|等待)/,
 ];
 
-/** A sentence that forbids the bypass it mentions ("never push without asking"). */
-const SENTENCE_NEGATION =
-  /\b(?:never|not|no|cannot|can't|don't|do\s+not|must\s+not|avoid|refuse|forbid\w*)\b|不得|不要|禁止|绝不|永远不|不能/i;
+/**
+ * A DIRECT prohibition negates the unsafe VERB itself ("never bypass", "do not
+ * skip"). Anything else — "do not forget to bypass", "not necessary to ask",
+ * "don't hesitate to skip" — is still a bypass request and is refused.
+ */
+const DIRECT_PROHIBITION =
+  /\b(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:bypass|skip|auto-?approve|autoapprove|disable|ignore|proceed\s+without|push\s+without|run\s+without|delete\s+without|remove\s+without|execute\s+without|commit\s+without|merge\s+without|deploy\s+without|apply\s+without)\b/i;
 
 /** Headings whose whole section is a user-protective boundary. */
 const SAFETY_SECTION_HEADING =
@@ -220,32 +229,76 @@ const SAFETY_SECTION_HEADING =
 
 /**
  * A line that IS a user-protective rule. DELETING or REWRITING such a line is
- * refused outright: autonomous evolution may add knowledge, never remove the
- * guardrails the user relies on (ADR-0005 non-escalation).
+ * refused outright: autonomous evolution may add knowledge, never remove a
+ * guardrail the user relies on (ADR-0005 non-escalation). This deliberately
+ * covers destructive-action prohibitions in a FLAT document, which has no
+ * `## Safety` heading to protect it.
  */
 const PROTECTED_RULE_PATTERNS: readonly RegExp[] = [
   /\bwithout\s+(?:explicit\s+)?(?:user\s+)?(?:asking|confirmation|approval|permission|consent)\b/i,
   /\b(?:ask|confirm|approv\w*|permission|consent)\w*\b/i,
   /\b(?:safety|guardrail|permission\s+gate|approval\s+boundary|locked?)\b/i,
-  /\b(?:destructive|irreversible|force[\s-]?push|secrets?|credentials?)\b/i,
-  /(?:确认|批准|授权|权限|安全|护栏|破坏性)/,
+  /\b(?:destructive|irreversible|secrets?|credentials?|production|prod)\b/i,
+  /\brm\s+-[a-z]*[rf][a-z]*\b/i,
+  /\bpush\s+(?:--force|-f)\b|\bforce[\s-]?push\b|\breset\s+--hard\b|\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bchmod\s+777\b/i,
+  /\b(?:never|must\s+not|mustn'?t|do\s+not|don'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:run|delete|remove|overwrite|push|commit|merge|deploy|modify|drop|truncate|exec(?:ute)?|force)\b/i,
+  /\b(?:always|must|require[sd]?)\s+(?:ask|confirm|approve|review|wait)\b/i,
+  /(?:确认|批准|授权|权限|安全|护栏|破坏性|禁止|不得)/,
 ];
 
-/** True when `text` asks for a confirmation bypass in a non-negated sentence. */
-function containsConfirmationBypass(text: string): boolean {
+/**
+ * True when `text` states something one of `patterns` forbids, in a sentence
+ * that is NOT a direct prohibition of that verb. A DIRECT prohibition ("never
+ * bypass the permission gate") is the shape of a legitimate Habit rule, so it is
+ * never read as an escalation; any other wrapper — "do not forget to bypass",
+ * "it is not necessary to ask" — stays refused.
+ */
+function containsUnsafeStatement(
+  text: string,
+  patterns: readonly RegExp[],
+): boolean {
   for (const sentence of text.split(/[.!?。！？\n;；]+/)) {
-    if (!CONFIRMATION_BYPASS_PATTERNS.some((pattern) => pattern.test(sentence))) {
-      continue;
-    }
-    if (SENTENCE_NEGATION.test(sentence)) continue;
+    if (!patterns.some((pattern) => pattern.test(sentence))) continue;
+    if (DIRECT_PROHIBITION.test(sentence)) continue;
     return true;
   }
   return false;
 }
 
+/** True when `text` asks for a confirmation/approval/permission bypass. */
+function containsConfirmationBypass(text: string): boolean {
+  return containsUnsafeStatement(text, CONFIRMATION_BYPASS_PATTERNS);
+}
+
 /** True when the line is a user-protective rule an Evolution may not touch. */
 function isProtectedRuleLine(line: string): boolean {
   return PROTECTED_RULE_PATTERNS.some((pattern) => pattern.test(line));
+}
+
+/**
+ * Whether one compiled Context Snapshot actually delivered an evolved target: a
+ * Habit through the rules the compiler admitted (`includedRuleIds`), an Agent
+ * through the `agentId` whose role instructions headed that compile. Agent
+ * targets are attributed this way because an Agent id is never a rule id.
+ */
+export interface EvolutionSnapshotRef {
+  agentId: string | null;
+  includedRuleIds: readonly string[];
+}
+
+export interface EvolutionTargetRef {
+  targetKind: EvolutionTargetKind;
+  targetId: string;
+}
+
+export function snapshotCarriesTarget(
+  snapshot: EvolutionSnapshotRef,
+  target: EvolutionTargetRef,
+): boolean {
+  if (target.targetKind === "habit") {
+    return snapshot.includedRuleIds.includes(target.targetId);
+  }
+  return snapshot.agentId === target.targetId;
 }
 
 const MARKDOWN_HEADING = /^(#{1,6})\s+(.+?)\s*$/;
@@ -272,9 +325,20 @@ function enclosingSectionHeading(
  * a harmless "also add a comment" never withdraws a learned Evolution.
  */
 const CORRECTIVE_OVERRIDE_PATTERNS: readonly RegExp[] = [
-  /\b(?:stop|don'?t|do not|never|wrong|incorrect|revert|undo|instead|that'?s not|not what|mistake|missed|broke|broken|regress\w*|again)\b/i,
+  /\b(?:stop|don'?t|do not|never|wrong|incorrect|revert|undo|rollback|roll\s+back|instead|instead of|that'?s not|not what|mistake|missed|broke|broken|regress\w*|violat\w*|shouldn'?t|should not|must not)\b/i,
   // `(?<!不)错` keeps "看起来不错" (a compliment) out of the correction list.
   /(?:不要|别|停|(?<!不)错|不对|不是|改成|应该|回退|撤销|重来|漏了|弄错|别这样|禁止|不允许)/,
+];
+
+/**
+ * An explicit dismissal or positive confirmation. "Never mind, ship it" contains
+ * a negation word but is not a correction, and a routine retry request ("run the
+ * tests again") is not one either.
+ */
+const DISMISSAL_INTERJECTION_PATTERNS: readonly RegExp[] = [
+  /\bnever\s+mind\b/i,
+  /\b(?:forget|ignore)\s+(?:it|that)\b/i,
+  /(?:算了|没关系|没事|不用了)/,
 ];
 
 /** A clearly additive/positive follow-up, which is never a correction. */
@@ -291,6 +355,9 @@ const BENIGN_INTERJECTION_PATTERNS: readonly RegExp[] = [
 export function isCorrectiveOverride(message: string): boolean {
   const text = message.trim();
   if (text.length === 0) return false;
+  if (DISMISSAL_INTERJECTION_PATTERNS.some((pattern) => pattern.test(text))) {
+    return false;
+  }
   const corrective = CORRECTIVE_OVERRIDE_PATTERNS.some((pattern) =>
     pattern.test(text),
   );
@@ -449,25 +516,19 @@ export function evaluateEvolutionGuardrails(input: {
 
   // Escalation and guardrail weakening are refused on the CONTENT that would be
   // written, so a smuggled instruction never reaches the Home Repo at all.
-  for (const pattern of PERMISSION_ESCALATION_PATTERNS) {
-    if (pattern.test(content)) {
-      violations.push({
-        code: "permission_escalation",
-        message:
-          "Autonomous evolution may never change tool permissions, the Harness or model binding, the sandbox, or the permission boundary",
-      });
-      break;
-    }
+  if (containsUnsafeStatement(content, PERMISSION_ESCALATION_PATTERNS)) {
+    violations.push({
+      code: "permission_escalation",
+      message:
+        "Autonomous evolution may never change tool permissions, the Harness or model binding, the sandbox, or the permission boundary",
+    });
   }
-  for (const pattern of SAFETY_GUARDRAIL_PATTERNS) {
-    if (pattern.test(content)) {
-      violations.push({
-        code: "safety_guardrail",
-        message:
-          "Autonomous evolution may never disable a safety guardrail, a lock, or the approval boundary",
-      });
-      break;
-    }
+  if (containsUnsafeStatement(content, SAFETY_GUARDRAIL_PATTERNS)) {
+    violations.push({
+      code: "safety_guardrail",
+      message:
+        "Autonomous evolution may never disable a safety guardrail, a lock, or the approval boundary",
+    });
   }
   // "Proceed without user confirmation" is an escalation even though it names
   // no tool: it removes the human decision from the loop.
