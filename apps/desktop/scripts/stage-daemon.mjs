@@ -57,6 +57,46 @@ const unsafeOutDir = (candidate) => {
   if (resolved.split(path.sep).filter(Boolean).length < 2) {
     return "a top-level directory";
   }
+  // System directories are never a build-output location. Checked on BOTH the
+  // canonical and the raw path so `/tmp` and `/private/tmp` are refused on Linux
+  // as well as macOS (where one is a symlink to the other).
+  const systemRoots = [
+    "/tmp",
+    "/private/tmp",
+    "/var/folders",
+    "/private/var/folders",
+    "/var",
+    "/private/var",
+    "/usr",
+    "/etc",
+    "/private/etc",
+    "/bin",
+    "/sbin",
+    "/opt",
+    "/System",
+    "/Library",
+    "/Applications",
+  ];
+  // The OS temp root (`/var/folders/...` on macOS, `/tmp` elsewhere) is a normal
+  // place for a test or a build to stage into, so it is exempt; the bare roots
+  // and everything else under the system dirs are not.
+  const isTempArea =
+    resolved.startsWith("/private/var/folders/") ||
+    resolved.startsWith("/var/folders/");
+  for (const systemRoot of isTempArea ? [] : systemRoots) {
+    if (
+      resolved === systemRoot ||
+      resolved.startsWith(`${systemRoot}${path.sep}`) ||
+      path.resolve(candidate) === systemRoot ||
+      path.resolve(candidate).startsWith(`${systemRoot}${path.sep}`)
+    ) {
+      return "a system directory";
+    }
+  }
+  if (process.env.HOME !== undefined) {
+    const home = path.resolve(process.env.HOME);
+    if (resolved === home) return "the home directory";
+  }
   return null;
 };
 // `--out` itself and every non-system existing ancestor must be a real

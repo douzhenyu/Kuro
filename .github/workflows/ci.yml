@@ -1,14 +1,24 @@
 name: CI
 
-# Deterministic verification on every push and pull request (Issue #11).
+# Deterministic verification (Issue #11).
+#
+# `push` is scoped to `main` ONLY: a feature-branch PR would otherwise trigger TWO
+# identical runs for one commit (`refs/heads/<branch>` AND `refs/pull/N/merge`),
+# which doubled macOS runner contention and caused the Tauri job to be cancelled
+# before it was acquired. Feature branches run once, via `pull_request`; direct
+# pushes and merges to `main` still run via `push`.
+#
 # Real CLI Harnesses are NEVER executed here: `pnpm test` uses FakeHarnessAdapter,
 # and the opt-in real-CLI suite (`pnpm test:cli`) is developer-only.
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Keyed by workflow AND ref so a PR run and a main-branch run never cancel each
+  # other, while a superseded PR push does cancel its own earlier run.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -58,6 +68,10 @@ jobs:
   tauri:
     name: Tauri v2 shell (cargo check, cargo test, fmt)
     # The crate is macOS-first (ADR-0002), so it is verified on a macOS runner.
+    # `macos-14` (arm64) is pinned rather than `macos-latest`: a named image is
+    # more predictable and avoids the `latest`->`15` migration, and its arm64
+    # queue is the one the crate is tested on.
+    #
     # What this job proves: the crate compiles with the committed Cargo.lock, its
     # unit tests (handshake validation, node-runtime resolution, pid safety) and
     # its real supervision/teardown integration tests pass, and the Rust sources
@@ -65,7 +79,7 @@ jobs:
     # DMG), and it does not exercise the GUI: packaging is verified locally by
     # `pnpm --filter @kuro/desktop tauri:build`, which also stages the Daemon
     # bundle this job only needs to exist for `tauri-build`'s resource mapping.
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

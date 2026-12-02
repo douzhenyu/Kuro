@@ -216,6 +216,42 @@ const COMMIT_IDENTITY = [
 ];
 
 /**
+ * The identity flags a Git WRITE must carry when the repository does not have one.
+ *
+ * `merge`, `revert`, `cherry-pick`, and `commit` all create a commit. With
+ * `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` (the hermetic
+ * environment every Kuro Git call runs in), a repository with no local
+ * `user.name`/`user.email` has NO identity at all. macOS used to mask this by
+ * falling back to the OS user's GECOS name; Linux CI runners (`runner`) have an
+ * empty GECOS, so every such commit failed with
+ * `Committer identity unknown / empty ident name ... not allowed`.
+ *
+ * A repository's OWN configured identity is honoured (Kuro must not rewrite the
+ * author of a user's commits); only a missing one is filled with Kuro's.
+ */
+export async function writeIdentityArgs(
+  cwd: string,
+  options: GitOptions = {},
+): Promise<string[]> {
+  const read = async (key: string): Promise<string | null> => {
+    try {
+      const value = await git(cwd, ["config", "--local", "--get", key], {
+        ...options,
+        allowedExitCodes: [1],
+      });
+      return value.trim().length > 0 ? value.trim() : null;
+    } catch {
+      return null;
+    }
+  };
+  const [name, email] = await Promise.all([read("user.name"), read("user.email")]);
+  return [
+    ...(name === null ? ["-c", "user.name=Kuro"] : []),
+    ...(email === null ? ["-c", "user.email=kuro@localhost"] : []),
+  ];
+}
+
+/**
  * `--no-verify` only skips `pre-commit` and `commit-msg`, so a repository's
  * `post-commit` hook would still execute arbitrary code inside Kuro. Pointing
  * `core.hooksPath` at the empty device disables every hook: it is a character

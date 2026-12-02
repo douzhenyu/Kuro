@@ -1957,3 +1957,75 @@ test("two Missions of one Project can accept their merges concurrently", async (
   assert.equal(await readFile(path.join(businessRepo, "a.ts"), "utf8"), "a.ts\n");
   assert.equal(await readFile(path.join(businessRepo, "b.ts"), "utf8"), "b.ts\n");
 });
+
+test("integration and acceptance merges work in a repository with NO local identity", async (t) => {
+  // A repository whose commits carry an explicit `-c` identity but whose config
+  // has no `user.name`/`user.email` at all: exactly the shape of a CI checkout.
+  // `user.useConfigOnly=true` (set by `makeGitRepository`) disables the GECOS
+  // fallback, so a merge that forgets an identity fails here instead of only on
+  // a Linux runner.
+  const { url, project, businessRepo } = await setup(t, {
+    coder: async (request) => {
+      await writeFile(
+        path.join(request.projectPath, "src.ts"),
+        "export const answer = 77;\n",
+        "utf8",
+      );
+    },
+    leader: leaderScript(async (tools) => {
+      await dispatchAndWait(tools, {
+        objective: "Implement the change",
+        writeScope: ["src.ts"],
+        agentId: "coder",
+      });
+      const integrated = (await tools.call("mission_integrate")) as {
+        merged: boolean;
+      };
+      assert.equal(integrated.merged, true);
+      await tools.call("mission_verify", {
+        verdict: "approved",
+        summary: "Integrated",
+        integrated: true,
+      });
+      await tools.call("mission_complete", {});
+    }),
+  });
+
+  // The repository really has no configured identity.
+  assert.equal(
+    await runGit(businessRepo, ["config", "--local", "--get", "user.name"]).catch(
+      () => "",
+    ),
+    "",
+  );
+  assert.equal(
+    await runGit(businessRepo, ["config", "--local", "--get", "user.email"]).catch(
+      () => "",
+    ),
+    "",
+  );
+  assert.equal(
+    await runGit(businessRepo, ["config", "--local", "--get", "user.useConfigOnly"]),
+    "true",
+  );
+
+  const mission = await startMission(url, project.id, "Deliver with no identity");
+  const detail = await waitForMission(url, mission.id, "awaiting_acceptance");
+  assert.equal(detail.integration?.state, "merged");
+
+  // Accepting into the primary checkout also creates a merge commit.
+  const merged = await postJson<{
+    mission: MissionRecord;
+    acceptance: { commit: string | null };
+  }>(`${url}/api/missions/${mission.id}/acceptance/merge`, {});
+  assert.equal(merged.status, 200, JSON.stringify(merged.body));
+  assert.ok(merged.body.acceptance.commit);
+  assert.equal(
+    await runGit(businessRepo, ["cat-file", "-t", merged.body.acceptance.commit ?? ""]),
+    "commit",
+  );
+  assert.equal(
+    await runGit(businessRepo, ["show", "HEAD:src.ts"]),
+    "export const answer = 77;",
+  );
+});

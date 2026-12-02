@@ -84,6 +84,11 @@ export async function makeGitRepository(
   );
   await runGit(repo, ["add", "--all"]);
   await gitCommit(repo, "chore: initial commit");
+  // Every test repository REQUIRES an explicit identity. `user.useConfigOnly`
+  // disables Git's GECOS fallback, so a Kuro Git write that forgets to supply one
+  // fails here exactly as it does on a Linux CI runner (whose `runner` user has
+  // no GECOS name) instead of silently passing on macOS.
+  await runGit(repo, ["config", "user.useConfigOnly", "true"]);
   return repo;
 }
 
