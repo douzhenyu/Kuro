@@ -35,7 +35,10 @@ import type { LeaderInterjectionChannels } from "./harness/liveChannel.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
 import { UnknownAgentError, type HomeRepo } from "./homeRepo.ts";
 import type { MissionContextService } from "./missionContext.ts";
-import { HarnessUnavailableError } from "./missionRunner.ts";
+import {
+  DaemonShuttingDownError,
+  HarnessUnavailableError,
+} from "./missionRunner.ts";
 import type { RuntimeStore } from "./store.ts";
 
 export class MissionNotFoundError extends Error {
@@ -107,6 +110,16 @@ export class ContinuityRunner {
   private readonly leaderChannels: LeaderInterjectionChannels | null;
   private readonly idFactory: () => string;
   private readonly active = new Set<string>();
+  /**
+   * The abort handle of each in-flight follow-up Leader turn. A follow-up runs a
+   * real Harness process, so `stop()` must be able to abort it: otherwise a
+   * parent-EOF shutdown would exit the Daemon while a follow-up Harness (and its
+   * descendants) kept running with nobody left to reap them.
+   */
+  private readonly controllers = new Map<string, AbortController>();
+  /** Every in-flight follow-up execution, so a shutdown can wait for all. */
+  private readonly executions = new Set<Promise<unknown>>();
+  private shuttingDown = false;
 
   constructor(options: ContinuityRunnerOptions) {
     this.store = options.store;
@@ -127,11 +140,33 @@ export class ContinuityRunner {
     return this.active.has(missionId);
   }
 
+  /** Closes admission for new follow-up turns (shutdown has begun). */
+  beginShutdown(): void {
+    this.shuttingDown = true;
+  }
+
+  /**
+   * Aborts every in-flight follow-up turn. The abort reaches the Harness adapter,
+   * which terminates its process group, and the Worker Runs that turn dispatched.
+   */
+  abortAll(reason = "Daemon stopped while a Leader turn was in flight"): void {
+    for (const [missionId, controller] of this.controllers) {
+      controller.abort(reason);
+      this.workerDispatch?.abortMission(missionId, reason);
+    }
+  }
+
+  /** Waits for every follow-up execution already started. */
+  async settledAll(): Promise<void> {
+    await Promise.allSettled([...this.executions]);
+  }
+
   async followUp(
     missionId: string,
     input: MissionFollowUpInput,
     options: { allowExecuting?: boolean } = {},
   ): Promise<MissionTurnResult> {
+    if (this.shuttingDown) throw new DaemonShuttingDownError();
     const mission = this.store.getMission(missionId);
     if (!mission) throw new MissionNotFoundError(missionId);
     // A polish request re-enters execution inside a Mission already at the
@@ -146,9 +181,15 @@ export class ContinuityRunner {
       throw new MissionTurnInProgressError(missionId);
     }
     this.active.add(missionId);
+    const controller = new AbortController();
+    this.controllers.set(missionId, controller);
+    const execution = this.execute(mission, input, controller.signal);
+    this.executions.add(execution);
     try {
-      return await this.execute(mission, input);
+      return await execution;
     } finally {
+      this.executions.delete(execution);
+      this.controllers.delete(missionId);
       this.active.delete(missionId);
     }
   }
@@ -156,6 +197,7 @@ export class ContinuityRunner {
   private async execute(
     mission: MissionRecord,
     input: MissionFollowUpInput,
+    signal: AbortSignal,
   ): Promise<MissionTurnResult> {
     const project = await this.homeRepo.requireProject(mission.projectId);
     // Resolve the Squad and the Leader as ONE coherent pair. The Mission keeps
@@ -253,6 +295,7 @@ export class ContinuityRunner {
             resolved,
             commander,
             workspacePath,
+            signal,
           );
         } finally {
           if (commander) this.commanderAuth?.revoke(commander);
@@ -312,7 +355,9 @@ export class ContinuityRunner {
     resolved: ReturnType<typeof resolveMode>,
     commander: CommanderSession | null,
     workspacePath: string | null,
+    signal: AbortSignal,
   ): Promise<MissionTurnResult> {
+    if (signal.aborted) throw new DaemonShuttingDownError();
     if (commander !== null) this.workerDispatch?.reopenAdmission(mission.id);
     const baseUrl = this.commanderBaseUrl();
     const mcpServers =
@@ -385,7 +430,7 @@ export class ContinuityRunner {
     let finalPrepared = prepared;
 
     try {
-      attempt = await this.dispatch(adapter, request, userTurn);
+      attempt = await this.dispatch(adapter, request, userTurn, signal);
       if (
         resolved.mode === "native_resume" &&
         attempt.failure !== null &&
@@ -433,7 +478,7 @@ export class ContinuityRunner {
           workspacePath,
         );
         if (leaderChannel) request.interjections = leaderChannel.messages;
-        attempt = await this.dispatch(adapter, request, userTurn);
+        attempt = await this.dispatch(adapter, request, userTurn, signal);
       }
     } finally {
       leaderChannel?.close();
@@ -545,11 +590,13 @@ export class ContinuityRunner {
     adapter: HarnessAdapter,
     request: HarnessRunRequest,
     turn: MissionTurnRecord,
+    signal: AbortSignal,
   ): Promise<HarnessStreamOutcome> {
     return consumeHarnessStream({
       adapter,
       request,
       store: this.store,
+      signal,
       eventScope: {
         turnId: turn.id,
         harnessId: request.harnessId,

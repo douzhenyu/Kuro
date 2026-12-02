@@ -312,6 +312,7 @@ async function runScenario(
       url,
       repo,
       solo: input.scenario.solo,
+      reviewer: input.scenario.reviewer,
     });
 
     const passes: BenchmarkPassMetrics[] = [];
@@ -358,10 +359,51 @@ async function runScenario(
   }
 }
 
+/** The Squad a scenario binds, materialized from its `reviewer` variable. */
+export const BENCHMARK_SQUAD_NO_REVIEWER = "benchmark-squad";
+export const BENCHMARK_SQUAD_WITH_REVIEWER = "benchmark-squad-reviewed";
+
+/**
+ * Creates (idempotently) the Squad this scenario binds.
+ *
+ * The `reviewer` axis must be a real difference in the team, not a difference in
+ * what the scripted Leader chooses to do: in `--real` mode the Leader is a real
+ * model reading its Squad. The two Squads therefore differ by EXACTLY one member
+ * — `code-reviewer` — and share the same Leader and the same Coder.
+ */
+async function ensureBenchmarkSquad(input: {
+  url: string;
+  reviewer: boolean;
+}): Promise<string> {
+  const squadId = input.reviewer
+    ? BENCHMARK_SQUAD_WITH_REVIEWER
+    : BENCHMARK_SQUAD_NO_REVIEWER;
+  const created = await postJson<{ squad: { id: string } }>(`${input.url}/api/squads`, {
+    id: squadId,
+    name: input.reviewer
+      ? "Benchmark Squad (with Reviewer)"
+      : "Benchmark Squad (no Reviewer)",
+    leader: "solo-engineer",
+    members: input.reviewer
+      ? ["coder", "code-reviewer"]
+      : ["coder"],
+    description: input.reviewer
+      ? "Leader, Coder, and a read-only Reviewer."
+      : "Leader and Coder only: no Reviewer is bound.",
+  });
+  if (created.status === 201 || created.status === 200) return squadId;
+  // A second pass (or a reused root) may already have created it.
+  if (created.status === 409) return squadId;
+  throw new Error(
+    `Failed to create benchmark Squad ${squadId}: ${created.status} ${JSON.stringify(created.body)}`,
+  );
+}
+
 async function registerBenchmarkProject(input: {
   url: string;
   repo: string;
   solo: boolean;
+  reviewer: boolean;
 }): Promise<ProjectBinding> {
   if (input.solo) {
     // A Solo Project needs a WRITABLE Agent of its own: the starter Solo Agent is
@@ -398,12 +440,16 @@ async function registerBenchmarkProject(input: {
     return project.body;
   }
 
+  const squadId = await ensureBenchmarkSquad({
+    url: input.url,
+    reviewer: input.reviewer,
+  });
   const project = await postJson<ProjectBinding & { mode: string }>(
     `${input.url}/api/projects`,
     {
       name: "Benchmark Squad Project",
       path: input.repo,
-      squadId: "starter-squad",
+      squadId,
     },
   );
   if (project.status !== 201 || project.body.mode !== "squad") {
@@ -457,6 +503,13 @@ async function runPass(input: RunPassInput): Promise<BenchmarkPassMetrics> {
   }
 
   let detail = await waitForTerminal(input.url, missionId, input.missionTimeoutMs);
+  // A Commander tool call can move the Mission to a terminal state MID-TURN: the
+  // Leader Harness is still streaming its final assistant message and its final
+  // `harness.token_usage`. Acting on the state change alone would accept a
+  // delivery (and record a duration) while the turn is still running, so every
+  // read below happens after TRUE Leader-turn settlement.
+  await waitForLeaderSettled(input.url, missionId, input.missionTimeoutMs);
+
   // A reviewed delivery stops at the Acceptance Boundary. Accepting it here (as
   // the benchmark's scripted human) is what lets the Mission complete and the
   // post-Mission Evolution pass run; `keep_branch` never touches the primary
@@ -472,7 +525,13 @@ async function runPass(input: RunPassInput): Promise<BenchmarkPassMetrics> {
       );
     }
     detail = await waitForState(input.url, missionId, "completed", input.missionTimeoutMs);
+    await waitForLeaderSettled(input.url, missionId, input.missionTimeoutMs);
   }
+  // Re-read the Mission AFTER settlement: this snapshot is what the metrics and
+  // the wall-clock duration are computed from.
+  detail = (
+    await getJson<MissionDetail>(`${input.url}/api/missions/${missionId}`)
+  ).body;
   const durationMs = Date.now() - startedAt;
 
   // Only the FIRST pass of the Evolution scenario is expected to learn: later
@@ -611,19 +670,64 @@ async function waitForEvolution(
 }
 
 /**
+ * Resolves a suite Task to the Daemon Task that delivered it.
+ *
+ * The Daemon owns Task ids (a Leader's dispatch creates them), and a REAL Leader
+ * may paraphrase the objective in its own words. Matching therefore tries, in
+ * order:
+ *
+ *  1. the canonical suite Task id as a word (`Task sum-helper: ...`);
+ *  2. a file the suite Task owns, found in the Daemon Task's write scope or in the
+ *     files its latest ChangeSet actually changed;
+ *  3. the full objective / display name.
+ *
+ * A match requires evidence, so a Task cannot inherit another Task's delivery by
+ * accident; an unmatched Task simply has no ChangeSet and fails on its own.
+ */
+export function matchDaemonTask(
+  spec: BenchmarkTaskSpec,
+  detail: Pick<MissionDetail, "tasks" | "changeSets">,
+  changedFilesByTask: ReadonlyMap<string, readonly string[]>,
+): { id: string } | undefined {
+  const owns = (candidate: { id: string; objective: string; writeScope: string[] }): boolean => {
+    // 1. Canonical id as a whole word in the objective (paraphrasing allowed).
+    const idPattern = new RegExp(`(^|[^\\w-])${spec.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w-]|$)`);
+    if (idPattern.test(candidate.objective)) return true;
+    // 2. A file this Task owns, named in its write scope or actually changed.
+    const files = new Set([
+      ...candidate.writeScope,
+      ...(changedFilesByTask.get(candidate.id) ?? []),
+    ]);
+    if (spec.writeScope.some((file) => files.has(file))) return true;
+    // 3. The full objective or display name.
+    return (
+      candidate.objective.includes(spec.objective) ||
+      candidate.objective.includes(spec.name)
+    );
+  };
+  const seen = new Set<string>();
+  const candidates = detail.tasks.filter((candidate) => {
+    if (seen.has(candidate.id)) return false;
+    seen.add(candidate.id);
+    return true;
+  });
+  return candidates.find(owns);
+}
+
+/**
  * Verifies a delivery against the controlled task suite by reading each Task's
  * OWN ChangeSet `headCommit` out of the Project's Git object database and
- * evaluating the delivered code.
+ * EXECUTING the delivered code in an isolated verifier (`sandbox.ts`).
  *
  * A commit created in a disposable worktree shares that object database, so this
- * works after the worktree and its delivery branch were cleaned up. ChangeSets
- * are matched by `taskId` (never by array position): a Task that delivers nothing,
- * or a Task reworked after a later Task already delivered, must still be graded
+ * works after the worktree and its delivery branch were cleaned up. ChangeSets are
+ * matched by `taskId` (never by array position): a Task that delivers nothing, or
+ * a Task reworked after a later Task already delivered, must still be graded
  * against its own latest delivery.
  *
- * The Daemon owns Task ids (a Leader's dispatch creates them), so a suite Task is
- * first resolved to its Daemon Task through the objective the suite told the
- * Leader to dispatch; the ChangeSet is then looked up by that authoritative id.
+ * Every Task's expected files are collected into ONE delivered tree, so a Task
+ * that re-exports another Task's module can really be imported and called (the
+ * two deliveries live on separate branches, so neither commit contains the other).
  */
 export async function verifyDelivery(input: {
   repo: string;
@@ -635,29 +739,47 @@ export async function verifyDelivery(input: {
   const byTaskId = new Map<string, ChangeSetRecord>(
     latest.map((changeSet) => [changeSet.taskId, changeSet]),
   );
-  const daemonTaskFor = (spec: BenchmarkTaskSpec) =>
-    input.detail.tasks.find((candidate) => candidate.id === spec.id) ??
-    input.detail.tasks.find(
-      (candidate) =>
-        candidate.objective.includes(spec.objective) ||
-        candidate.objective.includes(spec.name),
-    );
+  const changedFilesByTask = new Map<string, readonly string[]>(
+    latest.map((changeSet) => [changeSet.taskId, changeSet.changedFiles]),
+  );
   // A Solo Mission delivers the whole multi-step objective in ONE Worker Run, so
-  // it has exactly one Daemon Task and one ChangeSet. That ChangeSet is looked up
-  // by that Task's OWN id — a count-based `latest[0]` guess would mis-grade
-  // whenever the daemon reports anything else (a retry, an extra row).
+  // it has exactly one Daemon Task and one ChangeSet, looked up by that Task's OWN
+  // id — a count-based `latest[0]` guess would mis-grade anything else the Daemon
+  // reports (a retry, an extra row).
   const soloTask = input.solo ? input.detail.tasks[0] : undefined;
   const soloDelivery =
     soloTask !== undefined ? byTaskId.get(soloTask.id) : undefined;
+  const deliveryFor = (task: BenchmarkTaskSpec): ChangeSetRecord | undefined => {
+    if (input.solo) return soloDelivery;
+    const daemonTask = matchDaemonTask(task, input.detail, changedFilesByTask);
+    return daemonTask === undefined ? undefined : byTaskId.get(daemonTask.id);
+  };
+
+  // Collect the whole delivered tree first: each file is read from the ChangeSet
+  // of the Task that owns it.
+  const deliveredFiles = new Map<string, string>();
+  const missingByTask = new Map<string, string[]>();
+  for (const task of input.tasks) {
+    const changeSet = deliveryFor(task);
+    if (!changeSet) continue;
+    const missing: string[] = [];
+    for (const relativePath of Object.keys(
+      task.content({ documentedExports: true }),
+    )) {
+      const content = await readCommitFile(
+        input.repo,
+        changeSet.headCommit,
+        relativePath,
+      );
+      if (content === null) missing.push(relativePath);
+      else deliveredFiles.set(relativePath, content);
+    }
+    if (missing.length > 0) missingByTask.set(task.id, missing);
+  }
 
   const outcomes: BenchmarkTaskOutcome[] = [];
   for (const task of input.tasks) {
-    const daemonTask = input.solo ? undefined : daemonTaskFor(task);
-    const changeSet = input.solo
-      ? soloDelivery
-      : daemonTask
-        ? byTaskId.get(daemonTask.id)
-        : undefined;
+    const changeSet = deliveryFor(task);
     if (!changeSet) {
       outcomes.push({
         taskId: task.id,
@@ -671,49 +793,27 @@ export async function verifyDelivery(input: {
       });
       continue;
     }
-    outcomes.push(
-      await verifyTaskAgainstChangeSet({ repo: input.repo, task, changeSet }),
-    );
+    const missing = missingByTask.get(task.id);
+    if (missing !== undefined) {
+      outcomes.push({
+        taskId: task.id,
+        name: task.name,
+        passed: false,
+        detail: `Missing from the delivery: ${missing.join(", ")}`,
+        changeSetId: changeSet.id,
+      });
+      continue;
+    }
+    const verification = await task.verify(deliveredFiles);
+    outcomes.push({
+      taskId: task.id,
+      name: task.name,
+      passed: verification.passed,
+      detail: `${verification.detail} (${changeSet.headCommit.slice(0, 12)})`,
+      changeSetId: changeSet.id,
+    });
   }
   return outcomes;
-}
-
-async function verifyTaskAgainstChangeSet(input: {
-  repo: string;
-  task: BenchmarkTaskSpec;
-  changeSet: ChangeSetRecord;
-}): Promise<BenchmarkTaskOutcome> {
-  const expectedPaths = Object.keys(
-    input.task.content({ documentedExports: true }),
-  );
-  const delivered = new Map<string, string>();
-  const missing: string[] = [];
-  for (const relativePath of expectedPaths) {
-    const content = await readCommitFile(
-      input.repo,
-      input.changeSet.headCommit,
-      relativePath,
-    );
-    if (content === null) missing.push(relativePath);
-    else delivered.set(relativePath, content);
-  }
-  if (missing.length > 0) {
-    return {
-      taskId: input.task.id,
-      name: input.task.name,
-      passed: false,
-      detail: `Missing from the delivery: ${missing.join(", ")}`,
-      changeSetId: input.changeSet.id,
-    };
-  }
-  const verification = await input.task.verify(delivered);
-  return {
-    taskId: input.task.id,
-    name: input.task.name,
-    passed: verification.passed,
-    detail: `${verification.detail} (${input.changeSet.headCommit.slice(0, 12)})`,
-    changeSetId: input.changeSet.id,
-  };
 }
 
 /**
@@ -730,7 +830,7 @@ async function readCommitFile(
   try {
     const { stdout } = await execFileAsync(
       "git",
-      ["-C", repo, "show", `${commit}:${relativePath}`],
+      [...HERMETIC_GIT_ARGS, "-C", repo, "show", `${commit}:${relativePath}`],
       { maxBuffer: 8 * 1024 * 1024, env: sanitizedGitEnv() },
     );
     return stdout;
@@ -755,7 +855,7 @@ function isMissingCommitPath(stderr: string): boolean {
  * `GIT_DIR`/`GIT_WORK_TREE` could otherwise make a verification read a DIFFERENT
  * repository than the Project under test.
  */
-function sanitizedGitEnv(): NodeJS.ProcessEnv {
+export function sanitizedGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const name of [
     "GIT_DIR",
@@ -772,10 +872,34 @@ function sanitizedGitEnv(): NodeJS.ProcessEnv {
   ]) {
     delete env[name];
   }
+  // The benchmark creates and commits throwaway repositories. A host user's
+  // global/system Git configuration and init template are arbitrary executable
+  // content (`core.hooksPath`, `init.templateDir`, commit filters), so they are
+  // neutralized exactly as the Daemon does for its own Git children: no global
+  // config, no system config, no template directory.
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.GIT_CONFIG_SYSTEM = "/dev/null";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_TEMPLATE_DIR = "";
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_OPTIONAL_LOCKS = "0";
   return env;
 }
+
+/**
+ * Flags every benchmark Git call carries. `--no-verify` skips `pre-commit` and
+ * `commit-msg` but NOT `prepare-commit-msg`, and a repository can be configured
+ * with `core.hooksPath` before the first commit, so hooks are disabled OUTRIGHT
+ * and the init template is pinned to an empty value.
+ */
+const HERMETIC_GIT_ARGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "init.templateDir=",
+  "-c",
+  "commit.gpgsign=false",
+] as const;
 
 function totalise(passes: readonly BenchmarkPassMetrics[]): BenchmarkTotals {
   const totals = passes.reduce(
@@ -970,12 +1094,39 @@ function percent(value: number): string {
   return `${Math.round(value * 10_000) / 100}%`;
 }
 
+/**
+ * Waits until no Leader turn is running for this Mission.
+ *
+ * `/api/missions/:id/leader` answers from the Daemon's own in-flight turn
+ * bookkeeping, which is cleared only AFTER the turn's assistant message and Token
+ * usage events are persisted. That makes it the settlement boundary a benchmark
+ * (or a test) must cross before reading final numbers.
+ */
+export async function waitForLeaderSettled(
+  url: string,
+  missionId: string,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const response = await getJson<{ active?: unknown }>(
+      `${url}/api/missions/${missionId}/leader`,
+    );
+    if (response.status === 200 && response.body.active === false) return;
+    await delay(25);
+  }
+  throw new BenchmarkTimeoutError(
+    `Mission ${missionId}'s Leader turn to settle`,
+    timeoutMs,
+  );
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** A real Git Project with one initial commit, isolated per scenario. */
-async function initBenchmarkRepository(root: string): Promise<string> {
+export async function initBenchmarkRepository(root: string): Promise<string> {
   const repo = path.join(root, "benchmark-project");
   await mkdir(repo, { recursive: true });
   await git(root, ["init", "--initial-branch=main", repo]);
@@ -990,10 +1141,7 @@ async function initBenchmarkRepository(root: string): Promise<string> {
     "user.name=Kuro Benchmark",
     "-c",
     "user.email=benchmark@kuro.local",
-    "-c",
-    "commit.gpgsign=false",
     "commit",
-    "--no-verify",
     "-m",
     "chore: initial benchmark commit",
   ]);
@@ -1001,10 +1149,11 @@ async function initBenchmarkRepository(root: string): Promise<string> {
 }
 
 async function git(cwd: string, args: readonly string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", [...args], {
-    cwd,
-    env: sanitizedGitEnv(),
-  });
+  const { stdout } = await execFileAsync(
+    "git",
+    [...HERMETIC_GIT_ARGS, ...args],
+    { cwd, env: sanitizedGitEnv() },
+  );
   return stdout.trim();
 }
 

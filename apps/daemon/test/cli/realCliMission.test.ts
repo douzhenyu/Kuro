@@ -83,9 +83,15 @@ test("real claude and codex adapters stream a terminal event and report tokens",
   const repo = await makeGitRepository(root, "adapter-repo");
 
   let tested = 0;
+  // Tracked separately so the final skip reason is accurate: "none installed" and
+  // "installed but not signed in" are different problems an operator must fix
+  // differently.
+  const missing: string[] = [];
+  const unauthenticated: string[] = [];
   for (const id of ["claude", "codex"] as const) {
     const descriptor = await installedDescriptor(id);
     if (descriptor === null) {
+      missing.push(id);
       t.diagnostic(`${id} is not installed; skipping its adapter smoke test`);
       continue;
     }
@@ -135,6 +141,7 @@ test("real claude and codex adapters stream a terminal event and report tokens",
     }
     const detail = `${id} events=${events.join(",")} failure=${failure ?? "none"} output=${output.slice(0, 400)}`;
     if (isAuthFailure(failure)) {
+      unauthenticated.push(`${id}: ${failure ?? "not authenticated"}`);
       t.diagnostic(`${id} is installed but not authenticated; skipping: ${failure}`);
       continue;
     }
@@ -161,8 +168,12 @@ test("real claude and codex adapters stream a terminal event and report tokens",
   }
   if (tested === 0) {
     // A vacuous pass would claim the adapter plumbing works on a machine where
-    // no CLI was ever executed.
-    t.skip("neither claude nor codex is installed on this machine");
+    // no CLI was ever executed. The reason names exactly what is wrong.
+    t.skip(
+      unauthenticated.length > 0
+        ? `installed but not authenticated: ${unauthenticated.join("; ")}`
+        : `no tested CLI is installed (missing: ${missing.join(", ")})`,
+    );
   }
 });
 

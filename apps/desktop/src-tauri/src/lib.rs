@@ -682,6 +682,90 @@ pub fn spawn_supervised(entry: &Path, node: &Path) -> Result<SupervisedDaemon, S
     spawn_supervised_with_env(entry, node, &[])
 }
 
+/// The `KURO_*` variables a Daemon child must NEVER inherit from the shell.
+///
+/// The shell's own environment can carry a `KURO_CONTROL_TOKEN_FILE`, a
+/// `KURO_STATE_DB`, or a ready-file path from whatever launched it (a shell, a
+/// test harness, another Daemon). Inheriting them would make the supervised
+/// Daemon read — or overwrite — live state that is not its own, so they are all
+/// removed before the explicit overrides below are applied.
+fn inherited_kuro_vars() -> Vec<String> {
+    kuro_env_keys(std::env::vars().map(|(key, _)| key))
+}
+
+/// The inherited keys that must be removed from a Daemon child's environment.
+///
+/// Split out from `inherited_kuro_vars` so the stripping rule is unit-testable
+/// without mutating this process's global environment.
+pub fn kuro_env_keys(keys: impl IntoIterator<Item = String>) -> Vec<String> {
+    keys.into_iter()
+        .filter(|key| key.starts_with("KURO_"))
+        .collect()
+}
+
+/// The standard directories a developer's coding CLIs and Node installs live in.
+///
+/// A GUI launch gets `/usr/bin:/bin:/usr/sbin:/sbin`, so without this the Daemon
+/// would find Node (via explicit resolution) but report every Homebrew-installed
+/// Harness as not installed, which contradicts what `pnpm dev:daemon` sees.
+pub fn cli_install_dirs(
+    node_binary: &Path,
+    home: Option<&Path>,
+    current_path: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    };
+    if let Some(path_env) = current_path {
+        for directory in path_env.split(':') {
+            if !directory.trim().is_empty() {
+                push(PathBuf::from(directory));
+            }
+        }
+    }
+    // The runtime we resolved is authoritative for the Daemon's own toolchain.
+    if let Some(parent) = node_binary.parent() {
+        push(parent.to_path_buf());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        push(PathBuf::from("/opt/homebrew/bin"));
+        push(PathBuf::from("/opt/homebrew/sbin"));
+    }
+    push(PathBuf::from("/usr/local/bin"));
+    if let Some(home) = home {
+        for relative in [
+            ".local/bin",
+            ".opencode/bin",
+            ".volta/bin",
+            ".fnm/current/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".nvm/current/bin",
+            ".cargo/bin",
+        ] {
+            push(home.join(relative));
+        }
+    }
+    dirs
+}
+
+/// Joins directories into one `PATH` value, dropping duplicates.
+pub fn augmented_path(dirs: &[PathBuf]) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for directory in dirs {
+        let value = directory.display().to_string();
+        if value.trim().is_empty() || seen.contains(&value) {
+            continue;
+        }
+        seen.push(value);
+    }
+    seen.join(":")
+}
+
 /// `spawn_supervised`, with extra environment variables for the Daemon.
 ///
 /// The shell uses this with no extras (the app should inherit the user's
@@ -709,6 +793,25 @@ pub fn spawn_supervised_with_env(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Inherited `KURO_*` state is stripped BEFORE the explicit overrides, so a
+    // shell or test that exports `KURO_CONTROL_TOKEN_FILE` (or a live
+    // `KURO_STATE_DB`) can never redirect the supervised Daemon at that state.
+    for key in inherited_kuro_vars() {
+        command.env_remove(&key);
+    }
+    // The Daemon also needs the developer's real CLI directories: a Finder launch
+    // gives it `/usr/bin:/bin:/usr/sbin:/sbin`, under which every Homebrew-installed
+    // Harness would look uninstalled.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let current_path = std::env::var("PATH").ok();
+    command.env(
+        "PATH",
+        augmented_path(&cli_install_dirs(
+            node,
+            home.as_deref(),
+            current_path.as_deref(),
+        )),
+    );
     for (key, value) in env {
         command.env(key, value);
     }
@@ -1297,6 +1400,86 @@ mod tests {
             SHUTDOWN_GRACE > DAEMON_ESCALATION + DAEMON_REAP,
             "SHUTDOWN_GRACE ({SHUTDOWN_GRACE:?}) must exceed the Daemon's \
              3s escalation + 5s reap so graceful teardown can always finish"
+        );
+    }
+
+    #[test]
+    fn a_finder_launched_daemon_gets_the_developers_cli_directories() {
+        let home = Path::new("/Users/dev");
+        let node = PathBuf::from("/opt/homebrew/bin/node");
+        let dirs = cli_install_dirs(&node, Some(home), Some("/usr/bin:/bin:/usr/sbin:/sbin"));
+        let path = augmented_path(&dirs);
+        // The inherited PATH is preserved first...
+        assert!(path.starts_with("/usr/bin:/bin:/usr/sbin:/sbin"), "{path}");
+        // ...then the Node we resolved, Homebrew, and the user's CLI dirs.
+        for expected in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Users/dev/.local/bin",
+            "/Users/dev/.volta/bin",
+            "/Users/dev/.cargo/bin",
+        ] {
+            assert!(
+                path.split(':').any(|entry| entry == expected),
+                "{expected} missing from {path}"
+            );
+        }
+        // No entry is repeated, even though `/opt/homebrew/bin` is both the Node
+        // directory and a standard install directory.
+        let entries: Vec<&str> = path.split(':').collect();
+        let mut unique = entries.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            entries.len(),
+            unique.len(),
+            "duplicate PATH entries: {path}"
+        );
+
+        // An empty inherited PATH must not produce a leading/empty segment.
+        let empty = augmented_path(&cli_install_dirs(&node, Some(home), Some("")));
+        assert!(!empty.starts_with(':'), "{empty}");
+        assert!(!empty.contains("::"), "{empty}");
+    }
+
+    #[test]
+    fn every_inherited_kuro_override_is_stripped_from_the_daemon_child() {
+        // A shell or test can export any of these; inheriting one would make the
+        // supervised Daemon read or overwrite state that is not its own (most
+        // dangerously a live control-token file or runtime store).
+        let keys = vec![
+            "KURO_CONTROL_TOKEN_FILE",
+            "KURO_CONTROL_TOKEN",
+            "KURO_STATE_DB",
+            "KURO_HOME_REPO",
+            "KURO_PORT",
+            "KURO_HOST",
+            "KURO_READY_FILE",
+            "KURO_PARENT_PID",
+            "KURO_EXIT_ON_STDIN_EOF",
+            "KURO_HARNESS_DISCOVERY",
+            "PATH",
+            "HOME",
+            "ANTHROPIC_API_KEY",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let stripped = kuro_env_keys(keys);
+        assert_eq!(
+            stripped,
+            vec![
+                "KURO_CONTROL_TOKEN_FILE",
+                "KURO_CONTROL_TOKEN",
+                "KURO_STATE_DB",
+                "KURO_HOME_REPO",
+                "KURO_PORT",
+                "KURO_HOST",
+                "KURO_READY_FILE",
+                "KURO_PARENT_PID",
+                "KURO_EXIT_ON_STDIN_EOF",
+                "KURO_HARNESS_DISCOVERY",
+            ]
         );
     }
 

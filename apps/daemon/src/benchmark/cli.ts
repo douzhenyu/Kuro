@@ -49,6 +49,10 @@ export function parseBenchmarkArgs(
   };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index] as string;
+    // `pnpm benchmark -- --out x` forwards the `--` separator itself. It is a
+    // package-manager convention, not an option, so it is skipped wherever it
+    // appears instead of failing as an unknown flag.
+    if (argument === "--") continue;
     const value = (): string => {
       const next = argv[index + 1];
       if (next === undefined) {

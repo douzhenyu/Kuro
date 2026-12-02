@@ -65,7 +65,11 @@ function hangUntilAborted(signal: AbortSignal | undefined): Promise<void> {
 
 async function setup(
   t: TestContext,
-  options: { onRun: RunScript; defaultWorkerTimeoutMs?: number },
+  options: {
+    onRun: RunScript;
+    defaultWorkerTimeoutMs?: number;
+    setupHook?: string;
+  },
 ) {
   const root = await makeTempDir("solo-writable");
   const businessRepo = await makeGitRepository(root, "solo-repo");
@@ -110,6 +114,7 @@ async function setup(
       name: "Solo Project",
       path: businessRepo,
       agentId: SOLO_AGENT_ID,
+      ...(options.setupHook ? { setupHook: options.setupHook } : {}),
     },
   );
   assert.equal(project.body.mode, "solo");
@@ -418,4 +423,60 @@ test("a writable Solo attempt runs in a managed worktree, never in the Project c
   assert.ok(run.worktreePath, "a writable Solo run must have a worktree");
   assert.match(run.worktreePath, /worktrees/);
   await assert.rejects(stat(path.join(businessRepo, "NOTES.md")));
+});
+
+test("the deadline starts BEFORE the worktree setup hook", async (t) => {
+  // A hook that takes longer than defaultWorkerTimeoutMs must fail the attempt:
+  // starting the timer after the hook would let a slow hook silently escape the
+  // bound (a delegated Worker Run is bounded from the moment it is admitted).
+  const { url, businessRepo, startMission } = await setup(t, {
+    defaultWorkerTimeoutMs: 200,
+    setupHook: "node -e \"setTimeout(() => {}, 5000)\"",
+    onRun: async () => {
+      throw new Error("the Harness must never run when the hook exceeds the deadline");
+    },
+  });
+  const mission = await startMission();
+
+  const detail = await waitForMissionState(url, mission.id, ["failed", "completed"], 30_000);
+  assert.equal(detail.mission.state, "failed");
+  assert.match(
+    detail.mission.failureReason ?? "",
+    /timed out after 200ms/i,
+    `expected the deadline to stop the setup hook, got: ${detail.mission.failureReason}`,
+  );
+  assert.ok(
+    detail.friction.some((record) =>
+      ["worktree_setup_failed", "worker_timed_out"].includes(record.kind),
+    ),
+    JSON.stringify(detail.friction),
+  );
+  assert.equal(detail.changeSets.length, 0);
+  // Nothing from the aborted attempt survives as a deliverable.
+  assert.deepEqual(
+    (await branches(businessRepo)).filter((branch) => branch.startsWith("kuro/")),
+    [],
+  );
+});
+
+test("a no-op attempt discards its empty branch and completes without a ChangeSet", async (t) => {
+  const { url, businessRepo, startMission } = await setup(t, {
+    onRun: async () => {
+      // Writes nothing: the commit step yields null.
+    },
+  });
+  const before = await repositoryFingerprint(businessRepo);
+  const mission = await startMission("Change nothing");
+
+  const detail = await waitForMissionState(url, mission.id, ["failed", "completed"]);
+  assert.equal(detail.mission.state, "completed", detail.mission.failureReason ?? "");
+  assert.equal(detail.changeSets.length, 0);
+  // The empty delivery branch is discarded, never kept as a deliverable.
+  assert.deepEqual(
+    (await branches(businessRepo)).filter((branch) => branch.startsWith("kuro/")),
+    [],
+  );
+  const after = await repositoryFingerprint(businessRepo);
+  assert.equal(after.head, before.head);
+  assert.equal(after.status, "");
 });

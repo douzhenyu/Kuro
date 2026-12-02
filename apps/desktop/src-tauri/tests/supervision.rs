@@ -166,6 +166,15 @@ fn the_shell_starts_and_gracefully_stops_the_real_daemon() {
     let root = temp_root("lifecycle");
     fs::create_dir_all(&root).expect("could not create the throwaway root");
 
+    // A host environment that points a Daemon at LIVE state: the shell must strip
+    // every inherited `KURO_*` override, so none of these may reach the child.
+    // (The child's own explicit environment is applied afterwards.)
+    let hostile_token = root.join("hostile-token");
+    fs::write(&hostile_token, "hostile-token-value").unwrap();
+    std::env::set_var("KURO_CONTROL_TOKEN_FILE", &hostile_token);
+    std::env::set_var("KURO_CONTROL_TOKEN", "hostile-token-value");
+    std::env::set_var("KURO_STATE_DB", root.join("hostile").join("state.db"));
+
     let mut daemon = match spawn_supervised_with_env(&entry, &node, &daemon_env(&root)) {
         Ok(daemon) => daemon,
         Err(error) => {
@@ -210,6 +219,18 @@ fn the_shell_starts_and_gracefully_stops_the_real_daemon() {
     assert!(
         !daemon.is_alive(),
         "the Daemon must not survive the shell's teardown"
+    );
+
+    // The inherited hostile values were ignored: the Daemon used its OWN token
+    // path, and the hostile token file was never read, rewritten, or deleted.
+    assert_eq!(
+        fs::read_to_string(&hostile_token).unwrap(),
+        "hostile-token-value",
+        "the inherited KURO_CONTROL_TOKEN_FILE must be neither used nor touched"
+    );
+    assert!(
+        !root.join("hostile").exists(),
+        "the inherited KURO_STATE_DB must not be created"
     );
 
     // The Daemon removed the published token file and retracted its handshake.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -27,6 +27,15 @@ const STAGE_SCRIPT = path.join(DESKTOP_DIR, "scripts", "stage-daemon.mjs");
 interface StagedBundle {
   directory: string;
   entry: string;
+}
+
+/** `env` with every inherited `KURO_*` runtime override removed. */
+function withoutKuroEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  for (const name of Object.keys(sanitized)) {
+    if (name.startsWith("KURO_")) delete sanitized[name];
+  }
+  return sanitized;
 }
 
 async function stageBundle(root: string): Promise<StagedBundle> {
@@ -56,6 +65,21 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
   });
 
   const bundle = await stageBundle(root);
+  // Staging only ever writes its own files: an unrelated sibling in the
+  // destination directory is preserved, and the directory is never deleted.
+  const sibling = path.join(bundle.directory, "unrelated.txt");
+  const staging = spawn(process.execPath, [STAGE_SCRIPT, "--out", bundle.directory], {
+    cwd: DESKTOP_DIR,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  await writeFile(sibling, "keep me\n", "utf8");
+  const [restageCode] = await once(staging, "exit");
+  assert.equal(restageCode, 0, "restaging into an existing directory must succeed");
+  assert.equal(
+    await readFile(sibling, "utf8"),
+    "keep me\n",
+    "staging must not delete unrelated files in its destination",
+  );
 
   // Self-contained: no import of the workspace packages or source tree survives
   // bundling, so the app needs nothing but the one file.
@@ -90,7 +114,10 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
     // and closing it is how this test shuts the Daemon down at the end.
       stdio: ["pipe", "pipe", "pipe"],
       env: {
-        ...process.env,
+        // Never inherit a host KURO_* runtime override: a live
+        // KURO_CONTROL_TOKEN_FILE / KURO_STATE_DB would point this throwaway
+        // Daemon at state that is not its own.
+        ...withoutKuroEnv(process.env),
         KURO_HOME_REPO: path.join(root, "kuro-home"),
         KURO_STATE_DB: path.join(root, ".kuro", "state.db"),
         KURO_EXTERNAL_SKILLS_DIRS: path.join(root, "external-skills"),

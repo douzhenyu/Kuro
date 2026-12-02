@@ -242,6 +242,17 @@ export class MissionRunner {
     });
   }
 
+  /**
+   * True while this Mission's Leader turn is still executing. A Commander tool
+   * call (for example `mission_complete`) can move the Mission to a terminal-ish
+   * state MID-TURN, so "the Mission changed state" is not the same as "the Leader
+   * Harness finished": its final assistant turn and final `harness.token_usage`
+   * are persisted only when this returns false.
+   */
+  isTurnInFlight(missionId: string): boolean {
+    return this.controllers.has(missionId);
+  }
+
   async settledAll(): Promise<void> {
     await Promise.allSettled([...this.executions.values()]);
   }
@@ -459,6 +470,17 @@ export class MissionRunner {
               `Solo Agent ${agent.id} is workspace-write but the Daemon has no worktree manager`,
             );
           }
+          // The deadline covers the WHOLE attempt, including worktree
+          // preparation and the Project's setup hook: a hook that hangs must fail
+          // the attempt exactly like a hanging Harness, not outlive the bound.
+          if (this.defaultWorkerTimeoutMs !== null) {
+            const timeoutMs = this.defaultWorkerTimeoutMs;
+            attemptTimer = setTimeout(() => {
+              attemptTimedOut = true;
+              controller.abort(`Worker Run timed out after ${timeoutMs}ms`);
+            }, timeoutMs);
+            attemptTimer.unref?.();
+          }
           try {
             provision = await this.worktrees.provision({
               repoPath: project.path,
@@ -500,16 +522,6 @@ export class MissionRunner {
                 );
               },
             }) ?? null;
-          // A writable Solo attempt is wall-clock bounded exactly like a
-          // delegated one, so a hung CLI cannot hold the Mission forever.
-          if (this.defaultWorkerTimeoutMs !== null) {
-            const timeoutMs = this.defaultWorkerTimeoutMs;
-            attemptTimer = setTimeout(() => {
-              attemptTimedOut = true;
-              controller.abort(`Worker Run timed out after ${timeoutMs}ms`);
-            }, timeoutMs);
-            attemptTimer.unref?.();
-          }
           try {
             const summary = await runTurn(
               provision.worktreePath,
@@ -550,9 +562,37 @@ export class MissionRunner {
               });
             }
             if (commit === null) {
-              // The Agent changed nothing, so there is no delivery to cite. The
-              // checkout AND its empty branch are discarded (a kept branch would
-              // look like a deliverable that holds no work), exactly as a
+              // The Agent changed nothing. Before treating that as a successful
+              // no-op delivery, the attempt must be checked for a denial, an
+              // abort, or the deadline — a run that was STOPPED produces no
+              // commit either, and reporting it as completed would erase the
+              // denial/timeout entirely.
+              permissionGate?.release?.();
+              if (attemptTimer !== null) {
+                clearTimeout(attemptTimer);
+                attemptTimer = null;
+              }
+              if (
+                deniedPermission !== null ||
+                attemptTimedOut ||
+                controller.signal.aborted
+              ) {
+                throw new MissionExecutionError(
+                  this.soloAttemptFailure(
+                    new Error(
+                      String(controller.signal.reason ?? "the attempt was aborted"),
+                    ),
+                    {
+                      timedOut: attemptTimedOut,
+                      deniedPermission,
+                      worktreeSetupFailed,
+                    },
+                  ).reason,
+                );
+              }
+              // A genuinely empty attempt has no delivery to cite, so the
+              // checkout AND its empty branch are discarded: a kept branch would
+              // look like a deliverable that holds no work, exactly as a
               // delegated Worker Run with a no-op attempt does.
               provision = null;
               attemptSettled = true;

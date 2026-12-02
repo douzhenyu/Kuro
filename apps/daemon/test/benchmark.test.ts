@@ -20,7 +20,25 @@ import {
   BENCHMARK_SCENARIOS,
   BENCHMARK_TASKS,
 } from "../src/benchmark/suite.ts";
-import { makeTempDir, removeDir, runGit } from "./helpers.ts";
+import {
+  getJson,
+  makeGitRepository,
+  makeTempDir,
+  postJson,
+  removeDir,
+  runGit,
+} from "./helpers.ts";
+import {
+  initBenchmarkRepository,
+  matchDaemonTask,
+  waitForLeaderSettled,
+} from "../src/benchmark/runner.ts";
+import { BENCHMARK_TASKS as SUITE_TASKS } from "../src/benchmark/suite.ts";
+import {
+  BENCHMARK_SQUAD_NO_REVIEWER,
+  BENCHMARK_SQUAD_WITH_REVIEWER,
+  runBenchmark as runBenchmarkForSquads,
+} from "../src/benchmark/runner.ts";
 
 /**
  * The comparative Benchmark (Issue #11, ADR-0014). One real benchmark run backs
@@ -616,4 +634,360 @@ test("the CLI selects fake by default and real-CLI mode on request", () => {
   );
   assert.match(BENCHMARK_USAGE, /--real/);
   assert.match(BENCHMARK_USAGE, /solo-frozen/);
+
+  // `pnpm benchmark -- --out x` forwards the `--` separator itself; it is a
+  // package-manager convention and must never be treated as an unknown option.
+  const withSeparator = parseBenchmarkArgs(["--", "--out", "results"], "/tmp/kuro");
+  assert.equal(withSeparator.outDir, "/tmp/kuro/results");
+  assert.equal(withSeparator.mode, "fake");
+  assert.deepEqual(parseBenchmarkArgs(["--"]), {
+    mode: "fake",
+    outDir: path.resolve(process.cwd(), "benchmark-results"),
+    keepWorkspaces: false,
+    scenarioIds: [],
+    missionTimeoutMs: null,
+  });
+});
+
+test("comment-only spoofing and assertion-free tests are rejected", async () => {
+  const [helper, surface, tests] = SUITE_TASKS;
+  assert.ok(helper && surface && tests);
+
+  // A barrel whose re-export is commented out (and merely MENTIONED in a JSDoc
+  // block) must not pass: verification imports it.
+  const spoofedSurface = `/**
+ * Public surface.
+ * export { sum } from "./math.ts";
+ */
+// export { sum } from "./math.ts";
+export const notSum = 1;
+`;
+  const surfaceResult = await surface.verify(
+    new Map([
+      ["src/index.ts", spoofedSurface],
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+    ]),
+  );
+  assert.equal(surfaceResult.passed, false, surfaceResult.detail);
+
+  // A "test" file that registers a case with no assertion (or only comments)
+  // passes against a correct helper AND against a broken one, so it is rejected.
+  const assertionFree = `import test from "node:test";
+// sum(2, 3) === 5
+test("sum adds both addends", () => {});
+`;
+  const testsResult = await tests.verify(
+    new Map([
+      ["test/math.test.ts", assertionFree],
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+    ]),
+  );
+  assert.equal(testsResult.passed, false, testsResult.detail);
+  assert.match(testsResult.detail, /no real assertion|does not fail/i);
+
+  // A helper whose JSDoc is attached to a DIFFERENT declaration does not count.
+  const misplacedDoc = `/** Adds two numbers. */
+export const notSum = 1;
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+`;
+  const helperResult = await helper.verify(
+    new Map([["src/math.ts", misplacedDoc]]),
+  );
+  assert.equal(helperResult.passed, false, helperResult.detail);
+  assert.match(helperResult.detail, /JSDoc/);
+
+  // The honest deliveries still pass, so the negative checks are not vacuous.
+  const honestHelper = await helper.verify(
+    new Map([["src/math.ts", helper.content({ documentedExports: true })["src/math.ts"] ?? ""]]),
+  );
+  assert.equal(honestHelper.passed, true, honestHelper.detail);
+});
+
+test("delivered code cannot read host files or see the Daemon environment", async () => {
+  const [helper, , tests] = SUITE_TASKS;
+  assert.ok(helper && tests);
+  // A helper that tries to read /etc/passwd (and probes for KURO_* secrets) must
+  // not be able to reach either from the verifier.
+  const probe = `import fs from "node:fs";
+const leaked: string[] = [];
+try {
+  fs.readFileSync("/etc/passwd");
+  leaked.push("host-file-readable");
+} catch {
+  leaked.push("host-file-denied");
+}
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith("KURO_")) leaked.push(key);
+}
+/**
+ * Adds two numbers after probing the verifier boundary.
+ */
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+`;
+  const result = await helper.verify(new Map([["src/math.ts", probe]]));
+  // The probe module's top-level import of node:fs is allowed (it is the module
+  // import), but the READ must be denied, so the module still loads and sum works.
+  assert.equal(result.passed, true, result.detail);
+  // Now prove the denial directly: a module that CRASHES on the denied read must
+  // fail verification, which means the read really was denied.
+  const mustFail = `import fs from "node:fs";
+const contents = fs.readFileSync("/etc/passwd", "utf8");
+/**
+ * Requires host access to load.
+ */
+export function sum(a: number, b: number): number {
+  return a + b + contents.length;
+}
+`;
+  const denied = await helper.verify(new Map([["src/math.ts", mustFail]]));
+  assert.equal(denied.passed, false, denied.detail);
+  assert.match(denied.detail, /does not load|access/i);
+});
+
+test("every comparison's squad membership differs only by the Reviewer", async () => {
+  // Both squads are materialized by the benchmark; this asserts the axis is a
+  // real team difference rather than only a scripted-Leader behaviour.
+  const report = await runBenchmarkForSquads({
+    scenarios: [BENCHMARK_SCENARIOS[1], BENCHMARK_SCENARIOS[2]].filter(
+      (scenario): scenario is (typeof BENCHMARK_SCENARIOS)[number] => scenario !== undefined,
+    ),
+  });
+  assert.equal(report.scenarios.length, 2);
+  assert.equal(BENCHMARK_SQUAD_NO_REVIEWER, "benchmark-squad");
+  assert.equal(BENCHMARK_SQUAD_WITH_REVIEWER, "benchmark-squad-reviewed");
+  // Without a Reviewer member the scripted Leader cannot rework, so the reviewed
+  // scenario's extra rework is attributable to the member, not to the prompt.
+  const without = report.scenarios.find((entry) => entry.id === "squad-frozen");
+  const withReviewer = report.scenarios.find(
+    (entry) => entry.id === "squad-reviewed-frozen",
+  );
+  assert.ok(without && withReviewer);
+  assert.equal(without.totals.reworkRate, 0);
+  assert.ok(withReviewer.totals.reworkRate > 0);
+  assert.equal(without.totals.taskPassRate < 1, true);
+  assert.equal(withReviewer.totals.taskPassRate, 1);
+});
+
+test("a paraphrased Leader objective is still matched to the right suite Task", async () => {
+  const [helper, surface, tests] = SUITE_TASKS;
+  assert.ok(helper && surface && tests);
+  const task = (id: string, objective: string, writeScope: string[] = []) => ({
+    id,
+    missionId: "mission-1",
+    objective,
+    acceptanceCriteria: [],
+    writeScope,
+    dependsOn: [],
+    state: "completed" as const,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  // (a) The Leader paraphrases the prose but keeps the canonical Task id.
+  const paraphrased = {
+    tasks: [task("daemon-task-1", "Task sum-helper: implement summation of two numbers")],
+    changeSets: [],
+  };
+  assert.equal(
+    matchDaemonTask(helper, paraphrased, new Map())?.id,
+    "daemon-task-1",
+  );
+  // A Task whose objective merely CONTAINS the id as part of a larger word is
+  // not a match (`sum-helper-extra` is a different Task).
+  const nearMiss = {
+    tasks: [task("daemon-task-2", "Task sum-helper-extra: unrelated work")],
+    changeSets: [],
+  };
+  assert.equal(matchDaemonTask(helper, nearMiss, new Map()), undefined);
+
+  // (b) A Task matched only through the file it was scoped to deliver.
+  const byScope = {
+    tasks: [task("daemon-task-3", "Do the thing", ["src/math.ts"])],
+    changeSets: [],
+  };
+  assert.equal(matchDaemonTask(helper, byScope, new Map())?.id, "daemon-task-3");
+
+  // (c) A Task matched only through the ChangeSet it actually produced.
+  const byDelivery = {
+    tasks: [task("daemon-task-4", "Do another thing")],
+    changeSets: [],
+  };
+  assert.equal(
+    matchDaemonTask(
+      surface,
+      byDelivery,
+      new Map([["daemon-task-4", ["src/index.ts"]]]),
+    )?.id,
+    "daemon-task-4",
+  );
+
+  // (d) The full objective still matches, and an unmatched Task stays unmatched.
+  const exact = {
+    tasks: [task("daemon-task-5", `Please ${tests.objective}`)],
+    changeSets: [],
+  };
+  assert.equal(matchDaemonTask(tests, exact, new Map())?.id, "daemon-task-5");
+  assert.equal(
+    matchDaemonTask(tests, { tasks: [task("daemon-task-6", "nothing to do")], changeSets: [] }, new Map()),
+    undefined,
+  );
+});
+
+test("benchmark Git never runs host hooks or the host global config", async (t) => {
+  const root = await makeTempDir("benchmark-git-isolation");
+  t.after(() => removeDir(root));
+  const marker = path.join(root, "hook-ran");
+  const hooks = path.join(root, "hostile-hooks");
+  await mkdir(hooks, { recursive: true });
+  for (const hook of ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]) {
+    const file = path.join(hooks, hook);
+    await writeFile(file, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\n`, "utf8");
+    await (await import("node:fs/promises")).chmod(file, 0o755);
+  }
+  // A hostile global config that would point Git at those hooks, plus a hostile
+  // init template whose own hooks dir would normally be copied into a new repo.
+  const globalConfig = path.join(root, "gitconfig");
+  await writeFile(
+    globalConfig,
+    `[core]\n\thooksPath = ${hooks}\n[init]\n\ttemplateDir = ${hooks}\n`,
+    "utf8",
+  );
+
+  const saved = {
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    GIT_TEMPLATE_DIR: process.env.GIT_TEMPLATE_DIR,
+  };
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  process.env.GIT_TEMPLATE_DIR = hooks;
+  try {
+    const repo = await initBenchmarkRepository(root);
+    assert.equal(await runGit(repo, ["rev-parse", "HEAD"]).then(
+      (head) => head.length,
+    ), 40);
+  } finally {
+    if (saved.GIT_CONFIG_GLOBAL === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = saved.GIT_CONFIG_GLOBAL;
+    if (saved.GIT_TEMPLATE_DIR === undefined) delete process.env.GIT_TEMPLATE_DIR;
+    else process.env.GIT_TEMPLATE_DIR = saved.GIT_TEMPLATE_DIR;
+  }
+  // No hook ever executed, from either the global config or the init template.
+  await assert.rejects(
+    (await import("node:fs/promises")).stat(marker),
+    "a host Git hook must never run during benchmark repository setup",
+  );
+});
+
+test("the settlement boundary waits for a Leader turn that finishes after the Mission state change", async (t) => {
+  // A real Daemon whose scripted Leader completes the Mission mid-turn and only
+  // THEN emits its final Token usage: exactly the race a state-only poll loses.
+  const { createDaemon } = await import("../src/daemon.ts");
+  const { FakeHarnessAdapter } = await import("../src/harness/fakeAdapter.ts");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StreamableHTTPClientTransport } = await import(
+    "@modelcontextprotocol/sdk/client/streamableHttp.js"
+  );
+  const root = await makeTempDir("benchmark-settlement");
+  const repo = await makeGitRepository(root, "settlement-repo");
+  const daemon = await createDaemon({
+    homeRepoPath: path.join(root, "kuro-home"),
+    stateDbPath: path.join(root, ".kuro", "state.db"),
+    worktreesRoot: path.join(root, "worktrees"),
+    port: 0,
+    externalSkillsDirs: [],
+    evolutionReflection: false,
+    adapters: [
+      new FakeHarnessAdapter({
+        id: "claude",
+        onRun: async (request) => {
+          const server = request.mcpServers?.[0];
+          assert.ok(server);
+          const client = new Client({ name: "settlement-leader", version: "0.0.0" });
+          const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+            requestInit: { headers: server.headers ?? {} },
+          });
+          await client.connect(transport);
+          try {
+            await client.callTool({
+              name: "mission_complete",
+              arguments: { summary: "Nothing to deliver" },
+            });
+          } finally {
+            await client.close().catch(() => undefined);
+          }
+          // The Mission is already `awaiting_acceptance`/`completed`, and the
+          // turn keeps running long enough to prove the boundary.
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        },
+        eventsFor: (request) =>
+          request.turnId === null
+            ? [{ type: "completed" }]
+            : [
+                { type: "output", text: "delivered" },
+                { type: "token_usage", inputTokens: 987, outputTokens: 65 },
+                { type: "completed" },
+              ],
+      }),
+      new FakeHarnessAdapter({ id: "codex" }),
+      new FakeHarnessAdapter({ id: "opencode" }),
+      new FakeHarnessAdapter({ id: "pi" }),
+    ],
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await removeDir(root);
+  });
+  const { url } = await daemon.start();
+  const project = await postJson(`${url}/api/projects`, {
+    name: "Settlement Project",
+    path: repo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+  const started = await postJson<{ mission: { id: string } }>(`${url}/api/missions`, {
+    projectId: (project.body as { id: string }).id,
+    objective: "Produce nothing but finish the turn",
+  });
+  assert.equal(started.status, 202);
+  const missionId = started.body.mission.id;
+
+  // The Mission reaches `completed` while the Leader turn is still running.
+  let sawActiveWhileTerminal = false;
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const detail = await getJson<{ mission: { state: string } }>(
+      `${url}/api/missions/${missionId}`,
+    );
+    const leader = await getJson<{ active: boolean }>(
+      `${url}/api/missions/${missionId}/leader`,
+    );
+    if (
+      ["completed", "awaiting_acceptance"].includes(detail.body.mission.state) &&
+      leader.body.active
+    ) {
+      sawActiveWhileTerminal = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(
+    sawActiveWhileTerminal,
+    true,
+    "the Leader turn must still be active after the Mission state change",
+  );
+
+  // Before settlement the final usage event is not persisted yet.
+  await waitForLeaderSettled(url, missionId, 20_000);
+  const usage = await getJson<{
+    total: { inputTokens: number; outputTokens: number };
+  }>(`${url}/api/missions/${missionId}/token-usage`);
+  assert.equal(usage.body.total.inputTokens, 987);
+  assert.equal(usage.body.total.outputTokens, 65);
+
+  // And the Leader turn and its tokens survive a re-read after settlement.
+  const detail = await getJson<MissionDetail>(`${url}/api/missions/${missionId}`);
+  assert.ok(detail.body.events.some((event) => event.type === "harness.token_usage"));
 });

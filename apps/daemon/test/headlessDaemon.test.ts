@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { MissionRecord, ProjectBinding } from "@kuro/core";
+import type { MissionDetail, MissionRecord, ProjectBinding } from "@kuro/core";
 import { createDaemon } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
 import { processExists, type DaemonReadyHandshake } from "../src/supervision.ts";
@@ -38,6 +38,60 @@ const HANGING_HARNESS = path.join(
   "fixtures",
   "hangingHarness.mjs",
 );
+const LATE_HANGING_HARNESS = path.join(
+  import.meta.dirname,
+  "fixtures",
+  "lateHangingHarness.mjs",
+);
+
+/**
+ * Every `KURO_*` runtime override a Daemon reads. A test process can inherit any
+ * of these (from a developer shell, a CI job, or another Kuro process), and
+ * inheriting `KURO_CONTROL_TOKEN_FILE` or `KURO_STATE_DB` would make the spawned
+ * Daemon read — or overwrite — state that is not the throwaway root's.
+ */
+const INHERITED_KURO_VARS = [
+  "KURO_CONTROL_TOKEN_FILE",
+  "KURO_CONTROL_TOKEN",
+  "KURO_HOME_REPO",
+  "KURO_STATE_DB",
+  "KURO_HOST",
+  "KURO_PORT",
+  "KURO_READY_FILE",
+  "KURO_PARENT_PID",
+  "KURO_PARENT_POLL_MS",
+  "KURO_EXIT_ON_STDIN_EOF",
+  "KURO_EXTERNAL_SKILLS_DIRS",
+  "KURO_ALLOWED_ORIGINS",
+  "KURO_CONTEXT_CAP_TOKENS",
+  "KURO_HARNESS_DISCOVERY",
+  "KURO_SKIP_HARNESS_DISCOVERY",
+] as const;
+
+/**
+ * The child environment for a spawned test Daemon: every inherited `KURO_*`
+ * override is removed FIRST, then this test's own isolated paths are set. A host
+ * value can therefore never win over the throwaway root.
+ */
+function cleanDaemonEnv(
+  root: string,
+  candidate: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...candidate };
+  for (const name of INHERITED_KURO_VARS) delete env[name];
+  return {
+    ...env,
+    KURO_HOME_REPO: path.join(root, "kuro-home"),
+    KURO_STATE_DB: path.join(root, ".kuro", "state.db"),
+    KURO_EXTERNAL_SKILLS_DIRS: path.join(root, "external-skills"),
+    KURO_PORT: "0",
+    // `pnpm test` must never execute a host coding CLI: the real entry point
+    // still boots, but every Harness is reported as not installed.
+    KURO_HARNESS_DISCOVERY: "none",
+    // A deterministic baseline: no host MCP/origin configuration leaks in.
+    KURO_ALLOWED_ORIGINS: "http://127.0.0.1:1420",
+  };
+}
 
 interface DaemonProcess {
   child: ChildProcess;
@@ -53,6 +107,12 @@ async function spawnDaemon(options: {
   root: string;
   args?: string[];
   env?: NodeJS.ProcessEnv;
+  /**
+   * A simulated HOST environment: merged over `process.env` BEFORE the `KURO_*`
+   * sanitization below, so a test can prove an inherited runtime override is
+   * discarded instead of honored.
+   */
+  hostEnv?: NodeJS.ProcessEnv;
   /** `ignore` gives the child `/dev/null`-like stdin, exactly like CI. */
   stdin?: "ignore" | "pipe";
 }): Promise<DaemonProcess> {
@@ -63,19 +123,11 @@ async function spawnDaemon(options: {
     {
       cwd: path.join(import.meta.dirname, ".."),
       stdio: [options.stdin ?? "ignore", "pipe", "pipe"],
-      env: {
+      env: cleanDaemonEnv(options.root, {
         ...process.env,
-        KURO_HOME_REPO: path.join(options.root, "kuro-home"),
-        KURO_STATE_DB: path.join(options.root, ".kuro", "state.db"),
-        KURO_EXTERNAL_SKILLS_DIRS: path.join(options.root, "external-skills"),
-        KURO_PORT: "0",
-        // `pnpm test` must never execute a host coding CLI: the real entry point
-        // still boots, but every Harness is reported as not installed.
-        KURO_HARNESS_DISCOVERY: "none",
-        // A deterministic baseline: no host MCP/origin configuration leaks in.
-        KURO_ALLOWED_ORIGINS: "http://127.0.0.1:1420",
-        ...options.env,
-      },
+        ...(options.hostEnv ?? {}),
+        ...(options.env ?? {}),
+      }),
     },
   );
 
@@ -458,6 +510,41 @@ test("losing the parent's stdin tears down a live child Harness process group wi
   );
 });
 
+test("an inherited KURO_CONTROL_TOKEN_FILE is ignored and never touched", async (t) => {
+  const root = await makeTempDir("inherited-token-file");
+  const onCleanup = trackedCleanup(t, root);
+  // A hostile/buggy host environment pointing the Daemon at live state.
+  const hostTokenFile = path.join(root, "host-token");
+  await writeFile(hostTokenFile, "host-token-value", "utf8");
+  const hostStateDir = path.join(root, "host-state");
+  const daemon = await spawnDaemon({
+    entry: DAEMON_ENTRY,
+    root,
+    hostEnv: {
+      KURO_CONTROL_TOKEN_FILE: hostTokenFile,
+      KURO_CONTROL_TOKEN: "host-token-value",
+      KURO_STATE_DB: path.join(hostStateDir, "state.db"),
+      KURO_HOME_REPO: path.join(root, "host-home"),
+    },
+  });
+  onCleanup(() => killDaemon(daemon));
+
+  // The Daemon used its OWN isolated paths, not the inherited ones.
+  assert.equal(
+    daemon.ready.controlTokenPath,
+    path.join(root, ".kuro", "control.token"),
+  );
+  assert.equal(daemon.ready.stateDbPath, path.join(root, ".kuro", "state.db"));
+  const token = (await readFile(daemon.ready.controlTokenPath, "utf8")).trim();
+  assert.notEqual(token, "host-token-value");
+  // The host's file is byte-for-byte untouched, and the host state dir was never
+  // created: nothing inherited was read from or written to.
+  assert.equal(await readFile(hostTokenFile, "utf8"), "host-token-value");
+  await assert.rejects(stat(hostStateDir));
+
+  assert.equal((await stopCleanly(daemon)).code, 0);
+});
+
 test("an unknown Daemon option refuses to boot instead of silently dropping supervision", async (t) => {
   const root = await makeTempDir("bad-daemon-option");
   const onCleanup = trackedCleanup(t, root);
@@ -509,4 +596,112 @@ test("the ready handshake names the runtime store and token file the Daemon real
       root: blockedRoot,
     }),
   );
+});
+
+test("parent-EOF shutdown aborts a live FOLLOW-UP Leader turn and reaps its Harness group", async (t) => {
+  const root = await makeTempDir("supervised-follow-up-orphans");
+  const onCleanup = trackedCleanup(t, root);
+  const businessRepo = await makeGitRepository(root, "follow-up-repo");
+  const pidFile = path.join(root, "follow-up.pids.json");
+  const counterFile = path.join(root, "follow-up.runs");
+
+  const daemon = await spawnDaemon({
+    entry: SUPERVISED_ENTRY,
+    root,
+    stdin: "pipe",
+    args: ["--exit-on-stdin-eof"],
+    env: {
+      KURO_TEST_HOME_REPO: path.join(root, "kuro-home"),
+      KURO_TEST_STATE_DB: path.join(root, ".kuro", "state.db"),
+      KURO_TEST_WORKTREES: path.join(root, "worktrees"),
+      KURO_TEST_HARNESS_BINARY: LATE_HANGING_HARNESS,
+      KURO_TEST_PID_FILE: pidFile,
+      KURO_TEST_RUN_COUNTER: counterFile,
+    },
+  });
+  onCleanup(() => killDaemon(daemon));
+
+  const project = await postJson<ProjectBinding & { mode: string }>(
+    `${daemon.url}/api/projects`,
+    { name: "Follow-up Project", path: businessRepo, agentId: "solo-engineer" },
+  );
+  assert.equal(project.body.mode, "solo");
+  const started = await postJson<{ mission: MissionRecord }>(
+    `${daemon.url}/api/missions`,
+    { projectId: project.body.id, objective: "First turn finishes" },
+  );
+  assert.equal(started.status, 202);
+
+  // The FIRST run completes, so the Mission is terminal and a follow-up is legal.
+  await waitFor(
+    async () => {
+      const detail = await getJson<MissionDetail>(
+        `${daemon.url}/api/missions/${started.body.mission.id}`,
+      );
+      return ["completed", "failed"].includes(detail.body.mission.state)
+        ? detail.body
+        : null;
+    },
+    { label: "the first Leader turn to finish", timeoutMs: 30_000 },
+  );
+
+  // A follow-up Leader turn starts a SECOND Harness invocation, which hangs. Its
+  // HTTP response only settles when the turn does, so it is deliberately NOT
+  // awaited: the test closes stdin while the turn is still running.
+  const followUpRequest = fetch(
+    `${daemon.url}/api/missions/${started.body.mission.id}/turns`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "Please continue the work" }),
+    },
+  ).catch(() => null);
+  onCleanup(async () => {
+    await followUpRequest;
+  });
+
+  const spawned = await waitFor(
+    async () => {
+      try {
+        const parsed = JSON.parse(await readFile(pidFile, "utf8")) as {
+          harness: number;
+          descendant: number | null;
+          run: number;
+        };
+        return parsed.descendant === null || parsed.run < 2 ? null : parsed;
+      } catch {
+        return null;
+      }
+    },
+    { label: "the follow-up Harness process group", timeoutMs: 30_000 },
+  );
+  assert.ok(spawned.descendant !== null);
+  const harnessPid = spawned.harness;
+  const descendantPid = spawned.descendant;
+  assert.equal(processExists(harnessPid), true);
+  assert.equal(processExists(descendantPid), true);
+
+  // The shell dies without ever sending SIGTERM: the Daemon must abort the
+  // follow-up turn itself, which reaps the detached Harness group.
+  daemon.child.stdin?.end();
+  const outcome = await daemon.exited;
+  assert.equal(outcome.code, 0, daemon.stderr());
+  assert.match(daemon.stdout(), /stdin reached EOF/);
+
+  await waitFor(
+    async () =>
+      !processExists(harnessPid) && !processExists(descendantPid) ? true : null,
+    { label: "the follow-up Harness group to be reaped", timeoutMs: 20_000 },
+  );
+
+  // The follow-up turn is durably recorded as failed/interrupted, not left
+  // claiming to still be running.
+  const restarted = await createDaemon({
+    homeRepoPath: path.join(root, "kuro-home"),
+    stateDbPath: path.join(root, ".kuro", "state.db"),
+    port: 0,
+    adapters: [new FakeHarnessAdapter()],
+  });
+  onCleanup(() => restarted.stop());
+  assert.equal(restarted.recovery.missions, 0);
 });

@@ -146,3 +146,18 @@ test("Harness read denial always covers the control token and store, and the sta
   assert.ok(external.includes(stateDbPath));
   assert.ok(external.includes(stateDirectory));
 });
+
+test("an IPv6 bind host is published as a bracketed loopback URL", async () => {
+  const { formatDaemonUrl } = await import("../src/daemon.ts");
+  // A bare IPv6 literal needs brackets to be a valid URL authority — the desktop
+  // shell only accepts the bracketed loopback form.
+  assert.equal(formatDaemonUrl("::1", 4317), "http://[::1]:4317");
+  assert.equal(formatDaemonUrl("::1", 0), "http://[::1]:0");
+  // Already-bracketed input is not double-bracketed.
+  assert.equal(formatDaemonUrl("[::1]", 4317), "http://[::1]:4317");
+  // IPv4 and hostnames are untouched.
+  assert.equal(formatDaemonUrl("127.0.0.1", 4317), "http://127.0.0.1:4317");
+  assert.equal(formatDaemonUrl("localhost", 4317), "http://localhost:4317");
+  // The result really parses as a URL with the expected host.
+  assert.equal(new URL(formatDaemonUrl("::1", 1)).hostname, "[::1]");
+});
