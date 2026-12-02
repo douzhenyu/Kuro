@@ -14,6 +14,7 @@
  *   node scripts/stage-daemon.mjs [--out <dir>]
  */
 import { lstat, readFile, realpath, rm, writeFile, mkdir } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import { build } from "esbuild";
 
@@ -35,7 +36,12 @@ if (outIndex !== -1 && !process.argv[outIndex + 1]) {
 
 // The destination is only ever WRITTEN TO (see below): it is never recursively
 // deleted, so a mistyped `--out` cannot destroy unrelated files. These guards
-// additionally refuse the obviously wrong destinations up front.
+// additionally refuse destinations that are never build output.
+//
+// Only EXACT system directories are refused. Their subdirectories are normal
+// build locations — most importantly `os.tmpdir()`, which is `/tmp` on Linux CI
+// (so `/tmp/kuro-daemon-bundle-*` must be allowed) and `/var/folders/...` on
+// macOS.
 const UNSAFE_SYSTEM_DIRS = new Set([
   "/tmp",
   "/var",
@@ -43,59 +49,39 @@ const UNSAFE_SYSTEM_DIRS = new Set([
   "/private/tmp",
   "/private/var",
   "/private/etc",
+  "/usr",
+  "/usr/local",
+  "/opt",
+  "/opt/homebrew",
+  "/bin",
+  "/sbin",
+  "/System",
+  "/Library",
+  "/Applications",
+  "/Users",
+  "/home",
 ]);
+
+const canonicalHomeDir = (() => {
+  const home = process.env.HOME;
+  if (!home || home.trim().length === 0) return null;
+  try {
+    return realpathSync(path.resolve(home));
+  } catch {
+    return path.resolve(home);
+  }
+})();
 
 const unsafeOutDir = (candidate) => {
   const resolved = path.resolve(candidate);
   if (resolved === path.parse(resolved).root) return "a filesystem root";
   if (UNSAFE_SYSTEM_DIRS.has(resolved)) return "a shared system directory";
+  if (canonicalHomeDir !== null && resolved === canonicalHomeDir) {
+    return "the home directory";
+  }
   if (resolved === REPO_ROOT || resolved === DESKTOP_DIR) return "a source directory";
-  if (path.resolve(REPO_ROOT) === resolved) return "a source directory";
   if (REPO_ROOT.startsWith(`${resolved}${path.sep}`)) {
     return "an ancestor of the repository";
-  }
-  if (resolved.split(path.sep).filter(Boolean).length < 2) {
-    return "a top-level directory";
-  }
-  // System directories are never a build-output location. Checked on BOTH the
-  // canonical and the raw path so `/tmp` and `/private/tmp` are refused on Linux
-  // as well as macOS (where one is a symlink to the other).
-  const systemRoots = [
-    "/tmp",
-    "/private/tmp",
-    "/var/folders",
-    "/private/var/folders",
-    "/var",
-    "/private/var",
-    "/usr",
-    "/etc",
-    "/private/etc",
-    "/bin",
-    "/sbin",
-    "/opt",
-    "/System",
-    "/Library",
-    "/Applications",
-  ];
-  // The OS temp root (`/var/folders/...` on macOS, `/tmp` elsewhere) is a normal
-  // place for a test or a build to stage into, so it is exempt; the bare roots
-  // and everything else under the system dirs are not.
-  const isTempArea =
-    resolved.startsWith("/private/var/folders/") ||
-    resolved.startsWith("/var/folders/");
-  for (const systemRoot of isTempArea ? [] : systemRoots) {
-    if (
-      resolved === systemRoot ||
-      resolved.startsWith(`${systemRoot}${path.sep}`) ||
-      path.resolve(candidate) === systemRoot ||
-      path.resolve(candidate).startsWith(`${systemRoot}${path.sep}`)
-    ) {
-      return "a system directory";
-    }
-  }
-  if (process.env.HOME !== undefined) {
-    const home = path.resolve(process.env.HOME);
-    if (resolved === home) return "the home directory";
   }
   return null;
 };
@@ -158,7 +144,15 @@ async function resolveOutDir(candidate) {
   return resolved;
 }
 
-const canonicalOutDir = await resolveOutDir(outDir);
+let canonicalOutDir;
+try {
+  canonicalOutDir = await resolveOutDir(outDir);
+} catch (error) {
+  // A refused destination is an operator error, not a crash: report it and exit
+  // with the documented usage code instead of a stack trace.
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(2);
+}
 const unsafeOutDirValue = unsafeOutDir(canonicalOutDir);
 const unsafe = unsafeOutDirValue;
 if (unsafe !== null) {

@@ -68,9 +68,9 @@ jobs:
   tauri:
     name: Tauri v2 shell (cargo check, cargo test, fmt)
     # The crate is macOS-first (ADR-0002), so it is verified on a macOS runner.
-    # `macos-14` (arm64) is pinned rather than `macos-latest`: a named image is
-    # more predictable and avoids the `latest`->`15` migration, and its arm64
-    # queue is the one the crate is tested on.
+    # `macos-15` (arm64) is pinned rather than `macos-latest`: `macos-14` was
+    # retired on GitHub Actions (Nov 2026), and a named, active image is more
+    # predictable than the migrating `latest` alias.
     #
     # What this job proves: the crate compiles with the committed Cargo.lock, its
     # unit tests (handshake validation, node-runtime resolution, pid safety) and
@@ -79,7 +79,7 @@ jobs:
     # DMG), and it does not exercise the GUI: packaging is verified locally by
     # `pnpm --filter @kuro/desktop tauri:build`, which also stages the Daemon
     # bundle this job only needs to exist for `tauri-build`'s resource mapping.
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

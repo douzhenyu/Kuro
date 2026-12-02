@@ -205,12 +205,16 @@ export async function safeReadConfigArgs(cwd: string): Promise<string[]> {
  */
 const LITERAL_PATHSPECS = "--literal-pathspecs";
 
+/** Kuro's fallback identity, used whenever a repository has none of its own. */
+const KURO_IDENTITY_NAME = "Kuro";
+const KURO_IDENTITY_EMAIL = "kuro@localhost";
+
 /** Commits always use an explicit identity so fresh machines work offline. */
 const COMMIT_IDENTITY = [
   "-c",
-  "user.name=Kuro",
+  `user.name=${KURO_IDENTITY_NAME}`,
   "-c",
-  "user.email=kuro@localhost",
+  `user.email=${KURO_IDENTITY_EMAIL}`,
   "-c",
   "commit.gpgsign=false",
 ];
@@ -235,10 +239,13 @@ export async function writeIdentityArgs(
 ): Promise<string[]> {
   const read = async (key: string): Promise<string | null> => {
     try {
-      const value = await git(cwd, ["config", "--local", "--get", key], {
-        ...options,
-        allowedExitCodes: [1],
-      });
+      // `--includes` honours an identity that a repository defines through an
+      // `[include] path = ...` entry in `.git/config` instead of inline.
+      const value = await git(
+        cwd,
+        ["config", "--local", "--includes", "--get", key],
+        { ...options, allowedExitCodes: [1] },
+      );
       return value.trim().length > 0 ? value.trim() : null;
     } catch {
       return null;
@@ -246,8 +253,12 @@ export async function writeIdentityArgs(
   };
   const [name, email] = await Promise.all([read("user.name"), read("user.email")]);
   return [
-    ...(name === null ? ["-c", "user.name=Kuro"] : []),
-    ...(email === null ? ["-c", "user.email=kuro@localhost"] : []),
+    ...(name === null ? ["-c", `user.name=${KURO_IDENTITY_NAME}`] : []),
+    ...(email === null ? ["-c", `user.email=${KURO_IDENTITY_EMAIL}`] : []),
+    // A repository-local `commit.gpgsign=true` would otherwise make a merge fail
+    // in the hermetic environment, exactly like the commit path.
+    "-c",
+    "commit.gpgsign=false",
   ];
 }
 

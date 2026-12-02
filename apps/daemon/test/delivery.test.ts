@@ -2013,6 +2013,29 @@ test("integration and acceptance merges work in a repository with NO local ident
   const detail = await waitForMission(url, mission.id, "awaiting_acceptance");
   assert.equal(detail.integration?.state, "merged");
 
+  // Advance the PRIMARY branch so acceptance cannot fast-forward: the accept path
+  // must create its own `--no-ff` merge commit (which needs the identity
+  // fallback), not merely move the branch pointer.
+  await writeFile(
+    path.join(businessRepo, "unrelated.txt"),
+    "unrelated work landed on main\n",
+    "utf8",
+  );
+  await runGit(businessRepo, ["add", "unrelated.txt"]);
+  await runGit(businessRepo, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "--no-verify",
+    "-m",
+    "chore: advance the primary branch",
+  ]);
+  const primaryBeforeAccept = await runGit(businessRepo, ["rev-parse", "HEAD"]);
+
   // Accepting into the primary checkout also creates a merge commit.
   const merged = await postJson<{
     mission: MissionRecord;
@@ -2027,5 +2050,17 @@ test("integration and acceptance merges work in a repository with NO local ident
   assert.equal(
     await runGit(businessRepo, ["show", "HEAD:src.ts"]),
     "export const answer = 77;",
+  );
+  // A real two-parent merge, not a fast-forward.
+  const parents = (
+    await runGit(businessRepo, ["rev-list", "--parents", "-n", "1", "HEAD"])
+  )
+    .split(" ")
+    .filter((entry) => entry.length > 0);
+  assert.equal(parents.length, 3, "the acceptance commit must be a --no-ff merge");
+  assert.equal(parents[1], primaryBeforeAccept);
+  assert.equal(
+    await runGit(businessRepo, ["show", "HEAD:unrelated.txt"]),
+    "unrelated work landed on main",
   );
 });
