@@ -99,6 +99,27 @@ test("the benchmark covers Solo vs Squad, Reviewer, and Evolution as required co
 });
 
 test("each axis compares two scenarios that differ in exactly one variable", async () => {
+  // The invariant is checked against the SHIPPED matrix, not only against the
+  // comparisons a particular run produced: an empty scenario list would
+  // otherwise produce zero comparisons and skip the check entirely.
+  const known = new Map(BENCHMARK_SCENARIOS.map((entry) => [entry.id, entry]));
+  assert.equal(BENCHMARK_COMPARISONS.length, 3);
+  for (const comparison of BENCHMARK_COMPARISONS) {
+    const left = known.get(comparison.left);
+    const right = known.get(comparison.right);
+    assert.ok(left, `missing scenario ${comparison.left}`);
+    assert.ok(right, `missing scenario ${comparison.right}`);
+    const differing = (["solo", "reviewer", "evolution"] as const).filter(
+      (key) => left[key] !== right[key],
+    );
+    assert.deepEqual(
+      differing,
+      [comparison.axis === "solo-vs-squad" ? "solo" : comparison.axis],
+      `${comparison.axis} must differ in exactly its own variable`,
+    );
+    assert.equal(left.passes, right.passes);
+  }
+
   const report = await benchmark();
   for (const comparison of report.comparisons) {
     const left = scenario(report, comparison.left);

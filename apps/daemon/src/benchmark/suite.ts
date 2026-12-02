@@ -90,8 +90,6 @@ function hasJsDoc(source: string): boolean {
   return /\/\*\*[\s\S]*?\*\//.test(source);
 }
 
-let evaluationCounter = 0;
-
 /**
  * Imports a delivered TypeScript module in an isolated temporary directory and
  * returns whatever it exports. Node's own type stripping runs it, so the check
@@ -101,9 +99,8 @@ async function evaluateDeliveredModule(
   source: string,
   fileName: string,
 ): Promise<{ exports: Record<string, unknown> } | { error: string }> {
-  const directory = await mkdtemp(
-    path.join(tmpdir(), `kuro-benchmark-eval-${(evaluationCounter += 1)}-`),
-  );
+  // `mkdtemp` appends its own random suffix, so no counter is needed.
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-benchmark-eval-"));
   try {
     const file = path.join(directory, fileName);
     await writeFile(file, source, "utf8");

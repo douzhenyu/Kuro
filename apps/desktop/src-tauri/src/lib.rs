@@ -41,9 +41,13 @@ use tauri::{AppHandle, Manager, RunEvent, State};
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a graceful SIGTERM gets before the shell escalates to SIGKILL.
 ///
-/// Kept short on purpose: this window runs on the UI thread while the window is
-/// closing, and the Daemon's own teardown is already bounded by its drain.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// The Daemon's own teardown is NOT instant: aborting a Worker Run escalates
+/// `SIGTERM -> SIGKILL` over `DEFAULT_ABORT_ESCALATION_MS` (3s) and then waits up
+/// to `DEFAULT_REAP_TIMEOUT_MS` (5s) for every detached Harness process group to
+/// disappear (8s worst case). The shell must outwait that: killing the Daemon
+/// sooner would let the Daemon die before it could reap the Harness groups, and
+/// those children would be orphaned with nobody left to signal them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -297,9 +301,182 @@ fn drain_pipe<R: std::io::Read + Send + 'static>(reader: R, label: &'static str)
     });
 }
 
-/// The node executable the Daemon runs under (`KURO_NODE_BINARY` overrides it).
-pub fn node_executable() -> String {
-    std::env::var("KURO_NODE_BINARY").unwrap_or_else(|_| "node".to_string())
+/// The inputs `resolve_node_binary` uses.
+///
+/// Extracted from the process environment so a test can simulate a macOS Finder
+/// launch (`PATH=/usr/bin:/bin`, no shell profile) without mutating global state.
+#[derive(Clone, Debug, Default)]
+pub struct NodeLookup {
+    /// `KURO_NODE_BINARY`: an explicit path (or a bare name) that always wins.
+    pub override_binary: Option<String>,
+    pub path_env: Option<String>,
+    pub home: Option<PathBuf>,
+    /// Overrides the well-known install locations (tests pass an empty list so a
+    /// developer machine's own Homebrew Node cannot make a test non-hermetic).
+    pub candidates: Option<Vec<PathBuf>>,
+}
+
+/// True when `path` is an executable regular file this user could run.
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Finds one executable by name on a `PATH` string.
+fn find_on_path(name: &str, path_env: Option<&str>) -> Option<PathBuf> {
+    let path_env = path_env?;
+    for directory in path_env.split(':') {
+        if directory.trim().is_empty() {
+            continue;
+        }
+        let candidate = Path::new(directory).join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let with_suffix = Path::new(directory).join(format!("{name}.exe"));
+            if is_executable_file(&with_suffix) {
+                return Some(with_suffix);
+            }
+        }
+    }
+    None
+}
+
+/// Node versions under `~/.nvm/versions/node`, highest first.
+///
+/// A plain directory listing is not enough: `v9.11.2` must sort BELOW `v24.1.0`,
+/// so the comparison is numeric per component rather than lexicographic.
+fn nvm_node_candidates(home: &Path) -> Vec<PathBuf> {
+    let versions = home.join(".nvm").join("versions").join("node");
+    let Ok(entries) = fs::read_dir(&versions) else {
+        return Vec::new();
+    };
+    let mut parsed: Vec<(Vec<u64>, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let numbers = version_key(&name)?;
+            let binary = entry.path().join("bin").join("node");
+            Some((numbers, binary))
+        })
+        .collect();
+    parsed.sort_by(|left, right| right.0.cmp(&left.0));
+    parsed.into_iter().map(|(_, binary)| binary).collect()
+}
+
+/// A comparable numeric key for a version directory name (`v24.1.0` -> [24,1,0]).
+fn version_key(name: &str) -> Option<Vec<u64>> {
+    let trimmed = name.trim().trim_start_matches('v');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in trimmed.split('.') {
+        // Only the leading digits matter: `1.2.3-rc1` is still 1.2.3.
+        let digits: String = segment.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        parts.push(digits.parse::<u64>().ok()?);
+    }
+    Some(parts)
+}
+
+/// The well-known Node locations a Finder/launchd launch cannot find on `PATH`.
+fn node_install_candidates(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        // Apple-silicon Homebrew first: it is the default on current Macs.
+        candidates.push(PathBuf::from("/opt/homebrew/bin/node"));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin/node"));
+    if let Some(home) = home {
+        candidates.push(home.join(".volta/bin/node"));
+        candidates.push(home.join(".fnm/current/bin/node"));
+        candidates.push(home.join(".asdf/shims/node"));
+        candidates.push(home.join(".local/share/mise/shims/node"));
+        candidates.push(home.join(".nvm/current/bin/node"));
+        candidates.extend(nvm_node_candidates(home));
+    }
+    candidates.push(PathBuf::from("/opt/local/bin/node"));
+    candidates
+}
+
+/// Resolves the Node executable the Daemon must run under.
+///
+/// Precedence: `KURO_NODE_BINARY` -> `node` on `PATH` -> the well-known install
+/// locations a GUI launch cannot see. A packaged app started from Finder gets
+/// launchd's minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`) and no shell
+/// profile, so relying on a bare `"node"` would fail for every Homebrew, nvm,
+/// volta, fnm, asdf, or mise install.
+pub fn resolve_node_binary(lookup: &NodeLookup) -> Result<PathBuf, String> {
+    if let Some(explicit) = lookup
+        .override_binary
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let candidate = PathBuf::from(explicit);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+        // A bare name is still looked up on PATH before failing.
+        if !explicit.contains('/') {
+            if let Some(found) = find_on_path(explicit, lookup.path_env.as_deref()) {
+                return Ok(found);
+            }
+        }
+        return Err(format!(
+            "KURO_NODE_BINARY does not name an executable file: {explicit}"
+        ));
+    }
+    if let Some(found) = find_on_path("node", lookup.path_env.as_deref()) {
+        return Ok(found);
+    }
+    let candidates = match &lookup.candidates {
+        Some(candidates) => candidates.clone(),
+        None => node_install_candidates(lookup.home.as_deref()),
+    };
+    for candidate in &candidates {
+        if is_executable_file(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(format!(
+        "could not find a Node.js runtime (Node >= 24 is required). Set KURO_NODE_BINARY to the Node executable, or install Node from https://nodejs.org. Looked on PATH ({}), then at: {}",
+        lookup.path_env.as_deref().unwrap_or(""),
+        candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// Resolves the Node executable from the current process environment.
+pub fn node_executable() -> Result<PathBuf, String> {
+    resolve_node_binary(&NodeLookup {
+        override_binary: std::env::var("KURO_NODE_BINARY").ok(),
+        path_env: std::env::var("PATH").ok(),
+        home: std::env::var_os("HOME").map(PathBuf::from),
+        candidates: None,
+    })
 }
 
 #[cfg(unix)]
@@ -501,7 +678,20 @@ fn kill_and_reap(child: &mut Child) {
 ///
 /// Public so an integration test can exercise the real contract against the real
 /// Daemon entry point without a window.
-pub fn spawn_supervised(entry: &Path, node: &str) -> Result<SupervisedDaemon, String> {
+pub fn spawn_supervised(entry: &Path, node: &Path) -> Result<SupervisedDaemon, String> {
+    spawn_supervised_with_env(entry, node, &[])
+}
+
+/// `spawn_supervised`, with extra environment variables for the Daemon.
+///
+/// The shell uses this with no extras (the app should inherit the user's
+/// environment). The integration tests use it instead of mutating the test
+/// binary's own process environment, which is global state shared across tests.
+pub fn spawn_supervised_with_env(
+    entry: &Path,
+    node: &Path,
+    env: &[(String, String)],
+) -> Result<SupervisedDaemon, String> {
     let handshake_dir = create_handshake_dir()?;
     let handshake_file = handshake_dir.join("ready.json");
 
@@ -519,6 +709,9 @@ pub fn spawn_supervised(entry: &Path, node: &str) -> Result<SupervisedDaemon, St
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -532,7 +725,8 @@ pub fn spawn_supervised(entry: &Path, node: &str) -> Result<SupervisedDaemon, St
         Err(error) => {
             let _ = fs::remove_dir_all(&handshake_dir);
             return Err(format!(
-                "could not start the Kuro Daemon with `{node} {}`: {error}",
+                "could not start the Kuro Daemon with `{} {}`: {error}",
+                node.display(),
                 entry.display()
             ));
         }
@@ -601,8 +795,10 @@ fn spawn_into_state(app: &AppHandle, state: &AppState) {
     if inner.daemon.is_some() {
         return;
     }
-    let located = locate_daemon_entry(app);
-    let started = located.and_then(|entry| spawn_supervised(&entry, &node_executable()));
+    let started = locate_daemon_entry(app).and_then(|entry| {
+        let node = node_executable()?;
+        spawn_supervised(&entry, &node)
+    });
     match started {
         Ok(daemon) => {
             inner.daemon = Some(daemon);
@@ -615,11 +811,10 @@ fn spawn_into_state(app: &AppHandle, state: &AppState) {
     }
 }
 
-/// A `kill(2)` liveness probe. `SupervisedDaemon::is_alive` is the authoritative
-/// check (it reaps the child); this probe is kept for the pid-safety tests and
-/// for a caller that holds only a pid.
-#[cfg(test)]
-fn process_is_alive(pid: u32) -> bool {
+/// A `kill(2)` liveness probe for a pid this process does NOT own (a detached
+/// Harness group, for example). `SupervisedDaemon::is_alive` remains the
+/// authoritative check for the Daemon itself because it also reaps the child.
+pub fn process_is_alive(pid: u32) -> bool {
     // `pid_t` is a signed 32-bit value: a larger id would become a negative
     // "process group" target (and pid 0 / -1 address our own group or every
     // process). A nonsensical id is simply not a live Daemon.
@@ -904,6 +1099,205 @@ mod tests {
         assert!(read_and_validate_handshake(&handshake, std::process::id()).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn temp_home(label: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "kuro-node-test-{label}-{}-{}",
+            std::process::id(),
+            random_suffix().unwrap()
+        ));
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn the_documented_install_locations_are_searched_in_order() {
+        let home = Path::new("/Users/dev");
+        let candidates = node_install_candidates(Some(home));
+        let position = |needle: &str| {
+            candidates
+                .iter()
+                .position(|path| path.to_string_lossy().ends_with(needle))
+                .unwrap_or_else(|| panic!("{needle} is missing from {candidates:?}"))
+        };
+        // volta -> fnm -> asdf -> mise -> nvm(current) -> /opt/local/bin/node
+        let order = [
+            ".volta/bin/node",
+            ".fnm/current/bin/node",
+            ".asdf/shims/node",
+            ".local/share/mise/shims/node",
+            ".nvm/current/bin/node",
+            "/opt/local/bin/node",
+        ];
+        let positions: Vec<usize> = order.iter().map(|needle| position(needle)).collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "install locations must be searched in the documented order: {candidates:?}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            candidates.first(),
+            Some(&PathBuf::from("/opt/homebrew/bin/node"))
+        );
+    }
+
+    #[test]
+    fn a_simulated_finder_launch_still_finds_a_node_install() {
+        // launchd gives a GUI app `/usr/bin:/bin:/usr/sbin:/sbin` and nothing
+        // else, which is exactly why a bare `node` lookup is not enough. The
+        // synthetic home keeps this hermetic: the point is that a candidate list
+        // in the documented order is searched at all, not that this machine has
+        // Homebrew installed.
+        let home = temp_home("finder");
+        let volta = home.join(".volta/bin/node");
+        write_executable(&volta);
+        // A synthetic candidate list in the documented order: the real one would
+        // find this machine's own installs, which is correct but untestable.
+        let candidates = vec![
+            home.join("homebrew/bin/node"),
+            home.join("usr-local/bin/node"),
+            volta.clone(),
+            home.join(".nvm/current/bin/node"),
+        ];
+        let resolved = resolve_node_binary(&NodeLookup {
+            override_binary: None,
+            path_env: Some("/usr/bin:/bin:/usr/sbin:/sbin".to_string()),
+            home: Some(home.clone()),
+            candidates: Some(candidates),
+        })
+        .expect("a volta install must be found without a shell profile");
+        assert_eq!(resolved, volta);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_explicit_override_wins_over_path_and_installs() {
+        let home = temp_home("override");
+        let explicit = home.join("custom/node");
+        let on_path = home.join("bin/node");
+        write_executable(&explicit);
+        write_executable(&on_path);
+        let resolved = resolve_node_binary(&NodeLookup {
+            override_binary: Some(explicit.display().to_string()),
+            path_env: Some(home.join("bin").display().to_string()),
+            home: Some(home.clone()),
+            candidates: None,
+        })
+        .expect("the explicit override must be used");
+        assert_eq!(resolved, explicit);
+
+        // A bare override name is still looked up on PATH.
+        let by_name = resolve_node_binary(&NodeLookup {
+            override_binary: Some("node".to_string()),
+            path_env: Some(home.join("bin").display().to_string()),
+            home: Some(home.clone()),
+            candidates: Some(vec![]),
+        })
+        .expect("a bare override name resolves on PATH");
+        assert_eq!(by_name, on_path);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_unusable_override_is_an_actionable_error() {
+        let home = temp_home("bad-override");
+        let error = resolve_node_binary(&NodeLookup {
+            override_binary: Some("/definitely/not/node".to_string()),
+            path_env: Some("/usr/bin:/bin".to_string()),
+            home: Some(home.clone()),
+            candidates: Some(vec![]),
+        })
+        .expect_err("a missing override must be reported");
+        assert!(error.contains("KURO_NODE_BINARY"), "{error}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn path_wins_before_the_install_locations() {
+        let home = temp_home("path-first");
+        let path_node = home.join("bin/node");
+        let install_node = home.join(".volta/bin/node");
+        write_executable(&path_node);
+        write_executable(&install_node);
+        let resolved = resolve_node_binary(&NodeLookup {
+            override_binary: None,
+            path_env: Some(home.join("bin").display().to_string()),
+            home: Some(home.clone()),
+            candidates: None,
+        })
+        .expect("PATH must be consulted first");
+        assert_eq!(resolved, path_node);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn nvm_resolves_the_highest_installed_version() {
+        let home = temp_home("nvm");
+        let older = home.join(".nvm/versions/node/v9.11.2/bin/node");
+        let newer = home.join(".nvm/versions/node/v24.1.0/bin/node");
+        let prerelease = home.join(".nvm/versions/node/v24.2.0-rc1/bin/node");
+        write_executable(&older);
+        write_executable(&newer);
+        write_executable(&prerelease);
+        let resolved = resolve_node_binary(&NodeLookup {
+            override_binary: None,
+            path_env: Some("/usr/bin:/bin".to_string()),
+            home: Some(home.clone()),
+            // Only the nvm candidates: the point is the VERSION ordering, and
+            // 24.2.0-rc1 (numeric key 24.2.0) outranks 24.1.0.
+            candidates: Some(nvm_node_candidates(&home)),
+        })
+        .expect("an nvm install must be found");
+        assert_eq!(resolved, prerelease);
+        assert_eq!(version_key("v24.1.0"), Some(vec![24, 1, 0]));
+        assert_eq!(version_key("v9.11.2"), Some(vec![9, 11, 2]));
+        assert_eq!(version_key("not-a-version"), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_missing_runtime_is_an_actionable_error() {
+        let home = temp_home("missing");
+        let error = resolve_node_binary(&NodeLookup {
+            override_binary: None,
+            path_env: Some("/usr/bin:/bin".to_string()),
+            home: Some(home.clone()),
+            candidates: Some(vec![]),
+        })
+        .expect_err("no runtime must be reported");
+        assert!(error.contains("KURO_NODE_BINARY"), "{error}");
+        assert!(error.contains("Node >= 24"), "{error}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_shutdown_grace_outlasts_the_daemons_worst_case_teardown() {
+        // The Daemon's teardown is NOT instantaneous: `cliAdapter` escalates
+        // `SIGTERM -> SIGKILL` over DEFAULT_ABORT_ESCALATION_MS (3s) and
+        // `processGroup.reap` waits up to DEFAULT_REAP_TIMEOUT_MS (5s) for each
+        // detached group to reach ESRCH. A shorter shell grace would SIGKILL the
+        // Daemon before it could reap a Harness group, orphaning it. This is the
+        // regression guard for exactly that ordering bug.
+        const DAEMON_ESCALATION: Duration = Duration::from_secs(3);
+        const DAEMON_REAP: Duration = Duration::from_secs(5);
+        assert!(
+            SHUTDOWN_GRACE > DAEMON_ESCALATION + DAEMON_REAP,
+            "SHUTDOWN_GRACE ({SHUTDOWN_GRACE:?}) must exceed the Daemon's \
+             3s escalation + 5s reap so graceful teardown can always finish"
+        );
     }
 
     #[test]

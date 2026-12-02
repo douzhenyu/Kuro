@@ -89,7 +89,7 @@ test("real claude and codex adapters stream a terminal event and report tokens",
       t.diagnostic(`${id} is not installed; skipping its adapter smoke test`);
       continue;
     }
-    tested += 1;
+
     const adapter = new CliHarnessAdapter(descriptor);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), HARNESS_TIMEOUT_MS);
@@ -155,6 +155,9 @@ test("real claude and codex adapters stream a terminal event and report tokens",
       "",
       `${id} must not modify the Project checkout in read-only mode`,
     );
+    // Counted ONLY after a real authenticated run passed, so a machine with
+    // every CLI unauthenticated skips instead of passing vacuously.
+    tested += 1;
   }
   if (tested === 0) {
     // A vacuous pass would claim the adapter plumbing works on a machine where

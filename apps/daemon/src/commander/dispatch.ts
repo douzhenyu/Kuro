@@ -179,13 +179,6 @@ interface ActiveRun {
 
 /** The terminal outcome a failed attempt is settled with. */
 /**
- * A delegated attempt's failure is the same shape the shared settlement helper
- * records for a writable Solo attempt (`../attemptSettlement.ts`), including the
- * `permission_denied` request it is attributed to.
- */
-export type { AttemptFailure };
-
-/**
  * Executes Mission-scoped Worker Runs under Daemon control (ADR-0007): it owns
  * Task/Worker Run attempts, isolated worktrees, ChangeSets, cancellation, and
  * structured Friction. Harnesses only stream output through their adapter.

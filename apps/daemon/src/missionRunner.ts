@@ -16,6 +16,7 @@ import {
   type MissionPlanRecord,
   type MissionRecord,
   type MissionState,
+  type PermissionRequestRecord,
   type ProjectBinding,
   type SquadDefinition,
   type StartMissionInput,
@@ -348,6 +349,15 @@ export class MissionRunner {
       let provision: WorktreeProvision | null = null;
       let attemptTimer: NodeJS.Timeout | null = null;
       let attemptTimedOut = false;
+      /**
+       * The permission request a human (or the gate) DENIED, captured exactly as
+       * the delegated path does. Without it a denial would be recorded as a
+       * generic `worker_failed` and write a SECOND Friction row on top of the
+       * `permission_denied` row the gate already persisted atomically.
+       */
+      let deniedPermission: PermissionRequestRecord | null = null;
+      /** Set when the attempt failed while preparing its worktree. */
+      let worktreeSetupFailed = false;
       // True once the attempt's terminal row (completed or failed) was written,
       // so the failure path never settles the same Worker Run twice.
       let attemptSettled = false;
@@ -449,13 +459,20 @@ export class MissionRunner {
               `Solo Agent ${agent.id} is workspace-write but the Daemon has no worktree manager`,
             );
           }
-          provision = await this.worktrees.provision({
-            repoPath: project.path,
-            missionId: created.id,
-            workerRunId: workerRun.id,
-            ...(project.setupHook ? { setupHook: project.setupHook } : {}),
-            signal: controller.signal,
-          });
+          try {
+            provision = await this.worktrees.provision({
+              repoPath: project.path,
+              missionId: created.id,
+              workerRunId: workerRun.id,
+              ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+              signal: controller.signal,
+            });
+          } catch (error) {
+            // The checkout or its setup hook could not be prepared: that is
+            // `worktree_setup_failed`, not a generic run failure.
+            worktreeSetupFailed = true;
+            throw error;
+          }
           this.store.setWorkerRunWorkspace(workerRun.id, {
             worktreePath: provision.worktreePath,
             branch: provision.branch,
@@ -474,6 +491,10 @@ export class MissionRunner {
               worktreePath: provision.worktreePath,
               signal: controller.signal,
               onDenied: (record) => {
+                // Same contract as a delegated Worker Run: the Daemon enforces
+                // the denial itself by aborting the turn, and the record it was
+                // attributed to survives for the terminal settlement.
+                deniedPermission = record;
                 controller.abort(
                   `permission denied: ${record.kind} ${record.action}`,
                 );
@@ -528,6 +549,25 @@ export class MissionRunner {
                 });
               });
             }
+            if (commit === null) {
+              // The Agent changed nothing, so there is no delivery to cite. The
+              // checkout AND its empty branch are discarded (a kept branch would
+              // look like a deliverable that holds no work), exactly as a
+              // delegated Worker Run with a no-op attempt does.
+              provision = null;
+              attemptSettled = true;
+              await this.worktrees
+                .discard({
+                  repoPath: project.path,
+                  worktreePath: captured.worktreePath,
+                  branch: captured.branch,
+                })
+                .catch(() => {
+                  // Best effort: boot recovery reclaims an abandoned checkout.
+                });
+              this.complete(created.id, summary);
+              return;
+            }
             // From here the branch may be cited by a persisted ChangeSet, so the
             // failure path below must never discard it, even if completing the
             // Mission fails. The attempt itself is also settled: its delivery is
@@ -568,7 +608,11 @@ export class MissionRunner {
         // terminal Worker Run row, its Task, and structured Friction evidence.
         let soloFailure: AttemptFailure | null = null;
         if (writableSolo && !attemptSettled) {
-          const failure = this.soloAttemptFailure(error, attemptTimedOut);
+          const failure = this.soloAttemptFailure(error, {
+            timedOut: attemptTimedOut,
+            deniedPermission,
+            worktreeSetupFailed,
+          });
           soloFailure = failure;
           try {
             this.commitTerminal(created.id, (append) =>
@@ -634,13 +678,36 @@ export class MissionRunner {
   }
 
   /**
-   * The terminal failure of a writable Solo attempt. A timeout outranks an
-   * abort: the deadline is what stopped the run, and the abort it triggered is
-   * only how it stopped.
+   * The terminal failure of a writable Solo attempt, classified in the SAME
+   * precedence a delegated Worker Run uses (`dispatch.settleFailure` plus its
+   * setup-failure branch): an explicit denial outranks everything (it is the
+   * reason the run can never complete, even if the adapter reported success), a
+   * deadline outranks the abort it triggered, then interruption, then a worktree
+   * preparation failure, and only then a generic run failure.
    */
-  private soloAttemptFailure(error: unknown, timedOut: boolean): AttemptFailure {
+  private soloAttemptFailure(
+    error: unknown,
+    evidence: {
+      timedOut: boolean;
+      deniedPermission: PermissionRequestRecord | null;
+      worktreeSetupFailed: boolean;
+    },
+  ): AttemptFailure {
     const reason = error instanceof Error ? error.message : String(error);
-    if (timedOut) {
+    if (evidence.deniedPermission !== null) {
+      const denied = evidence.deniedPermission;
+      return {
+        state: "failed",
+        kind: "permission_denied",
+        reason: `Permission denied for ${denied.kind} ${denied.action}${
+          denied.decisionNote ? `: ${denied.decisionNote}` : ""
+        }`,
+        event: "worker_run.failed",
+        permissionRequestId: denied.id,
+        action: denied.action,
+      };
+    }
+    if (evidence.timedOut) {
       return {
         state: "timed_out",
         kind: "worker_timed_out",
@@ -660,7 +727,9 @@ export class MissionRunner {
     }
     return {
       state: "failed",
-      kind: "worker_failed",
+      kind: evidence.worktreeSetupFailed
+        ? "worktree_setup_failed"
+        : "worker_failed",
       reason,
       event: "worker_run.failed",
     };

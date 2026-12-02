@@ -635,9 +635,6 @@ export async function verifyDelivery(input: {
   const byTaskId = new Map<string, ChangeSetRecord>(
     latest.map((changeSet) => [changeSet.taskId, changeSet]),
   );
-  // A Solo Mission delivers the whole multi-step objective in ONE Worker Run, so
-  // its single ChangeSet covers every Task.
-  const soloDelivery = latest.length === 1 ? latest[0] : undefined;
   const daemonTaskFor = (spec: BenchmarkTaskSpec) =>
     input.detail.tasks.find((candidate) => candidate.id === spec.id) ??
     input.detail.tasks.find(
@@ -645,6 +642,13 @@ export async function verifyDelivery(input: {
         candidate.objective.includes(spec.objective) ||
         candidate.objective.includes(spec.name),
     );
+  // A Solo Mission delivers the whole multi-step objective in ONE Worker Run, so
+  // it has exactly one Daemon Task and one ChangeSet. That ChangeSet is looked up
+  // by that Task's OWN id — a count-based `latest[0]` guess would mis-grade
+  // whenever the daemon reports anything else (a retry, an extra row).
+  const soloTask = input.solo ? input.detail.tasks[0] : undefined;
+  const soloDelivery =
+    soloTask !== undefined ? byTaskId.get(soloTask.id) : undefined;
 
   const outcomes: BenchmarkTaskOutcome[] = [];
   for (const task of input.tasks) {
@@ -1012,11 +1016,10 @@ async function getJson<T>(url: string): Promise<{ status: number; body: T }> {
 async function postJson<T>(
   url: string,
   body: unknown,
-  headers: Record<string, string> = {},
 ): Promise<{ status: number; body: T }> {
   const response = await fetch(url, {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
   return { status: response.status, body: (await response.json()) as T };

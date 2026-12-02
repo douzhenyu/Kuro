@@ -249,10 +249,16 @@ test("a denied permission fails the writable Solo attempt and records Friction",
   const detail = await waitForMissionState(url, mission.id, ["failed", "completed"]);
   assert.equal(detail.mission.state, "failed");
   assert.equal(detail.changeSets.length, 0);
-  assert.ok(
-    detail.friction.some((record) => record.kind === "permission_denied"),
-    JSON.stringify(detail.friction),
-  );
+  // EXACTLY ONE Friction row, classified as the denial. The gate writes the
+  // `permission_denied` row atomically with the decision, so a generic
+  // `worker_failed` row here would be a duplicate that loses the reason.
+  assert.equal(detail.friction.length, 1, JSON.stringify(detail.friction));
+  assert.equal(detail.friction[0]?.kind, "permission_denied");
+  assert.match(detail.friction[0]?.message ?? "", /Permission denied/);
+  // The denial is linked to the request it came from, not to a fresh one.
+  assert.equal(detail.permissionRequests.length, 1);
+  assert.equal(detail.permissionRequests[0]?.state, "denied");
+  assert.equal(detail.permissionRequests[0]?.id, pending.id);
   // A failed writable attempt leaves no deliverable branch behind.
   assert.deepEqual(
     (await branches(businessRepo)).filter((branch) => branch.startsWith("kuro/")),
@@ -276,10 +282,8 @@ test("a failed commit fails the Mission and its delivery is never adopted", asyn
   const detail = await waitForMissionState(url, mission.id, ["failed", "completed"]);
   assert.equal(detail.mission.state, "failed");
   assert.equal(detail.changeSets.length, 0);
-  assert.ok(
-    detail.friction.some((record) => record.kind === "worker_failed"),
-    JSON.stringify(detail.friction),
-  );
+  assert.equal(detail.friction.length, 1, JSON.stringify(detail.friction));
+  assert.equal(detail.friction[0]?.kind, "worker_failed");
   assert.equal(detail.workerRuns[0]?.state, "failed");
   const after = await repositoryFingerprint(businessRepo);
   assert.equal(after.head, before.head);
@@ -323,10 +327,8 @@ test("a writable Solo attempt is bounded by the shared wall-clock timeout", asyn
   const run = detail.workerRuns[0];
   assert.equal(run?.state, "timed_out");
   assert.equal(run?.permissionMode, "workspace-write");
-  assert.ok(
-    detail.friction.some((record) => record.kind === "worker_timed_out"),
-    JSON.stringify(detail.friction),
-  );
+  assert.equal(detail.friction.length, 1, JSON.stringify(detail.friction));
+  assert.equal(detail.friction[0]?.kind, "worker_timed_out");
   assert.deepEqual(
     (await branches(businessRepo)).filter((branch) => branch.startsWith("kuro/")),
     [],

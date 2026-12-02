@@ -56,8 +56,15 @@ jobs:
           if-no-files-found: warn
 
   tauri:
-    name: Tauri v2 shell (cargo test)
+    name: Tauri v2 shell (cargo check, cargo test, fmt)
     # The crate is macOS-first (ADR-0002), so it is verified on a macOS runner.
+    # What this job proves: the crate compiles with the committed Cargo.lock, its
+    # unit tests (handshake validation, node-runtime resolution, pid safety) and
+    # its real supervision/teardown integration tests pass, and the Rust sources
+    # are rustfmt-clean. It does NOT run `tauri build` (no bundling, signing, or
+    # DMG), and it does not exercise the GUI: packaging is verified locally by
+    # `pnpm --filter @kuro/desktop tauri:build`, which also stages the Daemon
+    # bundle this job only needs to exist for `tauri-build`'s resource mapping.
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -75,9 +82,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # `tauri::generate_context!` embeds the frontend (`dist/`) and validates the
-      # packaged Daemon resource mapping, so BOTH must exist before the crate is
-      # compiled: `build:tauri` builds the Workbench and stages the Daemon bundle.
+      # `tauri::generate_context!` embeds the frontend (`dist/`) and requires the
+      # bundled-resource path to exist, so both must be present before the crate
+      # is compiled: `build:tauri` builds the Workbench and stages the Daemon
+      # bundle (a self-contained `daemon/main.mjs`).
       - name: Build the Workbench and stage the Daemon bundle
         run: pnpm --filter @kuro/desktop build:tauri
 
@@ -97,3 +105,7 @@ jobs:
 
       - name: Check Rust formatting
         run: cargo fmt --check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      # `cargo test` above runs the real supervision tests, which spawn the real
+      # Daemon entry point with `KURO_HARNESS_DISCOVERY=none`, so the macOS job
+      # never probes the host PATH for coding CLIs.

@@ -22,13 +22,37 @@ const REPO_ROOT = path.resolve(DESKTOP_DIR, "..", "..");
 const ENTRY = path.join(REPO_ROOT, "apps", "daemon", "src", "main.ts");
 
 const outIndex = process.argv.indexOf("--out");
+const defaultOutDir = path.join(DESKTOP_DIR, "src-tauri", "resources", "daemon");
 const outDir =
   outIndex === -1
-    ? path.join(DESKTOP_DIR, "src-tauri", "resources", "daemon")
+    ? defaultOutDir
     : path.resolve(process.argv[outIndex + 1] ?? "");
 
 if (outIndex !== -1 && !process.argv[outIndex + 1]) {
   console.error("stage-daemon: --out requires a directory");
+  process.exit(2);
+}
+
+// The output directory is RECURSIVELY DELETED before staging, so a typo must
+// never be able to aim it at a repository, a home directory, or `/`.
+const unsafeOutDir = (candidate) => {
+  const resolved = path.resolve(candidate);
+  if (resolved === path.parse(resolved).root) return "a filesystem root";
+  if (resolved === REPO_ROOT || resolved === DESKTOP_DIR) return "a source directory";
+  if (REPO_ROOT.startsWith(`${resolved}${path.sep}`)) {
+    return "an ancestor of the repository";
+  }
+  if (resolved.split(path.sep).filter(Boolean).length < 2) {
+    return "a top-level directory";
+  }
+  return null;
+};
+const unsafe = unsafeOutDir(outDir);
+if (unsafe !== null) {
+  console.error(
+    `stage-daemon: refusing to stage into ${unsafe}: ${outDir}\n` +
+      `Pass --out <path> naming a dedicated directory (for example ${defaultOutDir}).`,
+  );
   process.exit(2);
 }
 
