@@ -111,6 +111,42 @@ test("gitEnvironment isolates config overrides, user/system config, hooks, and l
   assert.equal(env.LANG, "C");
 });
 
+test("HomeRepo.init succeeds even when host $XDG_CONFIG_HOME/git/ignore ignores *.md and *.ts", async (t) => {
+  const root = await makeTempDir("home-xdg-ignore");
+  t.after(() => removeDir(root));
+  const xdgConfigHome = path.join(root, "xdg-config");
+  await mkdir(path.join(xdgConfigHome, "git"), { recursive: true });
+  await writeFile(path.join(xdgConfigHome, "git", "ignore"), "*.md\n*.ts\n", "utf8");
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = xdgConfigHome;
+  t.after(() => {
+    if (previousXdg === undefined) {
+      delete process.env.XDG_CONFIG_HOME;
+    } else {
+      process.env.XDG_CONFIG_HOME = previousXdg;
+    }
+  });
+
+  const homeRepoPath = path.join(root, "kuro-home");
+  const stateDbPath = path.join(root, ".kuro", "state.db");
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    adapters: fakeAdapters(),
+  });
+  t.after(() => daemon.stop());
+  const head = await daemon.homeRepo.headCommit();
+  assert.ok(head !== null, "HomeRepo initial commit must exist");
+  assert.match(
+    head,
+    /^[0-9a-f]{40}$/,
+    "HomeRepo initial commit must succeed despite host global *.md ignore",
+  );
+  const agents = await daemon.homeRepo.listAgents();
+  assert.ok(agents.length >= 1, "starter Markdown Agent files must be committed into the Home Repo");
+});
+
 test("registering a Project never runs a repository post-commit hook", async (t) => {
   const root = await makeTempDir("home-hooks");
   t.after(() => removeDir(root));

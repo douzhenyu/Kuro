@@ -170,6 +170,29 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
   assert.match(outLinkStderr, /refusing to stage into symlink/);
   assert.deepEqual(await (await import("node:fs/promises")).readdir(realTarget), []);
 
+  // A SYMLINKED ANCESTOR of `--out` is also refused before any write occurs.
+  const nestedViaSymlink = path.join(linkOut, "nested-stage");
+  await mkdir(path.join(realTarget, "nested-stage"), { recursive: true });
+  const ancestorLinkRun = spawn(
+    process.execPath,
+    [STAGE_SCRIPT, "--out", nestedViaSymlink],
+    {
+      cwd: DESKTOP_DIR,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let ancestorLinkStderr = "";
+  ancestorLinkRun.stderr?.on("data", (chunk: Buffer | string) => {
+    ancestorLinkStderr += chunk.toString();
+  });
+  const [ancestorLinkCode] = await once(ancestorLinkRun, "exit");
+  assert.notEqual(ancestorLinkCode, 0, "a symlinked ancestor of --out must be refused");
+  assert.match(ancestorLinkStderr, /refusing to stage through symlink/);
+  assert.deepEqual(
+    await (await import("node:fs/promises")).readdir(path.join(realTarget, "nested-stage")),
+    [],
+  );
+
   // Self-contained: no import of the workspace packages or source tree survives
   // bundling, so the app needs nothing but the one file.
   const source = await readFile(bundle.entry, "utf8");

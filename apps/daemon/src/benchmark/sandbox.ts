@@ -151,11 +151,35 @@ export class SandboxUnavailableError extends Error {
     }
 }
 
-function resolvedNodePrefixes(): string[] {
+function isSafeNodePrefix(candidate: string): boolean {
+    const normalized = path.resolve(candidate);
+    const segments = normalized.split(path.sep).filter(Boolean);
+    // Never allow "/" or any single-segment top-level directory (/usr, /bin, /Users, /home, /var, /tmp, /etc).
+    if (segments.length < 2) return false;
+    // Also never allow a user's entire home directory (e.g., /Users/alice or /home/alice).
+    if (
+        segments.length === 2 &&
+        (segments[0] === "Users" || segments[0] === "home" || segments[0] === "private")
+    ) {
+        return false;
+    }
+    return true;
+}
+
+function resolvedNodePrefixes(execPath: string = process.execPath): string[] {
     const prefixes = new Set<string>();
-    prefixes.add(path.dirname(path.dirname(process.execPath)));
+    const addPrefix = (binaryPath: string): void => {
+        const parent = path.dirname(binaryPath);
+        const grandparent = path.dirname(parent);
+        if (isSafeNodePrefix(grandparent)) {
+            prefixes.add(grandparent);
+        } else if (isSafeNodePrefix(parent)) {
+            prefixes.add(parent);
+        }
+    };
+    addPrefix(execPath);
     try {
-        prefixes.add(path.dirname(path.dirname(realpathSync(process.execPath))));
+        addPrefix(realpathSync(execPath));
     } catch {
         // Keep the unresolved prefix when realpath fails.
     }
@@ -165,23 +189,36 @@ function resolvedNodePrefixes(): string[] {
 /**
  * The macOS Seatbelt profile.
  *
- * Strictly `(deny default)` with NO global `(allow file-read*)` wildcard:
- * only the system runtime directories, Node's own prefix, and the canonical
- * verification `root` are readable; writes outside `/dev`, all `network*`, and
- * all arbitrary host reads (`$HOME`, `/etc/passwd`, other temp dirs, repos) are
- * kernel-denied with `EPERM`.
+ * Strictly `(deny default)` with NO global `(allow file-read*)` wildcard and no
+ * recursive `/Library`, `/private/var/db`, `/opt/homebrew`, or `/usr/local`:
+ * only the narrow system runtime directories, Node's own prefix, and the
+ * canonical verification `root` are readable; writes outside `/dev`, all
+ * `network*`, and all arbitrary host reads (`$HOME`, `/etc/passwd`,
+ * `/Library/Preferences`, `/private/var/db/dslocal`, other temp dirs, repos)
+ * are kernel-denied with `EPERM`.
  */
-export function seatbeltProfile(options: { root?: string } = {}): string {
+export function seatbeltProfile(
+    options: { root?: string; execPath?: string } = {},
+): string {
     const readSubpaths = [
         "/System",
         "/usr/lib",
         "/usr/share",
-        "/Library",
+        "/Library/Apple",
         "/dev",
-        "/private/var/db",
-        "/opt/homebrew",
-        "/usr/local",
-        ...resolvedNodePrefixes(),
+        "/private/var/db/timezone",
+        "/private/var/db/dyld",
+        "/opt/homebrew/lib",
+        "/opt/homebrew/opt",
+        "/opt/homebrew/Cellar",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/etc/openssl@3",
+        "/usr/local/lib",
+        "/usr/local/opt",
+        "/usr/local/Cellar",
+        "/usr/local/bin",
+        "/usr/local/etc/openssl@3",
+        ...resolvedNodePrefixes(options.execPath),
     ];
     if (options.root !== undefined) {
         readSubpaths.push(options.root);
@@ -214,11 +251,15 @@ export function seatbeltProfile(options: { root?: string } = {}): string {
  * Builds the `bwrap` argv for a Linux default-deny mount + network sandbox.
  *
  * Starts from an empty `--tmpfs /` and read-only binds ONLY the minimal system
- * runtime directories, Node's own prefix, and the canonical verification `root`,
- * so `$HOME`, `/etc/passwd`, other temp dirs, and host repos do not exist inside
- * the child's mount namespace.
+ * runtime directories, Node's own prefix (never `/` or any top-level root), and
+ * the canonical verification `root`, so `$HOME`, `/etc/passwd`, other temp dirs,
+ * and host repos do not exist inside the child's mount namespace.
  */
-export function bwrapArgs(root: string, nodeArgs: readonly string[]): string[] {
+export function bwrapArgs(
+    root: string,
+    nodeArgs: readonly string[],
+    execPath: string = process.execPath,
+): string[] {
     const systemBinds = [
         "/usr",
         "/lib",
@@ -240,7 +281,7 @@ export function bwrapArgs(root: string, nodeArgs: readonly string[]): string[] {
     for (const target of systemBinds) {
         args.push("--ro-bind-try", target, target);
     }
-    for (const prefix of resolvedNodePrefixes()) {
+    for (const prefix of resolvedNodePrefixes(execPath)) {
         if (!systemBinds.some((base) => prefix === base || prefix.startsWith(`${base}/`))) {
             args.push("--ro-bind-try", prefix, prefix);
         }
@@ -255,7 +296,7 @@ export function bwrapArgs(root: string, nodeArgs: readonly string[]): string[] {
         "/proc",
         "--chdir",
         root,
-        process.execPath,
+        execPath,
         ...nodeArgs,
     );
     return args;
@@ -593,13 +634,39 @@ export const TEST_EVENT_MESSAGE = "kuro-test-event";
  * delivered code can print to.
  */
 export const TEST_REPORTER_SOURCE = `export default async function* reporter(source) {
+  const stack = [];
   for await (const event of source) {
+    if (event.type === "test:start") {
+      const nesting = typeof event.data?.nesting === "number" ? event.data.nesting : 0;
+      stack[nesting] = String(event.data?.name ?? "unknown");
+      stack.length = nesting + 1;
+      continue;
+    }
     if (event.type !== "test:pass" && event.type !== "test:fail") continue;
+    const nesting = typeof event.data?.nesting === "number" ? event.data.nesting : 0;
+    const name = String(event.data?.name ?? "unknown");
+    const file = typeof event.data?.file === "string" ? event.data.file : null;
+    const line = typeof event.data?.line === "number" ? event.data.line : null;
+    const column = typeof event.data?.column === "number" ? event.data.column : null;
+    const isFileRoot =
+      nesting === 0 &&
+      line === 1 &&
+      column === 1 &&
+      file !== null &&
+      (name === file || file.endsWith("/" + name) || file.endsWith("\\\\" + name));
+    const pathSegments = [...stack.slice(0, nesting), name];
     const error = event.data?.details?.error ?? null;
     process.send?.({
       type: ${JSON.stringify(TEST_EVENT_MESSAGE)},
-      name: event.data?.name ?? "unknown",
-      nesting: event.data?.nesting ?? 0,
+      name,
+      path: pathSegments,
+      nesting,
+      file,
+      line,
+      column,
+      isFileRoot,
+      skipped: Boolean(event.data?.skip),
+      todo: Boolean(event.data?.todo),
       ok: event.type === "test:pass",
       message: error?.message ?? error?.cause?.message ?? null,
     });

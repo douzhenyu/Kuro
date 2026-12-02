@@ -958,6 +958,104 @@ test("never runs", () => {});
   // The report itself parsed fine, which is exactly why the exit gate matters.
   assert.equal(parseReport(lying.raw)?.ok, true);
 
+  // A test whose display name contains `/` is a normal test case, never a file-level event.
+  const slashNameTest = `import assert from "node:assert/strict";
+import test from "node:test";
+import { sum } from "../src/math.ts";
+test("sum / positive numbers", () => {
+  assert.equal(sum(2, 3), 5);
+});
+`;
+  const slashNameResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", slashNameTest],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(slashNameResult.passed, true, slashNameResult.detail);
+
+  // Two subtests with the SAME child name under DIFFERENT parents must NOT cross-match:
+  // if parentA/case passes on the real helper and stays green on the mutant while
+  // parentB/case only ever runs and fails on the mutant, mutant matching must reject it.
+  const crossParentSubtests = `import assert from "node:assert/strict";
+import test from "node:test";
+import { sum } from "../src/math.ts";
+test("parentA", async (t) => {
+  await t.test("same", () => {
+    assert.equal(1, 1);
+  });
+});
+if (sum(2, 3) !== 5) {
+  test("parentB", async (t) => {
+    await t.test("same", () => {
+      assert.fail("only registered under a different parent");
+    });
+  });
+}
+`;
+  const crossParentResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", crossParentSubtests],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(crossParentResult.passed, false, crossParentResult.detail);
+
+  // Skipped and todo tests never count as executed passing assertions.
+  const skippedOnlyTest = `import test from "node:test";
+test("skipped case", { skip: true }, () => {});
+test("todo case", { todo: true }, () => {});
+`;
+  const skippedOnlyResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", skippedOnlyTest],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(skippedOnlyResult.passed, false, skippedOnlyResult.detail);
+
+  // Type-only default export (`export type { Shape as default }`) emits NO runtime
+  // default binding, so the barrel canary shim must not inject `export { default }`.
+  const typeDefaultHelper = `/**
+ * Adds two numbers.
+ */
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+interface Shape { total: number }
+export type { Shape as default };
+`;
+  const typeDefaultBarrel = `/**
+ * Public surface.
+ */
+export { sum } from "./math.ts";
+`;
+  const typeDefaultResult = await surface.verify(
+    new Map([
+      ["src/index.ts", typeDefaultBarrel],
+      ["src/math.ts", typeDefaultHelper],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(typeDefaultResult.passed, true, typeDefaultResult.detail);
+
+  // Destructured declaration carrying JSDoc (`export const { sum } = ...`) is a valid documented export.
+  const destructuredHelper = `/**
+ * Adds two numbers via destructured export.
+ */
+export const { sum } = {
+  sum: (a: number, b: number): number => a + b,
+};
+`;
+  const destructuredResult = await helper.verify(
+    new Map([["src/math.ts", destructuredHelper]]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(destructuredResult.passed, true, destructuredResult.detail);
+
   // The honest deliveries still pass, so the negative checks are not vacuous.
   const honestHelper = await helper.verify(
     new Map([["src/math.ts", helper.content({ documentedExports: true })["src/math.ts"] ?? ""]]),
@@ -1561,14 +1659,24 @@ test("macOS Seatbelt denies arbitrary outside reads, writes, and TCP even WITHOU
   const { bwrapArgs, seatbeltAvailable, seatbeltProfile } = await import(
     "../src/benchmark/sandbox.ts"
   );
-  // Also assert Linux bwrap builds a default-deny --tmpfs / mount namespace (never --ro-bind / /).
-  const linuxArgs = bwrapArgs("/tmp/kuro-verify-sample", ["--version"]);
-  assert.ok(linuxArgs.includes("--tmpfs"), "bwrap must mount an empty root tmpfs");
-  assert.ok(linuxArgs.includes("--unshare-net"), "bwrap must isolate network namespace");
-  const roBindAllIndex = linuxArgs.findIndex(
-    (arg, i) => arg === "--ro-bind" && linuxArgs[i + 1] === "/" && linuxArgs[i + 2] === "/",
-  );
-  assert.equal(roBindAllIndex, -1, "bwrap must never expose the entire host root via --ro-bind / /");
+  // Also assert Linux bwrap builds a default-deny --tmpfs / mount namespace
+  // (never --ro-bind / / OR --ro-bind-try / /, even when execPath is /bin/node).
+  for (const execPath of [process.execPath, "/bin/node", "/usr/bin/node"]) {
+    const linuxArgs = bwrapArgs("/tmp/kuro-verify-sample", ["--version"], execPath);
+    assert.ok(linuxArgs.includes("--tmpfs"), "bwrap must mount an empty root tmpfs");
+    assert.ok(linuxArgs.includes("--unshare-net"), "bwrap must isolate network namespace");
+    const exposesRoot = linuxArgs.findIndex(
+      (arg, i) =>
+        (arg === "--ro-bind" || arg === "--ro-bind-try") &&
+        linuxArgs[i + 1] === "/" &&
+        linuxArgs[i + 2] === "/",
+    );
+    assert.equal(
+      exposesRoot,
+      -1,
+      `bwrap must never expose host root via ${execPath}`,
+    );
+  }
 
   if (!seatbeltAvailable()) {
     t.skip("Seatbelt is only available on macOS");
@@ -1586,6 +1694,10 @@ test("macOS Seatbelt denies arbitrary outside reads, writes, and TCP even WITHOU
   const profile = path.join(root, ".kuro-seatbelt.sb");
   const profileText = seatbeltProfile({ root });
   assert.ok(!profileText.includes("(allow file-read*)"), "Seatbelt profile must not contain a global read wildcard");
+  assert.ok(!profileText.includes('(subpath "/Library")'), "Seatbelt must not recursively expose /Library");
+  assert.ok(!profileText.includes('(subpath "/private/var/db")'), "Seatbelt must not recursively expose /private/var/db");
+  assert.ok(!profileText.includes('(subpath "/usr/local")'), "Seatbelt must not recursively expose /usr/local");
+  assert.ok(!profileText.includes('(subpath "/")'), "Seatbelt must never recursively expose /");
   await writeFile(profile, profileText, "utf8");
 
   let connections = 0;

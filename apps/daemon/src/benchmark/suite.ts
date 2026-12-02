@@ -147,6 +147,20 @@ function hasExportModifier(node: ts.Node): boolean {
   );
 }
 
+/** Recursively collects every identifier bound by a TypeScript binding name (including destructuring). */
+function collectBindingNames(binding: ts.BindingName): string[] {
+  if (ts.isIdentifier(binding)) return [binding.text];
+  if (ts.isObjectBindingPattern(binding)) {
+    return binding.elements.flatMap((element) => collectBindingNames(element.name));
+  }
+  if (ts.isArrayBindingPattern(binding)) {
+    return binding.elements.flatMap((element) =>
+      ts.isBindingElement(element) ? collectBindingNames(element.name) : [],
+    );
+  }
+  return [];
+}
+
 /** The identifiers a top-level declaration binds. */
 function declaredNames(node: ts.Node): string[] {
   if (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) {
@@ -154,7 +168,7 @@ function declaredNames(node: ts.Node): string[] {
   }
   if (ts.isVariableStatement(node)) {
     return node.declarationList.declarations.flatMap((declaration) =>
-      ts.isIdentifier(declaration.name) ? [declaration.name.text] : [],
+      collectBindingNames(declaration.name),
     );
   }
   return [];
@@ -163,9 +177,10 @@ function declaredNames(node: ts.Node): string[] {
 /**
  * A real JSDoc block attached to the declaration that is exported as `name`.
  *
- * Uses the TypeScript AST (ADR-0010) so every export form is handled:
- * `export function sum`, `export const sum = ...`, `export { add as sum }`,
- * `export { add as "sum" }`, and a declaration exported separately.
+ * Uses the TypeScript AST (ADR-0010) so every runtime export form is handled:
+ * `export function sum`, `export const sum = ...`, `export const { sum } = ...`,
+ * `export { add as sum }`, `export { add as "sum" }`, and a declaration exported
+ * separately. Type-only exports (`export type { ... }`) are ignored.
  */
 export function hasDocumentedExport(source: string, name: string): boolean {
   const sourceFile = ts.createSourceFile(
@@ -183,16 +198,17 @@ export function hasDocumentedExport(source: string, name: string): boolean {
     );
 
   for (const statement of sourceFile.statements) {
-    // `export function sum(...) {}` / `export const sum = ...`
+    // `export function sum(...) {}` / `export const sum = ...` / `export const { sum } = ...`
     if (hasExportModifier(statement)) {
       if (declaredNames(statement).includes(name)) {
         if (hasJsDocLeading(sourceFile, source, statement)) return true;
       }
     }
     // `export { add as sum }`, `export { sum }`, `export { add as "sum" }`
-    if (ts.isExportDeclaration(statement) && statement.exportClause) {
+    if (ts.isExportDeclaration(statement) && !statement.isTypeOnly && statement.exportClause) {
       if (!ts.isNamedExports(statement.exportClause)) continue;
       for (const element of statement.exportClause.elements) {
+        if (element.isTypeOnly) continue;
         if (element.name.text !== name) continue;
         const local = element.propertyName?.text ?? element.name.text;
         if (documentedDeclaration(local)) return true;
@@ -210,9 +226,10 @@ export function hasDocumentedExport(source: string, name: string): boolean {
 }
 
 /**
- * True when the module has ANY default export: `export default ...`,
+ * True when the module has ANY runtime default export: `export default ...`,
  * `export default function/class`, `export { x as default }`, and the quoted
- * `export { x as "default" }` form.
+ * `export { x as "default" }` form. Type-only exports (`export type { X as default }`
+ * or `export { type X as default }`) are ignored because they emit no runtime binding.
  */
 export function hasDefaultExport(source: string): boolean {
   const sourceFile = ts.createSourceFile(
@@ -233,11 +250,11 @@ export function hasDefaultExport(source: string): boolean {
         return true;
       }
     }
-    if (ts.isExportDeclaration(statement) && statement.exportClause) {
+    if (ts.isExportDeclaration(statement) && !statement.isTypeOnly && statement.exportClause) {
       if (!ts.isNamedExports(statement.exportClause)) continue;
       if (
         statement.exportClause.elements.some(
-          (element) => element.name.text === "default",
+          (element) => !element.isTypeOnly && element.name.text === "default",
         )
       ) {
         return true;
@@ -620,9 +637,11 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
             "test/math.test.ts exited non-zero against a broken helper without a failing test case, so its failure is not an assertion",
         };
       }
-      // At least one previously-passing case must now fail.
-      const previouslyPassingNowFailing = negative.failures.some((failure) =>
-        positive.passedNames.some((name) => failure.startsWith(`${name}:`)),
+      // At least one previously-passing case (matched by exact hierarchical path,
+      // never a plain name prefix) must now fail as a real test failure.
+      const positiveKeys = new Set(positive.passedKeys);
+      const previouslyPassingNowFailing = negative.failedKeys.some((key) =>
+        positiveKeys.has(key),
       );
       if (!previouslyPassingNowFailing) {
         return {
@@ -643,8 +662,12 @@ interface SandboxedTestRun {
   /** True when every executed test passed (used only for the positive run). */
   ok: boolean;
   timedOut: boolean;
-  /** Names of the individual test cases that PASSED. */
+  /** Display names of the non-skipped, non-todo individual test cases that PASSED. */
   passedNames: string[];
+  /** Canonical hierarchical identity keys of the non-skipped, non-todo cases that PASSED. */
+  passedKeys: string[];
+  /** Canonical hierarchical identity keys of the individual cases that FAILED. */
+  failedKeys: string[];
   /** Failure messages of the individual test cases that FAILED. */
   failures: string[];
   /** A file-level load error (the module threw before/while registering). */
@@ -656,9 +679,23 @@ interface SandboxedTestRun {
 interface TestEvent {
   type?: unknown;
   name?: unknown;
+  path?: unknown;
   nesting?: unknown;
+  file?: unknown;
+  line?: unknown;
+  column?: unknown;
+  isFileRoot?: unknown;
+  skipped?: unknown;
+  todo?: unknown;
   ok?: unknown;
   message?: unknown;
+}
+
+function testEventIdentityKey(event: TestEvent): string {
+  const pathSegments = Array.isArray(event.path)
+    ? event.path.map((segment) => String(segment))
+    : [String(event.name ?? "unknown")];
+  return JSON.stringify(pathSegments);
 }
 
 /**
@@ -667,7 +704,7 @@ interface TestEvent {
  * `node --test` executes the file and a custom reporter forwards every individual
  * `test:pass` / `test:fail` over the IPC channel, so the report never travels
  * through stdout (which delivered code can print to) and every assertion is
- * attributed to its own test case.
+ * attributed to its own hierarchical test path.
  */
 async function runSandboxedTests(input: {
   files: readonly (readonly [string, string])[];
@@ -713,6 +750,8 @@ async function runSandboxedTests(input: {
       ok: false,
       timedOut: result.timedOut,
       passedNames: [],
+      passedKeys: [],
+      failedKeys: [],
       failures: [],
       loadError: evidence.slice(0, 300),
       verification: {
@@ -722,27 +761,38 @@ async function runSandboxedTests(input: {
     };
   }
 
-  // A FILE-level entry names the file itself (`test/math.test.ts` or its path):
-  // that is a load/compile failure, not a test case.
-  const isFileLevel = (name: string): boolean =>
-    /(^|\/)math\.test\.ts$/.test(name) || name.includes("/");
+  // File-level events are flagged directly by the reporter from Node's
+  // `file`/`line`/`column`/`nesting` metadata — never by guessing on `/` in a
+  // test's display name (a test named "sum / positive" is a normal test case).
+  const isFileEvent = (event: TestEvent): boolean => event.isFileRoot === true;
   const loadFailure = events.find(
-    (event) => event.ok !== true && isFileLevel(String(event.name ?? "")),
+    (event) => event.ok !== true && isFileEvent(event),
   );
   const loadError =
     loadFailure === undefined
       ? null
       : String(loadFailure.message ?? "the test file failed to load");
-  // A `test:pass` event naming the FILE itself is the runner's file-level
-  // entry, not an executed test case: it must never satisfy "at least one test".
-  const passedNames = events
-    .filter(
-      (event) => event.ok === true && !isFileLevel(String(event.name ?? "")),
-    )
-    .map((event) => String(event.name ?? "unknown"));
-  const failures = events
-    .filter((event) => event.ok !== true && !isFileLevel(String(event.name ?? "")))
-    .map((event) => `${String(event.name ?? "unknown")}: ${String(event.message ?? "failed")}`);
+  // Skipped and todo tests execute no assertions and must never count as passing.
+  const executedPasses = events.filter(
+    (event) =>
+      event.ok === true &&
+      !isFileEvent(event) &&
+      event.skipped !== true &&
+      event.todo !== true,
+  );
+  const passedNames = executedPasses.map((event) => String(event.name ?? "unknown"));
+  const passedKeys = executedPasses.map((event) => testEventIdentityKey(event));
+  const executedFailures = events.filter(
+    (event) =>
+      event.ok !== true &&
+      !isFileEvent(event) &&
+      event.skipped !== true &&
+      event.todo !== true,
+  );
+  const failedKeys = executedFailures.map((event) => testEventIdentityKey(event));
+  const failures = executedFailures.map(
+    (event) => `${String(event.name ?? "unknown")}: ${String(event.message ?? "failed")}`,
+  );
   const ok =
     !result.timedOut &&
     result.code === 0 &&
@@ -752,6 +802,8 @@ async function runSandboxedTests(input: {
     ok,
     timedOut: result.timedOut,
     passedNames,
+    passedKeys,
+    failedKeys,
     failures,
     loadError,
     verification: {
