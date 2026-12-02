@@ -200,19 +200,20 @@ const REDACTION_RULES: readonly RedactionRule[] = [
     replacement: "$1[REDACTED:credentials]@",
   },
   {
-    kind: "json-secret",
-    // A JSON object value may contain spaces; match the quoted value so the
-    // assignment rule above cannot leave the inside of the string visible.
+    kind: "quoted-secret",
+    // Runs BEFORE any unquoted assignment rule. Handles JSON/YAML/TOML/env and
+    // shell forms (`"k": "…"`, `k: '…'`, `k = "…"`, `KEY="…"`) and consumes
+    // escaped quotes inside the value in one pass.
     pattern:
-      /(["'](?:password|passwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credentials?)["']\s*:\s*)(["'])(?:\\.|(?!\2)[\s\S])*?\2/gi,
-    replacement: "$1[REDACTED:secret]",
+      /(?<![A-Za-z0-9])["']?((?:password|passwd|pwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|apikey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credential|credentials|key))["']?(\s*[:=]\s*)(["'])(?:\\.|(?!\3)[\s\S])*?\3/gi,
+    replacement: "$1$2[REDACTED:secret]",
   },
   {
     kind: "secret-assignment",
-    // Covers JSON (`"apiKey": "…"`), YAML/TOML (`secret = '…'`), env
-    // (`DB_PASSWORD=…`), query (`?token=…`), and camelCase/snake_case keys.
+    // Unquoted/query/env form. The minimum length is 1 because explicit secret
+    // keys with short values (`password=abc12`, `token=abcd`) are still secrets.
     pattern:
-      /(?<![A-Za-z0-9])["']?((?:password|passwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credentials?))["']?(\s*[:=]\s*)(?!\[REDACTED)("[^"\n]*"|'[^'\n]*'|[^\s,;，。&]{6,})/gi,
+      /(?<![A-Za-z0-9])["']?((?:password|passwd|pwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|apikey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credential|credentials|key))["']?(\s*[:=]\s*)(?!\[REDACTED)(?!(?:null|true|false)\b)("[^"\n]*"|'[^'\n]*'|[^\s,;，。&]{1,})/gi,
     replacement: "$1$2[REDACTED:secret]",
   },
   {

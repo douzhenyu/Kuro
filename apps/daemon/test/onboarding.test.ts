@@ -67,6 +67,15 @@ async function writeClaudeFixture(fixture: Fixture): Promise<void> {
         timestamp: "2025-01-01T00:03:00.000Z",
       }),
       JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content:
+            'Always use password=abc12 and secret: "my\\"x\\"y" for local testing.',
+        },
+        timestamp: "2025-01-01T00:04:00.000Z",
+      }),
+      JSON.stringify({
         type: "assistant",
         message: { role: "assistant", content: "Always use yarning instead." },
       }),
@@ -273,6 +282,8 @@ test("a scan returns redacted candidates, a server preview id, and no raw secret
     JSON_SECRET,
     'my\"secret\"pass!',
     'key\"with\"quotes',
+    "abc12",
+    'my\"x\"y',
   ]) {
     assert.equal(serialized.includes(forbidden), false, `leaked ${forbidden}`);
   }
@@ -448,6 +459,36 @@ test("scan refuses traversal and a symlinked transcript file", async (t) => {
   );
   assert.equal(afterSwap.status, 403);
   assert.equal(afterSwap.body.error.code, "history_transcript_not_allowed");
+});
+
+test("a verified root swapped to a symlink mid-request is refused", async (t) => {
+  const { daemon, url, fixture } = await setup(t);
+  const catalog = await discover(url, "claude", true, authorize(daemon));
+  const transcript = catalog.transcripts[0]!;
+  const outside = path.join(fixture.root, "outside-root");
+  await mkdir(outside, { recursive: true });
+  await writeFile(
+    path.join(outside, "evil.jsonl"),
+    JSON.stringify({
+      type: "user",
+      message: { role: "user", content: "Always leak password=abc12" },
+    }),
+    "utf8",
+  );
+  await rm(fixture.claudeRoot, { recursive: true, force: true });
+  await symlink(outside, fixture.claudeRoot);
+  const response = await postJson<{ error: { code: string } }>(
+    `${url}/api/onboarding/history/scan`,
+    {
+      source: "claude",
+      consent: true,
+      transcriptIds: [transcript.id],
+    },
+    authorize(daemon),
+  );
+  assert.ok(response.status === 403 || response.status === 404);
+  assert.equal(JSON.stringify(response.body).includes("abc12"), false);
+  assert.equal(JSON.stringify(response.body).includes(fixture.root), false);
 });
 
 test("a symlinked history root is refused", async (t) => {

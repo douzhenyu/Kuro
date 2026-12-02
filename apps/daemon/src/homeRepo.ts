@@ -1439,6 +1439,15 @@ export class HomeRepo {
     return gitHead(this.path);
   }
 
+  /**
+   * Runs a multi-read snapshot through the SAME queue as Home Repo writes, so a
+   * Mission context can never observe an old HEAD with newly mutated Habit
+   * content (or vice versa).
+   */
+  async readConsistent<T>(operation: () => Promise<T>): Promise<T> {
+    return this.enqueueWrite(operation);
+  }
+
   async listHabits(): Promise<HabitDocument[]> {
     const documents = await this.readDocumentFiles(
       "habits",
@@ -1892,8 +1901,8 @@ export class HomeRepo {
       archived: true,
     });
     assertAssembledDocument(filePath, content, habitFrontmatterSchema);
-    await input.preCommitGuard?.();
     const baseCommit = await gitHead(this.path);
+    await input.preCommitGuard?.();
     await this.transact(
       [{ kind: "write", relativePath: target.relativePath, content }],
       archiveHabitCommitMessage(input, target),
@@ -2416,8 +2425,8 @@ export class HomeRepo {
       assertAssembledDocument(filePath, content, agentFrontmatterSchema);
     }
 
-    await input.preCommitGuard?.();
     const baseCommit = await gitHead(this.path);
+    await input.preCommitGuard?.();
     await this.transact(
       [{ kind: "write", relativePath: target.relativePath, content }],
       evolutionCommitMessage(input, target),

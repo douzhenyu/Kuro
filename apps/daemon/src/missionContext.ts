@@ -139,9 +139,16 @@ export class MissionContextService {
   async prepare(
     input: PrepareMissionContextInput,
   ): Promise<PreparedMissionContext> {
-    const [homeCommit, habitDocuments, workspaceState] = await Promise.all([
-      this.homeRepo.headCommit(),
-      this.homeRepo.listHabits(),
+    const [{ homeCommit, habitDocuments }, workspaceState] = await Promise.all([
+      // HEAD and Habits are read under the Home Repo write queue; a Dream commit
+      // cannot land between them and produce an inconsistent compiled context.
+      this.homeRepo.readConsistent(async () => {
+        const [commit, habits] = await Promise.all([
+          this.homeRepo.headCommit(),
+          this.homeRepo.listHabits(),
+        ]);
+        return { homeCommit: commit, habitDocuments: habits };
+      }),
       gitWorkspaceState(input.workspacePath ?? input.project.path),
     ]);
     // An Agent with no attached Skills never needs the merged Home Repo +

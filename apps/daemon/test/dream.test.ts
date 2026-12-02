@@ -720,8 +720,11 @@ test("Dream reads Context Snapshot metadata without loading compiled prompt text
   assert.deepEqual(record.includedRuleIds, ["alpha"]);
 });
 
-function plainRevert(homeRepoPath: string, commitHash: string): Promise<string> {
-  return runGit(homeRepoPath, [
+async function plainRevert(
+  homeRepoPath: string,
+  commitHash: string,
+): Promise<string> {
+  await runGit(homeRepoPath, [
     "-c",
     "user.name=Test",
     "-c",
@@ -732,6 +735,7 @@ function plainRevert(homeRepoPath: string, commitHash: string): Promise<string> 
     "--no-edit",
     commitHash,
   ]);
+  return runGit(homeRepoPath, ["rev-parse", "HEAD"]);
 }
 
 test("auto-rollback refuses to mutate a Habit locked after the Dream commit", async (t) => {
@@ -995,4 +999,376 @@ test("outcomes ignore a version that lacked the rule and another run's friction"
   assert.equal(evidence.frictionCount, 0);
   assert.equal(evidence.frictionIds.includes("friction-run-a"), false);
   assert.equal(evidence.cleanOutcomeCount, 0);
+});
+
+test("fenced code examples are never counted as duplicate rule occurrences", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  const relativePath = await writeHabit(
+    homeRepoPath,
+    "fence-duplicates",
+    "Fence duplicates",
+    [
+      "- Keep commits small.",
+      "```md",
+      "- Keep commits small.",
+      "```",
+      "- Keep commits small.",
+      "- Run the relevant tests.",
+    ].join("\n"),
+  );
+  const dream = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const merge = dream.applied.find(
+    (evolution) => evolution.targetId === "fence-duplicates",
+  );
+  assert.ok(merge !== undefined);
+  const content = await readFile(path.join(homeRepoPath, relativePath), "utf8");
+  // One actual duplicate plus the fenced example must remain (two total).
+  assert.equal((content.match(/- Keep commits small\./g) ?? []).length, 2);
+  const fenced = content.slice(content.indexOf("```"), content.indexOf("```", content.indexOf("```") + 3) + 3);
+  assert.ok(fenced.includes("- Keep commits small."));
+});
+
+test("CommonMark safety headings block Dream removal and archiving", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  await writeHabit(
+    homeRepoPath,
+    "indented-safety",
+    "Indented safety",
+    ["   ## Safety", "   - Never merge without approval.", "- Keep PRs small."].join("\n"),
+  );
+  await writeHabit(
+    homeRepoPath,
+    "setext-safety",
+    "Setext safety",
+    ["Safety", "------", "- Never merge without approval.", "- Keep PRs small."].join("\n"),
+  );
+  await writeHabit(
+    homeRepoPath,
+    "fenced-example",
+    "Fenced example",
+    [
+      "## Safety",
+      "- Never merge without approval.",
+      "```md",
+      "## Example",
+      "- Keep PRs small.",
+      "```",
+      "- Keep Issues small.",
+    ].join("\n"),
+  );
+  for (const [id, line] of [
+    ["indented-safety", "- Never merge without approval."],
+    ["setext-safety", "- Never merge without approval."],
+    ["fenced-example", "- Keep Issues small."],
+  ] as const) {
+    await assert.rejects(
+      () =>
+        daemon.homeRepo.applyEvolution({
+          evolutionId: `dream-remove-${id}`,
+          missionId: "dream",
+          projectId: "global",
+          targetKind: "habit",
+          targetId: id,
+          delta: { kind: "remove", target: line, content: null },
+          title: "Remove guarded rule",
+          appliedAt: new Date().toISOString(),
+          signal: "idle-dream",
+          origin: "dream",
+          action: "merge",
+          ruleText: line,
+          frictionIds: [],
+          contextSnapshotIds: [],
+        }),
+      /safety_guardrail|user-protective/,
+    );
+    await assert.rejects(
+      () =>
+        daemon.homeRepo.archiveHabit({
+          evolutionId: `dream-archive-${id}`,
+          habitId: id,
+          action: "archive",
+          title: "Archive guarded habit",
+          appliedAt: new Date().toISOString(),
+          ruleText: line,
+          frictionIds: [],
+          contextSnapshotIds: [],
+        }),
+      /safety_guardrail|user-protective|whole-document/,
+    );
+  }
+});
+
+test("mid-loop deferral preserves the first applied Dream commit", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  await writeHabit(
+    homeRepoPath,
+    "defer-alpha",
+    "Defer alpha",
+    "- Keep alpha rules.\n- Use named exports.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "defer-beta",
+    "Defer beta",
+    "- Keep alpha rules.\n- Prefer early returns.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "defer-gamma",
+    "Defer gamma",
+    "- Keep gamma rules.\n- Use strict types.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "defer-delta",
+    "Defer delta",
+    "- Keep gamma rules.\n- Prefer interfaces.",
+  );
+  const original = daemon.homeRepo.applyEvolution.bind(daemon.homeRepo);
+  let appliedCalls = 0;
+  daemon.homeRepo.applyEvolution = async (input) => {
+    const result = await original(input);
+    appliedCalls += 1;
+    if (appliedCalls === 1) {
+      daemon.store.createMission({
+        id: "mission-started-mid-pass",
+        projectId: "p-mid",
+        objective: "Mission starts mid pass",
+        mode: "solo",
+        squadId: "s-mid",
+        leaderAgentId: "a-mid",
+      });
+    }
+    return result;
+  };
+  const result = await daemon.dream.run({ force: false, triggeredBy: "idle" });
+  assert.equal(result.status, "completed");
+  assert.equal(result.deferred, true);
+  assert.equal(result.applied.length, 1);
+  assert.equal(appliedCalls, 1);
+  assert.equal(daemon.store.listEvolutions().length, 1);
+});
+
+test("archive auto-rollback requires a descendant snapshot and strong relevance", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  const beforeArchive = await daemon.homeRepo.headCommit();
+  await writeHabit(
+    homeRepoPath,
+    "test-tooling",
+    "Test tooling",
+    "- [obsolete] Use the old test tooling shim.",
+  );
+  const dream = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const archive = dream.applied.find((evolution) => evolution.archived);
+  assert.ok(archive !== undefined);
+  const afterArchive = await daemon.homeRepo.headCommit();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  // Descendant snapshot but unrelated UI copy correction in another run.
+  completeMission(daemon, "mission-unrelated");
+  daemon.store.createContextSnapshot({
+    id: "snapshot-unrelated",
+    missionId: "mission-unrelated",
+    scope: "worker_run",
+    turnId: null,
+    workerRunId: "run-ui",
+    agentId: "agent-ui",
+    homeCommit: afterArchive,
+    includedRuleIds: [],
+    excludedRuleIds: [],
+    skillVersions: {},
+    tokenEstimate: 10,
+    contentHash: "hash",
+    prefixHash: "prefix",
+    staticPrefixHash: "prefix",
+    prompt: "compiled",
+  } as never);
+  daemon.store.addFriction({
+    id: "friction-unrelated",
+    missionId: "mission-unrelated",
+    workerRunId: null,
+    kind: "human_intervention",
+    message: "That was wrong — fix the UI copy.",
+  });
+  assert.equal((await daemon.evolution.detectRegressions()).length, 0);
+
+  // A snapshot that does NOT descend from the archive commit is ignored.
+  completeMission(daemon, "mission-old-version");
+  daemon.store.createContextSnapshot({
+    id: "snapshot-old-version",
+    missionId: "mission-old-version",
+    scope: "worker_run",
+    turnId: null,
+    workerRunId: "run-old",
+    agentId: "agent-old",
+    homeCommit: beforeArchive,
+    includedRuleIds: [],
+    excludedRuleIds: [],
+    skillVersions: {},
+    tokenEstimate: 10,
+    contentHash: "hash",
+    staticPrefixHash: "prefix",
+    prompt: "compiled",
+  });
+  daemon.store.addFriction({
+    id: "friction-old-version",
+    missionId: "mission-old-version",
+    workerRunId: null,
+    kind: "human_intervention",
+    message: "That was wrong — restore the test tooling shim.",
+  });
+  assert.equal((await daemon.evolution.detectRegressions()).length, 0);
+
+  // Genuine descendant snapshot + same run + strong relevance reverts.
+  completeMission(daemon, "mission-genuine");
+  daemon.store.createContextSnapshot({
+    id: "snapshot-genuine",
+    missionId: "mission-genuine",
+    scope: "worker_run",
+    turnId: null,
+    workerRunId: null,
+    agentId: "agent-genuine",
+    homeCommit: afterArchive,
+    includedRuleIds: [],
+    excludedRuleIds: [],
+    skillVersions: {},
+    tokenEstimate: 10,
+    contentHash: "hash",
+    staticPrefixHash: "prefix",
+    prompt: "compiled",
+  });
+  daemon.store.addFriction({
+    id: "friction-genuine",
+    missionId: "mission-genuine",
+    workerRunId: null,
+    kind: "human_intervention",
+    message: "That was wrong — restore the test tooling shim.",
+  });
+  const reverted = await daemon.evolution.detectRegressions();
+  assert.equal(reverted.length, 1);
+  assert.equal(reverted[0]?.id, archive.id);
+});
+
+test("reverting a plain revert restores the Dream commit to active", async (t) => {
+  const root = await makeTempDir("dream-revert-revert");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath: path.join(root, "state.db"),
+    port: 0,
+    idleDream: true,
+    dreamIntervalMs: 0,
+    adapters: [],
+  });
+  t.after(() => daemon.stop());
+  await daemon.start();
+  await writeHabit(
+    homeRepoPath,
+    "rr-beta",
+    "RR beta",
+    "- Keep commits small.\n- Prefer early returns.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "rr-alpha",
+    "RR alpha",
+    "- Keep commits small.\n- Use named exports.",
+  );
+  const dream = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const merge = dream.applied.find((evolution) => evolution.targetId === "rr-beta");
+  assert.ok(merge !== undefined);
+  const firstRevert = await plainRevert(homeRepoPath, merge.commitHash);
+  await plainRevert(homeRepoPath, firstRevert);
+  const after = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  assert.equal(after.status, "completed");
+  assert.equal(daemon.store.getEvolution(merge.id)?.status, "applied");
+  await daemon.stop();
+
+  const hydrated = await createDaemon({
+    homeRepoPath,
+    stateDbPath: path.join(root, "two", "state.db"),
+    port: 0,
+    idleDream: false,
+    dreamIntervalMs: 0,
+    adapters: [],
+  });
+  t.after(() => hydrated.stop());
+  await hydrated.start();
+  await hydrated.evolution.hydrateEvolutionHistory();
+  assert.equal(hydrated.store.getEvolution(merge.id)?.status, "applied");
+});
+
+test("per-rule version membership and friction timestamps are enforced", async (t) => {
+  const { daemon } = await setup(t);
+  const habitId = "per-rule-version";
+  const messageTime = new Date(Date.now() - 1000).toISOString();
+  const usage = await buildUsageByHabit({
+    habits: [
+      {
+        id: habitId,
+        body: "- Keep PRs small.\n- Always use npm for installs.",
+      },
+    ],
+    snapshots: [
+      {
+        id: "snapshot-per-rule",
+        missionId: "mission-per-rule",
+        scope: "worker_run",
+        turnId: null,
+        workerRunId: "run-per-rule",
+        agentId: "agent-per-rule",
+        homeCommit: "a".repeat(40),
+        includedRuleIds: [habitId],
+        excludedRuleIds: [],
+        skillVersions: {},
+        tokenEstimate: 10,
+        contentHash: "hash",
+        staticPrefixHash: "prefix",
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    missions: [
+      {
+        id: "mission-per-rule",
+        projectId: "p",
+        objective: "per-rule",
+        state: "completed",
+        mode: "solo",
+        squadId: "s",
+        leaderAgentId: "a",
+        createdAt: messageTime,
+        updatedAt: messageTime,
+        completedAt: messageTime,
+        failureReason: null,
+      },
+    ],
+    friction: [
+      {
+        id: "friction-before-snapshot",
+        missionId: "mission-per-rule",
+        workerRunId: "run-per-rule",
+        kind: "human_intervention",
+        message: "Wrong rule.",
+        createdAt: messageTime,
+      },
+    ],
+    evolutions: [],
+    acceptances: new Map([["mission-per-rule", null]]),
+    habitRelativePaths: { [habitId]: `habits/global/${habitId}.md` },
+    // The historical version contained the unchanged rule and the OLD opposing
+    // rule, never the replacement "Always use npm" line.
+    fileAtCommit: async () => "- Keep PRs small.\n- Never use npm for installs.",
+  });
+  const replacement = usage.find((entry) => entry.ruleText.includes("Always use npm"));
+  const unchanged = usage.find((entry) => entry.ruleText.includes("Keep PRs small"));
+  assert.ok(replacement !== undefined);
+  assert.ok(unchanged !== undefined);
+  assert.deepEqual(replacement.evidence.contextSnapshotIds, []);
+  assert.equal(replacement.evidence.cleanOutcomeCount, 0);
+  assert.deepEqual(unchanged.evidence.contextSnapshotIds, ["snapshot-per-rule"]);
+  // Friction recorded BEFORE the snapshot existed is never attributed.
+  assert.equal(unchanged.evidence.frictionCount, 0);
+  assert.equal(unchanged.evidence.frictionIds.length, 0);
+  void daemon;
 });

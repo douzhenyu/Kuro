@@ -318,6 +318,20 @@ export function useEvolution(
         );
         return;
       }
+      if (result.deferred) {
+        await refresh();
+        showNotice(
+          {
+            text:
+              result.applied.length > 0
+                ? `Dream 已暂缓剩余整理，先提交了 ${result.applied.length} 条。`
+                : "Dream 已暂缓：任务在整合过程中开始运行。",
+            tone: "warning",
+          },
+          7_000,
+        );
+        return;
+      }
       if (result.status === "failed") {
         showNotice(
           {

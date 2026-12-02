@@ -115,6 +115,8 @@ export function EvolutionTimelineView({
       return;
     }
     let cancelled = false;
+    // Selecting another commit must never show the previous patch while loading.
+    setInspection(null);
     setInspectionLoading(true);
     setInspectionError(null);
     void api
@@ -123,7 +125,10 @@ export function EvolutionTimelineView({
         if (!cancelled) setInspection(next);
       })
       .catch((cause: unknown) => {
-        if (!cancelled) setInspectionError(describeEvolutionError(cause));
+        if (!cancelled) {
+          setInspection(null);
+          setInspectionError(describeEvolutionError(cause));
+        }
       })
       .finally(() => {
         if (!cancelled) setInspectionLoading(false);
@@ -150,6 +155,12 @@ export function EvolutionTimelineView({
     0,
   );
   const lock = selected === null ? { found: false, locked: false } : evolutionTargetLock(selected, habits, agents);
+  // Guard rendering too: an effect clearing state is asynchronous, so this
+  // render must never pair commit B's selection with commit A's inspection.
+  const visibleInspection =
+    inspection !== null && inspection.evolution.id === selected?.id
+      ? inspection
+      : null;
   const pending = selected !== null && pendingEvolutionId === selected.id;
   // Attribution is computed from the snapshots the Daemon actually recorded, so
   // a Habit that was budget-filtered and an Agent target are both reported
@@ -157,9 +168,9 @@ export function EvolutionTimelineView({
   const attribution =
     selected === null
       ? { ok: true, label: "—" }
-      : inspection === null
+      : visibleInspection === null
         ? { ok: true, label: "读取归因…" }
-        : describeEvolutionAttribution(selected, inspection.snapshots);
+        : describeEvolutionAttribution(selected, visibleInspection.snapshots);
 
   return (
     <main className="flex h-full min-w-0 flex-1 flex-col bg-white">
@@ -461,9 +472,9 @@ export function EvolutionTimelineView({
                         : selected.evidence.frictionIds.join(", ")
                     }
                   />
-                  {inspection !== null && inspection.friction.length > 0 && (
+                  {visibleInspection !== null && visibleInspection.friction.length > 0 && (
                     <ul className="space-y-1 rounded-lg border border-[#F0F0ED] bg-[#FAFAFA] p-2.5 text-[11.5px] text-[#515155]">
-                      {inspection.friction.map((record) => (
+                      {visibleInspection.friction.map((record) => (
                         <li key={record.id} className="leading-snug">
                           <span className="font-mono text-[10.5px] text-[#86868B]">
                             [{record.kind}]
@@ -523,9 +534,9 @@ export function EvolutionTimelineView({
                   {inspectionError !== null && (
                     <p className="text-[11.5px] text-[#B91C1C]">{inspectionError}</p>
                   )}
-                  {inspection !== null && inspection.patch.trim().length > 0 && (
+                  {visibleInspection !== null && visibleInspection.patch.trim().length > 0 && (
                     <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed whitespace-pre text-[#3A3A3D]">
-                      {inspection.patch}
+                      {visibleInspection.patch}
                     </pre>
                   )}
                 </div>

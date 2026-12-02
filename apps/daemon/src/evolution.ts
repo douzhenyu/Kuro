@@ -36,12 +36,13 @@ import {
 } from "@kuro/core";
 import type { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
 import {
-  commitHashesMatch,
   commitTrailerValue,
   gitCommitPaths,
   gitEvolutionCommits,
+  gitIsAncestor,
   gitPlainReverts,
   gitShowCommitPatch,
+  resolvePlainRevertState,
   gitShowFile,
   type GitEvolutionCommit,
 } from "./git.ts";
@@ -174,6 +175,8 @@ export class EvolutionService {
    * SQLite write, and a second revert commit must be impossible.
    */
   private queue: Promise<unknown> = Promise.resolve();
+  /** Cache of archive-commit ancestry checks for archived-regression evidence. */
+  private ancestorCache = new Map<string, boolean>();
 
   constructor(options: EvolutionServiceOptions) {
     this.store = options.store;
@@ -247,7 +250,20 @@ export class EvolutionService {
         if (applied !== null) summary.reverted.push(applied);
         continue;
       }
-      if (this.store.getEvolution(evolutionId) !== null) continue;
+      const existing = this.store.getEvolution(evolutionId);
+      if (existing !== null) {
+        // Upgraded stores may predate origin/action/archived trailers.
+        this.store.backfillEvolutionMetadata(evolutionId, {
+          ...(commit.origin !== null
+            ? { origin: evolutionOriginFromTrailer(commit) }
+            : {}),
+          ...(commit.action !== null
+            ? { action: evolutionActionFromTrailer(commit) }
+            : {}),
+          ...(commit.archived ? { archived: true } : {}),
+        });
+        continue;
+      }
       // Paths are read only for a commit that is really about to be hydrated.
       const paths = await gitCommitPaths(this.homeRepo.path, commit.commitHash).catch(
         () => [] as string[],
@@ -273,26 +289,32 @@ export class EvolutionService {
     // (including after a fresh SQLite rebuild) instead of silently staying
     // "applied" and being re-applied by the next Dream pass.
     if (!this.shuttingDown) {
+      // Net plain-revert state: reverting a revert restores the Evolution.
       const plainReverts = await gitPlainReverts(this.homeRepo.path);
-      for (const revert of plainReverts) {
-        const target = this.store
-          .listEvolutions()
-          .find((evolution) =>
-            commitHashesMatch(evolution.commitHash, revert.revertsCommit),
-          );
-        if (target === undefined || target.status !== "applied") continue;
-        try {
-          this.store.markEvolutionReverted(target.id, {
-            status: "reverted",
-            revertCommit: revert.commitHash,
-            rollbackReason: "reverted in the Home Repo with plain git revert",
-            ...(isoInstant(revert.committedAt) !== null
-              ? { revertedAt: isoInstant(revert.committedAt)! }
-              : {}),
-          });
-          summary.reverted.push(target.id);
-        } catch {
-          // A row that moved on between the read and the update stays as is.
+      const rows = this.store.listEvolutions();
+      const state = resolvePlainRevertState(
+        plainReverts,
+        rows.map((evolution) => evolution.commitHash),
+      );
+      for (const row of rows) {
+        if (state.reverted.has(row.commitHash)) {
+          if (row.status !== "applied") continue;
+          const revertCommit =
+            state.lastRevertByEvolution.get(row.commitHash) ?? null;
+          try {
+            this.store.markEvolutionReverted(row.id, {
+              status: "reverted",
+              revertCommit: revertCommit ?? row.commitHash,
+              rollbackReason:
+                "reverted in the Home Repo with plain git revert",
+            });
+            summary.reverted.push(row.id);
+          } catch {
+            // A row that moved on stays as is.
+          }
+        } else if (state.touched.has(row.commitHash) && row.status !== "applied") {
+          // A plain revert of the revert restored this Evolution.
+          this.store.markEvolutionReapplied(row.id);
         }
       }
     }
@@ -591,7 +613,7 @@ export class EvolutionService {
       // Snapshots that actually carried the consolidated Habit.
       if (evolution.origin === "onboarding") continue;
       if (this.store.getEvolution(evolution.id)?.status !== "applied") continue;
-      const evidence = this.findRegressionEvidence(evolution);
+      const evidence = await this.findRegressionEvidence(evolution);
       if (evidence === null) continue;
       try {
         return [
@@ -1058,7 +1080,9 @@ export class EvolutionService {
    *   evolved Habit (`includedRuleIds`) or the evolved Agent (`agentId`), never
    *   merely "some rule was in the Mission".
    */
-  private findRegressionEvidence(evolution: EvolutionRecord): string | null {
+  private async findRegressionEvidence(
+    evolution: EvolutionRecord,
+  ): Promise<string | null> {
     // A whole-document archive removes the Habit from future compiled contexts,
     // so the normal "snapshot still carried the rule" check can never match.
     // Attribute a corrective later interjection by its subject instead.
@@ -1120,12 +1144,35 @@ export class EvolutionService {
    * evidence is a post-commit snapshot plus a corrective message that names the
    * archived Habit/rule rather than an unrelated failure.
    */
-  private findArchivedDreamRegression(
+  private async findArchivedDreamRegression(
     evolution: EvolutionRecord,
-  ): string | null {
-    const tokens = `${evolution.targetTitle} ${evolution.delta.target ?? ""}`
-      .toLowerCase()
-      .match(/[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}/g) ?? [];
+  ): Promise<string | null> {
+    const generic = new Set([
+      "the",
+      "and",
+      "for",
+      "with",
+      "always",
+      "never",
+      "this",
+      "that",
+      "use",
+      "keep",
+      "rule",
+      "rules",
+      "habit",
+      "habits",
+      "should",
+      "must",
+    ]);
+    const tokens = [
+      ...new Set(
+        `${evolution.targetTitle} ${evolution.delta.target ?? ""}`
+          .toLowerCase()
+          .match(/[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}/g) ?? [],
+      ),
+    ].filter((token) => !generic.has(token));
+    if (tokens.length === 0) return null;
     const missions = this.store
       .listMissions()
       .filter(
@@ -1141,20 +1188,42 @@ export class EvolutionService {
             snapshot.homeCommit !== null &&
             snapshot.createdAt > evolution.appliedAt,
         );
-      if (snapshots.length === 0) continue;
-      const friction = this.store
-        .listFriction(mission.id)
-        .filter(
-          (record) =>
-            REGRESSION_FRICTION_KINDS.includes(record.kind) &&
-            record.createdAt > evolution.appliedAt &&
-            (record.kind !== "human_intervention" ||
-              isCorrectiveOverride(record.message)),
-        );
-      for (const record of friction) {
-        const message = record.message.toLowerCase();
-        if (!tokens.some((token) => message.includes(token))) continue;
-        return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
+      for (const snapshot of snapshots) {
+        // The snapshot must actually descend from the archive commit.
+        const key = `${evolution.commitHash}\u001f${snapshot.homeCommit}`;
+        let descends = this.ancestorCache.get(key);
+        if (descends === undefined) {
+          descends =
+            snapshot.homeCommit === evolution.commitHash ||
+            (await gitIsAncestor(
+              this.homeRepo.path,
+              evolution.commitHash,
+              snapshot.homeCommit!,
+            ));
+          this.ancestorCache.set(key, descends);
+        }
+        if (!descends) continue;
+        const friction = this.store
+          .listFriction(mission.id)
+          .filter(
+            (record) =>
+              REGRESSION_FRICTION_KINDS.includes(record.kind) &&
+              record.createdAt >= snapshot.createdAt &&
+              record.workerRunId === snapshot.workerRunId &&
+              (record.kind !== "human_intervention" ||
+                isCorrectiveOverride(record.message)),
+          );
+        for (const record of friction) {
+          const message = record.message.toLowerCase();
+          const matches = tokens.filter((token) => message.includes(token));
+          // Require multi-token subject overlap or one distinctive long token;
+          // a single generic word (`rule`, `update`, `copy`) is not enough.
+          const strong =
+            matches.length >= 2 ||
+            matches.some((token) => token.length >= 6);
+          if (!strong) continue;
+          return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
+        }
       }
     }
     return null;

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { analyzeMarkdownDocument } from "../src/evolution.ts";
 import {
   analyzeDreamPlan,
   dreamQualityScore,
@@ -368,4 +369,46 @@ test("short notes and code blocks block whole-document archiving", () => {
   for (const archive of archives) {
     assert.equal(archive.wholeDocument, false);
   }
+});
+
+test("CommonMark sections protect 1-3 space ATX, Setext, and fenced examples", () => {
+  const indented = analyzeMarkdownDocument(
+    ["   ## Safety", "   ### Details", "- Never merge without approval.", "- Keep PRs small."].join("\n"),
+  );
+  assert.equal(
+    indented.find((line) => line.text.includes("Keep PRs small"))?.protectedBySection,
+    true,
+  );
+  const setext = analyzeMarkdownDocument(
+    ["Safety", "------", "- Never merge without approval.", "- Keep PRs small."].join("\n"),
+  );
+  assert.equal(
+    setext.find((line) => line.text.includes("Keep PRs small"))?.protectedBySection,
+    true,
+  );
+  const fenced = analyzeMarkdownDocument(
+    [
+      "## Safety",
+      "- Never merge without approval.",
+      "```md",
+      "## Example",
+      "- Keep PRs small.",
+      "```",
+      "- Keep Issues small.",
+    ].join("\n"),
+  );
+  assert.equal(fenced.find((line) => line.text === "## Example")?.inFence, true);
+  assert.equal(
+    fenced.find((line) => line.text === "- Keep Issues small.")?.protectedBySection,
+    true,
+  );
+  assert.equal(
+    fenced.find((line) => line.text === "- Keep PRs small.")?.inFence,
+    true,
+  );
+});
+
+test("inline code whitespace is preserved and glob syntax never collides", () => {
+  assert.notEqual(normalizeDreamRule("Use `foo  bar`."), normalizeDreamRule("Use `foo bar`."));
+  assert.notEqual(normalizeDreamRule("Use *.ts globs."), normalizeDreamRule("Use .ts files."));
 });

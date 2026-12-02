@@ -550,3 +550,97 @@ test("a fresh session unlocks control at the point of Undo and retries the rollb
   );
   assert.equal(freshApi.hasControlToken, true);
 });
+
+test("switching commits never flashes the previous patch", async (t) => {
+  const makeEvolution = (id: string, title: string, commitHash: string): EvolutionRecord => ({
+    id,
+    missionId: "mission-switch",
+    projectId: "project-switch",
+    targetKind: "habit",
+    targetId: "project-conventions",
+    targetTitle: "Follow conventions",
+    targetPath: HABIT_PATH,
+    origin: "reflection",
+    action: "update",
+    archived: false,
+    title,
+    signal: "clean-acceptance",
+    rationale: "test",
+    delta: { kind: "append", target: null, content: "- test" },
+    baseCommit: "0".repeat(40),
+    commitHash,
+    status: "applied",
+    revertCommit: null,
+    rollbackReason: null,
+    evidence: {
+      missionObjective: "test",
+      outcome: "test",
+      signal: "clean-acceptance",
+      harnessId: null,
+      frictionIds: [],
+      contextSnapshotIds: [],
+      homeCommit: null,
+      includedRuleIds: [],
+      lesson: "test",
+      quote: "test",
+    },
+    diffLines: [{ type: "add", text: "- test" }],
+    tokenDelta: 0,
+    createdAt: "2025-01-01T00:00:00.000Z",
+    appliedAt: "2025-01-01T00:00:00.000Z",
+    revertedAt: null,
+  });
+  const first = makeEvolution("evolution-switch-a", "Commit A", "a".repeat(40));
+  const second = makeEvolution("evolution-switch-b", "Commit B", "b".repeat(40));
+  const api = {
+    async getEvolution(id: string) {
+      if (id === second.id) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      return {
+        evolution: id === second.id ? second : first,
+        targetLocked: false,
+        targetMissing: false,
+        patch: id === second.id ? "patch-for-commit-b" : "patch-for-commit-a",
+        friction: [],
+        snapshots: [],
+      };
+    },
+  } as unknown as KuroApiClient;
+  const view = await mount(
+    createElement(EvolutionTimelineView, {
+      api,
+      evolutions: [first, second],
+      habits: [],
+      agents: [],
+      loading: false,
+      error: null,
+      focusedEvolutionId: null,
+      pendingEvolutionId: null,
+      onRefresh: () => undefined,
+      onRevert: () => undefined,
+      onToggleLock: () => undefined,
+    }),
+  );
+  t.after(() => view.unmount());
+  await waitForDom(
+    () => view.container.textContent?.includes("patch-for-commit-a") === true,
+    "the first commit patch",
+  );
+  const secondRow = [...view.container.querySelectorAll("button")].find(
+    (button) => button.textContent?.includes("Commit B") === true,
+  );
+  assert.ok(secondRow !== undefined);
+  await act(async () => {
+    secondRow.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  });
+  assert.equal(
+    view.container.textContent?.includes("patch-for-commit-a"),
+    false,
+    "the previous patch is cleared immediately",
+  );
+  await waitForDom(
+    () => view.container.textContent?.includes("patch-for-commit-b") === true,
+    "the second commit patch",
+  );
+});

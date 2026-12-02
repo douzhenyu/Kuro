@@ -734,82 +734,179 @@ export function snapshotCarriesTarget(
   return snapshot.agentId === target.targetId;
 }
 
-const MARKDOWN_HEADING = /^(#{1,6})\s+(.+?)\s*$/;
+const MARKDOWN_HEADING = /^[ ]{0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/;
+const SETEXT_H1 = /^[ ]{0,3}=+[ \t]*$/;
+const SETEXT_H2 = /^[ ]{0,3}-+[ \t]*$/;
+
+/** One line's full CommonMark-aware protection and structure analysis. */
+export interface MarkdownLineAnalysis {
+  lineIndex: number;
+  text: string;
+  inFence: boolean;
+  isFenceMarker: boolean;
+  isHeading: boolean;
+  isSetextUnderline: boolean;
+  headingStack: string[];
+  protectedBySection: boolean;
+  protectedByRule: boolean;
+  protectedByAuthority: boolean;
+  isProtected: boolean;
+  /** True when the line is Markdown structure, never a rule occurrence. */
+  isStructural: boolean;
+}
+
+interface FenceState {
+  char: "`" | "~";
+  length: number;
+}
 
 /**
- * The full heading stack that encloses a line. A `### Details` under
- * `## Safety` inherits `## Safety`, so section protection is not decided by the
- * nearest heading alone.
+ * ONE shared CommonMark-aware line analyzer. It understands fenced code blocks
+ * (0–3 leading spaces, matching fence char and closing length), ATX headings
+ * with 0–3 leading spaces, Setext H1/H2 headings, and the FULL heading
+ * hierarchy. Dream, Evolution line removal, and HomeRepo all consume it.
  */
-function enclosingSectionHeadings(
-  lines: readonly string[],
-  index: number,
-): string[] {
-  const stack: { level: number; title: string }[] = [];
-  for (let cursor = 0; cursor <= index; cursor += 1) {
-    const match = MARKDOWN_HEADING.exec(lines[cursor]!.trimEnd());
-    if (match === null) continue;
-    const level = match[1]!.length;
-    const title = match[2] ?? "";
-    while (stack.length > 0 && stack[stack.length - 1]!.level >= level) {
-      stack.pop();
-    }
-    stack.push({ level, title });
-  }
-  return stack.map((entry) => entry.title);
-}
-
-/** True when any ancestor heading (or the line's own section) is protective. */
-function isInProtectiveSection(
-  lines: readonly string[],
-  index: number,
-): boolean {
-  return enclosingSectionHeadings(lines, index).some((heading) =>
-    isProtectiveSectionHeading(heading),
-  );
-}
-
-/** True when any matching rule line sits under a protective heading stack. */
-export function isRuleInProtectiveSection(body: string, text: string): boolean {
+export function analyzeMarkdownDocument(body: string): MarkdownLineAnalysis[] {
   const lines = bodyLines(body);
-  return matchingLineIndexes(lines, text).some((index) =>
-    isInProtectiveSection(lines, index),
+  const fenceState: { inFence: boolean; marker: boolean }[] = [];
+  let fence: FenceState | null = null;
+  const headingAt = new Map<number, { level: number; title: string }>();
+  const setextUnderline = new Set<number>();
+
+  for (const [index, rawLine] of lines.entries()) {
+    const line = rawLine.replace(/\r$/, "");
+    if (fence !== null) {
+      const close = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      const closes =
+        close !== null &&
+        close[1]![0] === fence.char &&
+        close[1]!.length >= fence.length;
+      fenceState.push({ inFence: true, marker: closes });
+      if (closes) fence = null;
+      continue;
+    }
+    const open = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open !== null) {
+      fence = { char: open[1]![0] as "`" | "~", length: open[1]!.length };
+      fenceState.push({ inFence: true, marker: true });
+      continue;
+    }
+    fenceState.push({ inFence: false, marker: false });
+    const atx = MARKDOWN_HEADING.exec(line);
+    if (atx !== null) {
+      headingAt.set(index, {
+        level: atx[1]!.length,
+        title: (atx[2] ?? "").trim(),
+      });
+      continue;
+    }
+    const previousRaw = index > 0 ? lines[index - 1]! : "";
+    const previous = previousRaw.trim();
+    const previousIsUsable =
+      previous.length > 0 &&
+      !MARKDOWN_HEADING.test(previousRaw) &&
+      !fenceState[index - 1]!.inFence &&
+      !fenceState[index - 1]!.marker;
+    if (previousIsUsable && SETEXT_H1.test(line)) {
+      headingAt.set(index - 1, { level: 1, title: previous });
+      setextUnderline.add(index);
+    } else if (previousIsUsable && SETEXT_H2.test(line)) {
+      headingAt.set(index - 1, { level: 2, title: previous });
+      setextUnderline.add(index);
+    }
+  }
+
+  const stack: { level: number; title: string }[] = [];
+  const analysis: MarkdownLineAnalysis[] = [];
+  for (const [index, rawLine] of lines.entries()) {
+    const line = rawLine.replace(/\r$/, "");
+    const heading = headingAt.get(index);
+    if (heading !== undefined) {
+      while (stack.length > 0 && stack[stack.length - 1]!.level >= heading.level) {
+        stack.pop();
+      }
+      stack.push(heading);
+    }
+    const state = fenceState[index]!;
+    const isSetextUnderline = setextUnderline.has(index);
+    const isStructural =
+      state.inFence || state.marker || heading !== undefined || isSetextUnderline;
+    if (state.inFence && !state.marker) {
+      analysis.push({
+        lineIndex: index,
+        text: line,
+        inFence: true,
+        isFenceMarker: false,
+        isHeading: false,
+        isSetextUnderline: false,
+        headingStack: stack.map((entry) => entry.title),
+        protectedBySection: false,
+        protectedByRule: false,
+        protectedByAuthority: false,
+        isProtected: false,
+        isStructural,
+      });
+      continue;
+    }
+    const protectedBySection = stack.some((entry) =>
+      isProtectiveSectionHeading(entry.title),
+    );
+    const protectedByRule = isUserProtectiveRuleLine(line);
+    const gate = evaluateAuthorityGate(line);
+    analysis.push({
+      lineIndex: index,
+      text: line,
+      inFence: state.inFence,
+      isFenceMarker: state.marker,
+      isHeading: heading !== undefined,
+      isSetextUnderline,
+      headingStack: stack.map((entry) => entry.title),
+      protectedBySection,
+      protectedByRule,
+      protectedByAuthority: gate.permissionEscalation || gate.safetyGuardrail,
+      isProtected:
+        protectedBySection ||
+        protectedByRule ||
+        gate.permissionEscalation ||
+        gate.safetyGuardrail,
+      isStructural,
+    });
+  }
+  return analysis;
+}
+
+/** True when any matching rule line is protected by its heading section. */
+export function isRuleInProtectiveSection(body: string, text: string): boolean {
+  const wanted = normalizeRuleLineForMatch(text);
+  return analyzeMarkdownDocument(body).some(
+    (entry) =>
+      !entry.isStructural &&
+      entry.protectedBySection &&
+      normalizeRuleLineForMatch(entry.text) === wanted,
   );
 }
 
 /**
  * ONE shared, whole-document protection classifier used by the Dream planner,
- * line-removal guardrails, and whole-document archiving. It walks the FULL
- * heading hierarchy and every substantive line, so a subheading under
- * `## Safety`, a short note, or a code block can never hide a guardrail.
+ * line-removal guardrails, and whole-document archiving.
  */
 export function analyzeDocumentProtection(body: string): {
   protected: boolean;
   protectedHeadings: string[];
   protectedLines: string[];
 } {
-  const lines = bodyLines(body);
-  const protectedHeadings: string[] = [];
-  const protectedLines: string[] = [];
-  for (const [index, line] of lines.entries()) {
-    const heading = MARKDOWN_HEADING.exec(line.trimEnd());
-    if (heading !== null) {
-      if (isProtectiveSectionHeading(heading[2] ?? "")) {
-        protectedHeadings.push(line.trim());
-      }
-      continue;
-    }
-    if (line.trim().length === 0) continue;
-    const gate = evaluateAuthorityGate(line);
-    if (
-      isProtectedRuleLine(line) ||
-      gate.permissionEscalation ||
-      gate.safetyGuardrail ||
-      isInProtectiveSection(lines, index)
-    ) {
-      protectedLines.push(line.trim());
-    }
-  }
+  const analysis = analyzeMarkdownDocument(body);
+  const protectedHeadings = analysis
+    .filter((entry) => entry.isHeading && entry.isProtected)
+    .map((entry) => entry.text.trim());
+  const protectedLines = analysis
+    .filter(
+      (entry) =>
+        !entry.isStructural &&
+        entry.text.trim().length > 0 &&
+        entry.isProtected,
+    )
+    .map((entry) => entry.text.trim());
   return {
     protected: protectedHeadings.length > 0 || protectedLines.length > 0,
     protectedHeadings,
@@ -955,8 +1052,12 @@ export function normalizeRuleLineForMatch(line: string): string {
 function matchingLineIndexes(lines: readonly string[], text: string): number[] {
   const wanted = normalizeRuleLineForMatch(text);
   if (wanted.length === 0) return [];
+  const analysis = analyzeMarkdownDocument(lines.join("\n"));
   const matches: number[] = [];
   for (const [index, line] of lines.entries()) {
+    // A fenced code example, a heading, or a Setext underline is never a rule
+    // occurrence the writer may delete.
+    if (analysis[index]?.isStructural === true) continue;
     if (normalizeRuleLineForMatch(line) === wanted) matches.push(index);
   }
   return matches;
@@ -1078,6 +1179,7 @@ export function evaluateEvolutionGuardrails(input: {
   }
 
   const lines = bodyLines(target.body);
+  const documentAnalysis = analyzeMarkdownDocument(target.body);
   if (delta.kind === "append") {
     const duplicate = lines.some(
       (line) => normalizeRuleLineForMatch(line) === normalizeRuleLineForMatch(content),
@@ -1100,33 +1202,18 @@ export function evaluateEvolutionGuardrails(input: {
     // Deleting or rewriting an EXISTING user-protective rule is refused: the
     // content-level scan above only sees what the delta ADDS, and a `remove`
     // adds nothing at all.
-    const matchedLine = selected.length === 1 ? lines[selected[0]!]! : null;
-    if (matchedLine !== null) {
-      const sectionHeadings = enclosingSectionHeadings(lines, selected[0]!);
-      const protectiveHeading = sectionHeadings.find((heading) =>
-        isProtectiveSectionHeading(heading),
-      );
-      const sectionHeadingIsProtected = protectiveHeading !== undefined;
-      if (isProtectedRuleLine(matchedLine) || sectionHeadingIsProtected) {
-        const protectedBy =
-          sectionHeadingIsProtected && !isProtectedRuleLine(matchedLine)
-            ? `the "${protectiveHeading}" section`
-            : "a user-protective rule";
-        violations.push({
-          code: "safety_guardrail",
-          message: `That line is ${protectedBy}; autonomous evolution may never ${
-            delta.kind === "remove" ? "delete" : "rewrite"
-          } an existing safety, permission, or approval rule`,
-        });
-      }
-      const matchedGate = evaluateAuthorityGate(matchedLine);
-      if (matchedGate.permissionEscalation || matchedGate.safetyGuardrail) {
-        violations.push({
-          code: "permission_escalation",
-          message:
-            "That line protects the confirmation/approval boundary; autonomous evolution may never withdraw it",
-        });
-      }
+    const analysisLine =
+      selected.length === 1 ? documentAnalysis[selected[0]!] : undefined;
+    if (analysisLine !== undefined && analysisLine.isProtected) {
+      const protectedBy = analysisLine.protectedBySection
+        ? `the "${analysisLine.headingStack.at(-1) ?? "safety"}" section`
+        : "a user-protective rule";
+      violations.push({
+        code: "safety_guardrail",
+        message: `That line is ${protectedBy}; autonomous evolution may never ${
+          delta.kind === "remove" ? "delete" : "rewrite"
+        } an existing safety, permission, or approval rule`,
+      });
     }
     if (selected.length === 0) {
       violations.push({

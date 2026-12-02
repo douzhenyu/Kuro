@@ -863,6 +863,72 @@ export function commitHashesMatch(full: string, short: string): boolean {
   return full === short || full.startsWith(short) || short.startsWith(full);
 }
 
+/**
+ * Net effect of plain `git revert` chains. Reverting a revert toggles the
+ * original Evolution back to active, so a naive "any revert wins" pass would
+ * leave the Timeline wrong.
+ */
+export function resolvePlainRevertState(
+  reverts: readonly GitPlainRevert[],
+  evolutionCommitHashes: readonly string[],
+): {
+  /** Evolution commit hashes whose net state is reverted. */
+  reverted: Set<string>;
+  /** The last revert commit that left an Evolution reverted. */
+  lastRevertByEvolution: Map<string, string>;
+  /** Evolutions touched by at least one plain revert (including net-active). */
+  touched: Set<string>;
+} {
+  // `gitEvolutionCommits`/`gitPlainReverts` return newest-first; reverse for
+  // chronological toggle order. Never sort by author date: two reverts often
+  // share a second, and arbitrary hash tie-breaking breaks revert chains.
+  const sorted = [...reverts].reverse();
+  const reverted = new Set<string>();
+  const lastRevertByEvolution = new Map<string, string>();
+  const touched = new Set<string>();
+  const revertTargets = new Map<string, string>();
+  const findEvolution = (target: string): string | undefined =>
+    evolutionCommitHashes.find((hash) => commitHashesMatch(hash, target));
+  const findRevertTarget = (target: string): string | undefined => {
+    for (const [revert, original] of revertTargets) {
+      if (commitHashesMatch(revert, target)) return original;
+    }
+    return undefined;
+  };
+  for (const revert of sorted) {
+    const direct = findEvolution(revert.revertsCommit);
+    const original = direct ?? findRevertTarget(revert.revertsCommit);
+    if (original === undefined) continue;
+    touched.add(original);
+    if (direct !== undefined) {
+      reverted.add(original);
+      lastRevertByEvolution.set(original, revert.commitHash);
+    } else if (reverted.has(original)) {
+      reverted.delete(original);
+      lastRevertByEvolution.delete(original);
+    } else {
+      reverted.add(original);
+      lastRevertByEvolution.set(original, revert.commitHash);
+    }
+    revertTargets.set(revert.commitHash, original);
+  }
+  return { reverted, lastRevertByEvolution, touched };
+}
+
+/** True when `ancestor` is an ancestor of (or equal to) `descendant`. */
+export async function gitIsAncestor(
+  cwd: string,
+  ancestor: string,
+  descendant: string,
+): Promise<boolean> {
+  try {
+    await git(cwd, ["merge-base", "--is-ancestor", ancestor, descendant]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Every path one commit touched, in Git's own order. */
 export async function gitCommitPaths(
   cwd: string,

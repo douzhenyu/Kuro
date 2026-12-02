@@ -1868,6 +1868,58 @@ export class RuntimeStore {
     return this.getEvolution(evolutionId) as EvolutionRecord;
   }
 
+  /**
+   * Restores a row to active after a plain `git revert` of a revert proved the
+   * Evolution is net-active again. Used only by Git-history reconciliation.
+   */
+  markEvolutionReapplied(evolutionId: string): EvolutionRecord | null {
+    this.db
+      .prepare(
+        `UPDATE evolutions
+            SET status = 'applied', revert_commit = NULL,
+                rollback_reason = NULL, reverted_at = NULL
+          WHERE id = ?`,
+      )
+      .run(evolutionId);
+    return this.getEvolution(evolutionId);
+  }
+
+  /**
+   * Backfills portable metadata on an already-hydrated row from its Git commit
+   * trailers. Upgraded databases get accurate `origin`/`action`/`archived`
+   * without rewriting history.
+   */
+  backfillEvolutionMetadata(
+    evolutionId: string,
+    input: {
+      origin?: EvolutionOrigin;
+      action?: EvolutionAction;
+      archived?: boolean;
+    },
+  ): EvolutionRecord | null {
+    const current = this.getEvolution(evolutionId);
+    if (current === null) return null;
+    this.db
+      .prepare(
+        `UPDATE evolutions
+            SET origin = ?, action = ?, archived = ?
+          WHERE id = ?`,
+      )
+      .run(
+        input.origin ?? current.origin,
+        input.action ?? current.action,
+        input.archived === undefined
+          ? current.archived
+            ? 1
+            : 0
+          : input.archived
+            ? 1
+            : 0,
+        evolutionId,
+      );
+    return this.getEvolution(evolutionId);
+  }
+
   /** Appends review findings so a rework attempt actually sees them. */
   setTaskAcceptanceCriteria(
     taskId: string,

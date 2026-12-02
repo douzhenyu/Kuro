@@ -1,7 +1,7 @@
 import type { HabitDocument } from "./workspace.ts";
 import type { EvolutionRecord } from "./evolution.ts";
 import {
-  analyzeDocumentProtection,
+  analyzeMarkdownDocument,
   evaluateAuthorityGate,
   isUserProtectiveRuleLine,
   normalizeRuleLineForMatch,
@@ -59,6 +59,8 @@ export interface DreamRunResult {
   activeMissionCount: number;
   scannedRuleCount: number;
   budgetOnlyRuleCount: number;
+  /** True when a Mission became active mid-pass and remaining actions stopped. */
+  deferred: boolean;
   applied: EvolutionRecord[];
   skipped: DreamSkip[];
   failures: { key: string; reason: string }[];
@@ -180,6 +182,8 @@ export interface DreamAnalysisInput {
   relativePaths?: Readonly<Record<string, string>>;
   usage?: readonly {
     habitId: string;
+    /** Per-rule evidence; omitted means a Habit-level fallback. */
+    ruleText?: string | null;
     evidence: DreamRuleEvidence;
   }[];
   /**
@@ -205,8 +209,6 @@ const EMPTY_EVIDENCE: DreamRuleEvidence = {
   contextSnapshotIds: [],
 };
 
-const MARKDOWN_HEADING = /^#{1,6}\s+/;
-const FENCE = /^(```|~~~)/;
 const LIST_MARKER = /^(?:[-*+]|\d+[.)])\s+/;
 
 /**
@@ -234,12 +236,18 @@ export function isDreamProtectedRule(text: string): boolean {
  * identifier such as `foo_bar` must never collide with `foobar`.
  */
 export function normalizeDreamRule(text: string): string {
-  return text
+  // Collapse whitespace OUTSIDE inline code spans only: `` `foo  bar` `` must
+  // never become `` `foo bar` ``. Preserve `*`, `?`, `.`, `/`, `_`, `-`, `:`,
+  // `@`, backticks, and casing, so `*.ts` ≠ `.ts` and camelCase ≠ camelcase.
+  const collapsed = text
+    .split(/(`[^`]*`)/g)
+    .map((part, index) =>
+      index % 2 === 1 ? part : part.replace(/\s+/g, " "),
+    )
+    .join("");
+  return collapsed
     .trim()
     .replace(LIST_MARKER, "")
-    // Preserve `*`, `?`, `.`, `/`, `_`, `-`, `:`, `@`, backticks, and casing:
-    // `*.ts` and `.ts` are different rules, and `camelCase` is not `camelcase`.
-    .replace(/\s+/g, " ")
     .replace(/[.;,，。；：:]+$/u, "")
     .trim();
 }
@@ -351,29 +359,28 @@ function rulesOf(
     const relativePath =
       relativePaths[habit.id] ??
       `habits/${habit.scope}/${habit.id}.md`;
-    const protection = analyzeDocumentProtection(habit.body);
-    const protectedLineTexts = new Set(
-      protection.protectedLines.map((line) => line.trim()),
-    );
-    const documentLineCount = habit.body
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0).length;
-    const bodyLines: { text: string; normalized: string }[] = [];
-    let inFence = false;
-    for (const rawLine of habit.body.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (FENCE.test(line)) {
-        inFence = !inFence;
-        continue;
-      }
-      if (inFence || line.length === 0) continue;
-      if (MARKDOWN_HEADING.test(line)) continue;
+    const analysis = analyzeMarkdownDocument(habit.body);
+    const documentLineCount = analysis.filter(
+      (entry) => entry.text.trim().length > 0,
+    ).length;
+    const bodyLines: {
+      text: string;
+      normalized: string;
+      isProtected: boolean;
+    }[] = [];
+    for (const entry of analysis) {
+      if (entry.isStructural) continue;
+      const line = entry.text.trim();
+      if (line.length === 0) continue;
       const normalized = normalizeDreamRule(line);
       if (normalized.length < MIN_DREAM_RULE_LENGTH) continue;
-      bodyLines.push({ text: line, normalized });
+      bodyLines.push({
+        text: line,
+        normalized,
+        isProtected: entry.isProtected || isDreamProtectedRule(line),
+      });
     }
-    for (const { text, normalized } of bodyLines) {
+    for (const { text, normalized, isProtected } of bodyLines) {
       rules.push({
         habitId: habit.id,
         habitTitle: habit.title,
@@ -383,9 +390,11 @@ function rulesOf(
         locked: false,
         text,
         normalized,
-        evidence: usage.get(habit.id) ?? EMPTY_EVIDENCE,
-        protected:
-          protectedLineTexts.has(text) || isDreamProtectedRule(text),
+        evidence:
+          usage.get(`${habit.id}\u001f${normalized}`) ??
+          usage.get(`${habit.id}\u001f*`) ??
+          EMPTY_EVIDENCE,
+        protected: isProtected,
         documentLineCount,
       });
     }
@@ -415,9 +424,14 @@ interface PendingAction extends Omit<DreamAction, "sequence"> {
  * and the same skips.
  */
 export function analyzeDreamPlan(input: DreamAnalysisInput): DreamPlan {
-  const usage = new Map(
-    (input.usage ?? []).map((entry) => [entry.habitId, entry.evidence] as const),
-  );
+  const usage = new Map<string, DreamRuleEvidence>();
+  for (const entry of input.usage ?? []) {
+    const key =
+      entry.ruleText === undefined || entry.ruleText === null
+        ? `${entry.habitId}\u001f*`
+        : `${entry.habitId}\u001f${normalizeDreamRule(entry.ruleText)}`;
+    usage.set(key, entry.evidence);
+  }
   const rules = rulesOf(input.habits, input.relativePaths ?? {}, usage);
   const skipped: DreamSkip[] = [];
   const actions: PendingAction[] = [];

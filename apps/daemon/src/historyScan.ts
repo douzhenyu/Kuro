@@ -121,6 +121,15 @@ const MAX_DIRECTORY_DEPTH = 6;
 const PREVIEW_TTL_MS = 15 * 60 * 1000;
 const MAX_PREVIEWS = 20;
 
+interface VerifiedRoot {
+  /** The configured path the user named (validated as a real directory). */
+  configuredPath: string;
+  /** Its canonical path, used for ancestry checks. */
+  canonicalPath: string;
+  dev: number;
+  ino: number;
+}
+
 interface ScanPreview {
   id: string;
   source: HistorySource;
@@ -158,8 +167,8 @@ export class HistoryScanService {
   private readonly maxTranscriptBytes: number;
   private readonly maxTranscripts: number;
   private readonly catalogCache = new Map<HistorySource, HistorySourceCatalog>();
-  /** Canonical roots after rejecting a symlinked final component. */
-  private readonly resolvedRoots = new Map<HistorySource, string>();
+  /** Verified root identity after rejecting symlinks and recording (dev, ino). */
+  private readonly verifiedRoots = new Map<HistorySource, VerifiedRoot>();
   /** Opaque transcript id → real path. Never leaves the Daemon. */
   private readonly transcriptPaths = new Map<HistorySource, Map<string, string>>();
   private readonly previews = new Map<string, ScanPreview>();
@@ -188,8 +197,9 @@ export class HistoryScanService {
     if (!consent) throw new HistoryConsentRequiredError();
     // Root validation runs on EVERY catalog/scan, even a cached one: a root
     // swapped for a symlink after discovery must not stay trusted.
-    const root = await assertDirectoryRoot(this.roots[source], source);
-    this.resolvedRoots.set(source, root);
+    const verified = await assertDirectoryRoot(this.roots[source], source);
+    this.verifiedRoots.set(source, verified);
+    const root = verified.canonicalPath;
     const cached = this.catalogCache.get(source);
     if (cached !== undefined) return cached;
     const transcripts: HistoryTranscriptRef[] = [];
@@ -487,15 +497,39 @@ export class HistoryScanService {
   private async readTranscript(
     transcript: HistoryTranscriptRef,
   ): Promise<string> {
-    const root =
-      this.resolvedRoots.get(transcript.source) ?? this.roots[transcript.source];
+    const verified = this.verifiedRoots.get(transcript.source);
+    if (verified === undefined) {
+      throw new HistoryTranscriptNotAllowedError(transcript.id);
+    }
+    const root = verified.canonicalPath;
     const relativePath = this.transcriptPaths.get(transcript.source)?.get(
       transcript.id,
     );
     if (relativePath === undefined) {
       throw new HistoryTranscriptNotAllowedError(transcript.id);
     }
-    const rootReal = await realpath(root);
+    // The configured root and its canonical target must STILL be the same
+    // real directory recorded during discovery: a mid-scan swap to a symlink or
+    // a different inode is refused before any path is opened.
+    const configuredInfo = await lstat(this.roots[transcript.source]).catch(
+      () => null,
+    );
+    const canonicalInfo = await lstat(verified.canonicalPath).catch(() => null);
+    if (
+      configuredInfo === null ||
+      canonicalInfo === null ||
+      configuredInfo.isSymbolicLink() ||
+      canonicalInfo.isSymbolicLink() ||
+      !configuredInfo.isDirectory() ||
+      !canonicalInfo.isDirectory() ||
+      configuredInfo.dev !== verified.dev ||
+      configuredInfo.ino !== verified.ino ||
+      canonicalInfo.dev !== verified.dev ||
+      canonicalInfo.ino !== verified.ino
+    ) {
+      throw new HistoryTranscriptNotAllowedError(transcript.id);
+    }
+    const rootReal = verified.canonicalPath;
     const target = path.resolve(rootReal, ...relativePath.split("/"));
     // 1. Pre-open: every ancestor from the root to the file must be a real
     // directory, and a root-level file directly inside the root is allowed.
@@ -687,19 +721,26 @@ function projectRefsFrom(
 async function assertDirectoryRoot(
   root: string,
   source: HistorySource,
-): Promise<string> {
-  let info;
+): Promise<VerifiedRoot> {
   try {
-    info = await lstat(root);
-  } catch {
-    throw new HistoryRootUnavailableError(source);
-  }
-  if (!info.isDirectory() || info.isSymbolicLink()) {
-    throw new HistoryRootUnavailableError(source);
-  }
-  try {
-    return await realpath(root);
-  } catch {
+    const info = await lstat(root);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new HistoryRootUnavailableError(source);
+    }
+    const canonicalPath = await realpath(root);
+    const canonicalInfo = await lstat(canonicalPath);
+    if (!canonicalInfo.isDirectory() || canonicalInfo.isSymbolicLink()) {
+      throw new HistoryRootUnavailableError(source);
+    }
+    return {
+      configuredPath: root,
+      canonicalPath,
+      dev: canonicalInfo.dev,
+      ino: canonicalInfo.ino,
+    };
+  } catch (error) {
+    if (error instanceof HistoryRootUnavailableError) throw error;
+    // Never let a raw Node ENOENT/EACCES host path escape into HTTP.
     throw new HistoryRootUnavailableError(source);
   }
 }

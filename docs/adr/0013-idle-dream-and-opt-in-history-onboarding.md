@@ -16,6 +16,8 @@ Hard rules:
 - Dream commits participate in ADR-0005's regression auto-rollback: a later Mission whose compiled Context Snapshot actually carried the consolidated Habit, and whose corrective Friction follows the Dream commit, withdraws it automatically. Onboarding seeds are excluded because they are explicit user preferences, not autonomous lessons.
 - A user's manual `git revert` is fed back into the next Dream plan, so the same consolidation is not immediately re-applied.
 
+Dream uses exactly two single-file atomic Home Repo commit primitives: (a) a targeted line delta for multi-rule edits, and (b) a single-file `archived: true` frontmatter transition for whole single-rule Habit archiving. Both are normal `Kuro-Evolution-*` commits and both are reversible with `git revert`; there is never a multi-file rewrite.
+
 `archive` retires a line from active compilation while its full text remains in the reversible commit diff, the commit's `Kuro-Evolution-Rule` trailer, and the Evolution record. Git history is the archive; a second archive document would break the atomic single-document commit shape that makes hydration and rollback reliable.
 
 ## Onboarding history scan is explicit, local-only, and two-phase

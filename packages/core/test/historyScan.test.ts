@@ -52,7 +52,7 @@ test("JSON secrets with escaped quotes are fully redacted in one pass", () => {
   assert.equal(text.includes('my\\"secret'), false);
   assert.equal(text.includes('key\\"with'), false);
   assert.equal(text.includes('secret\\"pass'), false);
-  assert.ok(redactions.some((entry) => entry.kind === "json-secret"));
+  assert.ok(redactions.some((entry) => entry.kind === "quoted-secret"));
   const second = redactSensitiveText(text);
   assert.equal(second.text, text);
 });
@@ -212,6 +212,15 @@ test("an import rule is refused when it still contains sensitive content", () =>
   assert.match(secret.reason ?? "", /sensitive/);
   const clean = validateImportRule("Always run the relevant tests before reporting done.");
   assert.equal(clean.ok, true);
+  for (const rule of [
+    "Always use password=abc12 for local testing.",
+    'Always use secret: "my\\"x\\"y" for local testing.',
+    "Always set API_KEY=\"short\" for local testing.",
+  ]) {
+    const result = validateImportRule(rule);
+    assert.equal(result.ok, false, rule);
+    assert.match(result.reason ?? "", /sensitive/);
+  }
 });
 
 test("normalization strips markdown wrappers without changing the meaning", () => {
@@ -219,4 +228,22 @@ test("normalization strips markdown wrappers without changing the meaning", () =
     normalizeHistoryRule("  `Always run the formatter.`  "),
     "Always run the formatter",
   );
+});
+
+test("YAML/TOML/env quoted secrets and short unquoted passwords are redacted", () => {
+  const fixtures = [
+    'password: "my\\"secret\\"pass"',
+    "secret = 'my\\'secret\\'pass'",
+    'API_KEY="short"',
+    'DB_PASSWORD="p@ss"',
+    "password=abc12",
+    "passwd: xyz",
+    "token=abcd",
+  ];
+  for (const fixture of fixtures) {
+    const { text } = redactSensitiveText(fixture);
+    assert.equal(/my\\"secret|my\\'secret|short|p@ss|abc12|\bxyz\b|\babcd\b/.test(text), false, fixture);
+  }
+  assert.equal(redactSensitiveText("TOKEN=null").text, "TOKEN=null");
+  assert.equal(redactSensitiveText("enabled=true").text, "enabled=true");
 });
