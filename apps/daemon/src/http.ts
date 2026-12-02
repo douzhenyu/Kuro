@@ -12,6 +12,9 @@ import {
   editMissionPlanInputSchema,
   evolutionRevertInputSchema,
   EvolutionGuardrailError,
+  historyImportInputSchema,
+  historyScanInputSchema,
+  historySourceSchema,
   InvalidMissionTransitionError,
   keepMissionBranchInputSchema,
   mergeMissionInputSchema,
@@ -52,6 +55,7 @@ import {
   DocumentDirtyError,
   EvolutionRevertConflictError,
   ExternalSkillsPathConflictError,
+  HabitExistsError,
   HabitNotFoundError,
   HomeRepoSymlinkEscapeError,
   ProjectNotFoundError,
@@ -98,6 +102,15 @@ import {
   ReviewerPermissionError,
 } from "./commander/errors.ts";
 import { EvolutionNotFoundError, type EvolutionService } from "./evolution.ts";
+import type { DreamService } from "./dream.ts";
+import {
+  HistoryImportRejectedError,
+  HistoryRootUnavailableError,
+  HistoryScanDisabledError,
+  HistorySelectionRequiredError,
+  HistoryTranscriptNotAllowedError,
+  type HistoryScanService,
+} from "./historyScan.ts";
 import type { EvolutionEventBus } from "./eventBus.ts";
 import type { MissionPlanService } from "./commander/plan.ts";
 import type { ContinuityRunner } from "./continuityRunner.ts";
@@ -132,6 +145,10 @@ export interface HttpDependencies {
   evolution: EvolutionService;
   /** Live Evolution events for the Desktop micro-notice. */
   evolutionBus: EvolutionEventBus;
+  /** Slow-cadence idle Dream consolidation (Issue #10). */
+  dream: DreamService;
+  /** Explicitly opt-in local history-scan onboarding (Issue #10). */
+  onboarding: HistoryScanService;
   descriptors: readonly HarnessDescriptor[];
   bus: MissionEventBus;
   stateDbPath: string;
@@ -233,6 +250,24 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof EvolutionNotRevertibleError) {
       return jsonError(c, 409, "evolution_not_revertible", error.message);
+    }
+    if (error instanceof HabitExistsError) {
+      return jsonError(c, 409, "habit_exists", error.message);
+    }
+    if (error instanceof HistoryScanDisabledError) {
+      return jsonError(c, 403, "history_scan_disabled", error.message);
+    }
+    if (error instanceof HistoryRootUnavailableError) {
+      return jsonError(c, 404, "history_root_unavailable", error.message);
+    }
+    if (error instanceof HistorySelectionRequiredError) {
+      return jsonError(c, 400, "history_selection_required", error.message);
+    }
+    if (error instanceof HistoryTranscriptNotAllowedError) {
+      return jsonError(c, 403, "history_transcript_not_allowed", error.message);
+    }
+    if (error instanceof HistoryImportRejectedError) {
+      return jsonError(c, 400, "history_import_rejected", error.message);
     }
     if (error instanceof ProjectNoteNotFoundError) {
       return jsonError(c, 404, "project_note_not_found", error.message);
@@ -1198,6 +1233,56 @@ export function createHttpApp(deps: HttpDependencies): Hono {
       },
     );
     return c.json({ evolution });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Idle Dream consolidation (slow cadence, Issue #10)
+  // ---------------------------------------------------------------------------
+
+  app.get("/api/dream", (c) => c.json({ dream: deps.dream.status() }));
+
+  // An explicit human invocation. It still writes only the Home Repo, so it can
+  // never block an active Mission; the control token makes it a human action.
+  app.post("/api/dream/run", async (c) => {
+    const unauthorized = requireControl(c);
+    if (unauthorized !== null) return unauthorized;
+    const result = await deps.dream.run({ force: true, triggeredBy: "manual" });
+    return c.json({ dream: deps.dream.status(), result });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Opt-in local history-scan onboarding (Issue #10)
+  // ---------------------------------------------------------------------------
+
+  // METADATA ONLY. Discovery never reads a transcript, and it only runs because
+  // the user opened the onboarding view and asked for this source.
+  app.get("/api/onboarding/history", async (c) => {
+    const parsedSource = historySourceSchema.safeParse(c.req.query("source"));
+    if (!parsedSource.success) {
+      return jsonError(
+        c,
+        400,
+        "validation_error",
+        "Query parameter `source` must be claude or codex",
+      );
+    }
+    return c.json({ catalog: await deps.onboarding.catalog(parsedSource.data) });
+  });
+
+  // Reads and redacts ONLY the transcripts named in the body.
+  app.post("/api/onboarding/history/scan", async (c) => {
+    const parsed = await readJson(c, historyScanInputSchema);
+    if (!parsed.ok) return parsed.response;
+    return c.json({ scan: await deps.onboarding.scan(parsed.data) });
+  });
+
+  // A Home Repo write is human authority: the same control token as a revert.
+  app.post("/api/onboarding/history/import", async (c) => {
+    const unauthorized = requireControl(c);
+    if (unauthorized !== null) return unauthorized;
+    const parsed = await readJson(c, historyImportInputSchema);
+    if (!parsed.ok) return parsed.response;
+    return c.json(await deps.onboarding.import(parsed.data.candidates));
   });
 
   app.get("/api/missions/:missionId/events", async (c) => {

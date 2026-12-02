@@ -22,6 +22,8 @@ import {
 } from "./commander/worktree.ts";
 import { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
 import { EvolutionService } from "./evolution.ts";
+import { DreamService } from "./dream.ts";
+import { HistoryScanService } from "./historyScan.ts";
 import { gitEnclosingRepository } from "./git.ts";
 import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
 import { LocalHarnessDiscovery } from "./harness/discovery.ts";
@@ -88,6 +90,22 @@ export interface CreateDaemonOptions {
   evolutionReflection?: boolean;
   /** Wall-clock bound on one reflection turn (default 120s). */
   reflectionTimeoutMs?: number;
+  /**
+   * Idle `Dream` consolidation (Issue #10). On by default: it runs asynchronously
+   * on a slow cadence and only when no Mission is in flight.
+   */
+  idleDream?: boolean;
+  /** Slow cadence between idle Dream passes (default 30 minutes). */
+  dreamIntervalMs?: number;
+  /** Max atomic commits one Dream pass may create (default 8). */
+  dreamMaxActions?: number;
+  /**
+   * Opt-in local history-scan onboarding. The roots are configurable for
+   * deterministic tests; NOTHING is read until the user explicitly scans.
+   */
+  historyScan?: boolean;
+  historyClaudeRoot?: string;
+  historyCodexRoot?: string;
   /** Daemon-enforced cap on automatic Reviewer rework attempts. */
   maxReworkAttempts?: number;
   /**
@@ -138,6 +156,8 @@ export class KuroDaemon {
   readonly bus: MissionEventBus;
   readonly evolutionBus: EvolutionEventBus;
   readonly evolution: EvolutionService;
+  readonly dream: DreamService;
+  readonly onboarding: HistoryScanService;
   readonly app: Hono;
   readonly descriptors: readonly HarnessDescriptor[];
   readonly adapters: HarnessAdapterRegistry;
@@ -175,6 +195,8 @@ export class KuroDaemon {
     leaderChannels: LeaderInterjectionChannels;
     evolutionBus: EvolutionEventBus;
     evolution: EvolutionService;
+    dream: DreamService;
+    onboarding: HistoryScanService;
     adapters: HarnessAdapterRegistry;
     descriptors: readonly HarnessDescriptor[];
     recovery: InterruptedRecoverySummary;
@@ -199,6 +221,8 @@ export class KuroDaemon {
     this.leaderChannels = params.leaderChannels;
     this.evolutionBus = params.evolutionBus;
     this.evolution = params.evolution;
+    this.dream = params.dream;
+    this.onboarding = params.onboarding;
     this.adapters = params.adapters;
     this.descriptors = params.descriptors;
     this.recovery = params.recovery;
@@ -217,6 +241,8 @@ export class KuroDaemon {
       descriptors: this.descriptors,
       evolution: this.evolution,
       evolutionBus: this.evolutionBus,
+      dream: this.dream,
+      onboarding: this.onboarding,
       bus: this.bus,
       stateDbPath: this.paths.stateDbPath,
       allowedOrigins: this.paths.allowedOrigins,
@@ -365,6 +391,10 @@ export class KuroDaemon {
     // it is aborted and drained BEFORE SQLite is released.
     this.evolution.shutdown();
     await this.evolution.settledAll();
+    // An idle Dream pass writes the Home Repo, so it is drained before the store
+    // (and the event bus) is released.
+    this.dream.shutdown();
+    await this.dream.settledAll();
     this.bus.clear();
     this.evolutionBus.clear();
     // The published control token is live authority for the running Daemon only:
@@ -706,6 +736,40 @@ export async function createDaemon(
     });
     evolution.start();
 
+    // Slow-cadence idle consolidation (Issue #10). Its timer is unref'd and its
+    // first pass is deferred by one interval, so a boot never scans or writes.
+    const dream = new DreamService({
+      store,
+      homeRepo,
+      bus: evolutionBus,
+      idFactory: options.idFactory,
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.idleDream !== undefined ? { enabled: options.idleDream } : {}),
+      ...(options.dreamIntervalMs !== undefined
+        ? { intervalMs: options.dreamIntervalMs }
+        : {}),
+      ...(options.dreamMaxActions !== undefined
+        ? { maxActions: options.dreamMaxActions }
+        : {}),
+    });
+    dream.start();
+    // The opt-in local history scanner. It holds only root paths here; no
+    // transcript is read (or even listed) until an explicit API call.
+    const onboarding = new HistoryScanService({
+      store,
+      homeRepo,
+      bus: evolutionBus,
+      ...(options.historyClaudeRoot !== undefined
+        ? { claudeRoot: options.historyClaudeRoot }
+        : {}),
+      ...(options.historyCodexRoot !== undefined
+        ? { codexRoot: options.historyCodexRoot }
+        : {}),
+      ...(options.historyScan !== undefined ? { enabled: options.historyScan } : {}),
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.idFactory ? { idFactory: options.idFactory } : {}),
+    });
+
     daemon = new KuroDaemon({
       paths,
       homeRepo,
@@ -726,6 +790,8 @@ export async function createDaemon(
       leaderChannels,
       evolutionBus,
       evolution,
+      dream,
+      onboarding,
       adapters,
       descriptors,
       recovery,

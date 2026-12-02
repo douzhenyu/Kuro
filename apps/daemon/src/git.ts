@@ -664,6 +664,12 @@ export interface GitEvolutionCommit {
   projectId: string | null;
   /** The `Kuro-Evolution-Signal` trailer (a core `EvolutionSignal`). */
   signal: string | null;
+  /** The cadence trailer (a core `EvolutionOrigin`), null for legacy commits. */
+  origin: string | null;
+  /** The action trailer (a core `EvolutionAction`), null for legacy commits. */
+  action: string | null;
+  /** The single rule line a Dream/onboarding commit touched, when recorded. */
+  rule: string | null;
   /** The exact ISO instant the Evolution was applied (author date is seconds). */
   appliedAt: string | null;
   /** The exact ISO instant a revert happened. */
@@ -767,6 +773,9 @@ export async function gitEvolutionCommits(
       missionId: trailers.Mission?.trim() || null,
       projectId: trailers.Project?.trim() || null,
       signal: trailers.Signal?.trim() || null,
+      origin: trailers.Origin?.trim() || null,
+      action: trailers.Action?.trim() || null,
+      rule: trailers.Rule?.trim() || null,
       appliedAt: trailers["Applied-At"]?.trim() || null,
       revertedAt: trailers["Reverted-At"]?.trim() || null,
       title: trailers.Title?.trim() || null,

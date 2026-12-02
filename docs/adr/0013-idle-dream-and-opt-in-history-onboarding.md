@@ -1,0 +1,37 @@
+# Deterministic idle Dream consolidation and opt-in local history onboarding
+
+Kuro's slow cadence (ADR-0005) and first-run bootstrap need a design that is both autonomous and forensic. Two decisions follow from the existing guardrail model:
+
+## Idle Dream is a deterministic Home Repo policy, not a free-form model rewrite
+
+`@kuro/core` owns the consolidation policy. `analyzeDreamPlan()` reads Habit documents plus persisted `Context Snapshot` provenance and `Friction`, then proposes exactly three action shapes: `merge` (remove one duplicate line), `resolve-conflict` (remove the losing side of a direct polarity contradiction), and `archive` (remove one line that opens with an explicit deprecation marker). The Daemon applies each action through the existing single-line Evolution write boundary, so a full-file rewrite is structurally impossible.
+
+Hard rules:
+
+- `locked` Habit documents are skipped before a rule is read.
+- User-protective lines (approval, permissions, safety, destructive-action prohibitions) are never targets.
+- Runtime Context Budget exclusion (`excludedRuleIds`) is only reported. It is never a reason to archive a rule; low frequency alone never deletes knowledge.
+- A pass is admitted only when no Mission is in flight. A manual trigger may bypass the idle check because it writes only the separate Home Repo, and `HomeRepo` serializes its Git writes.
+- Each action is one atomic `Kuro-Evolution-*` commit with `Origin: dream` and `Action: merge|resolve-conflict|archive`, so the Evolution Timeline lists it and one-click `git revert` restores it.
+
+`archive` retires a line from active compilation while its full text remains in the reversible commit diff, the commit's `Kuro-Evolution-Rule` trailer, and the Evolution record. Git history is the archive; a second archive document would break the atomic single-document commit shape that makes hydration and rollback reliable.
+
+## Onboarding history scan is explicit, local-only, and two-phase
+
+Nothing under `~/.claude` or `~/.codex` is listed or read at Daemon or Desktop startup. The service holds only root paths until an HTTP request names a source. Discovery returns metadata only; a scan reads only the selected `.jsonl` files, and every message is redacted before candidate extraction. Candidates carry redaction notices and source attribution into an explicit preview; only ticked candidates are imported.
+
+Import re-runs redaction and the authority gate on each rule, so a tampered client cannot smuggle a secret or an escalation into the Home Repo. Each imported preference becomes a new Habit committed atomically with `Origin: onboarding` and `Action: seed`, which is inspectable and reversible in the same Timeline.
+
+## Considered Options
+
+- **Model-driven Dream rewrite** — closer to "the model audits knowledge", but non-deterministic, hard to review, and unnecessary: deduplication, polarity contradiction, and explicit deprecation are mechanically decidable.
+- **Archive into a second `habits/archive/` document** — preserves text in a dedicated file, but each action would touch two paths, breaking the one-document atomic commit that hydration and `git revert` rely on.
+- **Auto-scan history on first boot** — better demo, but reads private transcripts without consent and violates the opt-in boundary.
+- **Import un-redacted transcript text and redact on display** — a raw secret would cross the process/UI boundary; redaction must happen before extraction and before any preview or write.
+
+## Consequences
+
+- Dream cannot be prompted into deleting a useful low-frequency rule; the worst case of an idle pass is a reviewable, revertible duplicate/contradiction/archive commit.
+- Dream and onboarding records use `missionId: "dream" | "onboarding"` and `projectId: "global"` sentinels, because they are global knowledge maintenance rather than Mission outcomes.
+- Regression auto-rollback only considers `origin: "reflection"` records; a later Mission's friction can never withdraw a Dream consolidation or an onboarding seed.
+- The local history roots are Daemon options, so deterministic tests point them at fixtures and the real user roots are never touched.

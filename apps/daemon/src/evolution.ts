@@ -5,8 +5,10 @@ import {
   type AgentDefinition,
   type ContextSnapshotRecord,
   type DiffLine,
+  type EvolutionAction,
   type EvolutionDelta,
   type EvolutionEvidence,
+  type EvolutionOrigin,
   type EvolutionInspection,
   type EvolutionRecord,
   type EvolutionReflection,
@@ -22,7 +24,9 @@ import {
 } from "@kuro/core";
 import {
   authorityImpactViolation,
+  EVOLUTION_ACTIONS,
   EVOLUTION_AUTHORITY_IMPACTS,
+  EVOLUTION_ORIGINS,
   EVOLUTION_SIGNALS,
   EvolutionGuardrailError,
   parseFrontmatter,
@@ -307,7 +311,9 @@ export class EvolutionService {
         : "title" in document
           ? document.title
           : document.name;
-    const delta = deriveDeltaFromPatch(patch, commit.title ?? commit.subject);
+    const origin = evolutionOriginFromTrailer(commit);
+    const action = evolutionActionFromTrailer(commit);
+    const delta = deriveDeltaFromCommit(commit, action, patch, commit.title ?? commit.subject);
     // Normalized to a UTC ISO instant: `appliedAt` is compared as a STRING
     // against Mission timestamps, so a `+08:00` author date must not slip in.
     const appliedAt =
@@ -331,7 +337,8 @@ export class EvolutionService {
       targetId: target.id,
       targetTitle,
       targetPath: relativePath,
-      action: "update",
+      origin,
+      action,
       title,
       signal: evolutionSignalFromTrailer(commit),
       rationale: `Recovered from Home Repo commit ${commit.commitHash.slice(0, 7)}: the runtime store had no record of this evolution.`,
@@ -530,6 +537,10 @@ export class EvolutionService {
     );
     for (const evolution of applied) {
       if (this.shuttingDown) return [];
+      // Dream consolidation and onboarding seeds are not post-Mission lessons;
+      // a later Mission's friction must never auto-revert them. Their own
+      // one-click rollback stays available in the Timeline.
+      if (evolution.origin !== "reflection") continue;
       if (this.store.getEvolution(evolution.id)?.status !== "applied") continue;
       const evidence = this.findRegressionEvidence(evolution);
       if (evidence === null) continue;
@@ -743,6 +754,7 @@ export class EvolutionService {
         targetId: reflection.target.id,
         targetTitle: applied.targetTitle,
         targetPath: applied.relativePath,
+        origin: "reflection",
         action: "update",
         title,
         signal,
@@ -1105,6 +1117,44 @@ function isoInstant(value: string | null): string | null {
   if (value === null) return null;
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+/** The recorded origin trailer, or `reflection` for a legacy commit. */
+function evolutionOriginFromTrailer(
+  commit: GitEvolutionCommit,
+): EvolutionOrigin {
+  return EVOLUTION_ORIGINS.includes(commit.origin as EvolutionOrigin)
+    ? (commit.origin as EvolutionOrigin)
+    : "reflection";
+}
+
+/** The recorded action trailer, or `update` for a legacy commit. */
+function evolutionActionFromTrailer(
+  commit: GitEvolutionCommit,
+): EvolutionAction {
+  return EVOLUTION_ACTIONS.includes(commit.action as EvolutionAction)
+    ? (commit.action as EvolutionAction)
+    : "update";
+}
+
+/**
+ * The delta an Evolution commit performed. A Dream/onboarding commit records
+ * the exact rule line it touched as a trailer, so hydration never has to guess
+ * from a diff that also contains YAML frontmatter.
+ */
+function deriveDeltaFromCommit(
+  commit: GitEvolutionCommit,
+  action: EvolutionAction,
+  patch: string,
+  fallbackTitle: string,
+): EvolutionDelta {
+  const rule = commit.rule?.trim() ?? "";
+  if (rule.length > 0) {
+    return action === "seed"
+      ? { kind: "append", target: null, content: rule }
+      : { kind: "remove", target: rule, content: null };
+  }
+  return deriveDeltaFromPatch(patch, fallbackTitle);
 }
 
 /** The delta an Evolution commit performed, derived from its own diff. */

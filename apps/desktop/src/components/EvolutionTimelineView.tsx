@@ -8,6 +8,8 @@ import {
   History,
   Lock,
   LockOpen,
+  MoonStar,
+  Play,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -17,6 +19,7 @@ import {
 import { estimateTokens } from "@kuro/core";
 import type {
   AgentDefinition,
+  DreamStatus,
   EvolutionInspection,
   EvolutionRecord,
   HabitDocument,
@@ -27,6 +30,8 @@ import type { KuroApiClient } from "../lib/api";
 import {
   describeEvolutionAttribution,
   describeEvolutionError,
+  evolutionActionLabel,
+  evolutionOriginLabel,
   evolutionSignalLabel,
   evolutionStatusLabel,
   evolutionTargetLock,
@@ -51,6 +56,10 @@ interface EvolutionTimelineViewProps {
   onRefresh: () => void;
   onRevert: (evolution: EvolutionRecord) => void;
   onToggleLock: (evolution: EvolutionRecord) => void;
+  /** Slow-cadence idle Dream status; omitted by a focused unit test. */
+  dream?: DreamStatus | null;
+  dreamRunning?: boolean;
+  onRunDream?: () => void;
 }
 
 /**
@@ -70,6 +79,9 @@ export function EvolutionTimelineView({
   onRefresh,
   onRevert,
   onToggleLock,
+  dream = null,
+  dreamRunning = false,
+  onRunDream,
 }: EvolutionTimelineViewProps) {
   const [filter, setFilter] = useState<EvolutionFilter>("all");
   const [selectedId, setSelectedId] = useState<string>(evolutions[0]?.id ?? "");
@@ -210,6 +222,59 @@ export function EvolutionTimelineView({
         />
       </div>
 
+      {dream !== null && (
+        <div
+          data-testid="dream-status-strip"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#ECECE9] bg-white px-6 py-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[#515155]">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D1D1F]">
+              <MoonStar className="h-3.5 w-3.5 text-[#6366F1]" />
+              空闲 Dream 整合
+            </span>
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                dream.enabled
+                  ? dream.idle
+                    ? "bg-[#ECFDF5] text-[#065F46]"
+                    : "bg-[#FFFBEB] text-[#92400E]"
+                  : "bg-[#F4F4F2] text-[#6E6E73]",
+              )}
+            >
+              {!dream.enabled
+                ? "已关闭"
+                : dreamRunning
+                  ? "整合中…"
+                  : dream.idle
+                    ? "空闲，可整合"
+                    : `${dream.activeMissionCount} 个 Mission 进行中，已暂缓`}
+            </span>
+            <span className="text-[#86868B]">
+              节奏：空闲触发 · 合并重复 / 消解冲突 / 归档过时
+            </span>
+            {dream.lastRun !== null && (
+              <span className="text-[#86868B]">
+                上次：{dream.lastRun.status === "skipped" ? "暂缓" : `提交 ${dream.lastRun.applied.length} 条`}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onRunDream}
+            disabled={dreamRunning || !dream.enabled}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E6E6E3] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#515155] transition-colors hover:bg-[#F5F5F3] hover:text-[#1D1D1F] disabled:opacity-50"
+          >
+            {dreamRunning ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
+            <span>立即整合</span>
+          </button>
+        </div>
+      )}
+
       {error !== null && (
         <div className="flex shrink-0 items-center gap-2 border-b border-[#FECACA] bg-[#FEF2F2] px-6 py-2 text-[12px] text-[#B91C1C]">
           <AlertCircle className="h-4 w-4 shrink-0" />
@@ -262,7 +327,21 @@ export function EvolutionTimelineView({
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <StatusPill status={evolution.status} />
+                    <span className="flex items-center gap-1.5">
+                      <StatusPill status={evolution.status} />
+                      {evolution.origin !== "reflection" && (
+                        <span
+                          className={cn(
+                            "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                            evolution.origin === "dream"
+                              ? "bg-[#EEF2FF] text-[#4338CA]"
+                              : "bg-[#F0FDF4] text-[#166534]",
+                          )}
+                        >
+                          {evolutionOriginLabel(evolution.origin)}
+                        </span>
+                      )}
+                    </span>
                     <span className="font-mono text-[10.5px] text-[#86868B]">
                       {shortCommit(evolution.commitHash)}
                     </span>
@@ -310,6 +389,12 @@ export function EvolutionTimelineView({
                 <StatusPill status={selected.status} />
                 <span className="rounded-full bg-[#F4F4F2] px-2 py-0.5 text-[10.5px] font-medium text-[#515155]">
                   {evolutionSignalLabel(selected.signal)}
+                </span>
+                <span className="rounded-full bg-[#EEF2FF] px-2 py-0.5 text-[10.5px] font-medium text-[#4338CA]">
+                  {evolutionOriginLabel(selected.origin)}
+                </span>
+                <span className="rounded-full bg-[#F0FDF4] px-2 py-0.5 text-[10.5px] font-medium text-[#166534]">
+                  {evolutionActionLabel(selected.action)}
                 </span>
                 <span className="font-mono text-[11px] text-[#86868B]">
                   commit {shortCommit(selected.commitHash)}
@@ -390,8 +475,8 @@ export function EvolutionTimelineView({
                     <FileDiff className="h-3.5 w-3.5 text-[#2563EB]" />
                     2. Home Repo Git Commit
                   </span>
-                  <span className="rounded bg-[#F4F4F2] px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-[#515155]">
-                    {selected.delta.kind}
+                  <span className="rounded bg-[#F4F4F2] px-1.5 py-0.5 text-[10.5px] uppercase text-[#515155]">
+                    {evolutionActionLabel(selected.action)}
                   </span>
                 </div>
 

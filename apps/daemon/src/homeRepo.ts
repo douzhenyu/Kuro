@@ -35,8 +35,10 @@ import type {
   AgentInput,
   DiffLine,
   DuplicateAgentInput,
+  EvolutionAction,
   EvolutionAuthorityImpact,
   EvolutionDelta,
+  EvolutionOrigin,
   EvolutionSignal,
   EvolutionTargetDocument,
   EvolutionTargetKind,
@@ -56,7 +58,12 @@ import type {
   UpdateProjectBindingInput,
   UpdateSquadInput,
 } from "@kuro/core";
-import { EvolutionGuardrailError, planEvolutionDelta } from "@kuro/core";
+import {
+  evaluateAuthorityGate,
+  EvolutionGuardrailError,
+  MAX_EVOLUTION_RULE_LENGTH,
+  planEvolutionDelta,
+} from "@kuro/core";
 import { parseDocument, parseMarkdownFrontmatter, serializeDocument } from "./documents.ts";
 import { InvalidDocumentError } from "./documents.ts";
 import {
@@ -434,8 +441,13 @@ function evolutionCommitMessage(
     `Kuro-Evolution-Title: ${subject}`,
     `Kuro-Evolution-Target: ${commitTrailerValue(`${target.kind}:${target.id}`)}`,
     `Kuro-Evolution-Signal: ${commitTrailerValue(input.signal)}`,
+    `Kuro-Evolution-Origin: ${commitTrailerValue(input.origin ?? "reflection")}`,
+    `Kuro-Evolution-Action: ${commitTrailerValue(input.action ?? "update")}`,
     `Kuro-Evolution-Applied-At: ${commitTrailerValue(input.appliedAt)}`,
   ];
+  if (input.ruleText !== null && input.ruleText !== undefined) {
+    lines.push(`Kuro-Evolution-Rule: ${commitTrailerValue(input.ruleText)}`);
+  }
   if (input.frictionIds.length > 0) {
     lines.push(
       `Kuro-Evolution-Friction: ${commitTrailerValue(input.frictionIds.join(","))}`,
@@ -447,6 +459,36 @@ function evolutionCommitMessage(
     );
   }
   return lines.join("\n");
+}
+
+/** The commit message of one onboarding-seeded Habit. */
+function seedHabitCommitMessage(
+  input: SeedHabitInput,
+  relativePath: string,
+): string {
+  const subject = commitTrailerValue(`Habit: ${input.title}`).slice(0, 160);
+  return [
+    `evolution(habit): ${subject}`,
+    "",
+    `Onboarding seed from local ${commitTrailerValue(input.source)} history (${relativePath}).`,
+    `Candidate ${commitTrailerValue(input.candidateId)} from transcript ${commitTrailerValue(input.transcriptId)}.`,
+    "",
+    `Kuro-Evolution-Id: ${commitTrailerValue(input.evolutionId)}`,
+    `Kuro-Evolution-Mission: onboarding`,
+    // Onboarding is global knowledge, not a Kuro Project binding. The local
+    // history project is attribution, not the record's `projectId`.
+    `Kuro-Evolution-Project: global`,
+    `Kuro-Evolution-Title: ${subject}`,
+    `Kuro-Evolution-Target: ${commitTrailerValue(`habit:${slugifyDocumentId(input.habitId)}`)}`,
+    `Kuro-Evolution-Signal: onboarding-import`,
+    `Kuro-Evolution-Origin: onboarding`,
+    `Kuro-Evolution-Action: seed`,
+    `Kuro-Evolution-Applied-At: ${commitTrailerValue(input.appliedAt)}`,
+    `Kuro-Evolution-Rule: ${commitTrailerValue(input.rule)}`,
+    `Kuro-Evolution-History-Source: ${commitTrailerValue(input.source)}`,
+    `Kuro-Evolution-History-Project: ${commitTrailerValue(input.projectId)}`,
+    `Kuro-Evolution-Redactions: ${commitTrailerValue(input.redactions.join(",") || "none")}`,
+  ].join("\n");
 }
 
 export class ProjectPathNotRepositoryError extends Error {
@@ -547,6 +589,16 @@ export class HabitNotFoundError extends Error {
 }
 
 /** A create request would overwrite an existing document. */
+export class HabitExistsError extends Error {
+  readonly habitId: string;
+
+  constructor(habitId: string) {
+    super(`Habit already exists: ${habitId}`);
+    this.name = "HabitExistsError";
+    this.habitId = habitId;
+  }
+}
+
 export class AgentExistsError extends Error {
   readonly agentId: string;
 
@@ -762,6 +814,15 @@ export interface ApplyEvolutionInput {
   appliedAt: string;
   /** The observed outcome signal the reflection attributed this delta to. */
   signal: EvolutionSignal;
+  /** Which cadence produced this commit (default: post-Mission reflection). */
+  origin?: EvolutionOrigin;
+  /** Which atomic action this commit performed (default: `update`). */
+  action?: EvolutionAction;
+  /**
+   * The exact rule line a Dream/onboarding commit targets. Written as a trailer
+   * so a boot can rebuild the Timeline row from the commit alone.
+   */
+  ruleText?: string | null;
   /**
    * The model's declared authority impact (the reflection contract). The write
    * boundary enforces it exactly like `EvolutionService` does, so no caller can
@@ -794,6 +855,34 @@ export interface RevertEvolutionResult {
   baseCommit: string;
   /** The revert commit Git created. */
   commitHash: string;
+}
+
+/** One onboarding-seeded Habit: a NEW document created from a redacted finding. */
+export interface SeedHabitInput {
+  /** The Evolution id recorded for this seed commit. */
+  evolutionId: string;
+  habitId: string;
+  title: string;
+  /** The single redacted rule line that becomes the Habit body. */
+  rule: string;
+  scope?: "global" | "project";
+  priority?: "normal" | "high";
+  locked?: boolean;
+  tags?: readonly string[];
+  /** Attribution trailers: a local history source, never an absolute path. */
+  source: string;
+  projectId: string;
+  transcriptId: string;
+  candidateId: string;
+  redactions: readonly string[];
+  appliedAt: string;
+}
+
+export interface SeedHabitResult {
+  baseCommit: string;
+  commitHash: string;
+  relativePath: string;
+  habit: HabitDocument;
 }
 
 export interface RegisterProjectOptions {
@@ -1634,6 +1723,105 @@ export class HomeRepo {
     input: ApplyEvolutionInput,
   ): Promise<ApplyEvolutionResult> {
     return this.enqueueWrite(() => this.applyEvolutionUnlocked(input));
+  }
+
+  /**
+   * Creates ONE new Habit document from an explicitly selected onboarding
+   * finding and commits it atomically. The same guardrail boundary as an
+   * Evolution applies: a rule that escalates permissions or weakens oversight
+   * is refused before a byte is written, and the commit is a normal
+   * `Kuro-Evolution-*` commit so the Timeline can inspect and revert it.
+   */
+  async seedHabit(input: SeedHabitInput): Promise<SeedHabitResult> {
+    return this.enqueueWrite(() => this.seedHabitUnlocked(input));
+  }
+
+  private async seedHabitUnlocked(
+    input: SeedHabitInput,
+  ): Promise<SeedHabitResult> {
+    const habitId = slugifyDocumentId(input.habitId).slice(
+      0,
+      MAX_DOCUMENT_ID_LENGTH,
+    );
+    if (habitId.length === 0) {
+      throw new Error("A seeded Habit needs a non-empty document id");
+    }
+    const rule = input.rule.trim();
+    if (rule.length === 0 || rule.length > MAX_EVOLUTION_RULE_LENGTH) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "full_file_rewrite",
+          message: `A seeded Habit rule must be one line of at most ${MAX_EVOLUTION_RULE_LENGTH} characters`,
+        },
+      ]);
+    }
+    if (/[\r\n]/.test(rule)) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "full_file_rewrite",
+          message:
+            "A seeded Habit is one durable rule line, never a multi-line document",
+        },
+      ]);
+    }
+    const gate = evaluateAuthorityGate(`${input.title}\n${rule}`);
+    if (gate.permissionEscalation || gate.safetyGuardrail) {
+      throw new EvolutionGuardrailError([
+        {
+          code: gate.permissionEscalation
+            ? "permission_escalation"
+            : "safety_guardrail",
+          message:
+            "An onboarding import may never write a rule that changes permissions or weakens human oversight",
+        },
+      ]);
+    }
+    const scope = input.scope ?? "global";
+    const relativePath = `habits/${scope}/${habitId}.md`;
+    const target = path.join(this.path, relativePath);
+    if (await pathEntryExists(target)) {
+      throw new HabitExistsError(habitId);
+    }
+    const frontmatter: HabitFrontmatter = {
+      id: habitId,
+      title: input.title.trim().slice(0, MAX_DOCUMENT_NAME_LENGTH),
+      scope,
+      priority: input.priority ?? "normal",
+      locked: input.locked ?? false,
+      tags: [...new Set(input.tags ?? [])].slice(0, 8),
+    };
+    const content = serializeDocument(
+      { ...frontmatter },
+      rule,
+    );
+    assertAssembledDocument(target, content, habitFrontmatterSchema);
+    const baseCommit = await gitHead(this.path);
+    await this.transact(
+      [{ kind: "write", relativePath, content }],
+      seedHabitCommitMessage(input, relativePath),
+    );
+    const commitHash = await gitHead(this.path);
+    if (commitHash === null || commitHash === baseCommit) {
+      throw new Error(
+        `Seeded Habit commit did not change the Home Repo HEAD (${relativePath})`,
+      );
+    }
+    const documents = await this.readDocumentFiles(
+      "habits",
+      habitFrontmatterSchema,
+    );
+    const document = documents.find((entry) => entry.relativePath === relativePath);
+    return {
+      baseCommit: baseCommit ?? commitHash,
+      commitHash,
+      relativePath,
+      habit: {
+        ...(document?.data ?? frontmatter),
+        body: document?.body ?? rule,
+        rawMarkdown: document?.raw ?? content,
+        revision: contentRevision(document?.raw ?? content),
+      },
+    };
   }
 
   /** Locks or unlocks a reusable Agent document (same rules as a Habit lock). */

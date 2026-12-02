@@ -14,6 +14,35 @@ import type { FrictionRecord } from "./mission.ts";
  * the tests all judge a proposed delta with exactly the same rules.
  */
 
+/**
+ * The cadence that produced an Evolution (Issue #10). `reflection` is the
+ * fast post-Mission pass, `dream` is the slow idle consolidation pass, and
+ * `onboarding` is a user-approved seed from an explicitly selected local
+ * history scan.
+ */
+export const EVOLUTION_ORIGINS = ["reflection", "dream", "onboarding"] as const;
+
+export type EvolutionOrigin = (typeof EVOLUTION_ORIGINS)[number];
+
+export const evolutionOriginSchema = z.enum(EVOLUTION_ORIGINS);
+
+/**
+ * The kind of atomic Home Repo edit an Evolution performed. `update` is the
+ * post-Mission reflection; `merge`, `resolve-conflict`, and `archive` are idle
+ * Dream actions; `seed` is an onboarding-imported Habit.
+ */
+export const EVOLUTION_ACTIONS = [
+  "update",
+  "merge",
+  "resolve-conflict",
+  "archive",
+  "seed",
+] as const;
+
+export type EvolutionAction = (typeof EVOLUTION_ACTIONS)[number];
+
+export const evolutionActionSchema = z.enum(EVOLUTION_ACTIONS);
+
 /** Which kind of Home Repo knowledge an Evolution may refine. */
 export const EVOLUTION_TARGET_KINDS = ["habit", "agent"] as const;
 
@@ -71,6 +100,10 @@ export const EVOLUTION_SIGNALS = [
   "review-rejection",
   "manual-revert",
   "friction",
+  // Slow-cadence consolidation and an explicitly approved local-history seed
+  // are outcome signals in their own right (Issue #10).
+  "idle-dream",
+  "onboarding-import",
 ] as const;
 
 export type EvolutionSignal = (typeof EVOLUTION_SIGNALS)[number];
@@ -637,9 +670,12 @@ const PROTECTED_RULE_PATTERNS: readonly RegExp[] = [
 ];
 
 /** True when the line is a user-protective rule an Evolution may not touch. */
-function isProtectedRuleLine(line: string): boolean {
+export function isUserProtectiveRuleLine(line: string): boolean {
   return PROTECTED_RULE_PATTERNS.some((pattern) => pattern.test(line));
 }
+
+// Internal alias: the guardrail code reads as prose with the short name.
+const isProtectedRuleLine = isUserProtectiveRuleLine;
 
 /**
  * Whether one compiled Context Snapshot actually delivered an evolved target: a
@@ -1228,7 +1264,9 @@ export interface EvolutionRecord {
   targetTitle: string;
   /** Home-Repo-relative path of the refined document. */
   targetPath: string;
-  action: "update";
+  /** The cadence that produced this Evolution (ADR-0005, Issue #10). */
+  origin: EvolutionOrigin;
+  action: EvolutionAction;
   title: string;
   signal: EvolutionSignal;
   rationale: string;
@@ -1262,7 +1300,8 @@ export const evolutionRecordSchema = z.object({
   targetId: z.string().min(1),
   targetTitle: z.string().min(1),
   targetPath: z.string().min(1),
-  action: z.literal("update"),
+  origin: evolutionOriginSchema.default("reflection"),
+  action: evolutionActionSchema.default("update"),
   title: z.string().min(1),
   signal: evolutionSignalSchema,
   rationale: z.string(),

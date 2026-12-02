@@ -7,6 +7,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  ScanLine,
   Users,
 } from "lucide-react";
 import type { MissionRecord, ProjectBinding } from "@kuro/core";
@@ -17,7 +18,8 @@ export type ActivePage =
   | "workbench"
   | "evolutions"
   | "squad-studio"
-  | "home-repo";
+  | "home-repo"
+  | "onboarding";
 
 interface SidebarProps {
   collapsed: boolean;
@@ -97,6 +99,13 @@ export function Sidebar({
             title="Home Repo"
           >
             <Brain className="h-4 w-4" />
+          </IconNavButton>
+          <IconNavButton
+            active={activePage === "onboarding"}
+            onClick={() => onSelectPage("onboarding")}
+            title="Onboarding 本地历史扫描"
+          >
+            <ScanLine className="h-4 w-4" />
           </IconNavButton>
         </div>
 
@@ -180,6 +189,17 @@ export function Sidebar({
           rightSlot={
             <span className="rounded-md bg-[#EFEFEC] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[#6E6E73]">
               {habitsCount} Habits
+            </span>
+          }
+        />
+        <NavItem
+          active={activePage === "onboarding"}
+          onClick={() => onSelectPage("onboarding")}
+          icon={<ScanLine className="h-3.5 w-3.5" />}
+          label="Onboarding"
+          rightSlot={
+            <span className="rounded-md bg-[#EFEFEC] px-1.5 py-0.5 text-[10px] font-medium text-[#6E6E73]">
+              本地历史 · 可选
             </span>
           }
         />

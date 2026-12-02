@@ -21,6 +21,8 @@ import type {
   HumanInterventionOutcome,
   HumanInterventionRecord,
   HumanInterventionStrategy,
+  EvolutionAction,
+  EvolutionOrigin,
   EvolutionRecord,
   EvolutionSignal,
   EvolutionStatus,
@@ -183,6 +185,7 @@ interface EvolutionRow {
   target_id: string;
   target_title: string;
   target_path: string;
+  origin: string | null;
   action: string;
   title: string;
   signal: string;
@@ -575,7 +578,9 @@ export interface CreateEvolutionInput {
   targetId: string;
   targetTitle: string;
   targetPath: string;
-  action: "update";
+  /** The cadence that produced the Evolution (default: post-Mission reflection). */
+  origin?: EvolutionOrigin;
+  action?: EvolutionAction;
   title: string;
   signal: EvolutionSignal;
   rationale: string;
@@ -857,6 +862,7 @@ CREATE TABLE IF NOT EXISTS evolutions (
   target_id TEXT NOT NULL,
   target_title TEXT NOT NULL,
   target_path TEXT NOT NULL,
+  origin TEXT NOT NULL DEFAULT 'reflection',
   action TEXT NOT NULL,
   title TEXT NOT NULL,
   signal TEXT NOT NULL,
@@ -987,6 +993,8 @@ const COLUMN_MIGRATIONS: readonly {
   { table: "human_interventions", column: "source", definition: "TEXT NOT NULL DEFAULT 'user'" },
   { table: "human_interventions", column: "leader_sync_delivered", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "context_snapshots", column: "agent_id", definition: "TEXT" },
+  { table: "evolutions", column: "origin", definition: "TEXT NOT NULL DEFAULT 'reflection'" },
+  { table: "evolutions", column: "action", definition: "TEXT NOT NULL DEFAULT 'update'" },
   { table: "mission_acceptances", column: "pull_request_title", definition: "TEXT" },
   { table: "mission_acceptances", column: "pull_request_body", definition: "TEXT" },
 ];
@@ -1754,10 +1762,11 @@ export class RuntimeStore {
       .prepare(
         `INSERT INTO evolutions
           (id, mission_id, project_id, target_kind, target_id, target_title,
-           target_path, action, title, signal, rationale, delta, base_commit,
-           commit_hash, status, revert_commit, rollback_reason, evidence,
-           diff_lines, token_delta, created_at, applied_at, reverted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           target_path, origin, action, title, signal, rationale, delta,
+           base_commit, commit_hash, status, revert_commit, rollback_reason,
+           evidence, diff_lines, token_delta, created_at, applied_at,
+           reverted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -1767,7 +1776,8 @@ export class RuntimeStore {
         input.targetId,
         input.targetTitle,
         input.targetPath,
-        input.action,
+        input.origin ?? "reflection",
+        input.action ?? "update",
         input.title,
         input.signal,
         input.rationale,
@@ -1964,6 +1974,14 @@ export class RuntimeStore {
         "SELECT * FROM friction_events WHERE mission_id = ? ORDER BY created_at, rowid",
       )
       .all(missionId) as unknown as FrictionRow[];
+    return rows.map(toFriction);
+  }
+
+  /** Every recorded Friction, oldest first: Dream's slow-cadence outcome input. */
+  listAllFriction(): FrictionRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM friction_events ORDER BY created_at, rowid")
+      .all() as unknown as FrictionRow[];
     return rows.map(toFriction);
   }
 
@@ -2348,6 +2366,20 @@ export class RuntimeStore {
         "SELECT * FROM context_snapshots WHERE mission_id = ? ORDER BY created_at, rowid",
       )
       .all(missionId) as unknown as ContextSnapshotRow[];
+    return rows.map(toSnapshot);
+  }
+
+  /**
+   * Every persisted Context Snapshot, oldest first. Idle `Dream` needs the whole
+   * accumulated usage history to judge which of two duplicate rules is actually
+   * delivered, so this is a single ordered read rather than N Mission queries.
+   */
+  listAllContextSnapshots(): ContextSnapshotRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM context_snapshots ORDER BY created_at, rowid",
+      )
+      .all() as unknown as ContextSnapshotRow[];
     return rows.map(toSnapshot);
   }
 
@@ -2776,7 +2808,8 @@ function toEvolution(row: EvolutionRow): EvolutionRecord {
     targetId: row.target_id,
     targetTitle: row.target_title,
     targetPath: row.target_path,
-    action: "update",
+    origin: (row.origin ?? "reflection") as EvolutionOrigin,
+    action: (row.action ?? "update") as EvolutionAction,
     title: row.title,
     signal: row.signal as EvolutionSignal,
     rationale: row.rationale,
