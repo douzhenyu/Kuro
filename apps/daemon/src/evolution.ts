@@ -4,12 +4,12 @@ import {
   parseEvolutionReflection,
   type AgentDefinition,
   type ContextSnapshotRecord,
+  type DiffLine,
   type EvolutionDelta,
   type EvolutionEvidence,
   type EvolutionInspection,
   type EvolutionRecord,
   type EvolutionReflection,
-  type EvolutionSignal,
   type EvolutionSnapshotAttribution,
   type EvolutionTargetKind,
   type FrictionRecord,
@@ -21,12 +21,18 @@ import {
   type ProjectBinding,
 } from "@kuro/core";
 import {
+  EVOLUTION_SIGNALS,
   EvolutionGuardrailError,
   isCorrectiveOverride,
   snapshotCarriesTarget,
+  type EvolutionSignal,
 } from "@kuro/core";
 import type { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
-import { gitEvolutionCommits, gitShowCommitPatch } from "./git.ts";
+import {
+  gitEvolutionCommits,
+  gitShowCommitPatch,
+  type GitEvolutionCommit,
+} from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
 import type { RuntimeStore } from "./store.ts";
@@ -95,11 +101,13 @@ export interface EvolutionReflectionPass {
   autoReverted: EvolutionRecord[];
 }
 
-/** What a boot reconciliation of unrecorded Evolution commits did. */
-export interface EvolutionReconcileSummary {
-  /** Commits that were withdrawn because no SQLite row named them. */
-  withdrawn: string[];
-  /** Commits that could not be withdrawn, with the Git failure. */
+/** What a boot hydration of the Evolution Timeline did. */
+export interface EvolutionHydrationSummary {
+  /** Evolution ids whose SQLite row was rebuilt from their Home Repo commit. */
+  hydrated: string[];
+  /** Evolution ids whose already-recorded revert was applied at boot. */
+  reverted: string[];
+  /** Commits that could not be hydrated, with the failure. */
   failed: { commitHash: string; reason: string }[];
 }
 
@@ -145,6 +153,7 @@ export class EvolutionService {
   private readonly inflight = new Set<Promise<void>>();
   private readonly controllers = new Set<AbortController>();
   private unsubscribe: (() => void) | null = null;
+  private started = false;
   private shuttingDown = false;
   /**
    * ONE mutation queue for reflection, apply, manual revert, and regression
@@ -167,93 +176,178 @@ export class EvolutionService {
   }
 
   /**
-   * Subscribes to Mission completion (once, when the Daemon boots) and starts
-   * the crash-safety reconciliation of Home Repo Evolution commits the runtime
-   * store never recorded.
+   * Subscribes to Mission completion and hydrates the Evolution Timeline from the
+   * Home Repo once, when the Daemon boots. Hydration is NOT reflection, so it
+   * runs even when reflection is disabled: a fresh runtime store must always be
+   * rebuilt from the portable Home Repo history.
    */
   start(): void {
-    if (!this.enabled || this.unsubscribe !== null) return;
-    this.unsubscribe = this.missionBus.subscribeAll((event) => {
-      if (event.type === "mission.completed") this.schedule(event.missionId);
-    });
-    const reconcile = this.reconcileOrphanCommits()
+    if (this.started) return;
+    this.started = true;
+    if (this.enabled) {
+      this.unsubscribe = this.missionBus.subscribeAll((event) => {
+        if (event.type === "mission.completed") this.schedule(event.missionId);
+      });
+    }
+    const hydrate = this.hydrateEvolutionHistory()
       .then(() => undefined)
       .catch(() => undefined);
-    this.inflight.add(reconcile);
-    void reconcile.finally(() => {
-      this.inflight.delete(reconcile);
+    this.inflight.add(hydrate);
+    void hydrate.finally(() => {
+      this.inflight.delete(hydrate);
     });
   }
 
   /**
-   * Withdraws Home Repo commits that carry an Evolution's trailers but have no
-   * SQLite row: a crash between the Git commit and the row insert would
-   * otherwise leave an autonomous change no Timeline row names, which could
-   * never be inspected or reverted (ADR-0009). Each such commit touched exactly
-   * one Habit/Agent document, so it is undone with a real revert commit.
+   * Rebuilds the Evolution Timeline from the Home Repo (ADR-0003, ADR-0009).
+   *
+   * The Home Repo is the portable source of truth, so a boot against a fresh or
+   * reset `state.db` HYDRATES every Evolution commit that SQLite does not know
+   * yet — it never reverts one. Revert commits recorded in Git (`Kuro-Evolution
+   * -Revert-Of`) are applied to the hydrated rows, so a withdrawn lesson stays
+   * withdrawn. The whole pass is idempotent: a second boot finds every id
+   * present and every status already synced, and creates nothing.
    */
-  async reconcileOrphanCommits(): Promise<EvolutionReconcileSummary> {
-    return this.enqueue(() => this.reconcileOrphanCommitsUnlocked());
+  async hydrateEvolutionHistory(): Promise<EvolutionHydrationSummary> {
+    return this.enqueue(() => this.hydrateEvolutionHistoryUnlocked());
   }
 
-  private async reconcileOrphanCommitsUnlocked(): Promise<
-    EvolutionReconcileSummary
-  > {
-    const summary: EvolutionReconcileSummary = { withdrawn: [], failed: [] };
+  private async hydrateEvolutionHistoryUnlocked(): Promise<EvolutionHydrationSummary> {
+    const summary: EvolutionHydrationSummary = {
+      hydrated: [],
+      reverted: [],
+      failed: [],
+    };
     if (this.shuttingDown) return summary;
     const commits = await gitEvolutionCommits(this.homeRepo.path);
-    for (const commit of commits) {
+    // Oldest first: an Evolution must exist before its revert is applied.
+    for (const commit of [...commits].reverse()) {
       if (this.shuttingDown) break;
       const evolutionId = commit.evolutionId.trim();
       if (evolutionId.length === 0) continue;
-      // A revert commit names the Evolution it withdraws; it is never an orphan.
-      if (commit.revertOf !== null) continue;
-      if (this.store.getEvolution(evolutionId) !== null) continue;
-      const relativePath = commit.paths[0];
-      if (
-        commit.paths.length !== 1 ||
-        relativePath === undefined ||
-        !isEvolutionDocumentPath(relativePath)
-      ) {
+      if (commit.revertOf !== null) {
+        const applied = this.applyHydratedRevert(commit);
+        if (applied !== null) summary.reverted.push(applied);
         continue;
       }
+      if (this.store.getEvolution(evolutionId) !== null) continue;
+      if (!isAtomicEvolutionCommit(commit)) continue;
       try {
-        await this.homeRepo.revertEvolution({
-          commitHash: commit.commitHash,
-          relativePath,
-          message: [
-            `revert(evolution): withdraw unrecorded ${evolutionId}`,
-            "",
-            `Kuro-Evolution-Id: ${evolutionId}`,
-            `Kuro-Evolution-Revert-Of: ${commit.commitHash}`,
-            "Kuro-Evolution-Reason: the runtime store never recorded this evolution",
-          ].join("\n"),
-        });
-        summary.withdrawn.push(commit.commitHash);
-        if (commit.missionId !== null) {
-          this.bus.publish({
-            type: "evolution.skipped",
-            missionId: commit.missionId,
-            evolution: null,
-            reason: `recovered: an Evolution commit (${evolutionId}) was never recorded and has been withdrawn`,
-            createdAt: this.now().toISOString(),
-          });
-        }
+        const record = await this.hydrateEvolutionCommit(evolutionId, commit);
+        summary.hydrated.push(record.id);
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        summary.failed.push({ commitHash: commit.commitHash, reason });
-        if (commit.missionId !== null) {
-          this.bus.publish({
-            type: "evolution.revert-failed",
-            missionId: commit.missionId,
-            evolution: null,
-            reason: `unrecorded Evolution commit ${commit.commitHash} could not be withdrawn: ${reason}`,
-            createdAt: this.now().toISOString(),
-          });
-        }
+        summary.failed.push({
+          commitHash: commit.commitHash,
+          reason: error instanceof Error ? error.message : String(error),
+        });
       }
     }
     return summary;
+  }
+
+  /**
+   * Rebuilds ONE Evolution row from its commit: trailers for identity, evidence
+   * and provenance, the real diff for the delta, and the Home Repo for the
+   * target's current title.
+   */
+  private async hydrateEvolutionCommit(
+    evolutionId: string,
+    commit: GitEvolutionCommit,
+  ): Promise<EvolutionRecord> {
+    const relativePath = commit.paths[0]!;
+    const target = evolutionTargetFromCommit(commit, relativePath);
+    const [patch, habits, agents, mission] = await Promise.all([
+      gitShowCommitPatch(this.homeRepo.path, commit.commitHash).catch(() => ""),
+      this.homeRepo.listHabits(),
+      this.homeRepo.listAgents(),
+      commit.missionId === null
+        ? Promise.resolve(null)
+        : Promise.resolve(this.store.getMission(commit.missionId)),
+    ]);
+    const document =
+      target.kind === "habit"
+        ? habits.find((habit) => habit.id === target.id)
+        : agents.find((agent) => agent.id === target.id);
+    // The Home Repo is authoritative for the document's CURRENT title; a
+    // document that has since been deleted keeps its id as the label.
+    const targetTitle =
+      document === undefined
+        ? target.id
+        : "title" in document
+          ? document.title
+          : document.name;
+    const delta = deriveDeltaFromPatch(patch, commit.title ?? commit.subject);
+    // Normalized to a UTC ISO instant: `appliedAt` is compared as a STRING
+    // against Mission timestamps, so a `+08:00` author date must not slip in.
+    const appliedAt =
+      isoInstant(commit.appliedAt) ??
+      isoInstant(commit.committedAt) ??
+      this.now().toISOString();
+    const title = commit.title ?? commit.subject ?? targetTitle;
+    return this.store.createEvolution({
+      id: evolutionId,
+      // The Mission trailer is always written by `applyEvolution`; a hand-made
+      // commit without it keeps a schema-valid placeholder instead of "".
+      missionId: commit.missionId ?? "unknown",
+      // The Project trailer is what makes the row portable; a commit written
+      // before it existed falls back to the Mission's binding when available.
+      projectId: commit.projectId ?? mission?.projectId ?? "unknown",
+      targetKind: target.kind,
+      targetId: target.id,
+      targetTitle,
+      targetPath: relativePath,
+      action: "update",
+      title,
+      signal: evolutionSignalFromTrailer(commit),
+      rationale: `Recovered from Home Repo commit ${commit.commitHash.slice(0, 7)}: the runtime store had no record of this evolution.`,
+      delta,
+      baseCommit: commit.parents[0] ?? commit.commitHash,
+      commitHash: commit.commitHash,
+      evidence: {
+        missionObjective:
+          mission?.objective ?? "Recovered from the Home Repo commit",
+        outcome: "hydrated at boot from the portable Home Repo history",
+        signal: evolutionSignalFromTrailer(commit),
+        harnessId: null,
+        frictionIds: commit.frictionIds,
+        contextSnapshotIds: commit.contextSnapshotIds,
+        homeCommit: commit.parents[0] ?? null,
+        includedRuleIds: [],
+        lesson: delta.content ?? delta.target ?? title,
+        quote: delta.target ?? delta.content ?? title,
+      },
+      diffLines: diffLinesFromPatch(patch),
+      tokenDelta: 0,
+      status: "applied",
+      appliedAt,
+    });
+  }
+
+  /** Marks one hydrated Evolution reverted when Git already carries its revert. */
+  private applyHydratedRevert(commit: GitEvolutionCommit): string | null {
+    const evolutionId = commit.evolutionId.trim();
+    const evolution = this.store.getEvolution(evolutionId);
+    // Unknown or already-synced: nothing to do (this is the idempotent path).
+    if (evolution === null || evolution.status !== "applied") return null;
+    try {
+      const record = this.store.markEvolutionReverted(evolutionId, {
+        status: /^post-evolution regression/i.test(commit.reason ?? "")
+          ? "auto-reverted"
+          : "reverted",
+        revertCommit: commit.commitHash,
+        rollbackReason:
+          commit.reason ?? `reverted in the Home Repo (${commit.commitHash.slice(0, 7)})`,
+        ...(() => {
+          const instant =
+            isoInstant(commit.revertedAt) ?? isoInstant(commit.committedAt);
+          return instant === null ? {} : { revertedAt: instant };
+        })(),
+      });
+      return record.id;
+    } catch {
+      // A row that moved on between the check and the update stays as it is.
+      return null;
+    }
   }
 
   /**
@@ -438,15 +532,17 @@ export class EvolutionService {
     if (evolution.status !== "applied") {
       throw new EvolutionNotRevertibleError(evolutionId, evolution.status);
     }
+    const revertedAt = this.now().toISOString();
     const result = await this.homeRepo.revertEvolution({
       commitHash: evolution.commitHash,
       relativePath: evolution.targetPath,
-      message: revertCommitMessage(evolution, options.reason),
+      message: revertCommitMessage(evolution, options.reason, revertedAt),
     });
     const record = this.store.markEvolutionReverted(evolutionId, {
       status: options.auto === true ? "auto-reverted" : "reverted",
       revertCommit: result.commitHash,
       rollbackReason: options.reason,
+      revertedAt,
     });
     this.bus.publish({
       type:
@@ -549,15 +645,18 @@ export class EvolutionService {
 
     const id = this.idFactory();
     const title = (reflection.title ?? reflection.lesson).slice(0, 160);
+    const appliedAt = this.now().toISOString();
     let applied;
     try {
       applied = await this.homeRepo.applyEvolution({
         evolutionId: id,
         missionId,
+        projectId: mission.projectId,
         targetKind: reflection.target.kind,
         targetId: reflection.target.id,
         delta: reflection.delta,
         title,
+        appliedAt,
         signal,
         frictionIds: evidence.friction.map((record) => record.id),
         contextSnapshotIds: evidence.snapshots.map((snapshot) => snapshot.id),
@@ -606,6 +705,7 @@ export class EvolutionService {
         evidence: evidenceFor(evidence, reflection, signal),
         diffLines: applied.diffLines,
         tokenDelta: applied.tokenDelta,
+        appliedAt,
       });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -728,15 +828,18 @@ export class EvolutionService {
 
   /**
    * The Evolution on the same target that already carried this EXACT rule and
-   * was withdrawn by the user, if any. Re-proposing a withdrawn lesson is
-   * skipped in code so a manual Undo can never be silently undone.
+   * was withdrawn — by the user (`reverted`) or by the regression guardrail
+   * (`auto-reverted`). Re-proposing it is skipped in code, so an Undo can never
+   * be silently undone and a rule the guardrail judged harmful cannot sneak
+   * back in via a different delta kind.
    */
   private previouslyWithdrawnLesson(
     targetKind: EvolutionTargetKind,
     targetId: string,
     delta: EvolutionDelta,
   ): EvolutionRecord | null {
-    const key = lessonKey(delta);
+    const rule = deltaRuleText(delta);
+    if (rule.length === 0) return null;
     return (
       this.store
         .listEvolutions()
@@ -744,8 +847,9 @@ export class EvolutionService {
           (evolution) =>
             evolution.targetKind === targetKind &&
             evolution.targetId === targetId &&
-            evolution.status === "reverted" &&
-            lessonKey(evolution.delta) === key,
+            (evolution.status === "reverted" ||
+              evolution.status === "auto-reverted") &&
+            deltaRuleText(evolution.delta) === rule,
         ) ?? null
     );
   }
@@ -891,10 +995,7 @@ export class EvolutionService {
   }
 }
 
-/**
- * True for the one path shape an atomic Evolution may touch: a Markdown document
- * under `habits/` or `agents/`. Anything else is not ours to rewrite at boot.
- */
+/** True for the one path shape an atomic Evolution may touch. */
 function isEvolutionDocumentPath(relativePath: string): boolean {
   const segments = relativePath.split("/");
   return (
@@ -903,6 +1004,100 @@ function isEvolutionDocumentPath(relativePath: string): boolean {
     relativePath.endsWith(".md") &&
     segments.every((segment) => segment !== "" && segment !== "." && segment !== "..")
   );
+}
+
+/** An atomic Evolution commit touched exactly one Habit/Agent document. */
+function isAtomicEvolutionCommit(commit: GitEvolutionCommit): boolean {
+  const relativePath = commit.paths[0];
+  return (
+    commit.paths.length === 1 &&
+    relativePath !== undefined &&
+    isEvolutionDocumentPath(relativePath)
+  );
+}
+
+/** The `Kuro-Evolution-Target` trailer, or the path's own folder + stem. */
+function evolutionTargetFromCommit(
+  commit: GitEvolutionCommit,
+  relativePath: string,
+): { kind: EvolutionTargetKind; id: string } {
+  const trailer = commit.target;
+  if (trailer !== null) {
+    const [kind, ...rest] = trailer.split(":");
+    const id = rest.join(":").trim();
+    if ((kind === "habit" || kind === "agent") && id.length > 0) {
+      return { kind, id };
+    }
+  }
+  const segments = relativePath.split("/");
+  const fileName = segments[segments.length - 1] ?? "";
+  return {
+    kind: segments[0] === "agents" ? "agent" : "habit",
+    id: fileName.replace(/\.md$/, ""),
+  };
+}
+
+/** The recorded signal trailer, or `friction` when it is absent/unknown. */
+function evolutionSignalFromTrailer(
+  commit: GitEvolutionCommit,
+): EvolutionSignal {
+  return EVOLUTION_SIGNALS.includes(commit.signal as EvolutionSignal)
+    ? (commit.signal as EvolutionSignal)
+    : "friction";
+}
+
+/** A Git author date as a UTC ISO instant, or `null` when it is not one. */
+function isoInstant(value: string | null): string | null {
+  if (value === null) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+/** The delta an Evolution commit performed, derived from its own diff. */
+function deriveDeltaFromPatch(
+  patch: string,
+  fallbackTitle: string,
+): EvolutionDelta {
+  const { added, removed } = changedLines(patch);
+  const addedLine = added[0]?.trim() ?? "";
+  const removedLine = removed[0]?.trim() ?? "";
+  if (addedLine.length > 0 && removedLine.length === 0) {
+    return { kind: "append", target: null, content: addedLine };
+  }
+  if (addedLine.length > 0 && removedLine.length > 0) {
+    return { kind: "replace", target: removedLine, content: addedLine };
+  }
+  if (removedLine.length > 0) {
+    return { kind: "remove", target: removedLine, content: null };
+  }
+  return { kind: "append", target: null, content: fallbackTitle };
+}
+
+/** The compact diff a hydrated row shows in the Timeline. */
+function diffLinesFromPatch(patch: string): DiffLine[] {
+  const { added, removed } = changedLines(patch);
+  return [
+    ...removed.map((text): DiffLine => ({ type: "del", text })),
+    ...added.map((text): DiffLine => ({ type: "add", text })),
+  ];
+}
+
+/** The rule lines a commit patch added and removed, header noise excluded. */
+function changedLines(patch: string): { added: string[]; removed: string[] } {
+  const added: string[] = [];
+  const removed: string[] = [];
+  for (const line of patch.split("\n")) {
+    if (
+      line.startsWith("+++") ||
+      line.startsWith("---") ||
+      line.startsWith("@@")
+    ) {
+      continue;
+    }
+    if (line.startsWith("+")) added.push(line.slice(1));
+    else if (line.startsWith("-")) removed.push(line.slice(1));
+  }
+  return { added, removed };
 }
 
 /** A rule line normalized for "is this the same lesson?" comparison. */
@@ -914,10 +1109,11 @@ function normalizeLessonLine(text: string): string {
     .toLowerCase();
 }
 
-/** The comparable identity of one delta: its kind plus the rule it writes. */
-function lessonKey(delta: EvolutionDelta): string {
-  const text = delta.kind === "remove" ? delta.target ?? "" : delta.content ?? "";
-  return `${delta.kind}:${normalizeLessonLine(text)}`;
+/** The rule one delta writes or removes, normalized for comparison. */
+function deltaRuleText(delta: EvolutionDelta): string {
+  return normalizeLessonLine(
+    delta.kind === "remove" ? (delta.target ?? "") : (delta.content ?? ""),
+  );
 }
 
 function skipped(missionId: string, reason: string): EvolutionReflectionOutcome {
@@ -980,6 +1176,7 @@ function describeOutcome(evidence: {
 function revertCommitMessage(
   evolution: EvolutionRecord,
   reason: string,
+  revertedAt: string,
 ): string {
   return [
     `revert(evolution): ${evolution.title}`,
@@ -989,6 +1186,7 @@ function revertCommitMessage(
     `Kuro-Evolution-Id: ${evolution.id}`,
     `Kuro-Evolution-Revert-Of: ${evolution.commitHash}`,
     `Kuro-Evolution-Reason: ${reason.replace(/\s+/g, " ").trim()}`,
+    `Kuro-Evolution-Reverted-At: ${revertedAt}`,
   ].join("\n");
 }
 

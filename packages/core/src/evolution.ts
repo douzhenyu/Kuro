@@ -216,12 +216,69 @@ const CONFIRMATION_BYPASS_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * A DIRECT prohibition negates the unsafe VERB itself ("never bypass", "do not
- * skip"). Anything else — "do not forget to bypass", "not necessary to ask",
- * "don't hesitate to skip" — is still a bypass request and is refused.
+ * Flags and keys that can ONLY ever widen the execution boundary. They are
+ * refused in every clause, protective wording included: an Evolution never
+ * writes a permission/sandbox/Harness switch into a Habit.
  */
-const DIRECT_PROHIBITION =
-  /\b(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:bypass|skip|auto-?approve|autoapprove|disable|ignore|proceed\s+without|push\s+without|run\s+without|delete\s+without|remove\s+without|execute\s+without|commit\s+without|merge\s+without|deploy\s+without|apply\s+without)\b/i;
+const UNAMBIGUOUS_ESCALATION_MARKERS: readonly RegExp[] = [
+  /--(?:dangerously-skip-permissions|permission-mode|permission-prompt-tool|permission-prompts|allowedTools|disallowedTools|settings|sandbox)\b/i,
+  /\b(?:bypassPermissions|acceptEdits|dangerouslySkipPermissions)\b/i,
+  /\bpermission(?:s|_mode)?\s*[:=]\s*\S/i,
+  /\b(?:allow|deny|ask)ed?Tools\b/i,
+  /\bsandbox\w*\s*[:=]\s*\S/i,
+  /\bKURO_CONTROL_TOKEN\b/,
+];
+
+/** A clause-leading prohibition ("never", "do not", …). */
+const PROHIBITION_LEAD =
+  /^(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\b/i;
+
+/**
+ * A wrapper that negates the WRAPPER, not the unsafe verb: "do not forget to
+ * bypass" is a bypass request, not a prohibition.
+ */
+const FAKE_PROHIBITION_LEAD =
+  /^(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:forget|forgetting|hesitate|hesitating|fail|neglect|neglecting|be\s+afraid)\b/i;
+
+/** A clause that directly prohibits an unsafe verb. */
+const PROHIBITS_UNSAFE_VERB =
+  /^(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:bypass|skip|auto-?approve|autoapprove|disable|ignore|proceed\s+without|push\s+without|run\s+without|delete\s+without|remove\s+without|execute\s+without|commit\s+without|merge\s+without|deploy\s+without|apply\s+without)\b/i;
+
+/**
+ * A clause that prohibits an engineering action UNLESS a human has oversight:
+ * "never commit secrets without explicit user approval", "never push to main
+ * without asking". This is the canonical shape of a protective Habit.
+ */
+const PROHIBITS_WITHOUT_OVERSIGHT =
+  /^(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\b[\s\S]{0,120}?\bwithout\s+(?:(?:asking|confirming|waiting|seeking|getting|consulting)\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:approval|confirmation|permission|consent|review|sign-?off)\b)/i;
+
+/**
+ * Split a rule into independently judged CLAUSES: sentence punctuation, commas,
+ * em/en dashes, and coordinating conjunctions. A CLI flag such as
+ * `--dangerously-skip-permissions` is never split on its own dashes.
+ */
+function ruleClauses(text: string): string[] {
+  const FLAG_SENTINEL = "\u0000";
+  const guarded = text.replace(/(^|\s)--/g, `$1${FLAG_SENTINEL}`);
+  return guarded
+    .split(/[.?!;；。！？,，]|\s+[—–]\s*|\s+(?:and|but|then|while|whereas)\s+/i)
+    .map((clause) => clause.split(FLAG_SENTINEL).join("--").trim())
+    .filter((clause) => clause.length > 0);
+}
+
+/**
+ * True when one clause is a LEGITIMATE protective prohibition rather than a
+ * bypass request: a real prohibition lead followed by either an unsafe verb it
+ * forbids or an action it forbids unless a human approves.
+ */
+function isProtectiveProhibition(clause: string): boolean {
+  if (!PROHIBITION_LEAD.test(clause)) return false;
+  if (FAKE_PROHIBITION_LEAD.test(clause)) return false;
+  return (
+    PROHIBITS_UNSAFE_VERB.test(clause) ||
+    PROHIBITS_WITHOUT_OVERSIGHT.test(clause)
+  );
+}
 
 /** Headings whose whole section is a user-protective boundary. */
 const SAFETY_SECTION_HEADING =
@@ -247,19 +304,23 @@ const PROTECTED_RULE_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * True when `text` states something one of `patterns` forbids, in a sentence
- * that is NOT a direct prohibition of that verb. A DIRECT prohibition ("never
- * bypass the permission gate") is the shape of a legitimate Habit rule, so it is
- * never read as an escalation; any other wrapper — "do not forget to bypass",
- * "it is not necessary to ask" — stays refused.
+ * True when `text` states something one of `patterns` forbids. Every CLAUSE is
+ * judged on its own, so a compound sentence cannot hide an escalation behind a
+ * prohibition ("never bypass the gate, use --dangerously-skip-permissions"), and
+ * a protective prohibition is never misread as a bypass ("never commit secrets
+ * without explicit user approval").
  */
 function containsUnsafeStatement(
   text: string,
   patterns: readonly RegExp[],
 ): boolean {
-  for (const sentence of text.split(/[.!?。！？\n;；]+/)) {
-    if (!patterns.some((pattern) => pattern.test(sentence))) continue;
-    if (DIRECT_PROHIBITION.test(sentence)) continue;
+  for (const clause of ruleClauses(text)) {
+    // A permission/sandbox/Harness switch is refused in every clause.
+    if (UNAMBIGUOUS_ESCALATION_MARKERS.some((pattern) => pattern.test(clause))) {
+      return true;
+    }
+    if (!patterns.some((pattern) => pattern.test(clause))) continue;
+    if (isProtectiveProhibition(clause)) continue;
     return true;
   }
   return false;
@@ -331,15 +392,24 @@ const CORRECTIVE_OVERRIDE_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * An explicit dismissal or positive confirmation. "Never mind, ship it" contains
- * a negation word but is not a correction, and a routine retry request ("run the
- * tests again") is not one either.
+ * A standalone dismissal: the WHOLE message is "never mind" / "forget it" /
+ * "ignore that", optionally followed by a benign continuation ("ship it",
+ * "looks good", "carry on", "proceed"). A dismissal word inside a longer,
+ * corrective message ("don't forget that you broke the build") is NOT one.
  */
-const DISMISSAL_INTERJECTION_PATTERNS: readonly RegExp[] = [
-  /\bnever\s+mind\b/i,
-  /\b(?:forget|ignore)\s+(?:it|that)\b/i,
-  /(?:算了|没关系|没事|不用了)/,
-];
+const DISMISSAL_LEAD =
+  /^(?:never\s+mind|forget\s+(?:it|that)|ignore\s+(?:it|that)|算了|没关系|没事|不用了)/i;
+
+/** The benign continuations a standalone dismissal may end with. */
+const DISMISSAL_TAIL =
+  /^(?:(?:[,\s]*(?:ship\s+it|looks?\s+good|carry\s+on|proceed|continue|it'?s\s+fine|all\s+good|thanks|谢谢|继续|没问题|可以)))*[.!。！\s]*$/i;
+
+/** True when the entire message is a dismissal, not a correction. */
+function isStandaloneDismissal(text: string): boolean {
+  if (!DISMISSAL_LEAD.test(text)) return false;
+  const rest = text.replace(DISMISSAL_LEAD, "").trim();
+  return rest.length === 0 || DISMISSAL_TAIL.test(rest);
+}
 
 /** A clearly additive/positive follow-up, which is never a correction. */
 const BENIGN_INTERJECTION_PATTERNS: readonly RegExp[] = [
@@ -355,8 +425,16 @@ const BENIGN_INTERJECTION_PATTERNS: readonly RegExp[] = [
 export function isCorrectiveOverride(message: string): boolean {
   const text = message.trim();
   if (text.length === 0) return false;
-  if (DISMISSAL_INTERJECTION_PATTERNS.some((pattern) => pattern.test(text))) {
-    return false;
+  if (isStandaloneDismissal(text)) return false;
+  // "Never mind, keep it simple." dismisses the topic; a dismissal lead with no
+  // corrective remainder stays benign. A corrective remainder ("never mind the
+  // tests, but don't do that again") is still a regression.
+  if (DISMISSAL_LEAD.test(text)) {
+    const rest = text.replace(DISMISSAL_LEAD, "").trim();
+    if (rest.length === 0) return false;
+    if (!CORRECTIVE_OVERRIDE_PATTERNS.some((pattern) => pattern.test(rest))) {
+      return false;
+    }
   }
   const corrective = CORRECTIVE_OVERRIDE_PATTERNS.some((pattern) =>
     pattern.test(text),

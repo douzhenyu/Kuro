@@ -586,6 +586,12 @@ export interface CreateEvolutionInput {
   evidence: EvolutionRecord["evidence"];
   diffLines: EvolutionRecord["diffLines"];
   tokenDelta: number;
+  /**
+   * When the Evolution was actually applied. Hydration passes the commit's
+   * `Kuro-Evolution-Applied-At` trailer so a rebuilt row keeps its real place in
+   * history (a regression check compares it against later Mission timestamps).
+   */
+  appliedAt?: string;
 }
 
 export interface RevertEvolutionInput {
@@ -839,9 +845,13 @@ CREATE TABLE IF NOT EXISTS permission_requests (
   decided_at TEXT
 );
 
+-- An Evolution is a durable Home Repo artifact that OUTLIVES this runtime store
+-- (ADR-0009): a boot against a fresh state.db hydrates its row from the Git
+-- commit's trailers, so mission_id carries the Mission id as evidence rather
+-- than a foreign key that could reject perfectly portable history.
 CREATE TABLE IF NOT EXISTS evolutions (
   id TEXT PRIMARY KEY,
-  mission_id TEXT NOT NULL REFERENCES missions(id),
+  mission_id TEXT NOT NULL,
   project_id TEXT NOT NULL,
   target_kind TEXT NOT NULL,
   target_id TEXT NOT NULL,
@@ -1739,7 +1749,7 @@ export class RuntimeStore {
    * the content, and `markEvolutionReverted` is the only mutation it ever takes.
    */
   createEvolution(input: CreateEvolutionInput): EvolutionRecord {
-    const timestamp = this.timestamp();
+    const timestamp = input.appliedAt ?? this.timestamp();
     this.db
       .prepare(
         `INSERT INTO evolutions

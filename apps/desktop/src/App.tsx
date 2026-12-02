@@ -112,7 +112,7 @@ export function App({ api: injectedApi }: { api?: KuroApiClient } = {}) {
           the same revert once the token is set. */}
       {evolutionState.controlTokenRequired && (
         <ControlTokenPrompt
-          pending={evolutionState.pendingEvolutionId !== null}
+          pending={evolutionState.controlTokenSubmitting}
           onSubmit={(token) => evolutionActions.unlockControlToken(token)}
           onClose={evolutionActions.dismissControlTokenPrompt}
         />

@@ -96,6 +96,8 @@ async function setup(
     daemon,
     url,
     adapter,
+    root,
+    stateDbPath,
     homeRepoPath,
     businessRepo,
     projectId: project.body.id,
@@ -1490,49 +1492,116 @@ test("a withdrawn lesson is not silently re-introduced", async (t) => {
   );
 });
 
-test("an Evolution commit the runtime store never recorded is withdrawn at boot", async (t) => {
-  const { daemon, url, homeRepoPath } = await setup(t, {
-    reflections: [],
+/**
+ * Boots a SECOND Daemon against the same Home Repo with a fresh runtime store,
+ * which is exactly "the user cloned/reset their state.db but kept ~/kuro-home".
+ */
+async function bootFreshStore(
+  t: TestContext,
+  homeRepoPath: string,
+  stateDbPath: string,
+): Promise<{ daemon: KuroDaemon; url: string }> {
+  const daemon = await createDaemon({
+    homeRepoPath,
+    stateDbPath,
+    port: 0,
+    evolutionReflection: false,
+    adapters: [new FakeHarnessAdapter({ delayMs: 1 })],
   });
-  const target = path.join(homeRepoPath, UNLOCKED_HABIT_PATH);
-  const beforeFile = await readFile(target, "utf8");
+  t.after(() => daemon.stop());
+  // Boot hydration is queued by `start()`, which `createDaemon` already called.
+  await daemon.evolution.settledAll();
+  const { url } = await daemon.start();
+  return { daemon, url };
+}
 
-  // Simulate a crash between the Home Repo commit and its SQLite row.
-  const orphan = await daemon.homeRepo.applyEvolution({
-    evolutionId: "crashed-evolution",
-    missionId: "mission-never-recorded",
-    targetKind: "habit",
-    targetId: UNLOCKED_HABIT_ID,
-    delta: {
-      kind: "append",
-      target: null,
-      content: "A rule that only ever reached Git.",
+test("a fresh runtime store hydrates the Home Repo evolution history instead of rewriting it", async (t) => {
+  const {
+    daemon,
+    url,
+    root,
+    homeRepoPath,
+    projectId,
+  } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Add a health check endpoint",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "State the command you ran." },
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "No command evidence.",
+      );
     },
-    title: "An unrecorded lesson",
-    signal: "friction",
-    frictionIds: [],
-    contextSnapshotIds: [],
   });
-  assert.notEqual(await readFile(target, "utf8"), beforeFile);
+  const beforeFile = await readFile(
+    path.join(homeRepoPath, UNLOCKED_HABIT_PATH),
+    "utf8",
+  );
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+  const headAfterEvolution = await runGit(homeRepoPath, ["rev-parse", "HEAD"]);
+  const evolvedFile = await readFile(
+    path.join(homeRepoPath, UNLOCKED_HABIT_PATH),
+    "utf8",
+  );
+  assert.notEqual(evolvedFile, beforeFile);
+  // The portable history must be untouched by the fresh boot below.
+  await daemon.stop();
 
-  const summary = await daemon.evolution.reconcileOrphanCommits();
+  const fresh = await bootFreshStore(
+    t,
+    homeRepoPath,
+    path.join(root, ".kuro-fresh", "state.db"),
+  );
 
-  assert.deepEqual(summary.withdrawn, [orphan.commitHash]);
-  assert.deepEqual(summary.failed, []);
   assert.equal(
-    await readFile(target, "utf8"),
+    await runGit(homeRepoPath, ["rev-parse", "HEAD"]),
+    headAfterEvolution,
+    "hydration creates ZERO Git commits",
+  );
+  assert.equal(
+    await readFile(path.join(homeRepoPath, UNLOCKED_HABIT_PATH), "utf8"),
+    evolvedFile,
+    "the learned rule is preserved, not reverted",
+  );
+  const hydrated = await listEvolutions(fresh.url);
+  assert.equal(hydrated.length, 1, "the commit is now visible in SQLite");
+  assert.equal(hydrated[0]?.id, evolution.id);
+  assert.equal(hydrated[0]?.status, "applied");
+  assert.equal(hydrated[0]?.commitHash, evolution.commitHash);
+  assert.equal(hydrated[0]?.targetId, UNLOCKED_HABIT_ID);
+  assert.equal(hydrated[0]?.projectId, projectId);
+  assert.deepEqual(hydrated[0]?.evidence.frictionIds, evolution.evidence.frictionIds);
+  assert.equal(
+    new Date(hydrated[0]!.appliedAt).toISOString(),
+    new Date(evolution.appliedAt).toISOString(),
+    "the real applied instant survives, normalized to UTC",
+  );
+
+  // …and the hydrated record is fully operable: one-click revert works.
+  const reverted = await postJson<{ evolution: EvolutionRecord }>(
+    `${fresh.url}/api/evolutions/${evolution.id}/revert`,
+    {},
+    controlHeaders(fresh.daemon),
+  );
+  assert.equal(reverted.status, 200);
+  assert.equal(reverted.body.evolution.status, "reverted");
+  assert.equal(
+    await readFile(path.join(homeRepoPath, UNLOCKED_HABIT_PATH), "utf8"),
     beforeFile,
-    "the Home Repo is back to its pre-crash bytes",
   );
-  assert.match(
-    await runGit(homeRepoPath, ["log", "-1", "--format=%s"]),
-    /^revert\(evolution\): withdraw unrecorded crashed-evolution$/,
-  );
-  assert.deepEqual(await listEvolutions(url), []);
 });
 
-test("a recorded Evolution commit is never withdrawn by the boot reconciliation", async (t) => {
-  const { daemon, url, homeRepoPath, projectId } = await setup(t, {
+test("a revert commit already in the Home Repo is hydrated as reverted", async (t) => {
+  const { daemon, url, root, homeRepoPath, projectId } = await setup(t, {
     reflections: [
       evolutionScript({
         missionObjective: "Add a health check endpoint",
@@ -1553,14 +1622,79 @@ test("a recorded Evolution commit is never withdrawn by the boot reconciliation"
   await daemon.evolution.settledAll();
   const [evolution] = await listEvolutions(url);
   assert.ok(evolution);
-  const headBefore = await runGit(homeRepoPath, ["rev-parse", "HEAD"]);
+  const reverted = await postJson<{ evolution: EvolutionRecord }>(
+    `${url}/api/evolutions/${evolution.id}/revert`,
+    {},
+    controlHeaders(daemon),
+  );
+  assert.equal(reverted.status, 200);
+  const revertCommit = reverted.body.evolution.revertCommit;
+  assert.ok(revertCommit);
+  await daemon.stop();
 
-  const summary = await daemon.evolution.reconcileOrphanCommits();
+  const fresh = await bootFreshStore(
+    t,
+    homeRepoPath,
+    path.join(root, ".kuro-reverted", "state.db"),
+  );
+  const hydrated = await listEvolutions(fresh.url);
+  assert.equal(hydrated.length, 1);
+  assert.equal(hydrated[0]?.status, "reverted");
+  assert.equal(hydrated[0]?.revertCommit, revertCommit);
+  assert.equal(
+    hydrated[0]?.rollbackReason,
+    reverted.body.evolution.rollbackReason,
+    "the original rollback reason survives the round-trip",
+  );
+});
 
-  assert.deepEqual(summary.withdrawn, []);
-  assert.deepEqual(summary.failed, []);
-  assert.equal(await runGit(homeRepoPath, ["rev-parse", "HEAD"]), headBefore);
-  assert.equal((await listEvolutions(url))[0]?.status, "applied");
+test("boot hydration is idempotent: a second pass adds no commits and no rows", async (t) => {
+  const { daemon, url, root, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Add a health check endpoint",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "State the command you ran." },
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "No command evidence.",
+      );
+    },
+  });
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+  await daemon.stop();
+
+  const fresh = await bootFreshStore(
+    t,
+    homeRepoPath,
+    path.join(root, ".kuro-idempotent", "state.db"),
+  );
+  const headAfterFirstBoot = await runGit(homeRepoPath, ["rev-parse", "HEAD"]);
+  assert.equal((await listEvolutions(fresh.url)).length, 1);
+
+  const failedEvents: EvolutionEvent[] = [];
+  const unsubscribe = fresh.daemon.evolutionBus.subscribe((event) => {
+    if (event.type === "evolution.revert-failed") failedEvents.push(event);
+  });
+  t.after(unsubscribe);
+
+  const second = await fresh.daemon.evolution.hydrateEvolutionHistory();
+  const third = await fresh.daemon.evolution.hydrateEvolutionHistory();
+
+  for (const summary of [second, third]) {
+    assert.deepEqual(summary.hydrated, []);
+    assert.deepEqual(summary.reverted, []);
+    assert.deepEqual(summary.failed, []);
+  }
+  assert.equal(await runGit(homeRepoPath, ["rev-parse", "HEAD"]), headAfterFirstBoot);
+  assert.equal((await listEvolutions(fresh.url)).length, 1, "no duplicate rows");
+  assert.deepEqual(failedEvents, []);
 });
 
 test("a failed rollback of the newest evolution does not starve an older one", async (t) => {
@@ -1817,4 +1951,77 @@ test("routine retries and dismissals are not regression signals", async (t) => {
     );
   }
   assert.equal((await listEvolutions(url))[0]?.status, "applied");
+});
+
+test("a rule the regression guardrail already withdrew is not re-introduced", async (t) => {
+  const lesson = "Split every component longer than twenty lines.";
+  const script = evolutionScript({
+    missionObjective: "Refactor the settings screen",
+    target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+    delta: { kind: "append", content: lesson },
+    title: "Split large components",
+  });
+  const { daemon, url, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      script,
+      {
+        missionObjective: "Extend the settings screen",
+        answer: '{"lesson": null}',
+      },
+      // The SAME rule comes back through a different delta kind.
+      evolutionScript({
+        missionObjective: "Refactor the settings screen again",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "replace", target: "Prefer small commits.", content: lesson },
+        title: "Split large components, again",
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      const corrective = request.objective === "Extend the settings screen";
+      recordFriction(
+        daemonRef() as never,
+        request,
+        corrective ? "human_intervention" : "worker_failed",
+        corrective
+          ? "Stop splitting everything; one component is fine here."
+          : "One attempt failed before the retry succeeded.",
+      );
+    },
+  });
+
+  await runMission(url, projectId, "Refactor the settings screen");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+  assert.equal(evolution.status, "applied");
+
+  await runMission(url, projectId, "Extend the settings screen");
+  await daemon.evolution.settledAll();
+  assert.equal(
+    (await listEvolutions(url))[0]?.status,
+    "auto-reverted",
+    "the guardrail withdrew the rule",
+  );
+
+  const skipped: EvolutionEvent[] = [];
+  const unsubscribe = daemon.evolutionBus.subscribe((event) => skipped.push(event));
+  t.after(unsubscribe);
+  const headBefore = await runGit(homeRepoPath, ["rev-parse", "HEAD"]);
+
+  await runMission(url, projectId, "Refactor the settings screen again");
+  await daemon.evolution.settledAll();
+
+  assert.equal(
+    await runGit(homeRepoPath, ["rev-parse", "HEAD"]),
+    headBefore,
+    "the auto-reverted rule is not committed again",
+  );
+  assert.equal((await listEvolutions(url)).length, 1);
+  const reasons = skipped
+    .filter((event) => event.type === "evolution.skipped")
+    .map((event) => event.reason ?? "");
+  assert.ok(
+    reasons.some((reason) => reason.includes("previously_reverted")),
+    `an auto-reverted rule is refused in code: ${reasons.join(" | ")}`,
+  );
 });

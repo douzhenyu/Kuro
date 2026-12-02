@@ -578,6 +578,11 @@ export async function gitRevert(input: {
           `git revert ${input.commit} changed ${foreign.join(", ")}, outside the declared paths ${input.paths.join(", ")}`,
         );
       }
+      if (appliedPaths.length === 0) {
+        throw new Error(`git revert ${input.commit} changed nothing`);
+      }
+      // Commit ONLY the paths the revert actually applied, so a future
+      // multi-path caller can never sweep an un-reverted path into the commit.
       await git(
         input.cwd,
         [
@@ -591,7 +596,7 @@ export async function gitRevert(input: {
           "-m",
           input.message,
           "--",
-          ...input.paths,
+          ...appliedPaths,
         ],
         { env },
       );
@@ -638,7 +643,7 @@ export async function gitRevert(input: {
         "-q",
         "HEAD",
         "--",
-        ...input.paths,
+        ...appliedPaths,
       ],
       { trim: false },
     );
@@ -656,34 +661,71 @@ export interface GitEvolutionCommit {
   /** The `Kuro-Evolution-Id` trailer value (the Evolution's SQLite id). */
   evolutionId: string;
   missionId: string | null;
+  projectId: string | null;
+  /** `habit:<id>` / `agent:<id>`, as written by the Evolution commit. */
+  target: string | null;
+  /** The `Kuro-Evolution-Signal` trailer (a core `EvolutionSignal`). */
+  signal: string | null;
+  /** The exact ISO instant the Evolution was applied (author date is seconds). */
+  appliedAt: string | null;
+  /** The exact ISO instant a revert happened. */
+  revertedAt: string | null;
+  title: string | null;
   /** Set when this commit is itself a REVERT of another Evolution commit. */
   revertOf: string | null;
+  /** The `Kuro-Evolution-Reason` trailer of a revert commit. */
+  reason: string | null;
+  frictionIds: string[];
+  contextSnapshotIds: string[];
+  parents: string[];
+  /** The author date, ISO-8601, so hydration keeps the real applied time. */
+  committedAt: string | null;
   subject: string;
   /** Every path the commit touched (an atomic Evolution touches exactly one). */
   paths: string[];
 }
 
+/** The trailers hydration reads, in the order the log record encodes them. */
+const EVOLUTION_TRAILER_KEYS = [
+  "Kuro-Evolution-Id",
+  "Kuro-Evolution-Mission",
+  "Kuro-Evolution-Revert-Of",
+  "Kuro-Evolution-Project",
+  "Kuro-Evolution-Title",
+  "Kuro-Evolution-Reason",
+  "Kuro-Evolution-Friction",
+  "Kuro-Evolution-Snapshots",
+  "Kuro-Evolution-Target",
+  "Kuro-Evolution-Signal",
+  "Kuro-Evolution-Applied-At",
+  "Kuro-Evolution-Reverted-At",
+] as const;
+
 /**
  * Recent commits whose message carries a `Kuro-Evolution-Id` trailer, newest
- * first. ONE bounded `git log` call: the trailer values are joined with `%x1f`
- * so a record never spans several lines, and `--name-only` follows it.
+ * first. ONE bounded `git log` call: every trailer value is joined with `%x1f`
+ * so a record never spans several lines, `--name-only` follows it, and the
+ * free-form subject comes LAST so a `|` inside a title can never shift a field.
  *
- * Used at boot to reconcile the Home Repo with SQLite: a crash between the
- * Evolution commit and its row would otherwise leave an autonomous change that
- * no Timeline row names (ADR-0009).
+ * Used at boot to HYDRATE SQLite from the Home Repo (ADR-0003, ADR-0009): the
+ * Home Repo is the portable source of truth, so a fresh runtime store must be
+ * rebuilt from it rather than rewriting history to match an empty database.
  */
 export async function gitEvolutionCommits(
   cwd: string,
-  limit = 200,
+  limit = 500,
 ): Promise<GitEvolutionCommit[]> {
   if ((await gitHead(cwd)) === null) return [];
+  const trailers = EVOLUTION_TRAILER_KEYS.map(
+    (key) => `%(trailers:key=${key},valueonly,separator=%x1f)`,
+  ).join("|");
   const output = await git(cwd, [
     "-c",
     DISABLED_HOOKS_PATH,
     "log",
     `-n${limit}`,
     "--grep=Kuro-Evolution-Id:",
-    "--format=@@%H|%(trailers:key=Kuro-Evolution-Id,valueonly,separator=%x1f)|%(trailers:key=Kuro-Evolution-Mission,valueonly,separator=%x1f)|%(trailers:key=Kuro-Evolution-Revert-Of,valueonly,separator=%x1f)|%s",
+    `--format=@@%H|${trailers}|%P|%aI|%s`,
     "--name-only",
   ], { trim: false });
   const commits: GitEvolutionCommit[] = [];
@@ -691,12 +733,45 @@ export async function gitEvolutionCommits(
   for (const line of output.split("\n")) {
     if (line.startsWith("@@")) {
       const fields = line.slice(2).split("|");
-      const [commitHash, evolutionId, missionId, revertOf, ...subject] = fields;
+      const [
+        commitHash,
+        evolutionId,
+        missionId,
+        revertOf,
+        projectId,
+        title,
+        reason,
+        frictionIds,
+        snapshotIds,
+        target,
+        signal,
+        appliedAt,
+        revertedAt,
+        parents,
+        committedAt,
+        ...subject
+      ] = fields;
+      const splitValues = (value: string | undefined): string[] =>
+        (value ?? "")
+          .split("\u001f")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
       current = {
         commitHash: (commitHash ?? "").trim(),
         evolutionId: (evolutionId ?? "").trim(),
         missionId: (missionId ?? "").trim() || null,
+        projectId: (projectId ?? "").trim() || null,
+        target: (target ?? "").trim() || null,
+        signal: (signal ?? "").trim() || null,
+        appliedAt: (appliedAt ?? "").trim() || null,
+        revertedAt: (revertedAt ?? "").trim() || null,
+        title: (title ?? "").trim() || null,
         revertOf: (revertOf ?? "").trim() || null,
+        reason: (reason ?? "").trim() || null,
+        frictionIds: splitValues(frictionIds),
+        contextSnapshotIds: splitValues(snapshotIds),
+        parents: (parents ?? "").split(" ").filter((parent) => parent.length > 0),
+        committedAt: (committedAt ?? "").trim() || null,
         subject: subject.join("|").trim(),
         paths: [],
       };
@@ -710,7 +785,7 @@ export async function gitEvolutionCommits(
   return commits.filter((commit) => commit.commitHash.length > 0);
 }
 
-/** The exact unified diff of one commit, with no commit header noise. */
+/** The exact unified diff of one commit, with no commit header noise. *//** The exact unified diff of one commit, with no commit header noise. */
 export async function gitShowCommitPatch(
   cwd: string,
   commit: string,

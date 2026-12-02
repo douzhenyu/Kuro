@@ -426,8 +426,13 @@ function evolutionCommitMessage(
     "",
     `Kuro-Evolution-Id: ${input.evolutionId}`,
     `Kuro-Evolution-Mission: ${input.missionId}`,
+    `Kuro-Evolution-Project: ${input.projectId}`,
+    // The title is a trailer (not only the subject) because hydration must be
+    // able to rebuild the Timeline row from the commit alone.
+    `Kuro-Evolution-Title: ${subject}`,
     `Kuro-Evolution-Target: ${target.kind}:${target.id}`,
     `Kuro-Evolution-Signal: ${input.signal}`,
+    `Kuro-Evolution-Applied-At: ${input.appliedAt}`,
   ];
   if (input.frictionIds.length > 0) {
     lines.push(`Kuro-Evolution-Friction: ${input.frictionIds.join(",")}`);
@@ -734,11 +739,23 @@ export class ProjectSquadInvalidError extends Error {
 export interface ApplyEvolutionInput {
   evolutionId: string;
   missionId: string;
+  /**
+   * The Project the Mission belongs to. It is written as a commit trailer so a
+   * later boot against a fresh runtime store can hydrate the Evolution row from
+   * the Home Repo alone (ADR-0003, ADR-0009).
+   */
+  projectId: string;
   targetKind: EvolutionTargetKind;
   targetId: string;
   delta: EvolutionDelta;
   /** Human-readable summary committed as the Git subject. */
   title: string;
+  /**
+   * The exact ISO instant the Evolution is recorded at. It is written as a
+   * trailer too, because Git's author date only has second precision and
+   * hydration must restore the real applied time.
+   */
+  appliedAt: string;
   /** The observed outcome signal the reflection attributed this delta to. */
   signal: EvolutionSignal;
   frictionIds: readonly string[];

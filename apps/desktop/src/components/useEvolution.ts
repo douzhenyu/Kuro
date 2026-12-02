@@ -35,6 +35,8 @@ export interface EvolutionShellState {
    * offer the in-session unlock right there and retry the SAME revert.
    */
   controlTokenRequired: boolean;
+  /** True while the retried rollback is in flight after the unlock. */
+  controlTokenSubmitting: boolean;
 }
 
 export interface EvolutionShellActions {
@@ -92,6 +94,7 @@ export function useEvolution(
   const [notice, setNotice] = useState<MicroNotice | null>(null);
   const [hasRecentEvolution, setHasRecentEvolution] = useState(false);
   const [controlTokenRequired, setControlTokenRequired] = useState(false);
+  const [controlTokenSubmitting, setControlTokenSubmitting] = useState(false);
   const noticeTimerRef = useRef<number | null>(null);
   /** The rollback a 401 interrupted, retried once the token is unlocked. */
   const pendingRevertRef = useRef<EvolutionRecord | null>(null);
@@ -180,8 +183,16 @@ export function useEvolution(
       setControlTokenRequired(false);
       const pending = pendingRevertRef.current;
       // Keep the pending revert: only a successful retry clears it.
-      if (pending === null) return;
-      await revert(pending);
+      if (pending === null) {
+        setControlTokenSubmitting(false);
+        return;
+      }
+      setControlTokenSubmitting(true);
+      try {
+        await revert(pending);
+      } finally {
+        setControlTokenSubmitting(false);
+      }
     },
     [api, revert],
   );
@@ -334,6 +345,7 @@ export function useEvolution(
       notice,
       hasRecentEvolution,
       controlTokenRequired,
+      controlTokenSubmitting,
     },
     actions,
   };
