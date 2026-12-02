@@ -2123,6 +2123,11 @@ test("a control character in an Evolution title can never corrupt the commit fra
   const [hydrated] = await listEvolutions(fresh.url);
   assert.ok(hydrated);
   assert.equal(hydrated.title, "Framing hazard title");
+  assert.equal(
+    hydrated.title,
+    evolution.title,
+    "the pre-restart row and the hydrated row carry the SAME title",
+  );
   assert.equal(hydrated.appliedAt, evolution.appliedAt);
   assert.equal(hydrated.status, "applied");
 });

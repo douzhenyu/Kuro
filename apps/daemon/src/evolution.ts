@@ -23,6 +23,7 @@ import {
 import {
   EVOLUTION_SIGNALS,
   EvolutionGuardrailError,
+  parseFrontmatter,
   isCorrectiveOverride,
   snapshotCarriesTarget,
   type EvolutionSignal,
@@ -33,6 +34,7 @@ import {
   gitCommitPaths,
   gitEvolutionCommits,
   gitShowCommitPatch,
+  gitShowFile,
   type GitEvolutionCommit,
 } from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
@@ -222,6 +224,11 @@ export class EvolutionService {
     };
     if (this.shuttingDown) return summary;
     const commits = await gitEvolutionCommits(this.homeRepo.path);
+    // Loaded once per pass: hydration must not rescan the Home Repo per commit.
+    const [habits, agents] = await Promise.all([
+      this.homeRepo.listHabits(),
+      this.homeRepo.listAgents(),
+    ]);
     // Oldest first: an Evolution must exist before its revert is applied.
     for (const commit of [...commits].reverse()) {
       if (this.shuttingDown) break;
@@ -239,7 +246,12 @@ export class EvolutionService {
       );
       if (!isAtomicEvolutionCommit(paths)) continue;
       try {
-        const record = await this.hydrateEvolutionCommit(evolutionId, commit, paths);
+        const record = await this.hydrateEvolutionCommit(
+          evolutionId,
+          commit,
+          paths,
+          { habits, agents },
+        );
         summary.hydrated.push(record.id);
       } catch (error) {
         summary.failed.push({
@@ -260,24 +272,27 @@ export class EvolutionService {
     evolutionId: string,
     commit: GitEvolutionCommit,
     paths: readonly string[],
+    documents: {
+      habits: readonly { id: string; title: string }[];
+      agents: readonly { id: string; name: string }[];
+    },
   ): Promise<EvolutionRecord> {
     const relativePath = paths[0]!;
+    const { habits, agents } = documents;
     // The changed path is the authoritative Git tree truth: the target kind and
     // id come from it, never from a trailer that could disagree with the tree.
-    // The document's own frontmatter id wins over the file stem when a user has
-    // renamed the file by hand.
-    const frontmatterId = await this.homeRepo
-      .documentIdAtPath(relativePath)
-      .catch(() => null);
-    const target = evolutionTargetFromPath(relativePath, frontmatterId);
-    const [patch, habits, agents, mission] = await Promise.all([
+    // The document's frontmatter id AT THAT COMMIT wins over the file stem, so a
+    // hand-renamed file keeps its real id without rescanning the Home Repo.
+    const [patch, blob, mission] = await Promise.all([
       gitShowCommitPatch(this.homeRepo.path, commit.commitHash).catch(() => ""),
-      this.homeRepo.listHabits(),
-      this.homeRepo.listAgents(),
+      gitShowFile(this.homeRepo.path, `${commit.commitHash}:${relativePath}`).catch(
+        () => null,
+      ),
       commit.missionId === null
         ? Promise.resolve(null)
         : Promise.resolve(this.store.getMission(commit.missionId)),
     ]);
+    const target = evolutionTargetFromPath(relativePath, frontmatterIdOf(blob));
     const document =
       target.kind === "habit"
         ? habits.find((habit) => habit.id === target.id)
@@ -297,7 +312,11 @@ export class EvolutionService {
       isoInstant(commit.appliedAt) ??
       isoInstant(commit.committedAt) ??
       this.now().toISOString();
-    const title = commit.title ?? commit.subject ?? targetTitle;
+    // Sanitized exactly like the commit trailer, so a pre-restart row and a
+    // hydrated row carry the SAME title.
+    const title = commitTrailerValue(
+      commit.title ?? commit.subject ?? targetTitle,
+    );
     return this.store.createEvolution({
       id: evolutionId,
       // The Mission trailer is always written by `applyEvolution`; a hand-made
@@ -658,7 +677,9 @@ export class EvolutionService {
     }
 
     const id = this.idFactory();
-    const title = (reflection.title ?? reflection.lesson).slice(0, 160);
+    const title = commitTrailerValue(
+      (reflection.title ?? reflection.lesson).slice(0, 160),
+    );
     const appliedAt = this.now().toISOString();
     let applied;
     try {
@@ -1036,6 +1057,15 @@ function isAtomicEvolutionCommit(paths: readonly string[]): boolean {
  * a mismatched trailer must not make hydration name a document the commit never
  * touched.
  */
+/** The `id` a document's YAML frontmatter declares, or `null` when it has none. */
+function frontmatterIdOf(raw: string | null): string | null {
+  if (raw === null) return null;
+  const parsed = parseFrontmatter(raw);
+  if (parsed.status !== "frontmatter") return null;
+  const id = parsed.block.data.id;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
 function evolutionTargetFromPath(
   relativePath: string,
   frontmatterId: string | null = null,
