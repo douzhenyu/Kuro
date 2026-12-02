@@ -166,6 +166,9 @@ export function useEvolution(
           setControlTokenRequired(true);
           return;
         }
+        // A definitive refusal (conflict, dirty document, …) ends the unlock
+        // flow instead of leaving the prompt waiting for a retry.
+        pendingRevertRef.current = null;
         showNotice(
           { text: describeEvolutionError(cause), tone: "warning" },
           8_000,
@@ -180,18 +183,20 @@ export function useEvolution(
   const unlockControlToken = useCallback(
     async (token: string) => {
       api.setControlToken(token);
-      setControlTokenRequired(false);
       const pending = pendingRevertRef.current;
-      // Keep the pending revert: only a successful retry clears it.
       if (pending === null) {
-        setControlTokenSubmitting(false);
+        setControlTokenRequired(false);
         return;
       }
+      // The prompt stays MOUNTED while the retried rollback is in flight, so its
+      // pending state is genuinely observable; it closes only once the retry
+      // settled, and a second 401 keeps it open for another attempt.
       setControlTokenSubmitting(true);
       try {
         await revert(pending);
       } finally {
         setControlTokenSubmitting(false);
+        setControlTokenRequired(pendingRevertRef.current !== null);
       }
     },
     [api, revert],

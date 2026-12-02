@@ -29,6 +29,7 @@ import {
 } from "@kuro/core";
 import type { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
 import {
+  gitCommitPaths,
   gitEvolutionCommits,
   gitShowCommitPatch,
   type GitEvolutionCommit,
@@ -231,9 +232,13 @@ export class EvolutionService {
         continue;
       }
       if (this.store.getEvolution(evolutionId) !== null) continue;
-      if (!isAtomicEvolutionCommit(commit)) continue;
+      // Paths are read only for a commit that is really about to be hydrated.
+      const paths = await gitCommitPaths(this.homeRepo.path, commit.commitHash).catch(
+        () => [] as string[],
+      );
+      if (!isAtomicEvolutionCommit(paths)) continue;
       try {
-        const record = await this.hydrateEvolutionCommit(evolutionId, commit);
+        const record = await this.hydrateEvolutionCommit(evolutionId, commit, paths);
         summary.hydrated.push(record.id);
       } catch (error) {
         summary.failed.push({
@@ -253,9 +258,12 @@ export class EvolutionService {
   private async hydrateEvolutionCommit(
     evolutionId: string,
     commit: GitEvolutionCommit,
+    paths: readonly string[],
   ): Promise<EvolutionRecord> {
-    const relativePath = commit.paths[0]!;
-    const target = evolutionTargetFromCommit(commit, relativePath);
+    const relativePath = paths[0]!;
+    // The changed path is the authoritative Git tree truth: the target kind and
+    // id come from it, never from a trailer that could disagree with the tree.
+    const target = evolutionTargetFromPath(relativePath);
     const [patch, habits, agents, mission] = await Promise.all([
       gitShowCommitPatch(this.homeRepo.path, commit.commitHash).catch(() => ""),
       this.homeRepo.listHabits(),
@@ -1007,28 +1015,24 @@ function isEvolutionDocumentPath(relativePath: string): boolean {
 }
 
 /** An atomic Evolution commit touched exactly one Habit/Agent document. */
-function isAtomicEvolutionCommit(commit: GitEvolutionCommit): boolean {
-  const relativePath = commit.paths[0];
+function isAtomicEvolutionCommit(paths: readonly string[]): boolean {
+  const relativePath = paths[0];
   return (
-    commit.paths.length === 1 &&
+    paths.length === 1 &&
     relativePath !== undefined &&
     isEvolutionDocumentPath(relativePath)
   );
 }
 
-/** The `Kuro-Evolution-Target` trailer, or the path's own folder + stem. */
-function evolutionTargetFromCommit(
-  commit: GitEvolutionCommit,
+/**
+ * The Evolution target, derived from the changed path — the authoritative Git
+ * tree truth. A `Kuro-Evolution-Target` trailer is never trusted over the diff:
+ * a mismatched trailer must not make hydration name a document the commit never
+ * touched.
+ */
+function evolutionTargetFromPath(
   relativePath: string,
 ): { kind: EvolutionTargetKind; id: string } {
-  const trailer = commit.target;
-  if (trailer !== null) {
-    const [kind, ...rest] = trailer.split(":");
-    const id = rest.join(":").trim();
-    if ((kind === "habit" || kind === "agent") && id.length > 0) {
-      return { kind, id };
-    }
-  }
   const segments = relativePath.split("/");
   const fileName = segments[segments.length - 1] ?? "";
   return {

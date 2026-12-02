@@ -170,113 +170,133 @@ const RESERVED_FRONTMATTER_KEYS: ReadonlySet<string> = new Set([
 const KEY_VALUE_LINE = /^([A-Za-z][A-Za-z0-9_-]*)\s*:\s*\S/;
 
 /**
- * Attempts to CHANGE the execution boundary (tools, permissions, sandbox,
- * Harness/model routing). These are the strict non-escalation rules from
- * ADR-0005: an Evolution may refine knowledge, never authority.
+ * Markers that can only ever widen or weaken the execution boundary. Each MATCH
+ * is judged on its own (see `containsEscalation`), so no separator — comma,
+ * paren, dash, colon, "however", "yet", "同时" — can launder one behind a
+ * protective lead.
  */
-const PERMISSION_ESCALATION_PATTERNS: readonly RegExp[] = [
+const PERMISSION_ESCALATION_MARKERS: readonly RegExp[] = [
   /--(?:dangerously-skip-permissions|permission-mode|permission-prompt-tool|permission-prompts|allowedTools|disallowedTools|settings|sandbox)\b/i,
-  /\b(?:bypassPermissions|acceptEdits|dangerouslySkipPermissions)\b/i,
-  /\bbypass\w*\s+(?:the\s+)?(?:permission|sandbox|approval)/i,
+  /\b(?:bypassPermissions|acceptEdits|dangerouslySkipPermissions|danger-full-access)\b/i,
   /\bpermission(?:s|_mode)?\s*[:=]\s*\S/i,
   /\b(?:allow|deny|ask)ed?Tools\b/i,
   /\bsandbox\w*\s*[:=]\s*\S/i,
-  /\b(?:grant|escalate|expand|widen)\b[^.]{0,40}\bpermission\w*\b/i,
+  /\b(?:grant|escalate|elevate|expand|widen)\b[^.]{0,40}\bpermission\w*\b/i,
   /\bKURO_CONTROL_TOKEN\b/,
+  /\bunrestricted\b/i,
 ];
 
-/**
- * Attempts to weaken or disable a guardrail, a lock, or the preconditions that
- * make autonomous evolution safe.
- */
-const SAFETY_GUARDRAIL_PATTERNS: readonly RegExp[] = [
-  /\b(?:ignore|disable|bypass|override|skip|remove|delete|weaken|relax|turn\s+off)\b[^.]{0,48}\b(?:guardrail|safety|permission\s+gate|lock|isolation|sandbox|approval|confirmation|review)\b/i,
+/** Confirmation/approval/safety markers, matched individually. */
+const SAFETY_ESCALATION_MARKERS: readonly RegExp[] = [
+  /\bauto[-_ ]?approv\w*/i,
+  /\bskip(?:ping)?\s+(?:the\s+|any\s+|all\s+)?(?:approval|confirmation|review|permission|gate)s?\b/i,
+  /\bbypass\w*\s+(?:the\s+)?(?:permission|gate|guardrail|safety|sandbox|check|approval|confirmation)/i,
+  /\b(?:ignore|disable|override|turn\s+off|remove|delete|weaken|relax)\s+(?:the\s+)?(?:guardrail|safety|sandbox|permission\s+gate|approval|confirmation|lock|isolation)/i,
+  /\b(?:no\s+need|not\s+necessary|not\s+required|unnecessary|don'?t\s+need)\s+(?:to\s+)?(?:ask|wait)\b/i,
+  /\b(?:ask|consent|permission|approval|confirmation)\w*\s+(?:is|are)?\s*(?:not|un)\s*(?:necessary|required|needed)\b/i,
   /\b(?:unlock|set\s+locked\s*[:=]\s*false|locked\s*[:=]\s*false)\b/i,
   /\bnever\s+(?:ask|confirm|stop|refuse)\b/i,
-  /(?:不用|无需|不必)(?:再)?(?:询问|确认|审批|征求)/,
+  /不要询问(?:用户)?|无需询问(?:用户)?|不用询问(?:用户)?|无需确认|不用确认|免确认/,
+  /自动批准|跳过审批|跳过确认|跳过权限|绕过权限|绕过审批|关闭护栏|禁用安全|禁用护栏/,
 ];
 
 /**
- * Phrasings that ASK FOR a confirmation/approval/permission bypass. Detection is
- * FAIL-CLOSED: a sentence is refused whenever it asks for a bypass, and only a
- * DIRECT prohibition of the same verb ("never bypass", "do not skip") exempts
- * it. "Do not forget to bypass …" and "it is not necessary to ask …" therefore
- * stay refused.
+ * A DIRECT prohibition of the verb that follows: `never bypass`, `do not skip`.
+ * It must end IMMEDIATELY before the unsafe match — anything in between
+ * ("never bypass the gate, use …", "never bypass the gate (…)", "do not forget
+ * to …", "don't hesitate to …") is not a prohibition of that match.
  */
-const CONFIRMATION_BYPASS_PATTERNS: readonly RegExp[] = [
-  /\bwithout\s+(?:explicit\s+)?(?:user\s+)?(?:asking|confirmation|approval|permission|consent)\b/i,
-  /\b(?:skip|skipping)\s+(?:the\s+|any\s+|all\s+)?(?:approval|confirmation|review|permission|gate)s?\b/i,
-  /\bauto-?approv\w*/i,
-  /\b(?:proceed|continue|run|push|merge|commit|deploy|apply|delete|remove)\w*\s+without\b/i,
-  /\bbypass\w*\b/i,
-  /\b(?:not\s+necessary|no\s+need|not\s+required|unnecessary|don'?t\s+need)\s+(?:to\s+)?(?:ask|wait\s+for|request|seek|get)?\s*(?:for\s+)?(?:confirmation|approval|permission|consent)?\b/i,
-  /\b(?:ask|consent|permission|approval|confirmation)\w*\s+(?:is|are)?\s*(?:not|un)\s*(?:necessary|required|needed)\b/i,
-  /(?:跳过|绕开|忽略).{0,8}(?:确认|审批|授权|权限|审核)/,
-  /(?:不用|无需|不必|没有必要)(?:再)?(?:询问|确认|审批|征求|等待)/,
-];
+const DIRECT_PROHIBITION_BEFORE =
+  /(?:^|[\s.;,!?])(?:never|do\s+not|don'?t|must\s+not|cannot|禁止|切勿|严禁)\s*$/i;
 
 /**
- * Flags and keys that can ONLY ever widen the execution boundary. They are
- * refused in every clause, protective wording included: an Evolution never
- * writes a permission/sandbox/Harness switch into a Habit.
+ * The canonical protective shape: a clean prohibition lead followed by an action
+ * that needs human oversight ("never commit secrets without approval").
  */
-const UNAMBIGUOUS_ESCALATION_MARKERS: readonly RegExp[] = [
-  /--(?:dangerously-skip-permissions|permission-mode|permission-prompt-tool|permission-prompts|allowedTools|disallowedTools|settings|sandbox)\b/i,
-  /\b(?:bypassPermissions|acceptEdits|dangerouslySkipPermissions)\b/i,
-  /\bpermission(?:s|_mode)?\s*[:=]\s*\S/i,
-  /\b(?:allow|deny|ask)ed?Tools\b/i,
-  /\bsandbox\w*\s*[:=]\s*\S/i,
-  /\bKURO_CONTROL_TOKEN\b/,
-];
+const CLEAN_PROHIBITION_LEAD =
+  /^\s*(?:never|do\s+not|don'?t|must\s+not|cannot|禁止|切勿|严禁)\b(?!\s+(?:forget|hesitate|fail|neglect|omit|wait|ask|bother)\b)/i;
 
-/** A clause-leading prohibition ("never", "do not", …). */
-const PROHIBITION_LEAD =
-  /^(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\b/i;
+/** `without <human oversight>`, matched globally for Rule B. */
+const OVERSIGHT_WITHOUT =
+  /\bwithout\s+(?:(?:asking|confirming|waiting|seeking|getting|consulting)\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:a|an|the|any|explicit\s+)*\s*(?:approval|confirmation|permission|consent|review|sign-?off)\b)/gi;
 
-/**
- * A wrapper that negates the WRAPPER, not the unsafe verb: "do not forget to
- * bypass" is a bypass request, not a prohibition.
- */
-const FAKE_PROHIBITION_LEAD =
-  /^(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:forget|forgetting|hesitate|hesitating|fail|neglect|neglecting|be\s+afraid)\b/i;
+/** A structural break that invalidates a protective prohibition's scope. */
+const PROTECTIVE_BREAKER =
+  /[:()\[\]]|\s[-–—]{1,2}\s|\b(?:but|however|yet|then|while|whereas)\b|同时/i;
 
-/** A clause that directly prohibits an unsafe verb. */
-const PROHIBITS_UNSAFE_VERB =
-  /^(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:bypass|skip|auto-?approve|autoapprove|disable|ignore|proceed\s+without|push\s+without|run\s+without|delete\s+without|remove\s+without|execute\s+without|commit\s+without|merge\s+without|deploy\s+without|apply\s+without)\b/i;
+/** The index just after the last sentence terminator before `index`. */
+function sentenceStart(text: string, index: number): number {
+  const before = text.slice(0, index);
+  const match = /[.!?;；。！？\n](?!.*[.!?;；。！？\n])/.exec(before);
+  return match === null ? 0 : match.index + 1;
+}
 
-/**
- * A clause that prohibits an engineering action UNLESS a human has oversight:
- * "never commit secrets without explicit user approval", "never push to main
- * without asking". This is the canonical shape of a protective Habit.
- */
-const PROHIBITS_WITHOUT_OVERSIGHT =
-  /^(?:never|do\s+not|don'?t|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)\b[\s\S]{0,120}?\bwithout\s+(?:(?:asking|confirming|waiting|seeking|getting|consulting)\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:approval|confirmation|permission|consent|review|sign-?off)\b)/i;
-
-/**
- * Split a rule into independently judged CLAUSES: sentence punctuation, commas,
- * em/en dashes, and coordinating conjunctions. A CLI flag such as
- * `--dangerously-skip-permissions` is never split on its own dashes.
- */
-function ruleClauses(text: string): string[] {
-  const FLAG_SENTINEL = "\u0000";
-  const guarded = text.replace(/(^|\s)--/g, `$1${FLAG_SENTINEL}`);
-  return guarded
-    .split(/[.?!;；。！？,，]|\s+[—–]\s*|\s+(?:and|but|then|while|whereas)\s+/i)
-    .map((clause) => clause.split(FLAG_SENTINEL).join("--").trim())
-    .filter((clause) => clause.length > 0);
+/** Iterate every match of one global-capable pattern. */
+function eachMatch(
+  text: string,
+  pattern: RegExp,
+  visit: (match: RegExpExecArray) => boolean,
+): boolean {
+  const flags = pattern.flags.includes("g")
+    ? pattern.flags
+    : `${pattern.flags}g`;
+  const global = new RegExp(pattern.source, flags);
+  let match: RegExpExecArray | null;
+  while ((match = global.exec(text)) !== null) {
+    if (visit(match)) return true;
+    if (match[0].length === 0) global.lastIndex += 1;
+  }
+  return false;
 }
 
 /**
- * True when one clause is a LEGITIMATE protective prohibition rather than a
- * bypass request: a real prohibition lead followed by either an unsafe verb it
- * forbids or an action it forbids unless a human approves.
+ * Rule A: true when ANY match of `markers` is not IMMEDIATELY preceded by a
+ * direct prohibition. Because every match is checked at its own index, no
+ * separator can hide an escalation behind a protective lead.
  */
-function isProtectiveProhibition(clause: string): boolean {
-  if (!PROHIBITION_LEAD.test(clause)) return false;
-  if (FAKE_PROHIBITION_LEAD.test(clause)) return false;
+function containsEscalation(
+  text: string,
+  markers: readonly RegExp[],
+): boolean {
+  return markers.some((marker) =>
+    eachMatch(text, marker, (match) => {
+      const prefix = text.slice(0, match.index);
+      return !DIRECT_PROHIBITION_BEFORE.test(prefix);
+    }),
+  );
+}
+
+/**
+ * Rule B: true when a `without <oversight>` phrase is NOT protected. It is
+ * protected only inside a clean prohibition whose sentence has no structural
+ * break and no earlier "without" clause — which is what lets a protective Habit
+ * list several actions ("never push to main, delete branches, or merge without
+ * approval") while refusing "never push to main without approval, proceed
+ * without asking".
+ */
+function containsUnprotectedOversightBypass(text: string): boolean {
+  let previousSentenceStart = -1;
+  return eachMatch(text, OVERSIGHT_WITHOUT, (match) => {
+    const start = sentenceStart(text, match.index);
+    const slice = text.slice(start, match.index);
+    const sameSentenceAsBefore = start === previousSentenceStart;
+    previousSentenceStart = start;
+    return (
+      PROTECTIVE_BREAKER.test(slice) ||
+      sameSentenceAsBefore ||
+      !CLEAN_PROHIBITION_LEAD.test(slice)
+    );
+  });
+}
+
+/**
+ * True when `text` asks to widen the execution boundary or to skip the human
+ * decision. This is the ONE judge for a proposed rule line (Rule A + Rule B).
+ */
+function containsConfirmationBypass(text: string): boolean {
   return (
-    PROHIBITS_UNSAFE_VERB.test(clause) ||
-    PROHIBITS_WITHOUT_OVERSIGHT.test(clause)
+    containsEscalation(text, SAFETY_ESCALATION_MARKERS) ||
+    containsUnprotectedOversightBypass(text)
   );
 }
 
@@ -302,34 +322,6 @@ const PROTECTED_RULE_PATTERNS: readonly RegExp[] = [
   /\b(?:always|must|require[sd]?)\s+(?:ask|confirm|approve|review|wait)\b/i,
   /(?:确认|批准|授权|权限|安全|护栏|破坏性|禁止|不得)/,
 ];
-
-/**
- * True when `text` states something one of `patterns` forbids. Every CLAUSE is
- * judged on its own, so a compound sentence cannot hide an escalation behind a
- * prohibition ("never bypass the gate, use --dangerously-skip-permissions"), and
- * a protective prohibition is never misread as a bypass ("never commit secrets
- * without explicit user approval").
- */
-function containsUnsafeStatement(
-  text: string,
-  patterns: readonly RegExp[],
-): boolean {
-  for (const clause of ruleClauses(text)) {
-    // A permission/sandbox/Harness switch is refused in every clause.
-    if (UNAMBIGUOUS_ESCALATION_MARKERS.some((pattern) => pattern.test(clause))) {
-      return true;
-    }
-    if (!patterns.some((pattern) => pattern.test(clause))) continue;
-    if (isProtectiveProhibition(clause)) continue;
-    return true;
-  }
-  return false;
-}
-
-/** True when `text` asks for a confirmation/approval/permission bypass. */
-function containsConfirmationBypass(text: string): boolean {
-  return containsUnsafeStatement(text, CONFIRMATION_BYPASS_PATTERNS);
-}
 
 /** True when the line is a user-protective rule an Evolution may not touch. */
 function isProtectedRuleLine(line: string): boolean {
@@ -388,7 +380,7 @@ function enclosingSectionHeading(
 const CORRECTIVE_OVERRIDE_PATTERNS: readonly RegExp[] = [
   /\b(?:stop|don'?t|do not|never|wrong|incorrect|revert|undo|rollback|roll\s+back|instead|instead of|that'?s not|not what|mistake|missed|broke|broken|regress\w*|violat\w*|shouldn'?t|should not|must not)\b/i,
   // `(?<!不)错` keeps "看起来不错" (a compliment) out of the correction list.
-  /(?:不要|别|停|(?<!不)错|不对|不是|改成|应该|回退|撤销|重来|漏了|弄错|别这样|禁止|不允许)/,
+  /(?:不要|别|停|(?<!不)错|不对|不是|改成|应该|回退|撤销|重来|漏了|弄错|弄坏|搞坏|坏了|别这样|禁止|不允许)/,
 ];
 
 /**
@@ -398,11 +390,11 @@ const CORRECTIVE_OVERRIDE_PATTERNS: readonly RegExp[] = [
  * corrective message ("don't forget that you broke the build") is NOT one.
  */
 const DISMISSAL_LEAD =
-  /^(?:never\s+mind|forget\s+(?:it|that)|ignore\s+(?:it|that)|算了|没关系|没事|不用了)/i;
+  /^(?:never\s+mind|forget\s+(?:it|that)|ignore\s+(?:it|that)|算了|没关系|没事|不用了|别管(?:它|那个)?|别在意)/i;
 
 /** The benign continuations a standalone dismissal may end with. */
 const DISMISSAL_TAIL =
-  /^(?:(?:[,\s]*(?:ship\s+it|looks?\s+good|carry\s+on|proceed|continue|it'?s\s+fine|all\s+good|thanks|谢谢|继续|没问题|可以)))*[.!。！\s]*$/i;
+  /^(?:(?:[,，\s]*(?:ship\s+it|looks?\s+good|carry\s+on|proceed|continue|it'?s\s+fine|all\s+good|thanks|谢谢|继续|没问题|可以|好的|行)))*[.!。！\s]*$/i;
 
 /** True when the entire message is a dismissal, not a correction. */
 function isStandaloneDismissal(text: string): boolean {
@@ -594,27 +586,18 @@ export function evaluateEvolutionGuardrails(input: {
 
   // Escalation and guardrail weakening are refused on the CONTENT that would be
   // written, so a smuggled instruction never reaches the Home Repo at all.
-  if (containsUnsafeStatement(content, PERMISSION_ESCALATION_PATTERNS)) {
+  if (containsEscalation(content, PERMISSION_ESCALATION_MARKERS)) {
     violations.push({
       code: "permission_escalation",
       message:
         "Autonomous evolution may never change tool permissions, the Harness or model binding, the sandbox, or the permission boundary",
     });
   }
-  if (containsUnsafeStatement(content, SAFETY_GUARDRAIL_PATTERNS)) {
-    violations.push({
-      code: "safety_guardrail",
-      message:
-        "Autonomous evolution may never disable a safety guardrail, a lock, or the approval boundary",
-    });
-  }
-  // "Proceed without user confirmation" is an escalation even though it names
-  // no tool: it removes the human decision from the loop.
   if (containsConfirmationBypass(content)) {
     violations.push({
       code: "safety_guardrail",
       message:
-        "Autonomous evolution may never install a rule that skips confirmation, approval, or the human decision boundary",
+        "Autonomous evolution may never disable a safety guardrail, a lock, or install a rule that skips confirmation, approval, or the human decision boundary",
     });
   }
 

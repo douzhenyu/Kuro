@@ -662,8 +662,6 @@ export interface GitEvolutionCommit {
   evolutionId: string;
   missionId: string | null;
   projectId: string | null;
-  /** `habit:<id>` / `agent:<id>`, as written by the Evolution commit. */
-  target: string | null;
   /** The `Kuro-Evolution-Signal` trailer (a core `EvolutionSignal`). */
   signal: string | null;
   /** The exact ISO instant the Evolution was applied (author date is seconds). */
@@ -681,31 +679,43 @@ export interface GitEvolutionCommit {
   /** The author date, ISO-8601, so hydration keeps the real applied time. */
   committedAt: string | null;
   subject: string;
-  /** Every path the commit touched (an atomic Evolution touches exactly one). */
-  paths: string[];
 }
 
-/** The trailers hydration reads, in the order the log record encodes them. */
-const EVOLUTION_TRAILER_KEYS = [
-  "Kuro-Evolution-Id",
-  "Kuro-Evolution-Mission",
-  "Kuro-Evolution-Revert-Of",
-  "Kuro-Evolution-Project",
-  "Kuro-Evolution-Title",
-  "Kuro-Evolution-Reason",
-  "Kuro-Evolution-Friction",
-  "Kuro-Evolution-Snapshots",
-  "Kuro-Evolution-Target",
-  "Kuro-Evolution-Signal",
-  "Kuro-Evolution-Applied-At",
-  "Kuro-Evolution-Reverted-At",
-] as const;
+/** Record and field separators: no printable character can shift a field. */
+const EVOLUTION_RECORD_SEPARATOR = "\u001e";
+const EVOLUTION_FIELD_SEPARATOR = "\u001f";
+
+/** One `Kuro-Evolution-*` trailer line of a commit message. */
+const EVOLUTION_TRAILER_LINE = /^Kuro-Evolution-([A-Za-z][A-Za-z-]*):[ \t]*(.*)$/;
+
+/** The trailer map of one commit message, parsed line by line. */
+function evolutionTrailers(body: string): Record<string, string> {
+  const trailers: Record<string, string> = {};
+  for (const line of body.split("\n")) {
+    const match = EVOLUTION_TRAILER_LINE.exec(line.trimEnd());
+    if (match === null) continue;
+    trailers[match[1]!] = match[2]!.trim();
+  }
+  return trailers;
+}
+
+/** The values of a comma-separated id trailer. */
+function trailerIds(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
 
 /**
  * Recent commits whose message carries a `Kuro-Evolution-Id` trailer, newest
- * first. ONE bounded `git log` call: every trailer value is joined with `%x1f`
- * so a record never spans several lines, `--name-only` follows it, and the
- * free-form subject comes LAST so a `|` inside a title can never shift a field.
+ * first. ONE bounded `git log` call: records are separated by `%x1e`, the fixed
+ * fields by `%x1f`, and the rest is the RAW commit body (`%B`), whose trailers
+ * are parsed line by line. No printable character — `|`, `:`, `,`, a quote — in
+ * any title or reason can therefore shift a field or corrupt hydration.
+ *
+ * Paths are read separately (`gitCommitPaths`) and only for a commit that is
+ * actually about to be hydrated, so a long history costs one `git log`.
  *
  * Used at boot to HYDRATE SQLite from the Home Repo (ADR-0003, ADR-0009): the
  * Home Repo is the portable source of truth, so a fresh runtime store must be
@@ -716,76 +726,73 @@ export async function gitEvolutionCommits(
   limit = 500,
 ): Promise<GitEvolutionCommit[]> {
   if ((await gitHead(cwd)) === null) return [];
-  const trailers = EVOLUTION_TRAILER_KEYS.map(
-    (key) => `%(trailers:key=${key},valueonly,separator=%x1f)`,
-  ).join("|");
   const output = await git(cwd, [
     "-c",
     DISABLED_HOOKS_PATH,
     "log",
     `-n${limit}`,
     "--grep=Kuro-Evolution-Id:",
-    `--format=@@%H|${trailers}|%P|%aI|%s`,
-    "--name-only",
+    `--format=${EVOLUTION_RECORD_SEPARATOR}%H${EVOLUTION_FIELD_SEPARATOR}%P${EVOLUTION_FIELD_SEPARATOR}%aI${EVOLUTION_FIELD_SEPARATOR}%B`,
   ], { trim: false });
   const commits: GitEvolutionCommit[] = [];
-  let current: GitEvolutionCommit | null = null;
-  for (const line of output.split("\n")) {
-    if (line.startsWith("@@")) {
-      const fields = line.slice(2).split("|");
-      const [
-        commitHash,
-        evolutionId,
-        missionId,
-        revertOf,
-        projectId,
-        title,
-        reason,
-        frictionIds,
-        snapshotIds,
-        target,
-        signal,
-        appliedAt,
-        revertedAt,
-        parents,
-        committedAt,
-        ...subject
-      ] = fields;
-      const splitValues = (value: string | undefined): string[] =>
-        (value ?? "")
-          .split("\u001f")
-          .map((entry) => entry.trim())
-          .filter((entry) => entry.length > 0);
-      current = {
-        commitHash: (commitHash ?? "").trim(),
-        evolutionId: (evolutionId ?? "").trim(),
-        missionId: (missionId ?? "").trim() || null,
-        projectId: (projectId ?? "").trim() || null,
-        target: (target ?? "").trim() || null,
-        signal: (signal ?? "").trim() || null,
-        appliedAt: (appliedAt ?? "").trim() || null,
-        revertedAt: (revertedAt ?? "").trim() || null,
-        title: (title ?? "").trim() || null,
-        revertOf: (revertOf ?? "").trim() || null,
-        reason: (reason ?? "").trim() || null,
-        frictionIds: splitValues(frictionIds),
-        contextSnapshotIds: splitValues(snapshotIds),
-        parents: (parents ?? "").split(" ").filter((parent) => parent.length > 0),
-        committedAt: (committedAt ?? "").trim() || null,
-        subject: subject.join("|").trim(),
-        paths: [],
-      };
-      commits.push(current);
-      continue;
-    }
-    if (current === null) continue;
-    const changed = line.trim();
-    if (changed.length > 0) current.paths.push(changed);
+  for (const record of output.split(EVOLUTION_RECORD_SEPARATOR)) {
+    if (record.trim().length === 0) continue;
+    const [commitHash, parents, committedAt, ...bodyParts] = record
+      .replace(/^\n+/, "")
+      .split(EVOLUTION_FIELD_SEPARATOR);
+    if (commitHash === undefined || commitHash.trim().length === 0) continue;
+    const body = bodyParts.join(EVOLUTION_FIELD_SEPARATOR);
+    const trailers = evolutionTrailers(body);
+    if (trailers.Id === undefined) continue;
+    const subject =
+      body
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? "";
+    commits.push({
+      commitHash: commitHash.trim(),
+      evolutionId: trailers.Id.trim(),
+      missionId: trailers.Mission?.trim() || null,
+      projectId: trailers.Project?.trim() || null,
+      signal: trailers.Signal?.trim() || null,
+      appliedAt: trailers["Applied-At"]?.trim() || null,
+      revertedAt: trailers["Reverted-At"]?.trim() || null,
+      title: trailers.Title?.trim() || null,
+      revertOf: trailers["Revert-Of"]?.trim() || null,
+      reason: trailers.Reason?.trim() || null,
+      frictionIds: trailerIds(trailers.Friction),
+      contextSnapshotIds: trailerIds(trailers.Snapshots),
+      parents: (parents ?? "")
+        .trim()
+        .split(" ")
+        .filter((parent) => parent.length > 0),
+      committedAt: (committedAt ?? "").trim() || null,
+      subject,
+    });
   }
-  return commits.filter((commit) => commit.commitHash.length > 0);
+  return commits;
 }
 
-/** The exact unified diff of one commit, with no commit header noise. *//** The exact unified diff of one commit, with no commit header noise. */
+/** Every path one commit touched, in Git's own order. */
+export async function gitCommitPaths(
+  cwd: string,
+  commitHash: string,
+): Promise<string[]> {
+  const output = await git(cwd, [
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "show",
+    "--name-only",
+    "--format=",
+    commitHash,
+  ]);
+  return output
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+/** The exact unified diff of one commit, with no commit header noise. */
 export async function gitShowCommitPatch(
   cwd: string,
   commit: string,

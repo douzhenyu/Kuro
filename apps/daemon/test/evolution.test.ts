@@ -2025,3 +2025,60 @@ test("a rule the regression guardrail already withdrew is not re-introduced", as
     `an auto-reverted rule is refused in code: ${reasons.join(" | ")}`,
   );
 });
+
+test("a pipe or colon in a title or rollback reason survives hydration intact", async (t) => {
+  const pipeTitle = "Prefer rg | head over grep | awk: faster pipelines";
+  const { daemon, url, root, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Add a health check endpoint",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: {
+          kind: "append",
+          content: "Prefer `rg | head` over `grep | awk` for long listings.",
+        },
+        title: pipeTitle,
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "No command evidence.",
+      );
+    },
+  });
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+  assert.equal(evolution.title, pipeTitle);
+
+  const reason = "reason with | pipe: and \"quotes\", plus commas";
+  const reverted = await postJson<{ evolution: EvolutionRecord }>(
+    `${url}/api/evolutions/${evolution.id}/revert`,
+    { reason },
+    controlHeaders(daemon),
+  );
+  assert.equal(reverted.status, 200);
+  await daemon.stop();
+
+  const fresh = await bootFreshStore(
+    t,
+    homeRepoPath,
+    path.join(root, ".kuro-pipes", "state.db"),
+  );
+  const [hydrated] = await listEvolutions(fresh.url);
+  assert.ok(hydrated);
+  assert.equal(hydrated.title, pipeTitle, "a `|` or `:` in the title is preserved");
+  assert.equal(hydrated.appliedAt, evolution.appliedAt, "the applied instant is exact");
+  assert.deepEqual(hydrated.evidence.frictionIds, evolution.evidence.frictionIds);
+  assert.deepEqual(
+    hydrated.evidence.contextSnapshotIds,
+    evolution.evidence.contextSnapshotIds,
+  );
+  assert.equal(hydrated.status, "reverted");
+  assert.equal(hydrated.revertCommit, reverted.body.evolution.revertCommit);
+  assert.equal(hydrated.rollbackReason, reason, "the reason round-trips verbatim");
+});
