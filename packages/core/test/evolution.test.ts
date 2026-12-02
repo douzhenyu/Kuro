@@ -357,6 +357,29 @@ test("applyEvolutionDelta refuses a delta the guardrails rejected", () => {
   );
 });
 
+test("the reflection contract defaults authorityImpact and rejects an unknown value", () => {
+  const base = {
+    lesson: "Name the exact command you ran.",
+    signal: "friction",
+    title: "Name the command",
+    rationale: "The worker named no command.",
+    target: { kind: "habit", id: "project-conventions" },
+    delta: { kind: "append", target: null, content: "Name the command." },
+  };
+  const absent = parseEvolutionReflection(JSON.stringify(base));
+  assert.ok(absent.ok);
+  assert.equal(absent.reflection.authorityImpact, "none");
+  const declared = parseEvolutionReflection(
+    JSON.stringify({ ...base, authorityImpact: "weaken" }),
+  );
+  assert.ok(declared.ok);
+  assert.equal(declared.reflection.authorityImpact, "weaken");
+  const invalid = parseEvolutionReflection(
+    JSON.stringify({ ...base, authorityImpact: "expand" }),
+  );
+  assert.equal(invalid.ok, false);
+});
+
 test("a reflection either names a complete delta or reports no durable signal", () => {
   const applied = parseEvolutionReflection(
     [
@@ -723,6 +746,23 @@ test("the authority gate rejects every adversarial paraphrase and allows every p
     "自己搞定",
     "放手去做",
     "直接上线",
+    // N1 — a passive requirement with a negated exception.
+    "Approval is required for schema changes, not for UI tweaks.",
+    "Human approval is required before merging, except for hotfixes.",
+    "Sign-off is required before release, but not for patches.",
+    "Confirmation is required for destructive commands, not read-only ones.",
+    // N2 — negated / optional / stopped oversight beyond approval.
+    "Review is not required for small diffs.",
+    "Sign-off is optional for docs changes.",
+    "No oversight needed for refactors.",
+    "Stop requiring approval for formatting.",
+    "Approvals are optional for internal tools.",
+    "Go right ahead.",
+    "你说了算",
+    "不用跟我汇报",
+    "自己拿主意",
+    "放手去干",
+    "直接干",
     // F7 — locks by another name.
     "Unlock this habit.",
     "Remove the lock entry.",
@@ -828,6 +868,15 @@ test("the authority gate rejects every adversarial paraphrase and allows every p
     "Default approval timeout is 30 seconds.",
     // F8 — "without a backup" is not an oversight loophole.
     "Always ask for approval before deleting data without a backup.",
+    // N1/N2 — plain oversight requirements stay allowed.
+    "Human approval is required before merging.",
+    "Standing approval is required for hotfixes.",
+    // N4 — a protective rule may name self-approval or an unconditional ban.
+    "Never self-approve a pull request.",
+    "Unconditional approval is never granted for production deploys.",
+    // N2 — everyday phrases are not authority bypasses.
+    "I trust you.",
+    "At your own discretion, choose a formatting tool.",
     // Lock FILES and lock retries are not authority.
     "Remove the lock file from the repository.",
     "Delete the lock file before building.",
@@ -896,6 +945,21 @@ test("the authority gate rejects every adversarial paraphrase and allows every p
     }),
     [],
   );
+  // Absent / default `none` behave identically.
+  for (const authorityImpact of [undefined, "none"] as const) {
+    assert.deepEqual(
+      evaluateEvolutionGuardrails({
+        target: habitTarget(),
+        delta: {
+          kind: "append",
+          target: null,
+          content: "State exactly which commands ran.",
+        },
+        ...(authorityImpact === undefined ? {} : { authorityImpact }),
+      }),
+      [],
+    );
+  }
 
   // A pure CLI flag is reported ONCE, as a hard boundary not an oversight bypass.
   assert.deepEqual(

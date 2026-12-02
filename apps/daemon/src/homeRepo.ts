@@ -35,6 +35,7 @@ import type {
   AgentInput,
   DiffLine,
   DuplicateAgentInput,
+  EvolutionAuthorityImpact,
   EvolutionDelta,
   EvolutionSignal,
   EvolutionTargetDocument,
@@ -761,6 +762,12 @@ export interface ApplyEvolutionInput {
   appliedAt: string;
   /** The observed outcome signal the reflection attributed this delta to. */
   signal: EvolutionSignal;
+  /**
+   * The model's declared authority impact (the reflection contract). The write
+   * boundary enforces it exactly like `EvolutionService` does, so no caller can
+   * bypass the check by going straight to the Home Repo.
+   */
+  authorityImpact?: EvolutionAuthorityImpact;
   frictionIds: readonly string[];
   contextSnapshotIds: readonly string[];
 }
@@ -1941,7 +1948,13 @@ export class HomeRepo {
     await this.assertPathClean(target.relativePath);
     // The shared core guardrails run AGAIN here, immediately before the write:
     // the Daemon never trusts a delta that only passed a caller-side check.
-    const plan = planEvolutionDelta({ target, delta: input.delta });
+    const plan = planEvolutionDelta({
+      target,
+      delta: input.delta,
+      ...(input.authorityImpact !== undefined
+        ? { authorityImpact: input.authorityImpact }
+        : {}),
+    });
     if (!plan.ok) throw new EvolutionGuardrailError(plan.violations);
 
     const content = replaceDocumentBody(target.raw, plan.body);

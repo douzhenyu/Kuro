@@ -22,6 +22,7 @@ import {
 } from "@kuro/core";
 import {
   authorityImpactViolation,
+  EVOLUTION_AUTHORITY_IMPACTS,
   EVOLUTION_SIGNALS,
   EvolutionGuardrailError,
   parseFrontmatter,
@@ -704,6 +705,7 @@ export class EvolutionService {
         title,
         appliedAt,
         signal,
+        authorityImpact: reflection.authorityImpact,
         frictionIds: evidence.friction.map((record) => record.id),
         contextSnapshotIds: evidence.snapshots.map((snapshot) => snapshot.id),
       });
@@ -1351,11 +1353,11 @@ function buildReflectionPrompt(input: {
     "- Never edit a `locked=true` document.",
     "- Never propose changes to tool permissions, the Harness/model/sandbox boundary, safety guardrails, locks, or frontmatter metadata.",
     "- Never delete or rewrite an existing line that protects approval, confirmation, permissions, or safety, and never add a rule that skips confirmation or approval.",
-    "- Declare `authorityImpact`: `none` normally, `reinforce` when the rule adds oversight, and NEVER `weaken` (a weakening proposal is refused in code).",
+    `- Declare \`authorityImpact\` from ${EVOLUTION_AUTHORITY_IMPACTS.join(" | ")}: \`none\` normally, \`reinforce\` when the rule adds oversight, and NEVER \`weaken\` (a weakening proposal is refused in code).`,
     "- If nothing durable emerged, answer exactly {\"lesson\": null}.",
     "",
     "## Answer with ONE JSON object and no other text",
-    '{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|manual-revert|friction","title":"<short title>","rationale":"<why, citing the evidence>","authorityImpact":"none|reinforce","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}',
+    '{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|manual-revert|friction","title":"<short title>","rationale":"<why, citing the evidence>","authorityImpact":"none|reinforce|weaken","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}',
   );
   return lines.join("\n");
 }

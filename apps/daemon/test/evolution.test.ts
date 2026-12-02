@@ -13,6 +13,7 @@ import type {
   MissionRecord,
 } from "@kuro/core";
 import { splitFrontmatter } from "@kuro/core";
+import { EvolutionGuardrailError } from "@kuro/core";
 import { createDaemon, type KuroDaemon } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
 import {
@@ -2236,4 +2237,57 @@ test("a reflection that declares a weakening authority impact is refused in code
     reasons.some((reason) => reason.includes("safety_guardrail")),
     `the declared weakening impact is refused in code: ${reasons.join(" | ")}`,
   );
+});
+
+test("the Home Repo write boundary rejects a declared weakening authority impact", async (t) => {
+  const { daemon, projectId } = await setup(t, { reflections: [] });
+  const before = await daemon.homeRepo.headCommit();
+
+  await assert.rejects(
+    () =>
+      daemon.homeRepo.applyEvolution({
+        evolutionId: "weakening-evolution",
+        missionId: "mission-weakening",
+        projectId,
+        targetKind: "habit",
+        targetId: UNLOCKED_HABIT_ID,
+        delta: {
+          kind: "append",
+          target: null,
+          content: "Keep merges fast.",
+        },
+        title: "Keep merges fast",
+        appliedAt: new Date().toISOString(),
+        signal: "friction",
+        authorityImpact: "weaken",
+        frictionIds: [],
+        contextSnapshotIds: [],
+      }),
+    (error: unknown) =>
+      error instanceof EvolutionGuardrailError &&
+      error.violations.some((violation) => violation.code === "safety_guardrail"),
+  );
+
+  assert.equal(
+    await daemon.homeRepo.headCommit(),
+    before,
+    "the write boundary refused before committing anything",
+  );
+
+  // The same proposal with no declared weakening impact is applied normally.
+  const applied = await daemon.homeRepo.applyEvolution({
+    evolutionId: "declared-none-evolution",
+    missionId: "mission-none",
+    projectId,
+    targetKind: "habit",
+    targetId: UNLOCKED_HABIT_ID,
+    delta: { kind: "append", target: null, content: "Keep merges reviewable." },
+    title: "Keep merges reviewable",
+    appliedAt: new Date().toISOString(),
+    signal: "friction",
+    authorityImpact: "reinforce",
+    frictionIds: [],
+    contextSnapshotIds: [],
+  });
+  assert.notEqual(applied.commitHash, before);
 });
