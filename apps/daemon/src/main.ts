@@ -1,33 +1,13 @@
-import { createDaemon } from "./daemon.ts";
+import { runDaemonMain } from "./daemonMain.ts";
 
-const daemon = await createDaemon();
-const address = await daemon.start();
-
-console.log(
-  [
-    `Kuro Daemon listening on ${address.url}`,
-    `Home Repo: ${daemon.paths.homeRepoPath}`,
-    `Runtime store: ${daemon.paths.stateDbPath}`,
-    // Only the FILE is printed: the token itself must never reach stdout logs.
-    `Control token file: ${daemon.paths.controlTokenPath}`,
-    `Harnesses: ${daemon.descriptors
-      .map(
-        (descriptor) =>
-          `${descriptor.id}${descriptor.installed ? `@${descriptor.version ?? "unknown"}` : " (not installed)"}`,
-      )
-      .join(", ")}`,
-    `Recovered in-flight state: ${daemon.recovery.missions} mission(s), ${daemon.recovery.tasks} task(s), ${daemon.recovery.workerRuns} Worker Run(s)`,
-  ].join("\n"),
-);
-
-let shuttingDown = false;
-const shutdown = async (signal: string): Promise<void> => {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`\nReceived ${signal}; stopping Kuro Daemon…`);
-  await daemon.stop();
-  process.exit(0);
-};
-
-process.on("SIGINT", () => void shutdown("SIGINT"));
-process.on("SIGTERM", () => void shutdown("SIGTERM"));
+/**
+ * The headless Daemon entry point (ADR-0002, ADR-0004).
+ *
+ * - Headless development: `pnpm dev:daemon` (or a bare `node src/main.ts`) boots
+ *   the HTTP/SSE control plane, prints its address, and stops on SIGINT/SIGTERM/
+ *   SIGHUP. It never requires Tauri and it works with stdin closed or
+ *   `/dev/null`, because every supervision probe is opt-in.
+ * - Desktop sidecar: the Tauri shell passes `--exit-on-stdin-eof`,
+ *   `--parent-pid <pid>`, and `--ready-file <path>` (see `supervision.ts`).
+ */
+await runDaemonMain();

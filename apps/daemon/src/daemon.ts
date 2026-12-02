@@ -663,6 +663,7 @@ export async function createDaemon(
       context,
       dispatch,
       worktrees,
+      permissions,
       commanderAuth,
       leaderChannels,
       commanderBaseUrl: () => daemon?.url() ?? null,

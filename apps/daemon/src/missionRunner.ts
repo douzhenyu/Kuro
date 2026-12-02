@@ -6,6 +6,7 @@ import {
   isInflightWorkerRunState,
   isTerminalMissionState,
   type AgentDefinition,
+  type AgentPermissionMode,
   type HarnessAdapter,
   type HarnessRunRequest,
   type MissionDetail,
@@ -25,7 +26,11 @@ import type { CommanderSessionAuth } from "./commander/auth.ts";
 import type { MissionDeliveryService } from "./commander/delivery.ts";
 import { commanderMcpUrl } from "./commander/mcp.ts";
 import type { WorkerDispatchService } from "./commander/dispatch.ts";
-import type { WorktreeManager } from "./commander/worktree.ts";
+import type { PermissionGateService } from "./commander/permissions.ts";
+import type {
+  WorktreeManager,
+  WorktreeProvision,
+} from "./commander/worktree.ts";
 import type { MissionEventBus } from "./eventBus.ts";
 import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "./harness/consume.ts";
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
@@ -87,8 +92,10 @@ export interface MissionRunnerOptions {
   commanderBaseUrl?: () => string | null;
   /** Mints and revokes the per-Leader-Session Commander bearer token. */
   commanderAuth?: CommanderSessionAuth;
-  /** Provisions the disposable read-only checkout of an `always` Agent. */
+  /** Provisions the disposable checkout a Solo/delegated turn runs in. */
   worktrees?: WorktreeManager;
+  /** Daemon-owned permission gate for a writable Solo Worker Run. */
+  permissions?: PermissionGateService;
   /** Live Leader Session pipes so a Worker interjection can sync the team. */
   leaderChannels?: LeaderInterjectionChannels;
   idFactory?: () => string;
@@ -128,6 +135,7 @@ export class MissionRunner {
   private readonly commanderBaseUrl: () => string | null;
   private readonly commanderAuth: CommanderSessionAuth | null;
   private readonly worktrees: WorktreeManager | null;
+  private readonly permissions: PermissionGateService | null;
   private readonly leaderChannels: LeaderInterjectionChannels | null;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
@@ -152,6 +160,7 @@ export class MissionRunner {
     this.commanderBaseUrl = options.commanderBaseUrl ?? (() => null);
     this.commanderAuth = options.commanderAuth ?? null;
     this.worktrees = options.worktrees ?? null;
+    this.permissions = options.permissions ?? null;
     this.leaderChannels = options.leaderChannels ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date());
@@ -308,6 +317,7 @@ export class MissionRunner {
         taskId: task.id,
         agentId: agent.id,
         harnessId: agent.harness,
+        permissionMode: agent.permissionMode,
       });
       this.record(created.id, "worker_run.started", {
         workerRunId: workerRun.id,
@@ -316,93 +326,214 @@ export class MissionRunner {
         harnessId: agent.harness,
       });
 
-      // An `always` Agent runs this turn in a disposable DETACHED read-only
-      // checkout, even when the turn itself never writes: the Project's own
-      // checkout is then never even readable by the Harness. Nothing is
-      // committed here, so no ChangeSet is produced and the shared helper
-      // removes the checkout afterwards.
-      await this.runWithReadOnlyWorkspace(
-        created,
-        project,
-        agent,
-        workerRun.id,
-        async (projectPath) => {
-          // The canonical transcript exists before the Harness is invoked, so even
-          // a broken run leaves an inspectable user turn behind.
-          const userTurn = this.store.appendMissionTurn({
-            id: this.idFactory(),
-            missionId: created.id,
-            role: "user",
-            content: created.objective,
-            harnessId: agent.harness,
-            resumeMode: "fresh",
-          });
-          userTurnId = userTurn.id;
-          this.context.extractPins(created, created.objective, userTurn.id);
+      // A Solo Mission is one Agent doing the work. A read-only Agent gets a
+      // disposable DETACHED checkout (it only ever reads); a `workspace-write`
+      // Agent gets the same isolated worktree a delegated Worker Run uses, and
+      // its delivery is captured as a real commit-bounded ChangeSet — otherwise
+      // "Solo vs Squad" could never be compared on delivered code (ADR-0006,
+      // ADR-0007, ADR-0014).
+      const writableSolo = agent.permissionMode === "workspace-write";
+      let provision: WorktreeProvision | null = null;
 
-          const prepared = await this.context.prepare({
-            mission: created,
-            project,
-            agent,
-            objective: created.objective,
-            scope: "worker_run",
-            turnId: userTurn.id,
-            workerRunId: workerRun.id,
+      const runTurn = async (
+        projectPath: string,
+        permissionMode: AgentPermissionMode,
+        completeOnFinish = true,
+      ): Promise<string | undefined> => {
+        // The canonical transcript exists before the Harness is invoked, so even
+        // a broken run leaves an inspectable user turn behind.
+        const userTurn = this.store.appendMissionTurn({
+          id: this.idFactory(),
+          missionId: created.id,
+          role: "user",
+          content: created.objective,
+          harnessId: agent.harness,
+          resumeMode: "fresh",
+        });
+        userTurnId = userTurn.id;
+        this.context.extractPins(created, created.objective, userTurn.id);
+
+        const prepared = await this.context.prepare({
+          mission: created,
+          project,
+          agent,
+          objective: created.objective,
+          scope: "worker_run",
+          turnId: userTurn.id,
+          workerRunId: workerRun.id,
+          mode: "fresh",
+          handoff: null,
+          excludeTurnId: userTurn.id,
+          workspacePath: projectPath,
+        });
+        contextSnapshotId = prepared.snapshot.id;
+        this.store.setWorkerRunWorkspace(workerRun.id, { contextSnapshotId });
+        this.store.updateMissionTurnContinuity(userTurn.id, {
+          resumeMode: "fresh",
+          nativeSessionId: null,
+          handoffPacketId: null,
+          contextSnapshotId,
+        });
+
+        const permissionGate =
+          writableSolo && provision !== null
+            ? this.permissions?.gateFor({
+                missionId: created.id,
+                workerRunId: workerRun.id,
+                taskId: task.id,
+                agentId: agent.id,
+                permissionMode,
+                worktreePath: provision.worktreePath,
+                signal: controller.signal,
+                onDenied: (record) => {
+                  controller.abort(
+                    `permission denied: ${record.kind} ${record.action}`,
+                  );
+                },
+              })
+            : undefined;
+
+        const request: HarnessRunRequest = {
+          missionId: created.id,
+          taskId: task.id,
+          workerRunId: workerRun.id,
+          turnId: userTurn.id,
+          projectId: project.id,
+          projectPath,
+          agentId: agent.id,
+          agentRole: agent.role,
+          agentInstructions: agent.instructions,
+          harnessId: agent.harness,
+          objective: created.objective,
+          contextPrompt: prepared.compiled.prompt,
+          permissionMode,
+          ...(permissionGate ? { permissionGate } : {}),
+          ...harnessScopedAgentOptions(agent, agent.harness),
+          worktreePreference: agent.worktreePreference,
+          continuity: {
             mode: "fresh",
-            handoff: null,
-            excludeTurnId: userTurn.id,
-            workspacePath: projectPath,
-          });
-          contextSnapshotId = prepared.snapshot.id;
-          this.store.setWorkerRunWorkspace(workerRun.id, { contextSnapshotId });
-          this.store.updateMissionTurnContinuity(userTurn.id, {
-            resumeMode: "fresh",
             nativeSessionId: null,
             handoffPacketId: null,
-            contextSnapshotId,
-          });
+            turnIndex: userTurn.turnIndex,
+            reason: null,
+          },
+        };
 
-          const request: HarnessRunRequest = {
+        const result = await this.consume(
+          adapter,
+          request,
+          controller.signal,
+          completeOnFinish,
+        );
+        this.store.appendMissionTurn({
+          id: this.idFactory(),
+          missionId: created.id,
+          role: "assistant",
+          content:
+            result.output.trim() || result.summary || EMPTY_HARNESS_OUTPUT,
+          harnessId: agent.harness,
+          nativeSessionId: result.sessionId,
+          resumeMode: "fresh",
+          contextSnapshotId,
+        });
+        return result.summary;
+      };
+
+      try {
+        if (writableSolo) {
+          if (this.worktrees === null) {
+            throw new MissionExecutionError(
+              `Solo Agent ${agent.id} is workspace-write but the Daemon has no worktree manager`,
+            );
+          }
+          provision = await this.worktrees.provision({
+            repoPath: project.path,
             missionId: created.id,
-            taskId: task.id,
             workerRunId: workerRun.id,
-            turnId: userTurn.id,
-            projectId: project.id,
-            projectPath,
-            agentId: agent.id,
-            agentRole: agent.role,
-            agentInstructions: agent.instructions,
-            harnessId: agent.harness,
-            objective: created.objective,
-            contextPrompt: prepared.compiled.prompt,
-            // A Solo Mission is a single read-only turn (Ticket #2): writable work
-            // only ever happens through a Commander-dispatched worktree.
-            permissionMode: "read-only",
-            ...harnessScopedAgentOptions(agent, agent.harness),
-            worktreePreference: agent.worktreePreference,
-            continuity: {
-              mode: "fresh",
-              nativeSessionId: null,
-              handoffPacketId: null,
-              turnIndex: userTurn.turnIndex,
-              reason: null,
-            },
-          };
-
-          const result = await this.consume(adapter, request, controller.signal);
-          this.store.appendMissionTurn({
-            id: this.idFactory(),
-            missionId: created.id,
-            role: "assistant",
-            content:
-              result.output.trim() || result.summary || EMPTY_HARNESS_OUTPUT,
-            harnessId: agent.harness,
-            nativeSessionId: result.sessionId,
-            resumeMode: "fresh",
-            contextSnapshotId,
+            ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+            signal: controller.signal,
           });
-        },
-      );
+          this.store.setWorkerRunWorkspace(workerRun.id, {
+            worktreePath: provision.worktreePath,
+            branch: provision.branch,
+            baseCommit: provision.baseCommit,
+          });
+          const summary = await runTurn(
+            provision.worktreePath,
+            "workspace-write",
+            false,
+          );
+          const captured = provision;
+          // The delivery is captured as a ChangeSet before the checkout is
+          // released: the branch keeps the commit, so the diff stays reviewable
+          // from the Mission and from the Project's own object database.
+          const commit = await this.worktrees.commit(
+            captured,
+            `feat(${agent.id}): ${created.objective.slice(0, 72)}`,
+            { signal: controller.signal },
+          );
+          if (commit !== null) {
+            this.commitTerminal(created.id, (append) => {
+              const changeSet = this.store.createChangeSet({
+                id: this.idFactory(),
+                missionId: created.id,
+                taskId: task.id,
+                workerRunId: workerRun.id,
+                baseCommit: captured.baseCommit,
+                headCommit: commit.headCommit,
+                branch: captured.branch,
+                changedFiles: commit.changedFiles,
+                diffStat: commit.diffStat,
+                patch: commit.patch,
+              });
+              append("changeset.created", {
+                changeSetId: changeSet.id,
+                workerRunId: workerRun.id,
+                taskId: task.id,
+                branch: changeSet.branch,
+                baseCommit: changeSet.baseCommit,
+                headCommit: changeSet.headCommit,
+              });
+            });
+          }
+          // Only now, with the delivery durably captured, does the Solo Mission
+          // reach its own completion boundary.
+          this.complete(created.id, summary);
+          // The branch keeps the delivery; only the disposable checkout goes.
+          provision = null;
+          await this.worktrees
+            .release({ repoPath: project.path, worktreePath: captured.worktreePath })
+            .catch(() => {
+              // A cleanup failure must never turn a captured delivery into a
+              // failed Mission; the managed worktrees root is swept at boot.
+            });
+        } else {
+          await this.runWithReadOnlyWorkspace(
+            created,
+            project,
+            agent,
+            workerRun.id,
+            (projectPath) => runTurn(projectPath, "read-only"),
+          );
+        }
+      } catch (error) {
+        // A failed writable attempt must never leave a half-finished checkout or
+        // a branch that looks like a deliverable.
+        if (provision !== null) {
+          const failedProvision = provision;
+          provision = null;
+          await this.worktrees
+            ?.discard({
+              repoPath: project.path,
+              worktreePath: failedProvision.worktreePath,
+              branch: failedProvision.branch,
+            })
+            .catch(() => {
+              // Best effort: boot recovery reclaims an abandoned checkout.
+            });
+        }
+        throw error;
+      }
     } catch (error) {
       if (userTurnId !== null) {
         const message = error instanceof Error ? error.message : String(error);
@@ -829,6 +960,12 @@ export class MissionRunner {
     adapter: HarnessAdapter,
     request: HarnessRunRequest,
     signal: AbortSignal,
+    /**
+     * False for a writable Solo Worker Run: its delivery must be captured as a
+     * ChangeSet BEFORE the Mission is allowed to complete, so the terminal
+     * transition cannot race (or abort) the Git capture.
+     */
+    completeMission = true,
   ): Promise<{ output: string; summary: string | undefined; sessionId: string | null }> {
     const outcome = await consumeHarnessStream({
       adapter,
@@ -838,7 +975,11 @@ export class MissionRunner {
       eventScope: { workerRunId: request.workerRunId },
       record: (missionId, type, payload) =>
         this.record(missionId, type, payload),
-      onCompleted: (summary) => this.complete(request.missionId, summary),
+      onCompleted: (summary) => {
+        // A writable Solo Worker Run owns the terminal transition itself: it
+        // must commit and persist its ChangeSet BEFORE the Mission completes.
+        if (completeMission) this.complete(request.missionId, summary);
+      },
     });
     if (outcome.failure !== null) {
       throw new MissionExecutionError(outcome.failure);

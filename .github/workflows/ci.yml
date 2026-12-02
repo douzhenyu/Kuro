@@ -1,0 +1,98 @@
+name: CI
+
+# Deterministic verification on every push and pull request (Issue #11).
+# Real CLI Harnesses are NEVER executed here: `pnpm test` uses FakeHarnessAdapter,
+# and the opt-in real-CLI suite (`pnpm test:cli`) is developer-only.
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep Node/pnpm behaviour identical to the local workspace.
+  CI: "true"
+
+jobs:
+  workspace:
+    name: Typecheck, tests, build, benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck every workspace
+        run: pnpm typecheck
+
+      - name: Deterministic unit and integration tests (FakeHarnessAdapter)
+        run: pnpm test
+
+      - name: Production build
+        run: pnpm build
+
+      - name: Comparative benchmark (deterministic mode)
+        run: pnpm benchmark
+
+      - name: Upload benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report
+          path: benchmark-results/
+          if-no-files-found: warn
+
+  tauri:
+    name: Tauri v2 shell (cargo test)
+    # The crate is macOS-first (ADR-0002), so it is verified on a macOS runner.
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # `tauri::generate_context!` embeds the frontend, so `dist/` must exist
+      # before the Rust crate is compiled.
+      - name: Build the React Workbench
+        run: pnpm --filter @kuro/desktop build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Check the shell crate
+        run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Test the shell crate
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Check Rust formatting
+        run: cargo fmt --check --manifest-path apps/desktop/src-tauri/Cargo.toml

@@ -6,3 +6,5 @@ dist
 apps/desktop/src-tauri/target
 .scratch
 .kuro
+# `pnpm benchmark` output (the JSON + Markdown report)
+benchmark-results

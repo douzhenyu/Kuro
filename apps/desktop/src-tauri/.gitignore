@@ -1,0 +1,4 @@
+# Rust build artifacts. The generated Tauri context under `gen/` is a build
+# product too; `capabilities/` and the icons are committed.
+/target/
+/gen/
