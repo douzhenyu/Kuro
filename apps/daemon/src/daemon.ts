@@ -42,9 +42,12 @@ import {
   deniedHarnessReadPaths,
   isPathInside,
   resolveDaemonPaths,
+  resolveHarnessDiscoveryMode,
   type DaemonPaths,
+  type HarnessDiscoveryMode,
   RuntimeStoreIsolationError,
 } from "./paths.ts";
+import { DEFAULT_WORKER_TIMEOUT_MS } from "./attemptSettlement.ts";
 import { DaemonAlreadyRunningError, RuntimeStore } from "./store.ts";
 import {
   defaultExternalLauncher,
@@ -68,6 +71,12 @@ export interface CreateDaemonOptions {
   adapters?: readonly HarnessAdapter[];
   /** Replace host CLI discovery entirely (takes precedence over adapters). */
   discovery?: HarnessDiscovery;
+  /**
+   * `none` reports every Harness as not installed WITHOUT executing a host
+   * binary. Defaults to `KURO_HARNESS_DISCOVERY` (`local` unless it says
+   * `none`, or `KURO_SKIP_HARNESS_DISCOVERY=1` is set).
+   */
+  harnessDiscovery?: HarnessDiscoveryMode;
   /** Runtime Context Budget cap in tokens passed to the Context Compiler. */
   contextCapTokens?: number;
   /** Read-only external Skill roots (default `KURO_EXTERNAL_SKILLS_DIRS`). */
@@ -318,7 +327,7 @@ export class KuroDaemon {
       this.address = {
         host: this.paths.host,
         port: bound.port,
-        url: `http://${this.paths.host}:${bound.port}`,
+        url: formatDaemonUrl(this.paths.host, bound.port),
       };
       // Publish the human control token only once the Daemon actually listens. A
       // failure to publish is fatal: no trusted local client could authenticate.
@@ -351,6 +360,22 @@ export class KuroDaemon {
     await chmod(this.paths.controlTokenPath, 0o600);
   }
 
+  /**
+   * True while any Leader turn of this Mission is still executing — a Mission
+   * turn (`MissionRunner`) or a follow-up Leader Session (`ContinuityRunner`).
+   *
+   * A Commander tool call can reach a terminal Mission state in the middle of the
+   * turn, so a client that stops at the first state change can read the Mission
+   * before its final assistant turn and final Token usage are persisted. This is
+   * the settlement boundary such a client must wait for.
+   */
+  isLeaderTurnActive(missionId: string): boolean {
+    return (
+      this.runner.isTurnInFlight(missionId) ||
+      this.continuity.isTurnInFlight(missionId)
+    );
+  }
+
   /** The listening base URL, or `null` before the socket is bound. */
   url(): string | null {
     return this.address?.url ?? null;
@@ -363,38 +388,54 @@ export class KuroDaemon {
     return this.stopping;
   }
 
+  /**
+   * Tears the Daemon down (ADR-0009, ADR-0014).
+   *
+   * Every subsystem is aborted FIRST, in one synchronous pass, and only then are
+   * they drained — all in parallel. Doing this sequentially would multiply the
+   * worst case: a Worker Run needs its own 3s SIGTERM→SIGKILL escalation plus up
+   * to 5s of process-group reaping, and a follow-up Leader turn needs the same,
+   * so six sequential drains could outlast the desktop shell's 10s grace and get
+   * the Daemon SIGKILLed mid-reap (orphaning detached Harness groups). Aborting
+   * everywhere first puts every escalation and every reap inside ONE window.
+   */
   private async teardown(): Promise<void> {
     // Admission closes before draining: every Mission that starts from here on
     // is rejected, so draining can never race a newly registered Worker Run.
     this.runner.beginShutdown();
+    this.continuity.beginShutdown();
+    this.interventions.beginShutdown();
 
     // A server still binding is closed too: `close()` releases the pending bind
     // and settles the `start()` that was waiting on it.
     const server = this.server;
     this.server = null;
-    if (server) await closeServer(server);
 
-    // A Leader blocked on plan approval must be released before the drain, or
-    // shutdown waits for a human decision that will never arrive. Pending
-    // permission gates and Leader pipes are released the same way.
+    // ONE abort pass, before any await: a plan-blocked Leader, a pending
+    // permission gate, a Worker Run, a follow-up Leader turn, a reflection turn,
+    // and an idle Dream pass are all told to stop at the same instant.
     this.plans.abortAll();
     this.permissions.abortAll();
-    this.interventions.beginShutdown();
     this.runner.abortAll();
-    await this.runner.settledAll();
-    // Worker Runs outlive a failed Leader turn only until they are aborted; drain
-    // them so no spawned child process or worktree survives the store closing.
     this.dispatch.abortAll();
-    await this.dispatch.settledAll();
+    this.continuity.abortAll();
+    // A Leader pipe blocked on a message must be released or its turn never ends.
     this.leaderChannels.closeAll();
-    // A reflection turn still running would write to a closed runtime store, so
-    // it is aborted and drained BEFORE SQLite is released.
+    // A reflection/Dream turn still running would write to a closed runtime
+    // store, so it is stopped BEFORE SQLite is released.
     this.evolution.shutdown();
-    await this.evolution.settledAll();
-    // An idle Dream pass writes the Home Repo, so it is drained before the store
-    // (and the event bus) is released.
     this.dream.shutdown();
-    await this.dream.settledAll();
+
+    // ONE drain window: every escalation and every process-group reap overlaps.
+    await Promise.allSettled([
+      server === null ? Promise.resolve() : closeServer(server),
+      this.runner.settledAll(),
+      this.dispatch.settledAll(),
+      this.continuity.settledAll(),
+      this.evolution.settledAll(),
+      this.dream.settledAll(),
+    ]);
+
     this.bus.clear();
     this.evolutionBus.clear();
     // The published control token is live authority for the running Daemon only:
@@ -438,11 +479,16 @@ export async function createDaemon(
       options.allowedOrigins !== undefined
         ? options.allowedOrigins.map((origin) => origin.trim()).filter((origin) => origin.length > 0)
         : envPaths.allowedOrigins,
-    // The default token file follows the EFFECTIVE store path, unless the
-    // operator named one explicitly.
+    // The default token file follows the EFFECTIVE store path. A caller that
+    // names an explicit `stateDbPath` gets a token file beside THAT store, even
+    // when the developer's shell exports `KURO_CONTROL_TOKEN_FILE`: otherwise an
+    // in-process test (or the benchmark) would write to — and then DELETE — a
+    // live Daemon's real token file. `KURO_CONTROL_TOKEN_FILE` only applies when
+    // no state path was passed and no token path was named explicitly.
     controlTokenPath: path.resolve(
       options.controlTokenPath ??
-        (process.env.KURO_CONTROL_TOKEN_FILE?.trim()
+        (options.stateDbPath === undefined &&
+        process.env.KURO_CONTROL_TOKEN_FILE?.trim()
           ? envPaths.controlTokenPath
           : defaultControlTokenPath(
               path.resolve(options.stateDbPath ?? envPaths.stateDbPath),
@@ -495,8 +541,11 @@ export async function createDaemon(
   });
 
   // Discovery runs before Home Repo seeding so starter Agents can bind to a
-  // Harness that is actually usable on this machine.
-  const descriptors = await resolveDescriptors(options);
+  // Harness that is actually usable on this machine. The mode is resolved before
+  // anything can spawn a host binary, so `none` really means zero host CLI runs.
+  const harnessDiscovery =
+    options.harnessDiscovery ?? resolveHarnessDiscoveryMode(process.env);
+  const descriptors = await resolveDescriptors(options, harnessDiscovery);
   const injectedAdapters = options.adapters;
   // The published control token is human authority: a Harness process must never
   // be able to READ it (nor the runtime state directory around it), so every real
@@ -627,6 +676,9 @@ export async function createDaemon(
       ],
     });
 
+    // One shared wall-clock bound for EVERY writable attempt, delegated or Solo.
+    const defaultWorkerTimeoutMs =
+      options.defaultWorkerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
     const dispatch = new WorkerDispatchService({
       store,
       homeRepo,
@@ -637,9 +689,7 @@ export async function createDaemon(
       auth: commanderAuth,
       permissions,
       idFactory: options.idFactory,
-      ...(options.defaultWorkerTimeoutMs !== undefined
-        ? { defaultTimeoutMs: options.defaultWorkerTimeoutMs }
-        : {}),
+      defaultTimeoutMs: defaultWorkerTimeoutMs,
     });
     const continuity = new ContinuityRunner({
       store,
@@ -663,6 +713,8 @@ export async function createDaemon(
       context,
       dispatch,
       worktrees,
+      permissions,
+      defaultWorkerTimeoutMs,
       commanderAuth,
       leaderChannels,
       commanderBaseUrl: () => daemon?.url() ?? null,
@@ -846,6 +898,23 @@ function assertRuntimeStoreOutside(
 }
 
 /**
+ * The published base URL for a bound listener. A literal IPv6 host must be
+ * bracketed in a URL (`http://[::1]:4317`); without the brackets the authority is
+ * unparseable, and the desktop shell (which accepts only a bracketed loopback
+ * IPv6 form) would reject an otherwise valid handshake.
+ */
+export function formatDaemonUrl(host: string, port: number): string {
+  const normalized = host.trim();
+  const isBracketed = normalized.startsWith("[") && normalized.endsWith("]");
+  // A bare IPv6 literal contains `:`; brackets are required for it to be a URL.
+  const authority =
+    !isBracketed && normalized.includes(":")
+      ? `[${normalized}]`
+      : normalized;
+  return `http://${authority}:${port}`;
+}
+
+/**
  * Closes a bound — or still-binding — HTTP server and waits for the socket to be
  * released. A server closed before its bind completed reports
  * `ERR_SERVER_NOT_RUNNING`, which is not a teardown failure: nothing listens.
@@ -866,6 +935,7 @@ async function closeServer(server: ServerType): Promise<void> {
  */
 async function resolveDescriptors(
   options: CreateDaemonOptions,
+  mode: HarnessDiscoveryMode,
 ): Promise<HarnessDescriptor[]> {
   if (options.discovery) return options.discovery.discover();
   if (options.adapters) {
@@ -880,6 +950,17 @@ async function resolveDescriptors(
           version: null,
           binaryPath: null,
         }),
+    );
+  }
+  // `none` never probes the host: every Harness is reported as not installed,
+  // so a deterministic run cannot execute a real CLI.
+  if (mode === "none") {
+    return HARNESS_SPECS.map((spec) =>
+      descriptorFor(spec, {
+        installed: false,
+        version: null,
+        binaryPath: null,
+      }),
     );
   }
   return new LocalHarnessDiscovery().discover();

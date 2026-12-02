@@ -230,10 +230,47 @@ test("P1/#1: a path with unmerged stage entries is refused with 409 document_dir
   );
   await runGit(homeRepoPath, ["add", "--", "agents/merge-agent.md"]);
   await gitCommit(homeRepoPath, "main edit");
-  await assert.rejects(
-    runGit(homeRepoPath, ["merge", "conflict-side"]),
-    /CONFLICT|Merge conflict/i,
+  // Make this Home Repo require an explicit identity, so the check below fails
+  // HERE (on macOS too) if the merge forgets one — exactly what a Linux CI
+  // runner does, because its user has no GECOS name for Git to fall back to.
+  await runGit(homeRepoPath, ["config", "user.useConfigOnly", "true"]);
+  // An explicit identity: the Home Repo has none of its own.
+  // Run the merge exactly as Kuro's hermetic environment does (no global/system
+  // config), so the only identity available is the one the command carries.
+  const mergeError: unknown = await runGit(
+    homeRepoPath,
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "commit.gpgsign=false",
+      "merge",
+      "conflict-side",
+    ],
+    { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+  ).then(
+    () => null,
+    (error: unknown) => error,
   );
+  assert.ok(mergeError, "the merge must conflict");
+  const mergeOutput = [
+    (mergeError as { stdout?: unknown }).stdout,
+    (mergeError as { stderr?: unknown }).stderr,
+    (mergeError as { message?: unknown }).message,
+  ]
+    .map((entry) => (typeof entry === "string" ? entry : ""))
+    .join("\n");
+  // It must be a REAL conflict, not any other failure. The pattern is
+  // case-SENSITIVE and requires Git's conflict wording (`CONFLICT (`), so the
+  // branch name in `Command failed: git merge conflict-side` can never match.
+  assert.equal(
+    /Committer identity unknown|empty ident name/.test(mergeOutput),
+    false,
+    mergeOutput,
+  );
+  assert.match(mergeOutput, /CONFLICT \(|Merge conflict/, mergeOutput);
 
   // Resolve the WORKING TREE only. The index still holds stages 1/2/3, which is
   // exactly the state a mutation must never silently collapse.

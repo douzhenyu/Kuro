@@ -711,6 +711,22 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     });
   });
 
+  /**
+   * The Leader-turn settlement boundary. A Commander tool call can move the
+   * Mission into a terminal state mid-turn, so a client must wait for
+   * `active: false` before reading the final assistant turn or Token usage.
+   */
+  app.get("/api/missions/:missionId/leader", (c) =>
+    withMission(c, (missionId) =>
+      c.json({
+        missionId,
+        active:
+          deps.runner.isTurnInFlight(missionId) ||
+          deps.continuity.isTurnInFlight(missionId),
+      }),
+    ),
+  );
+
   app.get("/api/missions/:missionId/token-usage", (c) =>
     withMission(c, (missionId) =>
       c.json(deps.workbench.missionTokenUsage(missionId)),

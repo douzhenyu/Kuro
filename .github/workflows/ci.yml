@@ -1,0 +1,125 @@
+name: CI
+
+# Deterministic verification (Issue #11).
+#
+# `push` is scoped to `main` ONLY: a feature-branch PR would otherwise trigger TWO
+# identical runs for one commit (`refs/heads/<branch>` AND `refs/pull/N/merge`),
+# which doubled macOS runner contention and caused the Tauri job to be cancelled
+# before it was acquired. Feature branches run once, via `pull_request`; direct
+# pushes and merges to `main` still run via `push`.
+#
+# Real CLI Harnesses are NEVER executed here: `pnpm test` uses FakeHarnessAdapter,
+# and the opt-in real-CLI suite (`pnpm test:cli`) is developer-only.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  # Keyed by workflow AND ref so a PR run and a main-branch run never cancel each
+  # other, while a superseded PR push does cancel its own earlier run.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep Node/pnpm behaviour identical to the local workspace.
+  CI: "true"
+
+jobs:
+  workspace:
+    name: Typecheck, tests, build, benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck every workspace
+        run: pnpm typecheck
+
+      - name: Deterministic unit and integration tests (FakeHarnessAdapter)
+        run: pnpm test
+
+      - name: Production build
+        run: pnpm build
+
+      - name: Comparative benchmark (deterministic mode)
+        run: pnpm benchmark
+
+      - name: Upload benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report
+          path: benchmark-results/
+          if-no-files-found: warn
+
+  tauri:
+    name: Tauri v2 shell (cargo check, cargo test, fmt)
+    # The crate is macOS-first (ADR-0002), so it is verified on a macOS runner.
+    # `macos-15` (arm64) is pinned rather than `macos-latest`: `macos-14` was
+    # retired on GitHub Actions (Nov 2026), and a named, active image is more
+    # predictable than the migrating `latest` alias.
+    #
+    # What this job proves: the crate compiles with the committed Cargo.lock, its
+    # unit tests (handshake validation, node-runtime resolution, pid safety) and
+    # its real supervision/teardown integration tests pass, and the Rust sources
+    # are rustfmt-clean. It does NOT run `tauri build` (no bundling, signing, or
+    # DMG), and it does not exercise the GUI: packaging is verified locally by
+    # `pnpm --filter @kuro/desktop tauri:build`, which also stages the Daemon
+    # bundle this job only needs to exist for `tauri-build`'s resource mapping.
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # `tauri::generate_context!` embeds the frontend (`dist/`) and requires the
+      # bundled-resource path to exist, so both must be present before the crate
+      # is compiled: `build:tauri` builds the Workbench and stages the Daemon
+      # bundle (a self-contained `daemon/main.mjs`).
+      - name: Build the Workbench and stage the Daemon bundle
+        run: pnpm --filter @kuro/desktop build:tauri
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Check the shell crate
+        run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Test the shell crate
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Check Rust formatting
+        run: cargo fmt --check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      # `cargo test` above runs the real supervision tests, which spawn the real
+      # Daemon entry point with `KURO_HARNESS_DISCOVERY=none`, so the macOS job
+      # never probes the host PATH for coding CLIs.

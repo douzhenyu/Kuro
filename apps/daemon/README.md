@@ -23,6 +23,7 @@ Defaults:
 | External Skills (read-only) | `~/.agents/skills` | `KURO_EXTERNAL_SKILLS_DIRS` (path-delimiter separated) |
 | Control token file | `control.token` beside the runtime store | `KURO_CONTROL_TOKEN_FILE` |
 | Control token value | minted per Daemon (`randomBytes(32)`) | `KURO_CONTROL_TOKEN` |
+| Harness discovery | `local` (probes the host PATH once at boot) | `KURO_HARNESS_DISCOVERY` (`local`/`none`), or `KURO_SKIP_HARNESS_DISCOVERY=1` |
 
 The runtime store may not live inside the Home Repo, inside a registered Project
 repository, or inside **any** other Git repository Kuro has not been told about
@@ -134,7 +135,11 @@ POSTing a hook that would execute arbitrary commands on the developer's machine.
 
 ## Execution boundary
 
-A Solo Mission runs one non-interactive, read-only turn. A Squad Mission runs its
+A Solo Mission runs one Agent for the whole Mission. When that Agent's permission
+boundary is `workspace-write` the turn executes in the same Daemon-managed,
+`PermissionGate`-guarded Git worktree a delegated Worker Run uses and delivers a
+commit-bounded ChangeSet; a read-only Solo Agent keeps the disposable detached
+read-only checkout and delivers nothing (ADR-0014). A Squad Mission runs its
 Leader Session with a Mission-scoped Commander MCP endpoint; the Leader dispatches
 Worker Run attempts through that endpoint and spends no Tokens re-implementing the
 work itself. Every writable Worker Run executes in a Daemon-managed Git worktree
@@ -274,16 +279,49 @@ the `FakeHarnessAdapter` seam exercises every declared capability in tests. `str
   `interrupted` with a recovery event (ADR-0009), inside the same kind of
   transaction and only after exclusive ownership is established.
 
+## Desktop supervision (Tauri shell)
+
+The native shell (`apps/desktop/src-tauri`) owns the Daemon process. The contract
+is opt-in, so headless use is unchanged:
+
+| Flag / env | Purpose |
+| --- | --- |
+| `--exit-on-stdin-eof` / `KURO_EXIT_ON_STDIN_EOF=1` | Shut down gracefully when the parent's stdin pipe closes (the shell died) |
+| `--parent-pid <pid>` / `KURO_PARENT_PID` | Also shut down when that parent PID disappears |
+| `--parent-poll-ms <n>` / `KURO_PARENT_POLL_MS` | Liveness probe interval for `--parent-pid` |
+| `--ready-file <path>` / `KURO_READY_FILE` | Publish a `0600` JSON ready handshake (pid, URL, paths, control-token **file**) once the listener is bound |
+
+Every probe runs the same graceful `daemon.stop()`, which aborts and reaps child
+Harness process groups. A standalone `node src/main.ts` / `pnpm dev:daemon`
+passes no flags, so closed stdin or `/dev/null` changes nothing.
+
+The packaged app ships a self-contained Daemon bundle (`apps/desktop/scripts/
+stage-daemon.mjs` → `resources/daemon/main.mjs`, bundled by esbuild with its
+dependencies inlined), which the shell locates under its resource directory.
+
 ## Tests
 
 ```bash
-# Default suite: fully deterministic, 0 skipped tests, and 0 host CLI calls.
-# Harness descriptors are derived from injected FakeHarnessAdapter instances.
+# Default suite: fully deterministic and 0 host CLI calls, even though it spawns
+# the real Daemon entry point (`KURO_HARNESS_DISCOVERY=none`). Harness descriptors
+# otherwise come from injected FakeHarnessAdapter instances.
 pnpm test
 
-# Opt-in: requires all four real CLIs on this developer machine's PATH.
-pnpm test:cli   # apps/daemon/test/cli/realCliDiscovery.test.ts
+# Opt-in real-CLI suite (KURO_REAL_CLI_TESTS=1 is set by the script):
+#   - bin/PATH discovery for all four Harnesses
+#   - each installed adapter's real invocation, JSONL parser, and token usage
+#   - a real `codex` Worker delivering a commit-bounded ChangeSet through the
+#     real Commander MCP endpoint in a real worktree
+#   - a full real `claude` Leader -> `codex` Worker Mission
+pnpm test:cli
 ```
+
+Skip semantics: a Harness that is not installed, or is installed but
+unauthenticated (the CLI itself says `not logged in` / `please run /login`), is
+reported as a `skip` with its exact reason — an operator setup problem, never a
+silently green pass. The adapter smoke test skips when no tested CLI is
+available, and the end-to-end Mission is skipped unless both `claude` and `codex`
+are installed and authenticated.
 
 Integration tests use real temporary Git repositories (business + Home Repo + Git
 worktrees), real SQLite, a real `@modelcontextprotocol/sdk` MCP server/client

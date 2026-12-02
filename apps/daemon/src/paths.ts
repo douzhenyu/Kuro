@@ -64,6 +64,48 @@ export class RuntimeStoreIsolationError extends Error {
   }
 }
 
+/**
+ * How the Daemon learns which Harnesses are installed (ADR-0008, ADR-0014).
+ *
+ * `local` (the production default) probes the host PATH. `none` reports every
+ * Harness as not installed without executing ANY host binary, which is what the
+ * deterministic test suite needs: `pnpm test` must never run a real CLI, even
+ * when it spawns the real Daemon entry point.
+ */
+export type HarnessDiscoveryMode = "local" | "none";
+
+export const DEFAULT_HARNESS_DISCOVERY_MODE: HarnessDiscoveryMode = "local";
+
+export class HarnessDiscoveryModeError extends Error {
+  constructor(value: string) {
+    super(
+      `Invalid KURO_HARNESS_DISCOVERY: ${value} (expected "local" or "none")`,
+    );
+    this.name = "HarnessDiscoveryModeError";
+  }
+}
+
+/**
+ * Resolves the discovery mode from the environment. `KURO_SKIP_HARNESS_DISCOVERY`
+ * is accepted as a convenience switch for a test or a headless run.
+ */
+export function resolveHarnessDiscoveryMode(
+  env: NodeJS.ProcessEnv = process.env,
+): HarnessDiscoveryMode {
+  if (
+    env.KURO_SKIP_HARNESS_DISCOVERY !== undefined &&
+    ["1", "true", "yes", "on"].includes(
+      env.KURO_SKIP_HARNESS_DISCOVERY.trim().toLowerCase(),
+    )
+  ) {
+    return "none";
+  }
+  const raw = env.KURO_HARNESS_DISCOVERY?.trim().toLowerCase();
+  if (!raw) return DEFAULT_HARNESS_DISCOVERY_MODE;
+  if (raw === "local" || raw === "none") return raw;
+  throw new HarnessDiscoveryModeError(raw);
+}
+
 /** The default control-token file, always beside the runtime store. */
 export function defaultControlTokenPath(stateDbPath: string): string {
   return path.join(path.dirname(stateDbPath), "control.token");

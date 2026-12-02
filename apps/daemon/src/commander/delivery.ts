@@ -24,7 +24,13 @@ import {
   type PullRequestHandoff,
   latestChangeSetPerTask,
 } from "@kuro/core";
-import { git, gitHead, parseGitPorcelainZ, safeReadConfigArgs } from "../git.ts";
+import {
+  git,
+  gitHead,
+  parseGitPorcelainZ,
+  safeReadConfigArgs,
+  writeIdentityArgs,
+} from "../git.ts";
 import type { MissionEventBus } from "../eventBus.ts";
 import type { HomeRepo } from "../homeRepo.ts";
 import type { RuntimeStore } from "../store.ts";
@@ -261,9 +267,14 @@ export class MissionDeliveryService {
       );
     }
 
+    // A merge creates a commit, so it needs an identity. The integration
+    // checkout is a fresh worktree that may have none (Linux CI runners have an
+    // empty GECOS name, so Git cannot fall back to one).
+    const integrationIdentity = await writeIdentityArgs(provision.worktreePath);
     for (const changeSet of changeSets) {
       try {
         await git(provision.worktreePath, [
+          ...integrationIdentity,
           "-c",
           DISABLED_HOOKS,
           "merge",
@@ -1232,6 +1243,9 @@ export class MissionDeliveryService {
     }
     const mergeMessage =
       message ?? `chore(mission): accept ${integration.missionId}`;
+    // Accepting into the primary checkout also creates a merge commit: it needs
+    // the same identity fallback as the integration merge.
+    const acceptIdentity = await writeIdentityArgs(repoPath);
     const fastForwardable = await git(repoPath, [
       ...safety,
       "merge-base",
@@ -1255,6 +1269,7 @@ export class MissionDeliveryService {
       }
       await git(repoPath, [
         ...safety,
+        ...acceptIdentity,
         "-c",
         DISABLED_HOOKS,
         "merge",

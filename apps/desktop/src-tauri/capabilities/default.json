@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The Kuro window plus the app-owned Daemon IPC commands. No plugin permission is granted: the shell exposes exactly `daemon_connection` and `daemon_status`, and the Workbench keeps talking to the Daemon over its Zod-validated local HTTP/SSE API.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

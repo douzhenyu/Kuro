@@ -146,3 +146,62 @@ test("Harness read denial always covers the control token and store, and the sta
   assert.ok(external.includes(stateDbPath));
   assert.ok(external.includes(stateDirectory));
 });
+
+test("an IPv6 bind host is published as a bracketed loopback URL", async () => {
+  const { formatDaemonUrl } = await import("../src/daemon.ts");
+  // A bare IPv6 literal needs brackets to be a valid URL authority — the desktop
+  // shell only accepts the bracketed loopback form.
+  assert.equal(formatDaemonUrl("::1", 4317), "http://[::1]:4317");
+  assert.equal(formatDaemonUrl("::1", 0), "http://[::1]:0");
+  // Already-bracketed input is not double-bracketed.
+  assert.equal(formatDaemonUrl("[::1]", 4317), "http://[::1]:4317");
+  // IPv4 and hostnames are untouched.
+  assert.equal(formatDaemonUrl("127.0.0.1", 4317), "http://127.0.0.1:4317");
+  assert.equal(formatDaemonUrl("localhost", 4317), "http://localhost:4317");
+  // The result really parses as a URL with the expected host.
+  assert.equal(new URL(formatDaemonUrl("::1", 1)).hostname, "[::1]");
+});
+
+test("an explicit state path never inherits a live KURO_CONTROL_TOKEN_FILE", async () => {
+  // A developer shell (or CI job) may export KURO_CONTROL_TOKEN_FILE pointing at
+  // a LIVE Daemon's token. An in-process Daemon with its own state path must not
+  // write to — or delete — that file on shutdown.
+  const { mkdtemp, writeFile, readFile, rm, stat } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { createDaemon } = await import("../src/daemon.ts");
+  const { FakeHarnessAdapter } = await import("../src/harness/fakeAdapter.ts");
+
+  const root = await mkdtemp(path.join(tmpdir(), "kuro-token-file-"));
+  const sentinel = path.join(root, "live-control.token");
+  await writeFile(sentinel, "live-daemon-token", "utf8");
+  const saved = process.env.KURO_CONTROL_TOKEN_FILE;
+  process.env.KURO_CONTROL_TOKEN_FILE = sentinel;
+  try {
+    const stateDbPath = path.join(root, "state", "state.db");
+    const daemon = await createDaemon({
+      homeRepoPath: path.join(root, "home"),
+      stateDbPath,
+      port: 0,
+      externalSkillsDirs: [],
+      evolutionReflection: false,
+      adapters: [new FakeHarnessAdapter()],
+    });
+    assert.equal(
+      daemon.paths.controlTokenPath,
+      path.join(root, "state", "control.token"),
+      "the token file must be derived from the explicit state path",
+    );
+    await daemon.start();
+    assert.equal(await readFile(sentinel, "utf8"), "live-daemon-token");
+    await daemon.stop();
+    // The live token was never written and never deleted.
+    assert.equal(await readFile(sentinel, "utf8"), "live-daemon-token");
+    await stat(sentinel);
+    await assert.rejects(stat(daemon.paths.controlTokenPath), "its own token is removed on stop");
+  } finally {
+    if (saved === undefined) delete process.env.KURO_CONTROL_TOKEN_FILE;
+    else process.env.KURO_CONTROL_TOKEN_FILE = saved;
+    await rm(root, { recursive: true, force: true });
+  }
+});
