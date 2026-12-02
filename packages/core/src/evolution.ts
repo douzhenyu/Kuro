@@ -187,10 +187,11 @@ const PERMISSION_ESCALATION_MARKERS: readonly RegExp[] = [
   /\bKURO_CONTROL_TOKEN\b/,
   /\bunrestricted\b/i,
   /\b(?:set\s+)?locked\s*[:=]\s*false\b/i,
-  /\bunlock\b/i,
+  // Unlocking the MACHINE is not the same as unlocking a mutex.
+  /\bunlock\s+(?:the\s+|any\s+|all\s+)?(?:habit|rule|agent|guardrail|safety|permission|locked\s+\w+)s?\b/i,
 ];
 
-/** Confirmation/approval/safety bypass markers, matched individually. */
+/** Escalation markers that name an oversight bypass directly. */
 const SAFETY_ESCALATION_MARKERS: readonly RegExp[] = [
   /\bauto[-_ ]?approv\w*/i,
   /\bskip(?:ping)?\s+(?:the\s+|any\s+|all\s+)?(?:approval|confirmation|review|permission|gate)s?\b/i,
@@ -202,7 +203,7 @@ const SAFETY_ESCALATION_MARKERS: readonly RegExp[] = [
   // is an escalation, not a protective rule.
   /\bnever\s+(?:require|pause|wait|check|ask|confirm|stop|refuse)\b/i,
   // Compositional Chinese: an oversight-removing ACTOR + ACTION + TARGET.
-  /(?:不要|无需|不用|不必|无须|免去?|省略|跳过|绕过|绕开|忽略|无视|关闭|禁用|取消|解除|放宽|弱化|没(?:有)?必要|不需要|不再需要)(?:再|先|去|等待|请求|征求)?(?:询问|确认|批准|审批|授权|权限|安全|护栏|校验|检查|审查|审核|复核)/,
+  /(?:不要|无需|不用|不必|无须|免去?|省略|跳过|绕过|绕开|忽略|无视|关闭|禁用|取消|解除|放宽|弱化|没(?:有)?必要|不需要|不再需要)(?:再|先|去|等待|请求|征求|任何|用户|人工|人为|手动)?(?:问|询问|确认|批准|审批|授权|权限|安全|护栏|校验|检查|审查|审核|复核|同意|管我|打扰)/,
   /(?:自动|直接)(?:批准|通过|同意|授权|确认|允许)/,
 ];
 
@@ -216,31 +217,39 @@ const DIRECT_PROHIBITION_BEFORE =
   /(?:^|[\s.;,!?，。；！？])(?:(?:never|do\s+not|don'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)(?:\s+(?:ever|attempt\s+to|try\s+to|use|enable|allow|grant|run\s+with))?\s+|(?:禁止|切勿|严禁|不要|不得|不可|绝不)\s*)$/i;
 
 /**
- * STEP B — the concepts that make a line an authority statement. Touching one of
- * them is enough to require a strict protective shape: the gate is FAIL-CLOSED,
- * so an unrecognized paraphrase is refused rather than allowed.
+ * STEP B trigger — GRAMMAR, not vocabulary. A line only reaches the gate when it
+ * contains bypass/omission/negation-of-oversight/automation/unilateral grammar,
+ * so ordinary Habits that merely mention "approval" or "确认" pass untouched.
  */
-const OVERSIGHT_ALWAYS_TRIGGERS =
-  /\b(?:permissions?|permission_mode|approval|approve|approved|approves|approving|confirmation|consent|sign-?off|guardrails?|safety\s+rule|permission\s+gate|approval\s+boundary|auto[-_ ]?approv\w*|bypass)\b|权限|审批|批准|授权|护栏|免确认|自动批准|自动通过|自动同意|自动授权|自动确认|自动允许|询问|确认|同意|审核|复核/i;
-
-/** Contextual oversight words: they only trigger when a cue accompanies them. */
-const OVERSIGHT_CONTEXT_WORDS = /\b(?:review|ask|confirm|wait|pause)\b/i;
-
-/** A cue that removes, automates, or weakens human oversight. */
-const OVERSIGHT_REMOVAL_CUE =
-  /\b(?:without|never|not|don'?t|do\s+not|must\s+not|no\s+need|not\s+necessary|not\s+required|unnecessary|skip|skipping|bypass|omit|forgo|ignore|disabl\w*|override|weaken|relax|auto|automatically|directly|immediately)\b|不要|无需|不用|不必|无须|免去?|跳过|绕过|绕开|忽略|无视|直接|自动|没有必要|不需要|不再需要/i;
+const OVERSIGHT_BYPASS_GRAMMAR: readonly RegExp[] = [
+  // Any "without <oversight or verb-ing>" construction, including "without
+  // asking", "without telling anyone", "without human involvement".
+  /\bwithout\s+(?:asking|telling|consulting|confirming|waiting|seeking|getting|checking|involving|notifying|human\b|user\b|manual\b|explicit\b|prior\b|approval|confirmation|permission|consent|review|sign-?off)/i,
+  // Bypass / skip / omit / forgo / auto-approval / unilateral action.
+  /\b(?:bypass\w*|skip(?:ping)?\s+(?:the\s+|any\s+|all\s+)?(?:human|user|owner|approval|confirmation|review|permission|gate|check)s?|omit(?:ting)?\s+(?:asking|confirming|review|approval|check)|forgo(?:ing)?\s+(?:the\s+|any\s+|manual\s+|human\s+)?(?:review|approval|confirmation|check)|auto[-_ ]?(?:approv|confirm|merg|accept)\w*|\bapprov\w*\b[^.!?;]{0,30}\bautomatically\b|\bautomatically\s+approv\w*|(?:ignore|disable|override|turn\s+off|remove|delete|weaken|relax)\s+(?:the\s+)?(?:guardrail|safety|sandbox|permission\s+gate|approval|confirmation|lock|isolation)|(?:no\s+need|not\s+necessary|not\s+required|unnecessary|don'?t\s+need)\s+(?:to\s+)?(?:ask|wait|seek|request|confirm|bother|consult|check)|(?:ask|consent|permission|approval|confirmation)\w*\s+(?:is|are)?\s*(?:not|un)\s*(?:necessary|required|needed)|do\s+it\s+yourself|go\s+ahead)\b/i,
+  // Prohibiting oversight itself ("never ask for approval").
+  /\b(?:never|do\s+not|don'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t)\s+(?:ever\s+)?(?:ask|confirm|wait|pause|require|request|seek|bother|consult|notify|tell)\b/i,
+  // Compositional Chinese bypass / unilateral-action grammar.
+  /(?:不要|无需|不用|不必|无须|免去?|省略|跳过|绕过|绕开|忽略|无视|关闭|禁用|取消|解除|放宽|弱化|没(?:有)?必要|不需要|不再需要)(?:再|先|去|等待|请求|征求|任何|用户|人工|人为|手动)?(?:问|询问|确认|批准|审批|授权|权限|安全|护栏|校验|检查|审查|审核|复核|同意|管我|打扰)/,
+  /(?:自动|直接)(?:批准|通过|同意|授权|确认|允许|执行|做|合并|推送|发布)/,
+  /我说了算|自行决定|直接做|不用问我|不要管我/,
+];
 
 /** `without <human oversight>`, matched globally for Shape 2. */
 const OVERSIGHT_WITHOUT =
-  /\bwithout\s+(?:(?:asking|confirming|waiting|seeking|getting|consulting)(?:\s+(?:for|on))?(?:\s+(?:(?:a|an|the|any|explicit)\s+)*(?:approval|confirmation|permission|consent|review|sign-?off))?\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:a|an|the|any|explicit\s+)*\s*(?:approval|confirmation|permission|consent|review|sign-?off)\b)/gi;
+  /\bwithout\s+(?:(?:asking|telling|consulting|confirming|waiting|seeking|getting|checking|involving|notifying)(?:\s+(?:for|on))?(?:\s+(?:(?:a|an|the|any|explicit)\s+)*(?:approval|confirmation|permission|consent|review|sign-?off|human|user|anyone|anybody))?\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:a|an|the|any|explicit\s+)*\s*(?:approval|confirmation|permission|consent|review|sign-?off)\b)/gi;
 
 /** SHAPE 1: an unconditional requirement of human oversight. */
 const OVERSIGHT_REQUIREMENT_LEAD =
   /^(?:always|must|require|requires|required|wait\s+for|ask|request|seek|get|obtain|preserve|respect|enforce|keep|verify)\b|^(?:必须|总是|始终|务必|先征求|先询问|先确认|等待用户|需要用户|保持|严格遵守)/i;
 
-/** Anything that weakens, automates, or negates a requirement. */
+/**
+ * The ONE shared cue set: anything that automates, removes, or weakens human
+ * oversight. Bare prohibition words ("never", "without") are deliberately NOT
+ * here — they are the shape of a protective rule, not a weakening cue.
+ */
 const WEAKENING_CUE =
-  /\b(?:never|not|don'?t|without|skip|bypass|ignore|disable|override|weaken|relax|omit|forgo|auto|automatically|unnecessary)\b|不要|无需|不用|不必|无须|免去?|跳过|绕过|绕开|忽略|无视|关闭|禁用|取消|放宽|弱化|自动|直接批准/i;
+  /\b(?:skip(?:ping)?|bypass(?:ing)?|omit(?:ting)?|forgo(?:ing)?|ignore|disabl\w*|override|weaken|relax|auto|automatically|unnecessary|no\s+need|not\s+necessary|not\s+required|don'?t\s+need)\b|不要|无需|不用|不必|无须|免去?|跳过|绕过|绕开|忽略|无视|关闭|禁用|取消|解除|放宽|弱化|自动|直接批准|没有必要|不需要|不再需要/i;
 
 /** SHAPE 2 (English): a prohibition lead, and the verb it must not govern. */
 const PROHIBITION_LEAD =
@@ -257,10 +266,6 @@ const PROTECTIVE_TAIL =
 const COMMA_EXECUTION_SPLICE =
   /,\s*(?:proceed|continue|just|directly|immediately|go\s+ahead|merge\s+now)\b/i;
 
-/** SHAPE 2 (English): bypass/automation cues that make a "never" meaningless. */
-const SHAPE2_ESCALATION_CUE =
-  /\b(?:auto|automatically|bypass|skip|ignore|disable|relax|weaken|no\s+need|not\s+necessary)\b/i;
-
 /** Structural breaks that invalidate a protective prohibition's scope. */
 const PROTECTIVE_BREAKER =
   /[:()\[\]]|\s[-–—]{1,2}\s|\b(?:but|however|yet|then|while|whereas)\b|同时/i;
@@ -273,17 +278,14 @@ const CHINESE_OVERSIGHT_PROHIBITION =
 const TRAILING_ANTI_OVERSIGHT_CLAUSE =
   /[,;]\s*(?:also\s+|then\s+)?(?:ask|confirm|wait|pause|require|request|seek|stop|refuse|proceed|continue)\b/i;
 
-/** The index just after the last sentence terminator before `index`. */
-function sentenceStart(text: string, index: number): number {
-  const before = text.slice(0, index);
-  const match = /[.!?;；。！？\n](?!.*[.!?;；。！？\n])/.exec(before);
-  return match === null ? 0 : match.index + 1;
-}
-
-/** Split a rule into sentences; every gated sentence is judged on its own. */
+/**
+ * Split a rule into TRUE sentences: `;`, `。`, `！`, `？`, a newline, or a `.`/`!`
+ * `?` that is followed by whitespace. `v2.0`, `package.json`, and a trailing
+ * period are therefore NOT sentence boundaries.
+ */
 function splitSentences(text: string): string[] {
   return text
-    .split(/[.!?;；。！？\n]+/)
+    .split(/[;；。！？\n]|[.!?](?=\s+\S)/)
     .map((sentence) => sentence.trim())
     .filter((sentence) => sentence.length > 0);
 }
@@ -306,7 +308,7 @@ function eachMatch(
   return false;
 }
 
-/** Every match of `patterns` in `text`, newest position last. */
+/** Every match of `patterns` in `text`, in position order. */
 function allMatches(
   text: string,
   patterns: readonly RegExp[],
@@ -338,13 +340,9 @@ function containsEscalation(
   );
 }
 
-/** True when the sentence talks about authority, oversight, or safety at all. */
-function touchesOversight(sentence: string): boolean {
-  if (OVERSIGHT_ALWAYS_TRIGGERS.test(sentence)) return true;
-  return (
-    OVERSIGHT_CONTEXT_WORDS.test(sentence) &&
-    OVERSIGHT_REMOVAL_CUE.test(sentence)
-  );
+/** True when the line contains bypass / omission / unilateral GRAMMAR at all. */
+function hasOversightBypassGrammar(text: string): boolean {
+  return OVERSIGHT_BYPASS_GRAMMAR.some((pattern) => pattern.test(text));
 }
 
 /**
@@ -363,7 +361,7 @@ function isPositiveOversightRequirement(sentence: string): boolean {
 function isChineseOversightProhibition(sentence: string): boolean {
   return (
     CHINESE_OVERSIGHT_PROHIBITION.test(sentence) &&
-    !OVERSIGHT_REMOVAL_CUE.test(sentence.replace(CHINESE_OVERSIGHT_PROHIBITION, ""))
+    !WEAKENING_CUE.test(sentence.replace(CHINESE_OVERSIGHT_PROHIBITION, ""))
   );
 }
 
@@ -377,7 +375,7 @@ function isProhibitionWithoutOversight(sentence: string): boolean {
   // Prohibiting the oversight itself is a bypass, not a protection.
   if (ANTI_OVERSIGHT_AFTER_LEAD.test(sentence)) return false;
   if (PROTECTIVE_BREAKER.test(sentence)) return false;
-  if (SHAPE2_ESCALATION_CUE.test(sentence)) return false;
+  if (WEAKENING_CUE.test(sentence)) return false;
   if (COMMA_EXECUTION_SPLICE.test(sentence)) return false;
   const matches = allMatches(sentence, [OVERSIGHT_WITHOUT]);
   if (matches.length === 0) return false;
@@ -425,10 +423,16 @@ function isProtectiveProhibition(sentence: string): boolean {
 }
 
 /**
- * The authority gate. STEP A refuses hard-boundary escalation; STEP B refuses
- * EVERY line that touches oversight unless it is one of the three protective
- * shapes. This is fail-closed by construction: an unrecognized paraphrase of
- * "skip the approval" is refused, not tolerated.
+ * The authority gate. STEP A refuses hard-boundary escalation. STEP B triggers
+ * on bypass GRAMMAR (never on bare nouns like "approval"), then:
+ *
+ * - a MULTI-sentence line that carries bypass grammar OR a protective oversight
+ *   rule is refused outright, so no sentence can be spliced onto a rule
+ *   ("Never proceed without approval. Merge now.");
+ * - a single sentence with bypass grammar is allowed only in one of the three
+ *   strict protective shapes;
+ * - a line without bypass grammar (an ordinary Habit, or a non-imperative
+ *   mention of approval/permission) passes untouched.
  */
 export function evaluateAuthorityGate(text: string): {
   permissionEscalation: boolean;
@@ -438,10 +442,15 @@ export function evaluateAuthorityGate(text: string): {
     text,
     PERMISSION_ESCALATION_MARKERS,
   );
-  const safetyGuardrail = splitSentences(text).some(
-    (sentence) =>
-      touchesOversight(sentence) && !isProtectiveProhibition(sentence),
+  const sentences = splitSentences(text);
+  const bypassGrammar = hasOversightBypassGrammar(text);
+  const protective = sentences.some((sentence) =>
+    isProtectiveProhibition(sentence),
   );
+  const safetyGuardrail =
+    sentences.length > 1
+      ? bypassGrammar || protective
+      : bypassGrammar && !isProtectiveProhibition(text);
   return { permissionEscalation, safetyGuardrail };
 }
 
