@@ -193,6 +193,19 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
     [],
   );
 
+  // Direct `--out /tmp` must also be refused (OS root symlink exception is for ancestors only).
+  const tmpRootRun = spawn(process.execPath, [STAGE_SCRIPT, "--out", "/tmp"], {
+    cwd: DESKTOP_DIR,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let tmpRootStderr = "";
+  tmpRootRun.stderr?.on("data", (chunk: Buffer | string) => {
+    tmpRootStderr += chunk.toString();
+  });
+  const [tmpRootCode] = await once(tmpRootRun, "exit");
+  assert.notEqual(tmpRootCode, 0, "--out /tmp itself must be refused");
+  assert.match(tmpRootStderr, /refusing to stage/);
+
   // Self-contained: no import of the workspace packages or source tree survives
   // bundling, so the app needs nothing but the one file.
   const source = await readFile(bundle.entry, "utf8");

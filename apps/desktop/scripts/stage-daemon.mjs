@@ -65,7 +65,8 @@ async function resolveOutDir(candidate) {
     walk = path.join(walk, part);
     try {
       const stats = await lstat(walk);
-      if (stats.isSymbolicLink() && !OS_ROOT_SYMLINKS.has(walk)) {
+      const isAllowedOsAncestor = walk !== resolved && OS_ROOT_SYMLINKS.has(walk);
+      if (stats.isSymbolicLink() && !isAllowedOsAncestor) {
         const label = walk === resolved ? "into" : "through";
         throw new Error(
           `stage-daemon: refusing to stage ${label} symlink ${walk}. ` +
@@ -82,7 +83,8 @@ async function resolveOutDir(candidate) {
   for (;;) {
     try {
       const stats = await lstat(current);
-      if (stats.isSymbolicLink() && !OS_ROOT_SYMLINKS.has(current)) {
+      const isAllowedOsAncestor = current !== resolved && OS_ROOT_SYMLINKS.has(current);
+      if (stats.isSymbolicLink() && !isAllowedOsAncestor) {
         const label = current === resolved ? "into" : "through";
         throw new Error(
           `stage-daemon: refusing to stage ${label} symlink ${current}. ` +

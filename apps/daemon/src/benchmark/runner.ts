@@ -899,10 +899,30 @@ export async function verifyDelivery(input: {
     return daemonTaskId === undefined ? undefined : byTaskId.get(daemonTaskId);
   };
 
-  // Collect the whole delivered tree first: each file is read from the ChangeSet
-  // of the Task that owns it.
+  // Collect the whole delivered tree first: materialize every committed file
+  // from each matched ChangeSet (including helper/dependency modules such as
+  // `src/extra.ts`), then read each Task's required files from the ChangeSet
+  // that owns that Task so required deliverables take precedence.
   const deliveredFiles = new Map<string, string>();
   const missingByTask = new Map<string, string[]>();
+  const isSafeRelativeRepoPath = (relativePath: string): boolean => {
+    if (relativePath.length === 0 || relativePath.startsWith("/")) return false;
+    const segments = relativePath.split("/");
+    return !segments.some((segment) => segment === "" || segment === "." || segment === "..");
+  };
+  for (const task of input.tasks) {
+    const changeSet = deliveryFor(task);
+    if (!changeSet) continue;
+    for (const relativePath of changeSet.changedFiles) {
+      if (!isSafeRelativeRepoPath(relativePath)) continue;
+      const content = await readCommitFile(
+        input.repo,
+        changeSet.headCommit,
+        relativePath,
+      );
+      if (content !== null) deliveredFiles.set(relativePath, content);
+    }
+  }
   for (const task of input.tasks) {
     const changeSet = deliveryFor(task);
     if (!changeSet) continue;

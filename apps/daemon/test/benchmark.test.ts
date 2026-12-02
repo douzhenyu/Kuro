@@ -22,6 +22,7 @@ import {
 } from "../src/benchmark/suite.ts";
 import {
   getJson,
+  gitCommit,
   makeGitRepository,
   makeTempDir,
   postJson,
@@ -1131,7 +1132,8 @@ export { default, sum } from "./math.ts";
   );
   assert.equal(nsDefaultResult.passed, true, nsDefaultResult.detail);
 
-  // JSDoc attached only to an unrelated `export type` must NOT satisfy runtime surface docs.
+  // JSDoc attached only to an unrelated `export type` or ambient `export declare const`
+  // must NOT satisfy runtime surface docs, whereas an anonymous default function DOES.
   const typeOnlyDocBarrel = `/**
  * Docs attached only to a type alias.
  */
@@ -1146,6 +1148,163 @@ export { sum } from "./math.ts";
     FAKE_CONTEXT,
   );
   assert.equal(typeOnlyDocResult.passed, false, typeOnlyDocResult.detail);
+
+  const ambientDocBarrel = `/**
+ * Docs attached only to an ambient declaration erased at runtime.
+ */
+export declare const GHOST: number;
+export { sum } from "./math.ts";
+`;
+  const ambientDocResult = await surface.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["src/index.ts", ambientDocBarrel],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(ambientDocResult.passed, false, ambientDocResult.detail);
+
+  const anonDefaultBarrel = `/**
+ * Anonymous runtime default export plus re-export.
+ */
+export default function () { return true; }
+export { sum } from "./math.ts";
+`;
+  const anonDefaultResult = await surface.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["src/index.ts", anonDefaultBarrel],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(anonDefaultResult.passed, true, anonDefaultResult.detail);
+
+  // Per-case `node:test` timeout on the mutant (even when the child process itself
+  // exits promptly) must NOT count as an assertion catching the mutant.
+  const perCaseTimeoutTest = `import assert from "node:assert/strict";
+import test from "node:test";
+import { sum } from "../src/math.ts";
+test("times out on mutant", { timeout: 40 }, async () => {
+  if (sum(2, 3) !== 5) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  assert.equal(1, 1);
+});
+`;
+  const perCaseTimeoutResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", perCaseTimeoutTest],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(perCaseTimeoutResult.passed, false, perCaseTimeoutResult.detail);
+
+  // Tests registered from DIFFERENT files with identical name/line/column must NOT
+  // cross-match across positive and mutant runs.
+  const crossFileHelperA = `import assert from "node:assert/strict";
+import test from "node:test";
+export function register() { test("same", () => { assert.equal(1, 1); }); }
+`;
+  const crossFileHelperB = `import assert from "node:assert/strict";
+import test from "node:test";
+export function register() { test("same", () => { assert.fail("different module"); }); }
+`;
+  const crossFileTest = `import { sum } from "../src/math.ts";
+import { register as regA } from "./helperA.ts";
+import { register as regB } from "./helperB.ts";
+if (sum(2, 3) === 5) { regA(); } else { regB(); }
+`;
+  const crossFileResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/helperA.ts", crossFileHelperA],
+      ["test/helperB.ts", crossFileHelperB],
+      ["test/math.test.ts", crossFileTest],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(crossFileResult.passed, false, crossFileResult.detail);
+
+  // Real Git commit entry point (`verifyDelivery`) must also materialize helper
+  // dependency modules committed in the ChangeSet (such as `src/extra.ts`).
+  const depRepoRoot = await makeTempDir("verify-delivery-extra-dep");
+  try {
+    const depRepo = await makeGitRepository(depRepoRoot);
+    await mkdir(path.join(depRepo, "src"), { recursive: true });
+    await writeFile(path.join(depRepo, "src/extra.ts"), nsDefaultExtra, "utf8");
+    await writeFile(path.join(depRepo, "src/math.ts"), nsDefaultHelper, "utf8");
+    await writeFile(path.join(depRepo, "src/index.ts"), nsDefaultBarrel, "utf8");
+    await runGit(depRepo, ["add", "."]);
+    await gitCommit(depRepo, "feat: add math helper with extra dependency and barrel");
+    const headCommit = (await runGit(depRepo, ["rev-parse", "HEAD"])).trim();
+    const depOutcomes = await verifyDelivery({
+      repo: depRepo,
+      solo: true,
+      mode: "fake",
+      tasks: [helper, surface],
+      detail: {
+        mission: {
+          id: "m-dep",
+          projectId: "p-dep",
+          title: "Dep test",
+          objective: "Test extra dep",
+          state: "completed",
+          failureReason: null,
+          integrationBranch: null,
+          baseCommit: headCommit,
+          squadId: "solo",
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+        tasks: [
+          {
+            id: "t-solo",
+            missionId: "m-dep",
+            title: "Solo delivery",
+            objective: "Deliver helper + extra + barrel",
+            state: "completed",
+            assignedAgentId: "solo-engineer",
+            writeScope: ["src/extra.ts", "src/math.ts", "src/index.ts"],
+            dependsOn: [],
+            acceptanceCriteria: [],
+            attemptCount: 1,
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+        workerRuns: [],
+        changeSets: [
+          {
+            id: "cs-dep",
+            missionId: "m-dep",
+            taskId: "t-solo",
+            workerRunId: "wr-dep",
+            branchName: "kuro/m-dep/t-solo",
+            baseCommit: headCommit,
+            headCommit,
+            commitCount: 1,
+            changedFiles: ["src/extra.ts", "src/math.ts", "src/index.ts"],
+            diffSummary: "3 files",
+            createdAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+        permissionRequests: [],
+        interventions: [],
+        reviewFindings: [],
+        dispatchPlan: null,
+        pins: [],
+        friction: [],
+        events: [],
+        missionBrief: null,
+      } as unknown as MissionDetail,
+    });
+    assert.equal(depOutcomes.length, 2);
+    assert.equal(depOutcomes[0]?.passed, true, depOutcomes[0]?.detail);
+    assert.equal(depOutcomes[1]?.passed, true, depOutcomes[1]?.detail);
+  } finally {
+    await removeDir(depRepoRoot);
+  }
 
   // The honest deliveries still pass, so the negative checks are not vacuous.
   const honestHelper = await helper.verify(
@@ -1756,16 +1915,17 @@ test("macOS Seatbelt denies arbitrary outside reads, writes, and TCP even WITHOU
     const linuxArgs = bwrapArgs("/tmp/kuro-verify-sample", ["--version"], execPath);
     assert.ok(linuxArgs.includes("--tmpfs"), "bwrap must mount an empty root tmpfs");
     assert.ok(linuxArgs.includes("--unshare-net"), "bwrap must isolate network namespace");
-    const exposesRoot = linuxArgs.findIndex(
+    const exposesBroad = linuxArgs.findIndex(
       (arg, i) =>
         (arg === "--ro-bind" || arg === "--ro-bind-try") &&
-        linuxArgs[i + 1] === "/" &&
-        linuxArgs[i + 2] === "/",
+        (linuxArgs[i + 1] === "/" ||
+          linuxArgs[i + 1] === "/usr" ||
+          linuxArgs[i + 1] === "/usr/local"),
     );
     assert.equal(
-      exposesRoot,
+      exposesBroad,
       -1,
-      `bwrap must never expose host root via ${execPath}`,
+      `bwrap must never recursively expose /, /usr, or /usr/local via ${execPath}`,
     );
   }
 

@@ -322,8 +322,19 @@ export function hasDocumentedSurface(source: string): boolean {
       }
       continue;
     }
+    // Ambient `declare` statements (e.g. `export declare const x: number`) emit
+    // no runtime code and cannot satisfy documentation for a runtime surface.
+    const modifiers = ts.canHaveModifiers(statement) ? (ts.getModifiers(statement) ?? []) : [];
+    const isAmbient = modifiers.some(
+      (modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword,
+    );
+    if (isAmbient) continue;
+    const isAnonymousDefault =
+      (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) &&
+      hasExportModifier(statement) &&
+      modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword);
     const runtimeExport =
-      (hasExportModifier(statement) && declaredNames(statement).length > 0) ||
+      (hasExportModifier(statement) && (declaredNames(statement).length > 0 || isAnonymousDefault)) ||
       ts.isExportAssignment(statement);
     if (runtimeExport && hasJsDocLeading(sourceFile, source, statement)) {
       return true;
@@ -715,16 +726,28 @@ interface TestEvent {
   skipped?: unknown;
   todo?: unknown;
   ok?: unknown;
+  failureType?: unknown;
+  errorCode?: unknown;
   message?: unknown;
 }
 
 function testEventIdentityKey(event: TestEvent): string {
+  const file = typeof event.file === "string" ? event.file : null;
   const pathSegments = Array.isArray(event.path)
     ? event.path.map((segment) => String(segment))
     : [String(event.name ?? "unknown")];
   const line = typeof event.line === "number" ? event.line : null;
   const column = typeof event.column === "number" ? event.column : null;
-  return JSON.stringify([pathSegments, line, column]);
+  return JSON.stringify([file, pathSegments, line, column]);
+}
+
+function isTimeoutOrCancelFailure(event: TestEvent): boolean {
+  const failureType = typeof event.failureType === "string" ? event.failureType : "";
+  if (failureType === "testTimeoutFailure" || failureType === "cancelledByParent") {
+    return true;
+  }
+  const message = typeof event.message === "string" ? event.message : "";
+  return /\btimed out after\b/i.test(message);
 }
 
 /**
@@ -816,15 +839,20 @@ async function runSandboxedTests(input: {
   const executedFailures = events.filter(
     (event) => event.ok !== true && isLeafCase(event),
   );
-  const failedKeys = executedFailures.map((event) => testEventIdentityKey(event));
-  const failures = executedFailures.map(
+  // Single-case timeouts or parent cancellations do not prove an assertion caught the mutant.
+  const assertionFailures = executedFailures.filter(
+    (event) => !isTimeoutOrCancelFailure(event),
+  );
+  const failedKeys = assertionFailures.map((event) => testEventIdentityKey(event));
+  const failures = assertionFailures.map(
     (event) => `${String(event.name ?? "unknown")}: ${String(event.message ?? "failed")}`,
   );
+  const anyFailure = executedFailures.length > 0;
   const ok =
     !result.timedOut &&
     result.code === 0 &&
     loadError === null &&
-    failures.length === 0;
+    !anyFailure;
   return {
     ok,
     timedOut: result.timedOut,

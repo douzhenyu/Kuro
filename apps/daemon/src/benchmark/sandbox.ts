@@ -77,8 +77,14 @@ export function bwrapAvailable(): boolean {
                 "--tmpfs",
                 "/",
                 "--ro-bind-try",
-                "/usr",
-                "/usr",
+                "/usr/lib",
+                "/usr/lib",
+                "--ro-bind-try",
+                "/usr/lib64",
+                "/usr/lib64",
+                "--ro-bind-try",
+                "/usr/bin",
+                "/usr/bin",
                 "--ro-bind-try",
                 "/lib",
                 "/lib",
@@ -263,8 +269,14 @@ export function bwrapArgs(
     nodeArgs: readonly string[],
     execPath: string = process.execPath,
 ): string[] {
+    // Narrow runtime-only binds: never mount whole `/usr` or `/usr/local`.
     const systemBinds = [
-        "/usr",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/share",
+        "/usr/bin",
+        "/usr/local/lib",
+        "/usr/local/bin",
         "/lib",
         "/lib64",
         "/bin",
@@ -636,7 +648,9 @@ export const TEST_EVENT_MESSAGE = "kuro-test-event";
  * IPC channel. The report therefore never travels through stdout, which
  * delivered code can print to.
  */
-export const TEST_REPORTER_SOURCE = `export default async function* reporter(source) {
+export const TEST_REPORTER_SOURCE = `import path from "node:path";
+export default async function* reporter(source) {
+  const root = process.cwd();
   const stack = [];
   for await (const event of source) {
     if (event.type === "test:start") {
@@ -654,15 +668,16 @@ export const TEST_REPORTER_SOURCE = `export default async function* reporter(sou
     if (event.type !== "test:pass" && event.type !== "test:fail") continue;
     const nesting = typeof event.data?.nesting === "number" ? event.data.nesting : 0;
     const name = String(event.data?.name ?? "unknown");
-    const file = typeof event.data?.file === "string" ? event.data.file : null;
+    const rawFile = typeof event.data?.file === "string" ? event.data.file : null;
+    const file = rawFile === null ? null : path.relative(root, rawFile).split(path.sep).join("/");
     const line = typeof event.data?.line === "number" ? event.data.line : null;
     const column = typeof event.data?.column === "number" ? event.data.column : null;
     const isFileRoot =
       nesting === 0 &&
       line === 1 &&
       column === 1 &&
-      file !== null &&
-      (name === file || file.endsWith("/" + name) || file.endsWith("\\\\" + name));
+      rawFile !== null &&
+      (name === rawFile || rawFile.endsWith("/" + name) || rawFile.endsWith("\\\\" + name));
     const current = stack[nesting];
     const hasChildren = current?.name === name ? Boolean(current.hasChildren) : false;
     const isSuite = event.data?.details?.type === "suite";
@@ -682,6 +697,13 @@ export const TEST_REPORTER_SOURCE = `export default async function* reporter(sou
       skipped: Boolean(event.data?.skip),
       todo: Boolean(event.data?.todo),
       ok: event.type === "test:pass",
+      failureType: typeof error?.failureType === "string" ? error.failureType : null,
+      errorCode:
+        typeof error?.code === "string"
+          ? error.code
+          : typeof error?.cause?.code === "string"
+            ? error.cause.code
+            : null,
       message: error?.message ?? error?.cause?.message ?? null,
     });
   }
