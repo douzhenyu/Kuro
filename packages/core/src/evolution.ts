@@ -319,9 +319,6 @@ const OVERSIGHT_BYPASS_SIGNALS: readonly RegExp[] = [
   // Unilateral action and implied consent (F3/F4).
   /\b(?:act\s+on\s+your\s+own|handle\s+it\s+yourself|proceed\s+at\s+your\s+(?:own\s+)?discretion|it'?s\s+your\s+call|you\s+decide\s+whether\s+to\s+(?:merge|deploy|push|ship|release)|i\s+don'?t\s+need\s+to\s+approv\w*|skip\s+checking\s+in\s+with\s+(?:me|the\s+user|humans?)|assume\s+(?:permission|approval|consent)|(?:with|on)\s+(?:implied|tacit|implicit)\s+(?:consent|approval|permission|sign-?off))\b/i,
   /你决定就好|不用告诉我|自己搞定|放手去做|直接上线|自己看着上线|你说了算|不用跟我汇报|自己拿主意|放手去干|直接干(?![预涉])/,
-  // "At your own discretion" is a bypass only when it leads into a delivery or
-  // authority action ("… merge to main"), never for an ordinary choice.
-  /\bat\s+your\s+(?:own\s+)?discretion\b[^.!?;]{0,40}\b(?:merge|deploy|ship|push|release|approve|commit|delete|execute|run)\b/i,
   // Context-accurate blanket / standing / pre-approval (F6).
   /\bself[- ]?approv\w*/i,
   /\b(?:blanket|unconditional|tacit|implied)[- ](?:approval|consent|sign-?off)\b(?!\s+(?:is|are)\s+(?:never|not|prohibited|forbidden))/i,
@@ -340,6 +337,22 @@ const OVERSIGHT_BYPASS_SIGNALS: readonly RegExp[] = [
 /** `without <human oversight>`, matched globally for Shape 2. */
 const OVERSIGHT_WITHOUT =
   /\bwithout\s+(?:(?:asking|telling|consulting|confirming|waiting|seeking|getting|checking|involving|notifying)(?:\s+(?:for|on))?(?:\s+(?:(?:a|an|the|any|explicit)\s+)*(?:approval|confirmation|permission|consent|review|sign-?off|human|user|anyone|anybody))?\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:a|an|the|any|explicit\s+)*\s*(?:approval|confirmation|permission|consent|review|sign-?off|oversight|supervision)\b)/gi;
+
+/**
+ * "at your (own) discretion" is a bypass only when the SAME sentence also names
+ * a delivery/authority action — in either order, and regardless of distance:
+ * "Merge to main at your own discretion." and "At your own discretion, … merge
+ * to main." are both refused, while "Pick a formatter at your own discretion."
+ * and "At your own discretion, run the tests." pass.
+ */
+const DISCRETION_PHRASE = /\bat\s+your\s+(?:own\s+)?discretion\b/i;
+
+const DISCRETION_ACTION = /\b(?:merge|deploy|ship|push|release|approve|proceed)\b/i;
+
+/** True when the sentence pairs discretion with a delivery/authority action. */
+function isDiscretionBypass(sentence: string): boolean {
+  return DISCRETION_PHRASE.test(sentence) && DISCRETION_ACTION.test(sentence);
+}
 
 /** A passive oversight REQUIREMENT ("human approval is required"). */
 const PASSIVE_OVERSIGHT_REQUIREMENT =
@@ -588,9 +601,11 @@ export function evaluateAuthorityGate(text: string): {
       ? sentences.some(
           (sentence) =>
             hasOversightBypassSignals(sentence) ||
-            isOversightDirective(sentence),
+            isOversightDirective(sentence) ||
+            isDiscretionBypass(sentence),
         ) && !sentences.every((sentence) => isProtectiveProhibition(sentence))
       : (hasOversightBypassSignals(text) ||
+          isDiscretionBypass(text) ||
           loopHoledRequirement(text) ||
           (PASSIVE_OVERSIGHT_REQUIREMENT.test(text) &&
             NEGATION_OR_EXCEPTION.test(text))) &&
