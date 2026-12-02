@@ -664,6 +664,20 @@ export interface GitEvolutionCommit {
   projectId: string | null;
   /** The `Kuro-Evolution-Signal` trailer (a core `EvolutionSignal`). */
   signal: string | null;
+  /** The cadence trailer (a core `EvolutionOrigin`), null for legacy commits. */
+  origin: string | null;
+  /** The action trailer (a core `EvolutionAction`), null for legacy commits. */
+  action: string | null;
+  /** The single rule line a Dream/onboarding commit touched, when recorded. */
+  rule: string | null;
+  /** True when the commit archived a whole Habit document. */
+  archived: boolean;
+  /** Redaction categories applied to an onboarding seed before persistence. */
+  redactions: string[];
+  /** Local history attribution recorded by an onboarding seed. */
+  historySource: string | null;
+  historyProject: string | null;
+  historyTranscript: string | null;
   /** The exact ISO instant the Evolution was applied (author date is seconds). */
   appliedAt: string | null;
   /** The exact ISO instant a revert happened. */
@@ -767,6 +781,14 @@ export async function gitEvolutionCommits(
       missionId: trailers.Mission?.trim() || null,
       projectId: trailers.Project?.trim() || null,
       signal: trailers.Signal?.trim() || null,
+      origin: trailers.Origin?.trim() || null,
+      action: trailers.Action?.trim() || null,
+      rule: trailers.Rule?.trim() || null,
+      archived: trailers.Archived?.trim() === "true",
+      redactions: trailerIds(trailers.Redactions),
+      historySource: trailers["History-Source"]?.trim() || null,
+      historyProject: trailers["History-Project"]?.trim() || null,
+      historyTranscript: trailers["History-Transcript"]?.trim() || null,
       appliedAt: trailers["Applied-At"]?.trim() || null,
       revertedAt: trailers["Reverted-At"]?.trim() || null,
       title: trailers.Title?.trim() || null,
@@ -783,6 +805,145 @@ export async function gitEvolutionCommits(
     });
   }
   return commits;
+}
+
+export interface GitRevertEvent {
+  commitHash: string;
+  /** The commit this event reverts (Evolution commit or a previous revert). */
+  revertsCommit: string;
+  committedAt: string | null;
+  subject: string;
+  /** `kuro` for a `Kuro-Evolution-Revert-Of` trailer, `plain` for git revert. */
+  source: "kuro" | "plain";
+}
+
+/**
+ * ALL revert commits in true history order (oldest first), in ONE `git log`
+ * pass: Kuro Undo commits (`Kuro-Evolution-Revert-Of`) and plain Git reverts
+ * (`This reverts commit <sha>`), deduplicated by commit hash. Evaluating the
+ * chain in this exact order makes arbitrary interleavings deterministic.
+ */
+export async function gitRevertEvents(
+  cwd: string,
+  limit = 500,
+): Promise<GitRevertEvent[]> {
+  if ((await gitHead(cwd)) === null) return [];
+  const output = await git(cwd, [
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "log",
+    `-n${limit}`,
+    "--grep=Kuro-Evolution-Revert-Of:",
+    "--grep=This reverts commit ",
+    `--format=${EVOLUTION_RECORD_SEPARATOR}%H${EVOLUTION_FIELD_SEPARATOR}%aI${EVOLUTION_FIELD_SEPARATOR}%B`,
+  ], { trim: false });
+  const events: GitRevertEvent[] = [];
+  const seen = new Set<string>();
+  for (const record of output.split(EVOLUTION_RECORD_SEPARATOR)) {
+    if (record.trim().length === 0) continue;
+    const [commitHash, committedAt, ...bodyParts] = record
+      .replace(/^\n+/, "")
+      .split(EVOLUTION_FIELD_SEPARATOR);
+    const hash = (commitHash ?? "").trim();
+    if (hash.length === 0 || seen.has(hash)) continue;
+    const body = bodyParts.join(EVOLUTION_FIELD_SEPARATOR);
+    const trailer = /^Kuro-Evolution-Revert-Of:[ \t]*(.*)$/m.exec(body);
+    const plain = /This reverts commit ([0-9a-f]{7,40})/i.exec(body);
+    const revertsCommit = trailer?.[1]?.trim() || plain?.[1]?.trim() || "";
+    if (revertsCommit.length === 0) continue;
+    seen.add(hash);
+    events.push({
+      commitHash: hash,
+      revertsCommit,
+      committedAt: (committedAt ?? "").trim() || null,
+      subject:
+        body
+          .split("\n")
+          .map((line) => line.trim())
+          .find((line) => line.length > 0) ?? "",
+      source: trailer !== null ? "kuro" : "plain",
+    });
+  }
+  // `git log` is newest-first; reverse for true chronological order.
+  return events.reverse();
+}
+
+/** True when a full commit hash equals or starts with a recorded short hash. */
+export function commitHashesMatch(full: string, short: string): boolean {
+  return full === short || full.startsWith(short) || short.startsWith(full);
+}
+
+/**
+ * Net effect of a UNIFIED revert chain, applied strictly in the supplied
+ * history order. A revert of a revert toggles the original Evolution back on,
+ * regardless of whether each hop was Kuro's Undo or plain `git revert`.
+ */
+export function resolveRevertChain(
+  events: readonly GitRevertEvent[],
+  evolutionCommitHashes: readonly string[],
+): {
+  reverted: Set<string>;
+  lastRevertByEvolution: Map<string, string>;
+  touched: Set<string>;
+} {
+  const reverted = new Set<string>();
+  const lastRevertByEvolution = new Map<string, string>();
+  const touched = new Set<string>();
+  const revertTargets = new Map<string, string>();
+  const findEvolution = (target: string): string | undefined =>
+    evolutionCommitHashes.find((hash) => commitHashesMatch(hash, target));
+  const findRevertTarget = (target: string): string | undefined => {
+    for (const [revert, original] of revertTargets) {
+      if (commitHashesMatch(revert, target)) return original;
+    }
+    return undefined;
+  };
+  for (const event of events) {
+    const direct = findEvolution(event.revertsCommit);
+    const original = direct ?? findRevertTarget(event.revertsCommit);
+    if (original === undefined) continue;
+    touched.add(original);
+    if (direct !== undefined || !reverted.has(original)) {
+      reverted.add(original);
+      lastRevertByEvolution.set(original, event.commitHash);
+    } else {
+      reverted.delete(original);
+      lastRevertByEvolution.delete(original);
+    }
+    revertTargets.set(event.commitHash, original);
+  }
+  return { reverted, lastRevertByEvolution, touched };
+}
+
+/** Every path under `prefix` in one commit, NUL-separated so names stay exact. */
+export async function gitPathsAtCommit(
+  cwd: string,
+  commit: string,
+  prefix: string,
+): Promise<string[]> {
+  const output = await git(
+    cwd,
+    ["ls-tree", "-r", "--name-only", "-z", commit, "--", prefix],
+    { trim: false },
+  );
+  return output
+    .split("\u0000")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+/** True when `ancestor` is an ancestor of (or equal to) `descendant`. */
+export async function gitIsAncestor(
+  cwd: string,
+  ancestor: string,
+  descendant: string,
+): Promise<boolean> {
+  try {
+    await git(cwd, ["merge-base", "--is-ancestor", ancestor, descendant]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Every path one commit touched, in Git's own order. */

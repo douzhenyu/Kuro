@@ -49,6 +49,12 @@ export const habitFrontmatterSchema = z.object({
   scope: habitScopeSchema.default("global"),
   priority: habitPrioritySchema.default("normal"),
   locked: z.boolean().default(false),
+  /**
+   * A consolidated Habit that Dream retired from active compilation. The body
+   * stays intact (and `git revert` restores `archived: false`), so a single-line
+   * Habit can be archived without violating the non-empty-body invariant.
+   */
+  archived: z.boolean().default(false),
   tags: z.array(z.string().min(1)).default([]),
 });
 
@@ -57,6 +63,8 @@ export type HabitFrontmatter = z.infer<typeof habitFrontmatterSchema>;
 export interface HabitDocument extends HabitFrontmatter {
   /** Markdown body: the guardrail text compiled into context by scope. */
   body: string;
+  /** The Home-Repo-relative path the document was actually discovered at. */
+  relativePath?: string;
   /** Exact on-disk Markdown, for source previews in the UI. */
   rawMarkdown?: string;
   /**

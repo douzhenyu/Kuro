@@ -1,6 +1,8 @@
 import { snapshotCarriesTarget } from "@kuro/core";
 import type {
   AgentDefinition,
+  EvolutionAction,
+  EvolutionOrigin,
   EvolutionRecord,
   EvolutionSignal,
   EvolutionSnapshotAttribution,
@@ -36,10 +38,43 @@ const EVOLUTION_SIGNAL_LABELS: Record<EvolutionSignal, string> = {
   "review-rejection": "Review 驳回",
   "manual-revert": "手动回滚",
   friction: "执行摩擦",
+  "idle-dream": "空闲整合",
+  "onboarding-import": "本地历史导入",
 };
 
 export function evolutionSignalLabel(signal: EvolutionSignal): string {
   return EVOLUTION_SIGNAL_LABELS[signal];
+}
+
+const EVOLUTION_ORIGIN_LABELS: Record<EvolutionOrigin, string> = {
+  reflection: "任务后反思",
+  dream: "空闲 Dream",
+  onboarding: "本地历史导入",
+};
+
+/** The cadence badge a Timeline row shows (Issue #10). */
+export function evolutionOriginLabel(origin: EvolutionOrigin): string {
+  return EVOLUTION_ORIGIN_LABELS[origin];
+}
+
+const EVOLUTION_ACTION_LABELS: Record<EvolutionAction, string> = {
+  update: "增量更新",
+  merge: "合并重复",
+  "resolve-conflict": "消解冲突",
+  archive: "归档过时",
+  seed: "初始化 Habit",
+};
+
+/** What an Evolution commit actually did to the Home Repo. */
+export function evolutionActionLabel(action: EvolutionAction): string {
+  return EVOLUTION_ACTION_LABELS[action];
+}
+
+/** True for a slow-cadence consolidation record, which reads differently. */
+export function isDreamEvolution(
+  evolution: Pick<EvolutionRecord, "origin">,
+): boolean {
+  return evolution.origin === "dream";
 }
 
 export function evolutionStatusLabel(status: EvolutionRecord["status"]): string {

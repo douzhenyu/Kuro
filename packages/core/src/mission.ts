@@ -161,6 +161,23 @@ export const INFLIGHT_MISSION_STATES: readonly MissionState[] = [
   "executing",
 ];
 
+/**
+ * Mission states that still hold live work. Idle consolidation must treat every
+ * one of these as "busy", including `verifying` where a Reviewer runs and
+ * `awaiting_approval` where a Leader is waiting on a human decision.
+ */
+export const ACTIVE_MISSION_STATES: readonly MissionState[] = [
+  "created",
+  "planning",
+  "awaiting_approval",
+  "executing",
+  "verifying",
+];
+
+export function isActiveMissionState(state: MissionState): boolean {
+  return ACTIVE_MISSION_STATES.includes(state);
+}
+
 export function isInflightMissionState(state: MissionState): boolean {
   return INFLIGHT_MISSION_STATES.includes(state);
 }

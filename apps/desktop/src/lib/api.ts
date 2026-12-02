@@ -10,6 +10,8 @@ import type {
   ApproveMissionPlanInput,
   ChangeSetRecord,
   ContextSnapshotRecord,
+  DreamRunResult,
+  DreamStatus,
   DuplicateAgentInput,
   EditMissionPlanInput,
   EvolutionEvent,
@@ -17,6 +19,12 @@ import type {
   EvolutionRecord,
   HabitDocument,
   HarnessDescriptor,
+  HistoryImportInput,
+  HistoryImportResult,
+  HistoryScanInput,
+  HistoryScanResult,
+  HistorySource,
+  HistorySourceCatalog,
   HomeReposSnapshot,
   HumanInterventionRecord,
   KeepMissionBranchInput,
@@ -196,6 +204,28 @@ export interface KuroApiClient {
   revertEvolution(evolutionId: string, reason?: string): Promise<EvolutionRecord>;
   /** Live applied/reverted/skipped events, for the quiet micro-notice. */
   streamEvolutionEvents(handlers: EvolutionEventStreamHandlers): () => void;
+
+  // -------------------------------------------------------------------------
+  // Idle Dream consolidation (slow cadence)
+  // -------------------------------------------------------------------------
+  getDreamStatus(): Promise<DreamStatus>;
+  /** Explicit human invocation; writes one atomic commit per action. */
+  runDream(): Promise<{ dream: DreamStatus; result: DreamRunResult }>;
+
+  // -------------------------------------------------------------------------
+  // Opt-in local history-scan onboarding
+  // -------------------------------------------------------------------------
+  /** Discovery only: metadata, never transcript content. */
+  getHistoryCatalog(
+    source: HistorySource,
+    consent: boolean,
+  ): Promise<HistorySourceCatalog>;
+  /** Reads and redacts ONLY the selected transcripts. */
+  scanHistory(input: HistoryScanInput): Promise<HistoryScanResult>;
+  /** Seeds the explicitly selected candidates into the Home Repo. */
+  importHistoryCandidates(
+    input: HistoryImportInput,
+  ): Promise<HistoryImportResult>;
 
   // -------------------------------------------------------------------------
   // Projects and Missions (the live Workbench)
@@ -595,6 +625,48 @@ export function createKuroApiClient(
         ...(handlers.onError ? { onError: handlers.onError } : {}),
         onClose: () => handlers.onClose?.(),
       });
+    },
+
+    // -----------------------------------------------------------------------
+    // Idle Dream consolidation
+    // -----------------------------------------------------------------------
+    async getDreamStatus() {
+      const body = await request<{ dream: DreamStatus }>("/api/dream");
+      return body.dream;
+    },
+    async runDream() {
+      return request<{ dream: DreamStatus; result: DreamRunResult }>(
+        "/api/dream/run",
+        { method: "POST", body: JSON.stringify({}) },
+        { control: true },
+      );
+    },
+
+    // -----------------------------------------------------------------------
+    // Opt-in local history-scan onboarding
+    // -----------------------------------------------------------------------
+    async getHistoryCatalog(source, consent) {
+      const body = await request<{ catalog: HistorySourceCatalog }>(
+        `/api/onboarding/history?source=${encodeURIComponent(source)}&consent=${consent ? "true" : "false"}`,
+        {},
+        { control: true },
+      );
+      return body.catalog;
+    },
+    async scanHistory(input) {
+      const body = await request<{ scan: HistoryScanResult }>(
+        "/api/onboarding/history/scan",
+        { method: "POST", body: JSON.stringify(input) },
+        { control: true },
+      );
+      return body.scan;
+    },
+    async importHistoryCandidates(input) {
+      return request<HistoryImportResult>(
+        "/api/onboarding/history/import",
+        { method: "POST", body: JSON.stringify(input) },
+        { control: true },
+      );
     },
 
     // -----------------------------------------------------------------------

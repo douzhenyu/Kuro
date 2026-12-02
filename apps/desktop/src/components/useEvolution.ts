@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentDefinition,
+  DreamStatus,
   EvolutionRecord,
   HabitDocument,
 } from "@kuro/core";
@@ -37,6 +38,10 @@ export interface EvolutionShellState {
   controlTokenRequired: boolean;
   /** True while the retried rollback is in flight after the unlock. */
   controlTokenSubmitting: boolean;
+  /** Slow-cadence idle Dream status; null until the first read succeeds. */
+  dream: DreamStatus | null;
+  /** True while an explicit Dream pass is running. */
+  dreamRunning: boolean;
 }
 
 export interface EvolutionShellActions {
@@ -53,6 +58,10 @@ export interface EvolutionShellActions {
   unlockControlToken(token: string): Promise<void>;
   /** Close the unlock prompt without retrying. */
   dismissControlTokenPrompt(): void;
+  /** Explicitly invoke one idle Dream consolidation pass. */
+  runDream(): Promise<void>;
+  /** Re-read the Dream status (the Timeline polls this while visible). */
+  refreshDream(): Promise<void>;
 }
 
 export interface EvolutionController {
@@ -95,9 +104,15 @@ export function useEvolution(
   const [hasRecentEvolution, setHasRecentEvolution] = useState(false);
   const [controlTokenRequired, setControlTokenRequired] = useState(false);
   const [controlTokenSubmitting, setControlTokenSubmitting] = useState(false);
+  const [dream, setDream] = useState<DreamStatus | null>(null);
+  const [dreamRunning, setDreamRunning] = useState(false);
   const noticeTimerRef = useRef<number | null>(null);
   /** The rollback a 401 interrupted, retried once the token is unlocked. */
   const pendingRevertRef = useRef<EvolutionRecord | null>(null);
+  /** True when a 401 interrupted an explicit Dream pass. */
+  const pendingDreamRef = useRef(false);
+  /** The latest `runDream`, so the unlock flow can retry it without a cycle. */
+  const runDreamRef = useRef<() => Promise<void>>(async () => undefined);
 
   const showNotice = useCallback(
     (next: Omit<MicroNotice, "id">, durationMs = NOTICE_DURATION_MS) => {
@@ -124,10 +139,15 @@ export function useEvolution(
 
   const refresh = useCallback(async () => {
     try {
-      const snapshot = await api.getHomeRepo();
+      const [snapshot, evolutions, dreamStatus] = await Promise.all([
+        api.getHomeRepo(),
+        api.listEvolutions(),
+        api.getDreamStatus().catch(() => null),
+      ]);
       setHabits(snapshot.habits);
       setAgents(snapshot.agents);
-      setEvolutions(await api.listEvolutions());
+      setEvolutions(evolutions);
+      if (dreamStatus !== null) setDream(dreamStatus);
       setError(null);
     } catch (cause) {
       setError(describeEvolutionError(cause));
@@ -185,6 +205,12 @@ export function useEvolution(
       api.setControlToken(token);
       const pending = pendingRevertRef.current;
       if (pending === null) {
+        if (pendingDreamRef.current) {
+          pendingDreamRef.current = false;
+          setControlTokenRequired(false);
+          await runDreamRef.current();
+          return;
+        }
         setControlTokenRequired(false);
         return;
       }
@@ -203,8 +229,9 @@ export function useEvolution(
   );
 
   const dismissControlTokenPrompt = useCallback(() => {
-    const cancelled = pendingRevertRef.current !== null;
+    const cancelled = pendingRevertRef.current !== null || pendingDreamRef.current;
     pendingRevertRef.current = null;
+    pendingDreamRef.current = false;
     setControlTokenRequired(false);
     if (cancelled) {
       showNotice(
@@ -265,6 +292,90 @@ export function useEvolution(
     [agents, api, habits, refresh, showNotice],
   );
 
+  const refreshDream = useCallback(async () => {
+    try {
+      setDream(await api.getDreamStatus());
+    } catch {
+      // A status read is advisory; a transient failure must never blank the
+      // Timeline or raise a notification.
+    }
+  }, [api]);
+
+  const runDream = useCallback(async () => {
+    if (dream?.enabled === false) return;
+    pendingDreamRef.current = false;
+    setDreamRunning(true);
+    try {
+      const { dream: next, result } = await api.runDream();
+      setDream(next);
+      if (result.status === "skipped") {
+        showNotice(
+          {
+            text: `Dream 暂缓：${result.reason ?? "当前不适合整合"}`,
+            tone: "warning",
+          },
+          7_000,
+        );
+        return;
+      }
+      if (result.deferred) {
+        await refresh();
+        showNotice(
+          {
+            text:
+              result.applied.length > 0
+                ? `Dream 已暂缓剩余整理，先提交了 ${result.applied.length} 条。`
+                : "Dream 已暂缓：任务在整合过程中开始运行。",
+            tone: "warning",
+          },
+          7_000,
+        );
+        return;
+      }
+      if (result.status === "failed") {
+        showNotice(
+          {
+            text: `Dream 失败：${result.reason ?? "Home Repo 读取/写入失败"}`,
+            tone: "warning",
+          },
+          9_000,
+        );
+        return;
+      }
+      if (result.applied.length === 0) {
+        showNotice(
+          {
+            text: "Dream 完成：Home Repo 里没有需要合并、消解或归档的知识。",
+            tone: "info",
+          },
+          6_000,
+        );
+        return;
+      }
+      await refresh();
+      showNotice(
+        {
+          text: `Dream 整合了 ${result.applied.length} 条知识，已写入 Home Repo。`,
+          tone: "success",
+        },
+        8_000,
+      );
+    } catch (cause) {
+      if (cause instanceof KuroApiError && cause.code === "unauthorized") {
+        pendingDreamRef.current = true;
+        setControlTokenRequired(true);
+        return;
+      }
+      showNotice(
+        { text: describeEvolutionError(cause), tone: "warning" },
+        9_000,
+      );
+    } finally {
+      setDreamRunning(false);
+    }
+  }, [api, dream?.enabled, refresh, showNotice]);
+  runDreamRef.current = runDream;
+
   const onOpenTimeline = options.onOpenTimeline;
 
   /**
@@ -279,9 +390,15 @@ export function useEvolution(
         const evolution = event.evolution;
         if (event.type === "evolution.applied") {
           setHasRecentEvolution(true);
+          const isDream = evolution.origin === "dream";
+          const isOnboarding = evolution.origin === "onboarding";
           showNotice(
             {
-              text: `Kuro 自主沉淀：${evolution.title}`,
+              text: isDream
+                ? `Kuro 空闲整合：${evolution.title}`
+                : isOnboarding
+                  ? `已从本地历史导入：${evolution.title}`
+                  : `Kuro 自主沉淀：${evolution.title}`,
               tone: "info",
               onInspect: () => {
                 setFocusedEvolutionId(evolution.id);
@@ -328,11 +445,15 @@ export function useEvolution(
       clearRecentEvolution: () => setHasRecentEvolution(false),
       unlockControlToken,
       dismissControlTokenPrompt,
+      runDream,
+      refreshDream,
     }),
     [
       dismissControlTokenPrompt,
       refresh,
+      refreshDream,
       revert,
+      runDream,
       toggleTargetLock,
       unlockControlToken,
     ],
@@ -351,6 +472,8 @@ export function useEvolution(
       hasRecentEvolution,
       controlTokenRequired,
       controlTokenSubmitting,
+      dream,
+      dreamRunning,
     },
     actions,
   };

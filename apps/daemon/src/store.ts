@@ -11,6 +11,7 @@ import { canonicalPath } from "./paths.ts";
 import type {
   AgentPermissionMode,
   ChangeSetRecord,
+  ContextSnapshotMetadata,
   ContextSnapshotRecord,
   ContextSnapshotScope,
   FrictionKind,
@@ -21,6 +22,8 @@ import type {
   HumanInterventionOutcome,
   HumanInterventionRecord,
   HumanInterventionStrategy,
+  EvolutionAction,
+  EvolutionOrigin,
   EvolutionRecord,
   EvolutionSignal,
   EvolutionStatus,
@@ -183,7 +186,9 @@ interface EvolutionRow {
   target_id: string;
   target_title: string;
   target_path: string;
+  origin: string | null;
   action: string;
+  archived: number | null;
   title: string;
   signal: string;
   rationale: string;
@@ -575,7 +580,10 @@ export interface CreateEvolutionInput {
   targetId: string;
   targetTitle: string;
   targetPath: string;
-  action: "update";
+  /** The cadence that produced the Evolution (default: post-Mission reflection). */
+  origin?: EvolutionOrigin;
+  action?: EvolutionAction;
+  archived?: boolean;
   title: string;
   signal: EvolutionSignal;
   rationale: string;
@@ -857,7 +865,9 @@ CREATE TABLE IF NOT EXISTS evolutions (
   target_id TEXT NOT NULL,
   target_title TEXT NOT NULL,
   target_path TEXT NOT NULL,
+  origin TEXT NOT NULL DEFAULT 'reflection',
   action TEXT NOT NULL,
+  archived INTEGER NOT NULL DEFAULT 0,
   title TEXT NOT NULL,
   signal TEXT NOT NULL,
   rationale TEXT NOT NULL,
@@ -987,6 +997,9 @@ const COLUMN_MIGRATIONS: readonly {
   { table: "human_interventions", column: "source", definition: "TEXT NOT NULL DEFAULT 'user'" },
   { table: "human_interventions", column: "leader_sync_delivered", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "context_snapshots", column: "agent_id", definition: "TEXT" },
+  { table: "evolutions", column: "origin", definition: "TEXT NOT NULL DEFAULT 'reflection'" },
+  { table: "evolutions", column: "action", definition: "TEXT NOT NULL DEFAULT 'update'" },
+  { table: "evolutions", column: "archived", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "mission_acceptances", column: "pull_request_title", definition: "TEXT" },
   { table: "mission_acceptances", column: "pull_request_body", definition: "TEXT" },
 ];
@@ -1754,10 +1767,11 @@ export class RuntimeStore {
       .prepare(
         `INSERT INTO evolutions
           (id, mission_id, project_id, target_kind, target_id, target_title,
-           target_path, action, title, signal, rationale, delta, base_commit,
-           commit_hash, status, revert_commit, rollback_reason, evidence,
-           diff_lines, token_delta, created_at, applied_at, reverted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           target_path, origin, action, archived, title, signal, rationale,
+           delta, base_commit, commit_hash, status, revert_commit,
+           rollback_reason, evidence, diff_lines, token_delta, created_at,
+           applied_at, reverted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -1767,7 +1781,9 @@ export class RuntimeStore {
         input.targetId,
         input.targetTitle,
         input.targetPath,
-        input.action,
+        input.origin ?? "reflection",
+        input.action ?? "update",
+        input.archived === true ? 1 : 0,
         input.title,
         input.signal,
         input.rationale,
@@ -1850,6 +1866,58 @@ export class RuntimeStore {
       );
     }
     return this.getEvolution(evolutionId) as EvolutionRecord;
+  }
+
+  /**
+   * Restores a row to active after a plain `git revert` of a revert proved the
+   * Evolution is net-active again. Used only by Git-history reconciliation.
+   */
+  markEvolutionReapplied(evolutionId: string): EvolutionRecord | null {
+    this.db
+      .prepare(
+        `UPDATE evolutions
+            SET status = 'applied', revert_commit = NULL,
+                rollback_reason = NULL, reverted_at = NULL
+          WHERE id = ?`,
+      )
+      .run(evolutionId);
+    return this.getEvolution(evolutionId);
+  }
+
+  /**
+   * Backfills portable metadata on an already-hydrated row from its Git commit
+   * trailers. Upgraded databases get accurate `origin`/`action`/`archived`
+   * without rewriting history.
+   */
+  backfillEvolutionMetadata(
+    evolutionId: string,
+    input: {
+      origin?: EvolutionOrigin;
+      action?: EvolutionAction;
+      archived?: boolean;
+    },
+  ): EvolutionRecord | null {
+    const current = this.getEvolution(evolutionId);
+    if (current === null) return null;
+    this.db
+      .prepare(
+        `UPDATE evolutions
+            SET origin = ?, action = ?, archived = ?
+          WHERE id = ?`,
+      )
+      .run(
+        input.origin ?? current.origin,
+        input.action ?? current.action,
+        input.archived === undefined
+          ? current.archived
+            ? 1
+            : 0
+          : input.archived
+            ? 1
+            : 0,
+        evolutionId,
+      );
+    return this.getEvolution(evolutionId);
   }
 
   /** Appends review findings so a rework attempt actually sees them. */
@@ -1964,6 +2032,16 @@ export class RuntimeStore {
         "SELECT * FROM friction_events WHERE mission_id = ? ORDER BY created_at, rowid",
       )
       .all(missionId) as unknown as FrictionRow[];
+    return rows.map(toFriction);
+  }
+
+  /** Every recorded Friction, oldest first: Dream's slow-cadence outcome input. */
+  listAllFriction(limit = 5_000): FrictionRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM friction_events ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      )
+      .all(Math.max(1, limit)) as unknown as FrictionRow[];
     return rows.map(toFriction);
   }
 
@@ -2349,6 +2427,45 @@ export class RuntimeStore {
       )
       .all(missionId) as unknown as ContextSnapshotRow[];
     return rows.map(toSnapshot);
+  }
+
+  /**
+   * Every persisted Context Snapshot's METADATA, oldest first (no `prompt`).
+   * Idle `Dream` must not load megabytes of compiled prompt text on the main
+   * thread; it only needs attribution ids, budget flags, and timestamps.
+   */
+  listAllContextSnapshotMetadata(limit = 5_000): ContextSnapshotMetadata[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, mission_id, scope, turn_id, worker_run_id, agent_id,
+                home_commit, included_rule_ids, excluded_rule_ids,
+                skill_versions, token_estimate, content_hash,
+                static_prefix_hash, created_at
+           FROM context_snapshots
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT ?`,
+      )
+      .all(Math.max(1, limit)) as unknown as ContextSnapshotRow[];
+    return rows.map((row) => {
+      const { prompt: _prompt, ...metadata } = toSnapshot(row);
+      return metadata;
+    });
+  }
+
+  /** Resolves one Friction id without knowing its Mission (Dream attribution). */
+  findFriction(frictionId: string): FrictionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM friction_events WHERE id = ?")
+      .get(frictionId) as FrictionRow | undefined;
+    return row ? toFriction(row) : null;
+  }
+
+  /** Resolves one Context Snapshot id across Missions (Dream attribution). */
+  findContextSnapshot(snapshotId: string): ContextSnapshotRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM context_snapshots WHERE id = ?")
+      .get(snapshotId) as ContextSnapshotRow | undefined;
+    return row ? toSnapshot(row) : null;
   }
 
   createHumanIntervention(
@@ -2776,7 +2893,9 @@ function toEvolution(row: EvolutionRow): EvolutionRecord {
     targetId: row.target_id,
     targetTitle: row.target_title,
     targetPath: row.target_path,
-    action: "update",
+    origin: (row.origin ?? "reflection") as EvolutionOrigin,
+    action: (row.action ?? "update") as EvolutionAction,
+    archived: row.archived === 1,
     title: row.title,
     signal: row.signal as EvolutionSignal,
     rationale: row.rationale,

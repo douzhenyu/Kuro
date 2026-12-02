@@ -3,6 +3,7 @@ import { Sidebar, type ActivePage } from "./components/Sidebar";
 import { EvolutionTimelineView } from "./components/EvolutionTimelineView";
 import { MicroNoticePill } from "./components/MicroNotice";
 import { HomeRepoView } from "./components/HomeRepoView";
+import { OnboardingView } from "./components/OnboardingView";
 import { SquadStudioView } from "./components/SquadStudioView";
 import { useEvolution } from "./components/useEvolution";
 import { ControlTokenPrompt } from "./workbench/ControlTokenPrompt";
@@ -95,12 +96,17 @@ export function App({ api: injectedApi }: { api?: KuroApiClient } = {}) {
           onRefresh={() => void evolutionActions.refresh()}
           onRevert={(record) => void evolutionActions.revert(record)}
           onToggleLock={(record) => void evolutionActions.toggleTargetLock(record)}
+          dream={evolutionState.dream}
+          dreamRunning={evolutionState.dreamRunning}
+          onRunDream={() => void evolutionActions.runDream()}
         />
       )}
 
       {activePage === "squad-studio" && <SquadStudioView api={api} />}
 
       {activePage === "home-repo" && <HomeRepoView api={api} />}
+
+      {activePage === "onboarding" && <OnboardingView api={api} />}
 
       <MicroNoticePill
         notice={evolutionState.notice}

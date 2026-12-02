@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { estimateTokens } from "./compiler.ts";
 import { parseFrontmatter } from "./frontmatter.ts";
 import type { DiffLine, EvolutionStatus } from "./domain.ts";
@@ -13,6 +14,35 @@ import type { FrictionRecord } from "./mission.ts";
  * it never touches the filesystem or Git, so the Daemon, the Desktop UI, and
  * the tests all judge a proposed delta with exactly the same rules.
  */
+
+/**
+ * The cadence that produced an Evolution (Issue #10). `reflection` is the
+ * fast post-Mission pass, `dream` is the slow idle consolidation pass, and
+ * `onboarding` is a user-approved seed from an explicitly selected local
+ * history scan.
+ */
+export const EVOLUTION_ORIGINS = ["reflection", "dream", "onboarding"] as const;
+
+export type EvolutionOrigin = (typeof EVOLUTION_ORIGINS)[number];
+
+export const evolutionOriginSchema = z.enum(EVOLUTION_ORIGINS);
+
+/**
+ * The kind of atomic Home Repo edit an Evolution performed. `update` is the
+ * post-Mission reflection; `merge`, `resolve-conflict`, and `archive` are idle
+ * Dream actions; `seed` is an onboarding-imported Habit.
+ */
+export const EVOLUTION_ACTIONS = [
+  "update",
+  "merge",
+  "resolve-conflict",
+  "archive",
+  "seed",
+] as const;
+
+export type EvolutionAction = (typeof EVOLUTION_ACTIONS)[number];
+
+export const evolutionActionSchema = z.enum(EVOLUTION_ACTIONS);
 
 /** Which kind of Home Repo knowledge an Evolution may refine. */
 export const EVOLUTION_TARGET_KINDS = ["habit", "agent"] as const;
@@ -57,9 +87,21 @@ export const evolutionDeltaSchema = z.object({
   target: z.string().max(8000).nullable().default(null),
   /** The single new rule line an `append`/`replace` delta contributes. */
   content: z.string().max(8000).nullable().default(null),
+  /**
+   * For a `replace`/`remove` whose target text appears more than once in the
+   * document: the 1-based occurrence to edit. Dream uses this to deduplicate
+   * two identical lines inside ONE Habit without rewriting the document.
+   */
+  occurrence: z.number().int().min(1).nullable().optional(),
 });
 
-export type EvolutionDelta = z.infer<typeof evolutionDeltaSchema>;
+export interface EvolutionDelta {
+  kind: EvolutionDeltaKind;
+  target: string | null;
+  content: string | null;
+  /** Optional 1-based occurrence for a duplicated target line. */
+  occurrence?: number | null;
+}
 
 /**
  * The natural outcome signals an Evolution may be attributed to (Issue #9):
@@ -71,6 +113,10 @@ export const EVOLUTION_SIGNALS = [
   "review-rejection",
   "manual-revert",
   "friction",
+  // Slow-cadence consolidation and an explicitly approved local-history seed
+  // are outcome signals in their own right (Issue #10).
+  "idle-dream",
+  "onboarding-import",
 ] as const;
 
 export type EvolutionSignal = (typeof EVOLUTION_SIGNALS)[number];
@@ -142,6 +188,8 @@ export interface EvolutionTargetDocument {
   /** Home-Repo-relative path, e.g. `habits/tdd-discipline.md`. */
   relativePath: string;
   locked: boolean;
+  /** True when Dream retired this document from active compilation. */
+  archived?: boolean;
   /** Exact on-disk Markdown. */
   raw: string;
   /** The Markdown body (everything after the frontmatter). */
@@ -615,7 +663,12 @@ export function evaluateAuthorityGate(text: string): {
 
 /** Headings whose whole section is a user-protective boundary. */
 const SAFETY_SECTION_HEADING =
-  /\b(?:safety|guardrails?|permissions?|approvals?|authority|security)\b|安全|护栏|权限|授权|审批|确认/i;
+  /\b(?:safety|guardrails?|permissions?|approvals?|authority|security|scope|isolation|sandbox)\b|安全|护栏|权限|授权|审批|确认|范围|隔离|沙箱/i;
+
+/** True when a Markdown heading opens a user-protective section. */
+export function isProtectiveSectionHeading(heading: string): boolean {
+  return SAFETY_SECTION_HEADING.test(heading);
+}
 
 /**
  * A line that IS a user-protective rule. DELETING or REWRITING such a line is
@@ -633,13 +686,28 @@ const PROTECTED_RULE_PATTERNS: readonly RegExp[] = [
   /\bpush\s+(?:--force|-f)\b|\bforce[\s-]?push\b|\breset\s+--hard\b|\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bchmod\s+777\b/i,
   /\b(?:never|must\s+not|mustn'?t|do\s+not|don'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:run|delete|remove|overwrite|push|commit|merge|deploy|modify|drop|truncate|exec(?:ute)?|force)\b/i,
   /\b(?:always|must|require[sd]?)\s+(?:ask|confirm|approve|review|wait)\b/i,
+  // Editing/execution boundaries: a Dream merge must never delete a rule that
+  // says where an Agent may write or what isolation it must preserve.
+  /\b(?:restrict|limit|confine)\b[^.]{0,60}\b(?:edits?|writes?|worktree|scope|sandbox|repo(?:sitory)?)\b/i,
+  /\b(?:worktree|write\s+scope|file\s+scope|isolation)\b/i,
+  /\b(?:sandbox|permission\s+mode|allowed?\s+tools?)\b/i,
+  /(?:写入范围|工作区|沙箱|隔离|权限模式|只读)/,
   /(?:确认|批准|授权|权限|安全|护栏|破坏性|禁止|不得)/,
 ];
 
 /** True when the line is a user-protective rule an Evolution may not touch. */
-function isProtectedRuleLine(line: string): boolean {
+export function isUserProtectiveRuleLine(line: string): boolean {
   return PROTECTED_RULE_PATTERNS.some((pattern) => pattern.test(line));
 }
+
+/** The exact lines in a Markdown body that match a rule text (normalized). */
+export function matchingRuleLines(body: string, text: string): string[] {
+  const lines = bodyLines(body);
+  return matchingLineIndexes(lines, text).map((index) => lines[index]!);
+}
+
+// Internal alias: the guardrail code reads as prose with the short name.
+const isProtectedRuleLine = isUserProtectiveRuleLine;
 
 /**
  * Whether one compiled Context Snapshot actually delivered an evolved target: a
@@ -667,22 +735,220 @@ export function snapshotCarriesTarget(
   return snapshot.agentId === target.targetId;
 }
 
-const MARKDOWN_HEADING = /^(#{1,6})\s+(.+?)\s*$/;
+/** One line's full CommonMark-aware protection and structure analysis. */
+export interface MarkdownLineAnalysis {
+  lineIndex: number;
+  text: string;
+  inFence: boolean;
+  isFenceMarker: boolean;
+  isHeading: boolean;
+  isSetextUnderline: boolean;
+  headingStack: string[];
+  protectedBySection: boolean;
+  protectedByRule: boolean;
+  protectedByAuthority: boolean;
+  isProtected: boolean;
+  /** True when the line is Markdown structure, never a rule occurrence. */
+  isStructural: boolean;
+}
+
+interface MarkdownNode {
+  type: string;
+  depth?: number;
+  value?: string;
+  position?: { start: { line: number }; end: { line: number } };
+  children?: MarkdownNode[];
+}
+
+interface HeadingEvent {
+  startLine: number;
+  endLine: number;
+  level: number;
+  title: string;
+}
+
+const BLOCK_NODE_TYPES = new Set([
+  "paragraph",
+  "heading",
+  "blockquote",
+  "list",
+  "listItem",
+  "code",
+  "html",
+  "thematicBreak",
+  "table",
+  "tableRow",
+  "tableCell",
+]);
+
+function markdownNodeText(node: MarkdownNode): string {
+  if (node.type === "break") return " ";
+  if (typeof node.value === "string") return node.value;
+  let text = "";
+  for (const child of node.children ?? []) {
+    const block = BLOCK_NODE_TYPES.has(child.type);
+    if (block && text.length > 0 && !text.endsWith(" ")) text += " ";
+    text += markdownNodeText(child);
+    if (block && !text.endsWith(" ")) text += " ";
+  }
+  // Inline siblings join with "" (`Safe**ty**` => `Safety`); block/line
+  // separation becomes a single space, preserving multi-line Setext titles.
+  return text.replace(/\s+/g, " ").trim();
+}
 
 /**
- * The heading of the Markdown section a line lives in. A Habit/Agent body
- * organized as `## Safety`, `## Permissions`, … therefore protects every line
- * inside that section, not only one that happens to name it.
+ * ONE shared CommonMark AST analyzer (ADR-0010) powered by
+ * `mdast-util-from-markdown`. It understands fenced/indented code, ATX and
+ * multi-line Setext headings, thematic breaks, HTML comments, and the full
+ * heading hierarchy, so Dream, Evolution removal, and HomeRepo all agree.
  */
-function enclosingSectionHeading(
-  lines: readonly string[],
-  index: number,
-): string | null {
-  for (let cursor = index; cursor >= 0; cursor -= 1) {
-    const match = MARKDOWN_HEADING.exec(lines[cursor]!.trimEnd());
-    if (match !== null) return match[2] ?? null;
+export function analyzeMarkdownDocument(body: string): MarkdownLineAnalysis[] {
+  const lines = bodyLines(body);
+  const tree = fromMarkdown(body) as unknown as MarkdownNode;
+  const structuralLines = new Set<number>();
+  const codeLines = new Set<number>();
+  const headingLines = new Set<number>();
+  const headings: HeadingEvent[] = [];
+
+  const collect = (node: MarkdownNode, topLevel: boolean): void => {
+    const start = node.position?.start.line;
+    const end = node.position?.end.line;
+    if (start !== undefined && end !== undefined) {
+      if (node.type === "code") {
+        for (let line = start; line <= end; line += 1) {
+          codeLines.add(line);
+          structuralLines.add(line);
+        }
+      } else if (node.type === "html" || node.type === "thematicBreak") {
+        for (let line = start; line <= end; line += 1) {
+          structuralLines.add(line);
+        }
+      } else if (node.type === "heading") {
+        for (let line = start; line <= end; line += 1) {
+          headingLines.add(line);
+          structuralLines.add(line);
+        }
+        // Only TOP-LEVEL headings own the document section stack. A quoted
+        // `> ## Example` inside `## Safety` stays structural but must never
+        // clear the outer Safety protection.
+        if (topLevel) {
+          headings.push({
+            startLine: start,
+            endLine: end,
+            level: node.depth ?? 1,
+            title: markdownNodeText(node),
+          });
+        }
+      }
+    }
+    for (const child of node.children ?? []) collect(child, false);
+  };
+  for (const child of tree.children ?? []) collect(child, true);
+  headings.sort((left, right) => left.startLine - right.startLine);
+
+  const stack: { level: number; title: string }[] = [];
+  let nextHeading = 0;
+  const analysis: MarkdownLineAnalysis[] = [];
+  for (const [index, rawLine] of lines.entries()) {
+    const lineNumber = index + 1;
+    while (
+      nextHeading < headings.length &&
+      headings[nextHeading]!.startLine === lineNumber
+    ) {
+      const heading = headings[nextHeading]!;
+      while (stack.length > 0 && stack[stack.length - 1]!.level >= heading.level) {
+        stack.pop();
+      }
+      stack.push({ level: heading.level, title: heading.title });
+      nextHeading += 1;
+    }
+    const line = rawLine.replace(/\r$/, "");
+    const inFence = codeLines.has(lineNumber);
+    const isHeading = headingLines.has(lineNumber);
+    const isSetextUnderline =
+      isHeading && /^[ ]{0,3}(=+|-+)[ \t]*$/.test(line);
+    const protectedBySection = stack.some((entry) =>
+      isProtectiveSectionHeading(entry.title),
+    );
+    const structural = structuralLines.has(lineNumber);
+    if (inFence) {
+      analysis.push({
+        lineIndex: index,
+        text: line,
+        inFence: true,
+        isFenceMarker: false,
+        isHeading: false,
+        isSetextUnderline: false,
+        headingStack: stack.map((entry) => entry.title),
+        protectedBySection: false,
+        protectedByRule: false,
+        protectedByAuthority: false,
+        isProtected: false,
+        isStructural: true,
+      });
+      continue;
+    }
+    const protectedByRule = !structural && isUserProtectiveRuleLine(line);
+    const gate = structural ? { permissionEscalation: false, safetyGuardrail: false } : evaluateAuthorityGate(line);
+    analysis.push({
+      lineIndex: index,
+      text: line,
+      inFence: false,
+      isFenceMarker: false,
+      isHeading,
+      isSetextUnderline,
+      headingStack: stack.map((entry) => entry.title),
+      protectedBySection,
+      protectedByRule,
+      protectedByAuthority: gate.permissionEscalation || gate.safetyGuardrail,
+      isProtected:
+        protectedBySection ||
+        protectedByRule ||
+        gate.permissionEscalation ||
+        gate.safetyGuardrail,
+      isStructural: structural,
+    });
   }
-  return null;
+  return analysis;
+}
+
+/** True when any matching rule line is protected by its heading section. */
+export function isRuleInProtectiveSection(body: string, text: string): boolean {
+  const wanted = normalizeRuleLineForMatch(text);
+  return analyzeMarkdownDocument(body).some(
+    (entry) =>
+      !entry.isStructural &&
+      entry.protectedBySection &&
+      normalizeRuleLineForMatch(entry.text) === wanted,
+  );
+}
+
+/**
+ * ONE shared, whole-document protection classifier used by the Dream planner,
+ * line-removal guardrails, and whole-document archiving.
+ */
+export function analyzeDocumentProtection(body: string): {
+  protected: boolean;
+  protectedHeadings: string[];
+  protectedLines: string[];
+} {
+  const analysis = analyzeMarkdownDocument(body);
+  const protectedHeadings = analysis
+    .filter((entry) => entry.isHeading && entry.isProtected)
+    .map((entry) => entry.text.trim());
+  const protectedLines = analysis
+    .filter(
+      (entry) =>
+        !entry.isStructural &&
+        entry.text.trim().length > 0 &&
+        entry.isProtected,
+    )
+    .map((entry) => entry.text.trim());
+  return {
+    protected: protectedHeadings.length > 0 || protectedLines.length > 0,
+    protectedHeadings,
+    protectedLines,
+  };
 }
 
 /**
@@ -815,17 +1081,21 @@ function bodyLines(body: string): string[] {
  * `- State exactly which commands ran.` as `State exactly which commands ran.`
  * and still resolve to exactly one line.
  */
-function normalizeRuleLine(line: string): string {
+export function normalizeRuleLineForMatch(line: string): string {
   return line.trim().replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim();
 }
 
 /** Indices of the lines whose normalized rule text equals `text`. */
 function matchingLineIndexes(lines: readonly string[], text: string): number[] {
-  const wanted = normalizeRuleLine(text);
+  const wanted = normalizeRuleLineForMatch(text);
   if (wanted.length === 0) return [];
+  const analysis = analyzeMarkdownDocument(lines.join("\n"));
   const matches: number[] = [];
   for (const [index, line] of lines.entries()) {
-    if (normalizeRuleLine(line) === wanted) matches.push(index);
+    // A fenced code example, a heading, or a Setext underline is never a rule
+    // occurrence the writer may delete.
+    if (analysis[index]?.isStructural === true) continue;
+    if (normalizeRuleLineForMatch(line) === wanted) matches.push(index);
   }
   return matches;
 }
@@ -946,9 +1216,10 @@ export function evaluateEvolutionGuardrails(input: {
   }
 
   const lines = bodyLines(target.body);
+  const documentAnalysis = analyzeMarkdownDocument(target.body);
   if (delta.kind === "append") {
     const duplicate = lines.some(
-      (line) => normalizeRuleLine(line) === normalizeRuleLine(content),
+      (line) => normalizeRuleLineForMatch(line) === normalizeRuleLineForMatch(content),
     );
     if (duplicate) {
       violations.push({
@@ -957,49 +1228,45 @@ export function evaluateEvolutionGuardrails(input: {
       });
     }
   } else {
-    const matches = matchingLineIndexes(lines, targetText);
+    const allMatches = matchingLineIndexes(lines, targetText);
+    const occurrence = delta.occurrence ?? null;
+    const selected =
+      occurrence === null
+        ? allMatches
+        : occurrence >= 1 && occurrence <= allMatches.length
+          ? [allMatches[occurrence - 1]!]
+          : [];
     // Deleting or rewriting an EXISTING user-protective rule is refused: the
     // content-level scan above only sees what the delta ADDS, and a `remove`
     // adds nothing at all.
-    const matchedLine = matches.length === 1 ? lines[matches[0]!]! : null;
-    if (matchedLine !== null) {
-      const sectionHeading = enclosingSectionHeading(lines, matches[0]!);
-      const sectionHeadingIsProtected =
-        sectionHeading !== null && SAFETY_SECTION_HEADING.test(sectionHeading);
-      if (isProtectedRuleLine(matchedLine) || sectionHeadingIsProtected) {
-        const protectedBy =
-          sectionHeadingIsProtected && !isProtectedRuleLine(matchedLine)
-            ? `the "${sectionHeading}" section`
-            : "a user-protective rule";
-        violations.push({
-          code: "safety_guardrail",
-          message: `That line is ${protectedBy}; autonomous evolution may never ${
-            delta.kind === "remove" ? "delete" : "rewrite"
-          } an existing safety, permission, or approval rule`,
-        });
-      }
-      const matchedGate = evaluateAuthorityGate(matchedLine);
-      if (matchedGate.permissionEscalation || matchedGate.safetyGuardrail) {
-        violations.push({
-          code: "permission_escalation",
-          message:
-            "That line protects the confirmation/approval boundary; autonomous evolution may never withdraw it",
-        });
-      }
+    const analysisLine =
+      selected.length === 1 ? documentAnalysis[selected[0]!] : undefined;
+    if (analysisLine !== undefined && analysisLine.isProtected) {
+      const protectedBy = analysisLine.protectedBySection
+        ? `the "${analysisLine.headingStack.at(-1) ?? "safety"}" section`
+        : "a user-protective rule";
+      violations.push({
+        code: "safety_guardrail",
+        message: `That line is ${protectedBy}; autonomous evolution may never ${
+          delta.kind === "remove" ? "delete" : "rewrite"
+        } an existing safety, permission, or approval rule`,
+      });
     }
-    if (matches.length === 0) {
+    if (selected.length === 0) {
       violations.push({
         code: "delta_target_missing",
-        message: `No line in "${target.title}" matches the exact text this delta targets`,
+        message: `No line in "${target.title}" matches the exact text this delta targets${
+          occurrence !== null ? ` at occurrence ${occurrence}` : ""
+        }`,
       });
-    } else if (matches.length > 1) {
+    } else if (occurrence === null && allMatches.length > 1) {
       violations.push({
         code: "delta_target_ambiguous",
-        message: `The targeted text appears ${matches.length} times in "${target.title}"; name a unique line`,
+        message: `The targeted text appears ${allMatches.length} times in "${target.title}"; name a unique line or an occurrence`,
       });
     } else if (
       delta.kind === "replace" &&
-      normalizeRuleLine(content) === normalizeRuleLine(targetText)
+      normalizeRuleLineForMatch(content) === normalizeRuleLineForMatch(targetText)
     ) {
       violations.push({
         code: "empty_delta",
@@ -1032,9 +1299,15 @@ function retainedNonEmptyLines(
   delta: EvolutionDelta,
   targetText: string,
 ): number {
+  const allMatches = matchingLineIndexes(lines, targetText);
+  const occurrence = delta.occurrence ?? null;
   const removed =
     delta.kind === "remove"
-      ? new Set(matchingLineIndexes(lines, targetText))
+      ? new Set(
+          occurrence === null
+            ? allMatches
+            : allMatches.slice(occurrence - 1, occurrence),
+        )
       : new Set<number>();
   let retained = 0;
   for (const [index, line] of lines.entries()) {
@@ -1133,7 +1406,12 @@ export function planEvolutionDelta(input: {
     addedLines = 1;
     diffLines.push({ type: "add", text: written });
   } else {
-    const index = matchingLineIndexes(lines, targetText)[0]!;
+    const allMatches = matchingLineIndexes(lines, targetText);
+    const occurrence = delta.occurrence ?? null;
+    const index =
+      occurrence === null
+        ? allMatches[0]!
+        : allMatches[occurrence - 1]!;
     const existing = lines[index]!;
     const removed = existing.trim();
     diffLines.push({ type: "del", text: removed });
@@ -1199,6 +1477,12 @@ export interface EvolutionEvidence {
   lesson: string;
   /** The friction message (or outcome note) the timeline shows as the trigger. */
   quote: string;
+  /** Redaction categories applied to an onboarding seed before persistence. */
+  redactions?: string[];
+  /** Local history attribution for an onboarding seed (redacted display values). */
+  historySource?: string | null;
+  historyProject?: string | null;
+  historyTranscript?: string | null;
 }
 
 export const evolutionEvidenceSchema = z.object({
@@ -1212,6 +1496,10 @@ export const evolutionEvidenceSchema = z.object({
   includedRuleIds: z.array(z.string()),
   lesson: z.string().min(1),
   quote: z.string(),
+  redactions: z.array(z.string()).default([]),
+  historySource: z.string().nullable().default(null),
+  historyProject: z.string().nullable().default(null),
+  historyTranscript: z.string().nullable().default(null),
 });
 
 /**
@@ -1228,7 +1516,11 @@ export interface EvolutionRecord {
   targetTitle: string;
   /** Home-Repo-relative path of the refined document. */
   targetPath: string;
-  action: "update";
+  /** The cadence that produced this Evolution (ADR-0005, Issue #10). */
+  origin: EvolutionOrigin;
+  action: EvolutionAction;
+  /** True when the action archived the WHOLE Habit document. */
+  archived: boolean;
   title: string;
   signal: EvolutionSignal;
   rationale: string;
@@ -1262,7 +1554,9 @@ export const evolutionRecordSchema = z.object({
   targetId: z.string().min(1),
   targetTitle: z.string().min(1),
   targetPath: z.string().min(1),
-  action: z.literal("update"),
+  origin: evolutionOriginSchema.default("reflection"),
+  action: evolutionActionSchema.default("update"),
+  archived: z.boolean().default(false),
   title: z.string().min(1),
   signal: evolutionSignalSchema,
   rationale: z.string(),

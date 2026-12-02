@@ -183,6 +183,9 @@ export interface ContextSnapshotRecord {
   createdAt: string;
 }
 
+/** A Context Snapshot without its (potentially huge) compiled prompt text. */
+export type ContextSnapshotMetadata = Omit<ContextSnapshotRecord, "prompt">;
+
 export const contextSnapshotRecordSchema = z.object({
   id: z.string().min(1),
   missionId: z.string().min(1),

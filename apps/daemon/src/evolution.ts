@@ -5,8 +5,10 @@ import {
   type AgentDefinition,
   type ContextSnapshotRecord,
   type DiffLine,
+  type EvolutionAction,
   type EvolutionDelta,
   type EvolutionEvidence,
+  type EvolutionOrigin,
   type EvolutionInspection,
   type EvolutionRecord,
   type EvolutionReflection,
@@ -22,7 +24,9 @@ import {
 } from "@kuro/core";
 import {
   authorityImpactViolation,
+  EVOLUTION_ACTIONS,
   EVOLUTION_AUTHORITY_IMPACTS,
+  EVOLUTION_ORIGINS,
   EVOLUTION_SIGNALS,
   EvolutionGuardrailError,
   parseFrontmatter,
@@ -35,8 +39,11 @@ import {
   commitTrailerValue,
   gitCommitPaths,
   gitEvolutionCommits,
+  gitIsAncestor,
+  gitRevertEvents,
   gitShowCommitPatch,
   gitShowFile,
+  resolveRevertChain,
   type GitEvolutionCommit,
 } from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
@@ -168,6 +175,8 @@ export class EvolutionService {
    * SQLite write, and a second revert commit must be impossible.
    */
   private queue: Promise<unknown> = Promise.resolve();
+  /** Cache of archive-commit ancestry checks for archived-regression evidence. */
+  private ancestorCache = new Map<string, boolean>();
 
   constructor(options: EvolutionServiceOptions) {
     this.store = options.store;
@@ -241,7 +250,20 @@ export class EvolutionService {
         if (applied !== null) summary.reverted.push(applied);
         continue;
       }
-      if (this.store.getEvolution(evolutionId) !== null) continue;
+      const existing = this.store.getEvolution(evolutionId);
+      if (existing !== null) {
+        // Upgraded stores may predate origin/action/archived trailers.
+        this.store.backfillEvolutionMetadata(evolutionId, {
+          ...(commit.origin !== null
+            ? { origin: evolutionOriginFromTrailer(commit) }
+            : {}),
+          ...(commit.action !== null
+            ? { action: evolutionActionFromTrailer(commit) }
+            : {}),
+          ...(commit.archived ? { archived: true } : {}),
+        });
+        continue;
+      }
       // Paths are read only for a commit that is really about to be hydrated.
       const paths = await gitCommitPaths(this.homeRepo.path, commit.commitHash).catch(
         () => [] as string[],
@@ -260,6 +282,41 @@ export class EvolutionService {
           commitHash: commit.commitHash,
           reason: error instanceof Error ? error.message : String(error),
         });
+      }
+    }
+    // A user may have run plain `git revert` without Kuro trailers. Its body
+    // names the reverted commit, so the Timeline row is marked reverted here
+    // (including after a fresh SQLite rebuild) instead of silently staying
+    // "applied" and being re-applied by the next Dream pass.
+    if (!this.shuttingDown) {
+      // Unified revert chain: Kuro Undo and plain git revert events in true
+      // commit-history order, so arbitrary interleavings reconcile correctly.
+      const revertEvents = await gitRevertEvents(this.homeRepo.path);
+      const rows = this.store.listEvolutions();
+      const state = resolveRevertChain(
+        revertEvents,
+        rows.map((evolution) => evolution.commitHash),
+      );
+      for (const row of rows) {
+        if (state.reverted.has(row.commitHash)) {
+          if (row.status !== "applied") continue;
+          const revertCommit =
+            state.lastRevertByEvolution.get(row.commitHash) ?? null;
+          try {
+            this.store.markEvolutionReverted(row.id, {
+              status: "reverted",
+              revertCommit: revertCommit ?? row.commitHash,
+              rollbackReason:
+                "reverted in the Home Repo with plain git revert",
+            });
+            summary.reverted.push(row.id);
+          } catch {
+            // A row that moved on stays as is.
+          }
+        } else if (state.touched.has(row.commitHash) && row.status !== "applied") {
+          // A plain revert of the revert restored this Evolution.
+          this.store.markEvolutionReapplied(row.id);
+        }
       }
     }
     return summary;
@@ -307,7 +364,9 @@ export class EvolutionService {
         : "title" in document
           ? document.title
           : document.name;
-    const delta = deriveDeltaFromPatch(patch, commit.title ?? commit.subject);
+    const origin = evolutionOriginFromTrailer(commit);
+    const action = evolutionActionFromTrailer(commit);
+    const delta = deriveDeltaFromCommit(commit, action, patch, commit.title ?? commit.subject);
     // Normalized to a UTC ISO instant: `appliedAt` is compared as a STRING
     // against Mission timestamps, so a `+08:00` author date must not slip in.
     const appliedAt =
@@ -331,7 +390,9 @@ export class EvolutionService {
       targetId: target.id,
       targetTitle,
       targetPath: relativePath,
-      action: "update",
+      origin,
+      action,
+      archived: commit.archived,
       title,
       signal: evolutionSignalFromTrailer(commit),
       rationale: `Recovered from Home Repo commit ${commit.commitHash.slice(0, 7)}: the runtime store had no record of this evolution.`,
@@ -341,7 +402,9 @@ export class EvolutionService {
       evidence: {
         missionObjective:
           mission?.objective ?? "Recovered from the Home Repo commit",
-        outcome: "hydrated at boot from the portable Home Repo history",
+        outcome: commit.archived
+          ? "hydrated whole-document archive from the portable Home Repo history"
+          : "hydrated at boot from the portable Home Repo history",
         signal: evolutionSignalFromTrailer(commit),
         harnessId: null,
         frictionIds: commit.frictionIds,
@@ -350,6 +413,10 @@ export class EvolutionService {
         includedRuleIds: [],
         lesson: delta.content ?? delta.target ?? title,
         quote: delta.target ?? delta.content ?? title,
+        redactions: commit.redactions,
+        historySource: commit.historySource,
+        historyProject: commit.historyProject,
+        historyTranscript: commit.historyTranscript,
       },
       diffLines: diffLinesFromPatch(patch),
       tokenDelta: 0,
@@ -455,11 +522,21 @@ export class EvolutionService {
         ? habits.find((habit) => habit.id === evolution.targetId)
         : agents.find((agent) => agent.id === evolution.targetId);
     const friction = evolution.evidence.frictionIds
-      .map((id) => this.store.getFriction(evolution.missionId, id))
+      .map(
+        (id) =>
+          this.store.getFriction(evolution.missionId, id) ??
+          // Dream/onboarding evidence legitimately spans several Missions, so
+          // a global id lookup is the authoritative fallback.
+          this.store.findFriction(id),
+      )
       .filter((record): record is FrictionRecord => record !== null);
     const snapshots: EvolutionSnapshotAttribution[] =
       evolution.evidence.contextSnapshotIds
-        .map((id) => this.store.getContextSnapshot(evolution.missionId, id))
+        .map(
+          (id) =>
+            this.store.getContextSnapshot(evolution.missionId, id) ??
+            this.store.findContextSnapshot(id),
+        )
         .filter(
           (snapshot): snapshot is ContextSnapshotRecord => snapshot !== null,
         )
@@ -530,8 +607,14 @@ export class EvolutionService {
     );
     for (const evolution of applied) {
       if (this.shuttingDown) return [];
+      // An onboarding seed is a user-approved personal preference; it is never
+      // withdrawn by a later Mission's friction. Dream consolidation, by
+      // contrast, participates in ADR-0005's regression auto-rollback because
+      // it is an autonomous knowledge change attributable to later Context
+      // Snapshots that actually carried the consolidated Habit.
+      if (evolution.origin === "onboarding") continue;
       if (this.store.getEvolution(evolution.id)?.status !== "applied") continue;
-      const evidence = this.findRegressionEvidence(evolution);
+      const evidence = await this.findRegressionEvidence(evolution);
       if (evidence === null) continue;
       try {
         return [
@@ -572,6 +655,7 @@ export class EvolutionService {
       commitHash: evolution.commitHash,
       relativePath: evolution.targetPath,
       message: revertCommitMessage(evolution, options.reason, revertedAt),
+      ...(options.auto === true ? { auto: true } : {}),
     });
     const record = this.store.markEvolutionReverted(evolutionId, {
       status: options.auto === true ? "auto-reverted" : "reverted",
@@ -743,6 +827,7 @@ export class EvolutionService {
         targetId: reflection.target.id,
         targetTitle: applied.targetTitle,
         targetPath: applied.relativePath,
+        origin: "reflection",
         action: "update",
         title,
         signal,
@@ -996,9 +1081,22 @@ export class EvolutionService {
    *   evolved Habit (`includedRuleIds`) or the evolved Agent (`agentId`), never
    *   merely "some rule was in the Mission".
    */
-  private findRegressionEvidence(evolution: EvolutionRecord): string | null {
+  private async findRegressionEvidence(
+    evolution: EvolutionRecord,
+  ): Promise<string | null> {
+    // A whole-document archive removes the Habit from future compiled contexts,
+    // so the normal "snapshot still carried the rule" check can never match.
+    // Attribute a corrective later interjection by its subject instead.
+    if (evolution.origin === "dream" && evolution.archived) {
+      return this.findArchivedDreamRegression(evolution);
+    }
+    // Reflection evidence is Project-scoped; Dream is global knowledge, so its
+    // regression evidence may come from any Project that later carried the
+    // consolidated Habit in a compiled Context Snapshot.
     const missions = this.store
-      .listMissions(evolution.projectId)
+      .listMissions(
+        evolution.origin === "dream" ? undefined : evolution.projectId,
+      )
       .filter(
         (mission) =>
           mission.id !== evolution.missionId &&
@@ -1033,10 +1131,138 @@ export class EvolutionService {
                 (snapshot) => snapshot.workerRunId === record.workerRunId,
               );
         if (scope.length === 0) continue;
-        if (!scope.some((snapshot) => snapshotCarriesTarget(snapshot, evolution))) {
-          continue;
+        let attributed = false;
+        for (const snapshot of scope) {
+          if (
+            snapshot.homeCommit === null ||
+            record.createdAt < snapshot.createdAt ||
+            !snapshotCarriesTarget(snapshot, evolution)
+          ) {
+            continue;
+          }
+          if (evolution.origin === "dream") {
+            const key = `${evolution.commitHash}\u001f${snapshot.homeCommit}`;
+            let descends = this.ancestorCache.get(key);
+            if (descends === undefined) {
+              descends =
+                snapshot.homeCommit === evolution.commitHash ||
+                (await gitIsAncestor(
+                  this.homeRepo.path,
+                  evolution.commitHash,
+                  snapshot.homeCommit,
+                ));
+              this.ancestorCache.set(key, descends);
+            }
+            if (!descends) continue;
+          }
+          attributed = true;
+          break;
         }
+        if (!attributed) continue;
         return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
+      }
+    }
+    return null;
+  }
+  /**
+   * A later Mission's corrective Friction after a whole-Habit archive. The rule
+   * is absent from that Mission's compiled Context Snapshot by design, so the
+   * evidence is a post-commit snapshot plus a corrective message that names the
+   * archived Habit/rule rather than an unrelated failure.
+   */
+  private async findArchivedDreamRegression(
+    evolution: EvolutionRecord,
+  ): Promise<string | null> {
+    const generic = new Set([
+      "the",
+      "and",
+      "for",
+      "with",
+      "always",
+      "never",
+      "this",
+      "that",
+      "use",
+      "keep",
+      "rule",
+      "rules",
+      "habit",
+      "habits",
+      "should",
+      "must",
+      "obsolete",
+      "deprecated",
+      "legacy",
+      "unused",
+      "archived",
+      "removed",
+      "avoid",
+      "prefer",
+      "old",
+    ]);
+    const sourceText = `${evolution.targetTitle} ${evolution.delta.target ?? ""}`;
+    const tokens = [
+      ...new Set(
+        sourceText.toLowerCase().match(/[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}/g) ?? [],
+      ),
+    ].filter((token) => !generic.has(token));
+    const identifiers = [...sourceText.matchAll(/`([^`]+)`/g)]
+      .map((match) => match[1]!.trim())
+      .filter((identifier) => identifier.length > 0);
+    if (tokens.length === 0 && identifiers.length === 0) return null;
+    const missions = this.store
+      .listMissions()
+      .filter(
+        (mission) =>
+          mission.id !== evolution.missionId &&
+          mission.createdAt > evolution.appliedAt,
+      );
+    for (const mission of missions) {
+      const snapshots = this.store
+        .listContextSnapshots(mission.id)
+        .filter(
+          (snapshot) =>
+            snapshot.homeCommit !== null &&
+            snapshot.createdAt > evolution.appliedAt,
+        );
+      for (const snapshot of snapshots) {
+        // The snapshot must actually descend from the archive commit.
+        const key = `${evolution.commitHash}\u001f${snapshot.homeCommit}`;
+        let descends = this.ancestorCache.get(key);
+        if (descends === undefined) {
+          descends =
+            snapshot.homeCommit === evolution.commitHash ||
+            (await gitIsAncestor(
+              this.homeRepo.path,
+              evolution.commitHash,
+              snapshot.homeCommit!,
+            ));
+          this.ancestorCache.set(key, descends);
+        }
+        if (!descends) continue;
+        const friction = this.store
+          .listFriction(mission.id)
+          .filter(
+            (record) =>
+              REGRESSION_FRICTION_KINDS.includes(record.kind) &&
+              record.createdAt >= snapshot.createdAt &&
+              record.workerRunId === snapshot.workerRunId &&
+              (record.kind !== "human_intervention" ||
+                isCorrectiveOverride(record.message)),
+          );
+        for (const record of friction) {
+          const message = record.message.toLowerCase();
+          const matches = tokens.filter((token) => message.includes(token));
+          // Require two distinct non-stopword subject tokens, or an exact
+          // backticked technical identifier. One generic word is never enough.
+          const strong =
+            matches.length >= 2 ||
+            identifiers.some((identifier) =>
+              record.message.includes(identifier),
+            );
+          if (!strong) continue;
+          return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
+        }
       }
     }
     return null;
@@ -1105,6 +1331,44 @@ function isoInstant(value: string | null): string | null {
   if (value === null) return null;
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+/** The recorded origin trailer, or `reflection` for a legacy commit. */
+function evolutionOriginFromTrailer(
+  commit: GitEvolutionCommit,
+): EvolutionOrigin {
+  return EVOLUTION_ORIGINS.includes(commit.origin as EvolutionOrigin)
+    ? (commit.origin as EvolutionOrigin)
+    : "reflection";
+}
+
+/** The recorded action trailer, or `update` for a legacy commit. */
+function evolutionActionFromTrailer(
+  commit: GitEvolutionCommit,
+): EvolutionAction {
+  return EVOLUTION_ACTIONS.includes(commit.action as EvolutionAction)
+    ? (commit.action as EvolutionAction)
+    : "update";
+}
+
+/**
+ * The delta an Evolution commit performed. A Dream/onboarding commit records
+ * the exact rule line it touched as a trailer, so hydration never has to guess
+ * from a diff that also contains YAML frontmatter.
+ */
+function deriveDeltaFromCommit(
+  commit: GitEvolutionCommit,
+  action: EvolutionAction,
+  patch: string,
+  fallbackTitle: string,
+): EvolutionDelta {
+  const rule = commit.rule?.trim() ?? "";
+  if (rule.length > 0) {
+    return action === "seed"
+      ? { kind: "append", target: null, content: rule }
+      : { kind: "remove", target: rule, content: null };
+  }
+  return deriveDeltaFromPatch(patch, fallbackTitle);
 }
 
 /** The delta an Evolution commit performed, derived from its own diff. */
