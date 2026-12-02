@@ -111,8 +111,9 @@ const GIT_REPOSITORY_LOCATOR_ENV = [
 export async function runGit(
   cwd: string,
   args: readonly string[],
+  overrides: NodeJS.ProcessEnv = {},
 ): Promise<string> {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...overrides };
   for (const name of GIT_REPOSITORY_LOCATOR_ENV) delete env[name];
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_OPTIONAL_LOCKS = "0";

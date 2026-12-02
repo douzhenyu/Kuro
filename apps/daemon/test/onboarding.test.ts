@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { access, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type {
@@ -466,8 +475,20 @@ test("a verified root replaced by a different real directory is refused", async 
   const { daemon, url, fixture } = await setup(t);
   const catalog = await discover(url, "claude", true, authorize(daemon));
   const transcript = catalog.transcripts[0]!;
-  await rm(fixture.claudeRoot, { recursive: true, force: true });
+  const original = await stat(fixture.claudeRoot);
+  // RENAME the verified root away instead of deleting it: `rm` + `mkdir` can
+  // reuse the SAME inode on ext4, so the replacement would legitimately look
+  // like the original directory. Renaming keeps the original inode allocated
+  // (the test's cleanup removes it later) and the new root is guaranteed to be a
+  // different real directory on every filesystem.
+  await rename(fixture.claudeRoot, `${fixture.claudeRoot}.moved`);
   await mkdir(path.join(fixture.claudeRoot, "repo-alpha"), { recursive: true });
+  const replacement = await stat(fixture.claudeRoot);
+  assert.notEqual(
+    replacement.ino,
+    original.ino,
+    "the replacement root must be a different directory (inode)",
+  );
   await writeFile(
     path.join(fixture.claudeRoot, "repo-alpha", "session-1.jsonl"),
     JSON.stringify({
