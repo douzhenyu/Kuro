@@ -145,6 +145,15 @@ test("HomeRepo.init succeeds even when host $XDG_CONFIG_HOME/git/ignore ignores 
   );
   const agents = await daemon.homeRepo.listAgents();
   assert.ok(agents.length >= 1, "starter Markdown Agent files must be committed into the Home Repo");
+  const committedTree = (
+    await runGit(homeRepoPath, ["ls-tree", "-r", "--name-only", "HEAD"])
+  )
+    .split("\n")
+    .filter(Boolean);
+  assert.ok(
+    committedTree.some((entry) => entry.startsWith("agents/") && entry.endsWith(".md")),
+    `HEAD must contain committed Markdown Agent files despite host global *.md ignore: ${committedTree.join(", ")}`,
+  );
 });
 
 test("registering a Project never runs a repository post-commit hook", async (t) => {

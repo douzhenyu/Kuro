@@ -151,8 +151,11 @@ export class SandboxUnavailableError extends Error {
     }
 }
 
+const BROAD_SHARED_PREFIXES = new Set(["/usr/local", "/opt/homebrew"]);
+
 function isSafeNodePrefix(candidate: string): boolean {
     const normalized = path.resolve(candidate);
+    if (BROAD_SHARED_PREFIXES.has(normalized)) return false;
     const segments = normalized.split(path.sep).filter(Boolean);
     // Never allow "/" or any single-segment top-level directory (/usr, /bin, /Users, /home, /var, /tmp, /etc).
     if (segments.length < 2) return false;
@@ -638,7 +641,13 @@ export const TEST_REPORTER_SOURCE = `export default async function* reporter(sou
   for await (const event of source) {
     if (event.type === "test:start") {
       const nesting = typeof event.data?.nesting === "number" ? event.data.nesting : 0;
-      stack[nesting] = String(event.data?.name ?? "unknown");
+      if (nesting > 0 && stack[nesting - 1]) {
+        stack[nesting - 1].hasChildren = true;
+      }
+      stack[nesting] = {
+        name: String(event.data?.name ?? "unknown"),
+        hasChildren: false,
+      };
       stack.length = nesting + 1;
       continue;
     }
@@ -654,7 +663,11 @@ export const TEST_REPORTER_SOURCE = `export default async function* reporter(sou
       column === 1 &&
       file !== null &&
       (name === file || file.endsWith("/" + name) || file.endsWith("\\\\" + name));
-    const pathSegments = [...stack.slice(0, nesting), name];
+    const current = stack[nesting];
+    const hasChildren = current?.name === name ? Boolean(current.hasChildren) : false;
+    const isSuite = event.data?.details?.type === "suite";
+    const isLeaf = !isFileRoot && !isSuite && !hasChildren;
+    const pathSegments = [...stack.slice(0, nesting).map((entry) => entry.name), name];
     const error = event.data?.details?.error ?? null;
     process.send?.({
       type: ${JSON.stringify(TEST_EVENT_MESSAGE)},
@@ -665,6 +678,7 @@ export const TEST_REPORTER_SOURCE = `export default async function* reporter(sou
       line,
       column,
       isFileRoot,
+      isLeaf,
       skipped: Boolean(event.data?.skip),
       todo: Boolean(event.data?.todo),
       ok: event.type === "test:pass",

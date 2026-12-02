@@ -82,9 +82,10 @@ async function resolveOutDir(candidate) {
   for (;;) {
     try {
       const stats = await lstat(current);
-      if (stats.isSymbolicLink()) {
+      if (stats.isSymbolicLink() && !OS_ROOT_SYMLINKS.has(current)) {
+        const label = current === resolved ? "into" : "through";
         throw new Error(
-          `stage-daemon: refusing to stage into symlink ${current}. ` +
+          `stage-daemon: refusing to stage ${label} symlink ${current}. ` +
             `Point --out at a real directory.`,
         );
       }

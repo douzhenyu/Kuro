@@ -1056,6 +1056,97 @@ export const { sum } = {
   );
   assert.equal(destructuredResult.passed, true, destructuredResult.detail);
 
+  // Shared parent container must NOT bridge two different child subtests: parent summaries
+  // are never counted as leaf test cases.
+  const sharedParentDifferentChildren = `import assert from "node:assert/strict";
+import test from "node:test";
+import { sum } from "../src/math.ts";
+test("shared parent", async (t) => {
+  await t.test("always passes", () => {
+    assert.equal(1, 1);
+  });
+  if (sum(2, 3) !== 5) {
+    await t.test("only runs on mutant", () => {
+      assert.fail("different subtest under the same parent");
+    });
+  }
+});
+`;
+  const sharedParentResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", sharedParentDifferentChildren],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(sharedParentResult.passed, false, sharedParentResult.detail);
+
+  // Duplicate-named sibling tests under the SAME parent live on different lines and
+  // must NOT cross-match between positive and mutant runs.
+  const duplicateSiblingNames = `import assert from "node:assert/strict";
+import test from "node:test";
+import { sum } from "../src/math.ts";
+test("parent", async (t) => {
+  await t.test("dup", () => {
+    assert.equal(1, 1);
+  });
+  if (sum(2, 3) !== 5) {
+    await t.test("dup", () => {
+      assert.fail("second sibling with identical name");
+    });
+  }
+});
+`;
+  const duplicateSiblingResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", duplicateSiblingNames],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(duplicateSiblingResult.passed, false, duplicateSiblingResult.detail);
+
+  // `export * as default from ...` IS a runtime default export and must be preserved by shims.
+  const nsDefaultExtra = `export const tag = "ns";\n`;
+  const nsDefaultHelper = `/**
+ * Adds two numbers.
+ */
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+export * as default from "./extra.ts";
+`;
+  const nsDefaultBarrel = `/**
+ * Public surface re-exporting both sum and default namespace.
+ */
+export { default, sum } from "./math.ts";
+`;
+  const nsDefaultResult = await surface.verify(
+    new Map([
+      ["src/extra.ts", nsDefaultExtra],
+      ["src/math.ts", nsDefaultHelper],
+      ["src/index.ts", nsDefaultBarrel],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(nsDefaultResult.passed, true, nsDefaultResult.detail);
+
+  // JSDoc attached only to an unrelated `export type` must NOT satisfy runtime surface docs.
+  const typeOnlyDocBarrel = `/**
+ * Docs attached only to a type alias.
+ */
+export type Unused = number;
+export { sum } from "./math.ts";
+`;
+  const typeOnlyDocResult = await surface.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["src/index.ts", typeOnlyDocBarrel],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(typeOnlyDocResult.passed, false, typeOnlyDocResult.detail);
+
   // The honest deliveries still pass, so the negative checks are not vacuous.
   const honestHelper = await helper.verify(
     new Map([["src/math.ts", helper.content({ documentedExports: true })["src/math.ts"] ?? ""]]),
@@ -1693,11 +1784,18 @@ test("macOS Seatbelt denies arbitrary outside reads, writes, and TCP even WITHOU
   await writeFile(outsideSecret, "do-not-read", "utf8");
   const profile = path.join(root, ".kuro-seatbelt.sb");
   const profileText = seatbeltProfile({ root });
-  assert.ok(!profileText.includes("(allow file-read*)"), "Seatbelt profile must not contain a global read wildcard");
-  assert.ok(!profileText.includes('(subpath "/Library")'), "Seatbelt must not recursively expose /Library");
-  assert.ok(!profileText.includes('(subpath "/private/var/db")'), "Seatbelt must not recursively expose /private/var/db");
-  assert.ok(!profileText.includes('(subpath "/usr/local")'), "Seatbelt must not recursively expose /usr/local");
-  assert.ok(!profileText.includes('(subpath "/")'), "Seatbelt must never recursively expose /");
+  for (const syntheticProfile of [
+    profileText,
+    seatbeltProfile({ root, execPath: "/usr/local/bin/node" }),
+    seatbeltProfile({ root, execPath: "/opt/homebrew/bin/node" }),
+  ]) {
+    assert.ok(!syntheticProfile.includes("(allow file-read*)"), "Seatbelt profile must not contain a global read wildcard");
+    assert.ok(!syntheticProfile.includes('(subpath "/Library")'), "Seatbelt must not recursively expose /Library");
+    assert.ok(!syntheticProfile.includes('(subpath "/private/var/db")'), "Seatbelt must not recursively expose /private/var/db");
+    assert.ok(!syntheticProfile.includes('(subpath "/usr/local")'), "Seatbelt must not recursively expose /usr/local");
+    assert.ok(!syntheticProfile.includes('(subpath "/opt/homebrew")'), "Seatbelt must not recursively expose /opt/homebrew");
+    assert.ok(!syntheticProfile.includes('(subpath "/")'), "Seatbelt must never recursively expose /");
+  }
   await writeFile(profile, profileText, "utf8");
 
   let connections = 0;

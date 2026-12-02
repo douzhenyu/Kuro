@@ -251,6 +251,12 @@ export function hasDefaultExport(source: string): boolean {
       }
     }
     if (ts.isExportDeclaration(statement) && !statement.isTypeOnly && statement.exportClause) {
+      if (
+        ts.isNamespaceExport(statement.exportClause) &&
+        statement.exportClause.name.text === "default"
+      ) {
+        return true;
+      }
       if (!ts.isNamedExports(statement.exportClause)) continue;
       if (
         statement.exportClause.elements.some(
@@ -274,7 +280,7 @@ function shadowSumShim(original: string, replacement: string): string {
   ].join("\n");
 }
 
-/** True when a real JSDoc block documents the module's exported surface. */
+/** True when a real JSDoc block documents a runtime export on the module's public surface. */
 export function hasDocumentedSurface(source: string): boolean {
   const sourceFile = ts.createSourceFile(
     "verify.ts",
@@ -284,27 +290,43 @@ export function hasDocumentedSurface(source: string): boolean {
     ts.ScriptKind.TS,
   );
   for (const statement of sourceFile.statements) {
-    const exported =
-      hasExportModifier(statement) ||
-      ts.isExportDeclaration(statement) ||
-      ts.isExportAssignment(statement);
-    if (!exported) continue;
-    if (hasJsDocLeading(sourceFile, source, statement)) return true;
-    // `export { sum }` where `sum`'s own declaration is documented.
+    // Type-only declarations (`export type`, `export interface`) emit no runtime
+    // surface and cannot satisfy documentation for a runtime re-export.
     if (
-      ts.isExportDeclaration(statement) &&
-      statement.exportClause &&
-      ts.isNamedExports(statement.exportClause)
+      ts.isTypeAliasDeclaration(statement) ||
+      ts.isInterfaceDeclaration(statement)
     ) {
-      for (const element of statement.exportClause.elements) {
-        const local = element.propertyName?.text ?? element.name.text;
-        const documented = sourceFile.statements.some(
-          (candidate) =>
-            declaredNames(candidate).includes(local) &&
-            hasJsDocLeading(sourceFile, source, candidate),
-        );
-        if (documented) return true;
+      continue;
+    }
+    if (ts.isExportDeclaration(statement)) {
+      if (statement.isTypeOnly) continue;
+      const clause = statement.exportClause;
+      if (clause === undefined || ts.isNamespaceExport(clause)) {
+        // `export * from "./math.ts"` or `export * as math from "./math.ts"`
+        if (hasJsDocLeading(sourceFile, source, statement)) return true;
+        continue;
       }
+      if (ts.isNamedExports(clause)) {
+        const runtimeElements = clause.elements.filter((element) => !element.isTypeOnly);
+        if (runtimeElements.length === 0) continue;
+        if (hasJsDocLeading(sourceFile, source, statement)) return true;
+        for (const element of runtimeElements) {
+          const local = element.propertyName?.text ?? element.name.text;
+          const documented = sourceFile.statements.some(
+            (candidate) =>
+              declaredNames(candidate).includes(local) &&
+              hasJsDocLeading(sourceFile, source, candidate),
+          );
+          if (documented) return true;
+        }
+      }
+      continue;
+    }
+    const runtimeExport =
+      (hasExportModifier(statement) && declaredNames(statement).length > 0) ||
+      ts.isExportAssignment(statement);
+    if (runtimeExport && hasJsDocLeading(sourceFile, source, statement)) {
+      return true;
     }
   }
   return false;
@@ -491,7 +513,10 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
         };
       }
       const { report } = await verifyInSandbox({
-        files: [{ path: "src/math.ts", content: source }],
+        files: [...files.entries()].map(([filePath, content]) => ({
+          path: filePath,
+          content,
+        })),
         script: SUM_DRIVER,
         label: "src/math.ts",
         mode: context.mode,
@@ -526,13 +551,14 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
           detail: "src/index.ts has no JSDoc comment on its public surface",
         };
       }
+      const allDelivered = [...files.entries()].map(([filePath, content]) => ({
+        path: filePath,
+        content,
+      }));
       // Importing the barrel proves it actually re-exports a working function: a
       // comment that merely mentions `export sum` cannot pass this.
       const delivered = await verifyInSandbox({
-        files: [
-          { path: "src/index.ts", content: index },
-          { path: "src/math.ts", content: helper },
-        ],
+        files: allDelivered,
         script: BARREL_DRIVER,
         label: "src/index.ts",
         mode: context.mode,
@@ -543,7 +569,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       // helper that returns a sentinel, the barrel must return the sentinel too.
       const canary = await verifyInSandbox({
         files: [
-          { path: "src/index.ts", content: index },
+          ...allDelivered.filter((entry) => entry.path !== "src/math.ts"),
           { path: "src/__kuro_orig_sum.ts", content: helper },
           { path: "src/math.ts", content: shadowSumShim(helper, SUM_CANARY) },
         ],
@@ -685,6 +711,7 @@ interface TestEvent {
   line?: unknown;
   column?: unknown;
   isFileRoot?: unknown;
+  isLeaf?: unknown;
   skipped?: unknown;
   todo?: unknown;
   ok?: unknown;
@@ -695,7 +722,9 @@ function testEventIdentityKey(event: TestEvent): string {
   const pathSegments = Array.isArray(event.path)
     ? event.path.map((segment) => String(segment))
     : [String(event.name ?? "unknown")];
-  return JSON.stringify(pathSegments);
+  const line = typeof event.line === "number" ? event.line : null;
+  const column = typeof event.column === "number" ? event.column : null;
+  return JSON.stringify([pathSegments, line, column]);
 }
 
 /**
@@ -772,22 +801,20 @@ async function runSandboxedTests(input: {
     loadFailure === undefined
       ? null
       : String(loadFailure.message ?? "the test file failed to load");
-  // Skipped and todo tests execute no assertions and must never count as passing.
+  // Only LEAF test cases (excluding file roots, parent container summaries,
+  // skipped, and todo entries) count as executed assertions.
+  const isLeafCase = (event: TestEvent): boolean =>
+    !isFileEvent(event) &&
+    event.isLeaf === true &&
+    event.skipped !== true &&
+    event.todo !== true;
   const executedPasses = events.filter(
-    (event) =>
-      event.ok === true &&
-      !isFileEvent(event) &&
-      event.skipped !== true &&
-      event.todo !== true,
+    (event) => event.ok === true && isLeafCase(event),
   );
   const passedNames = executedPasses.map((event) => String(event.name ?? "unknown"));
   const passedKeys = executedPasses.map((event) => testEventIdentityKey(event));
   const executedFailures = events.filter(
-    (event) =>
-      event.ok !== true &&
-      !isFileEvent(event) &&
-      event.skipped !== true &&
-      event.todo !== true,
+    (event) => event.ok !== true && isLeafCase(event),
   );
   const failedKeys = executedFailures.map((event) => testEventIdentityKey(event));
   const failures = executedFailures.map(
