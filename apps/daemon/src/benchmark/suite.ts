@@ -90,29 +90,154 @@ test("sum adds both addends", () => {
 });
 `;
 
+/**
+ * A helper that returns a sentinel for every call. Replacing the delivered helper
+ * with this one proves `src/index.ts` really RE-EXPORTS `sum`: a barrel that
+ * re-implements its own `sum` would keep returning the correct total instead of
+ * the sentinel.
+ */
+const SUM_CANARY = `export function sum(_a: unknown, _b?: unknown): number {
+  return 424242;
+}
+`;
+
 /** A helper whose behaviour is deliberately wrong, for mutation testing. */
 const SUM_BROKEN = `export function sum(a: number, b: number): number {
   return a - b - 12345;
 }
 `;
 
-/**
- * A JSDoc block attached to the declaration that exports `name`.
- *
- * The comment must sit IMMEDIATELY before that `export` statement: a doc block
- * anywhere else in the file (or a stray `/*` in a comment) does not document the
- * exported declaration, which is what the Habit actually asks for.
- */
-export function hasDocumentedExport(source: string, name: string): boolean {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(
-    `/\\*\\*(?:(?!\\*/)[\\s\\S])*\\*/\\s*export\\s+(?:async\\s+)?(?:function|const|let|var|class)\\s+${escaped}\\b`,
-  ).test(source);
+/** One lexical comment found by `analyzeSource`. */
+interface SourceComment {
+  start: number;
+  end: number;
+  /** True for a block comment whose body starts with `*` (i.e. `/**`). */
+  doc: boolean;
+  /** The comment's raw text without its delimiters. */
+  text: string;
 }
 
-/** True when a JSDoc block documents the module's exported surface. */
+/**
+ * Lexes a TypeScript/JavaScript source into "code with comments blanked out".
+ *
+ * A regex over the raw text cannot tell a real JSDoc block from the same
+ * characters inside `// /** ... */` or inside a string literal. This scanner
+ * walks the source once, removes line comments, string/template literals, and
+ * block comments from the code skeleton, and records every block comment with its
+ * exact span. Only a block comment that the lexer recognises as `/**` counts as
+ * documentation.
+ */
+export function analyzeSource(source: string): {
+  skeleton: string;
+  comments: SourceComment[];
+} {
+  const skeleton = source.split("");
+  const comments: SourceComment[] = [];
+  const blank = (from: number, to: number): void => {
+    for (let index = from; index < to; index += 1) skeleton[index] = " ";
+  };
+
+  let index = 0;
+  while (index < source.length) {
+    const char = source[index];
+    const next = source[index + 1];
+    if (char === "/" && next === "/") {
+      const lineEnd = source.indexOf("\n", index);
+      const end = lineEnd === -1 ? source.length : lineEnd;
+      blank(index, end);
+      index = end;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      const close = source.indexOf("*/", index + 2);
+      const end = close === -1 ? source.length : close + 2;
+      const text = source.slice(index + 2, Math.max(index + 2, end - 2));
+      comments.push({ start: index, end, doc: text.startsWith("*"), text });
+      // Keep ONE sentinel at the comment start so a "previous non-space token"
+      // walk can find it, and blank the rest of the comment.
+      skeleton[index] = "\u0000";
+      blank(index + 1, end);
+      index = end;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      // Consume the literal, honouring escapes. A template literal's `${...}` may
+      // contain code, but for this validator's purpose (looking for `export` and
+      // JSDoc) treating the whole literal as opaque is the conservative choice:
+      // nothing inside a string can document or declare an export.
+      let cursor = index + 1;
+      while (cursor < source.length) {
+        const current = source[cursor];
+        if (current === "\\") {
+          cursor += 2;
+          continue;
+        }
+        if (current === char) {
+          cursor += 1;
+          break;
+        }
+        cursor += 1;
+      }
+      blank(index, cursor);
+      index = cursor;
+      continue;
+    }
+    index += 1;
+  }
+  return { skeleton: skeleton.join(""), comments };
+}
+
+/** True when `text` (a code skeleton) is whitespace only. */
+function isBlank(text: string): boolean {
+  return text.trim().length === 0;
+}
+
+/**
+ * A real JSDoc block attached DIRECTLY to the declaration that exports `name`.
+ *
+ * The comment must be a `/**` block comment (never the same characters inside a
+ * line comment or a string) and the only thing between it and the `export`
+ * statement may be whitespace.
+ */
+export function hasDocumentedExport(source: string, name: string): boolean {
+  const { skeleton, comments } = analyzeSource(source);
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const exportPattern = new RegExp(
+    `\\bexport\\s+(?:async\\s+)?(?:function|const|let|var|class)\\s+${escaped}\\b`,
+    "g",
+  );
+  for (const match of skeleton.matchAll(exportPattern)) {
+    const exportIndex = match.index ?? 0;
+    // Walk back over whitespace/blanked regions is NOT valid here (a blanked
+    // comment body would be skipped); find the nearest sentinel instead.
+    let cursor = exportIndex - 1;
+    while (cursor >= 0 && (skeleton[cursor] === " " || skeleton[cursor] === "\t" || skeleton[cursor] === "\n" || skeleton[cursor] === "\r")) {
+      cursor -= 1;
+    }
+    if (cursor < 0 || skeleton[cursor] !== "\u0000") continue;
+    const comment = comments.find((candidate) => candidate.start === cursor);
+    if (!comment || !comment.doc) continue;
+    // Everything between the comment's end and the export must be whitespace.
+    if (!isBlank(source.slice(comment.end, exportIndex))) continue;
+    return true;
+  }
+  return false;
+}
+
+/** True when a real JSDoc block documents the module's exported surface. */
 export function hasDocumentedSurface(source: string): boolean {
-  return /\/\*\*(?:(?!\*\/)[\s\S])*\*\/\s*export\b/.test(source);
+  const { skeleton, comments } = analyzeSource(source);
+  for (const match of skeleton.matchAll(/\bexport\b/g)) {
+    const exportIndex = match.index ?? 0;
+    let cursor = exportIndex - 1;
+    while (cursor >= 0 && (skeleton[cursor] === " " || skeleton[cursor] === "\t" || skeleton[cursor] === "\n" || skeleton[cursor] === "\r")) {
+      cursor -= 1;
+    }
+    if (cursor < 0 || skeleton[cursor] !== "\u0000") continue;
+    const comment = comments.find((candidate) => candidate.start === cursor);
+    if (comment?.doc && isBlank(source.slice(comment.end, exportIndex))) return true;
+  }
+  return false;
 }
 
 /** Runs a driver in the isolated verifier and returns its parsed report. */
@@ -206,6 +331,44 @@ console.log(${JSON.stringify(REPORT_PREFIX)} + JSON.stringify(report));
 `;
 
 /**
+ * The same barrel import, but expecting the CANARY value. If `src/index.ts`
+ * re-implements `sum` instead of re-exporting `./math.ts`, it keeps returning the
+ * correct total and this run fails — which is exactly what it is for.
+ */
+const BARREL_CANARY_DRIVER = `
+const loaded = await (async () => {
+  try {
+    return { module: await import("./src/index.ts") };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+})();
+const report = (() => {
+  if (loaded.error !== undefined) {
+    return { ok: false, detail: \`src/index.ts does not load: \${loaded.error}\` };
+  }
+  const sum = loaded.module.sum;
+  if (typeof sum !== "function") {
+    return { ok: false, detail: "src/index.ts does not re-export a sum function" };
+  }
+  let actual;
+  try {
+    actual = sum(2, 3);
+  } catch (error) {
+    return { ok: false, detail: \`the re-exported sum threw: \${error && error.message}\` };
+  }
+  if (actual !== 424242) {
+    return {
+      ok: false,
+      detail: \`src/index.ts did not forward to ./math.ts: sum returned \${String(actual)} instead of the canary value\`,
+    };
+  }
+  return { ok: true, detail: "src/index.ts forwards to the deliverable helper" };
+})();
+console.log(${JSON.stringify(REPORT_PREFIX)} + JSON.stringify(report));
+`;
+
+/**
  * Three sequential Tasks form one multi-step coding Mission. Two of the three
  * depend on the Documented-Exports Habit, so a Mission without that Habit
  * delivers real, verifiable technical debt rather than a cosmetic difference.
@@ -269,7 +432,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       }
       // Importing the barrel proves it actually re-exports a working function: a
       // comment that merely mentions `export sum` cannot pass this.
-      const { report } = await verifyInSandbox({
+      const delivered = await verifyInSandbox({
         files: [
           { path: "src/index.ts", content: index },
           { path: "src/math.ts", content: helper },
@@ -277,7 +440,25 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
         script: BARREL_DRIVER,
         label: "src/index.ts",
       });
-      return report;
+      if (!delivered.report.passed) return delivered.report;
+
+      // Canary proof that `index.ts` RE-EXPORTS instead of re-implementing: with a
+      // helper that returns a sentinel, the barrel must return the sentinel too.
+      const canary = await verifyInSandbox({
+        files: [
+          { path: "src/index.ts", content: index },
+          { path: "src/math.ts", content: SUM_CANARY },
+        ],
+        script: BARREL_CANARY_DRIVER,
+        label: "src/index.ts (canary)",
+      });
+      if (!canary.report.passed) {
+        return {
+          passed: false,
+          detail: `src/index.ts does not genuinely re-export sum from ./math.ts: ${canary.report.detail}`,
+        };
+      }
+      return delivered.report;
     },
   },
   {
@@ -300,23 +481,41 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
         };
       }
 
+      // Every delivered file is materialized, so a valid test may import the
+      // helper directly (`../src/math.ts`) OR through the public barrel
+      // (`../src/index.ts`); both resolve inside the sandbox.
+      const deliveredTree = [...files.entries()];
+
       // (a) The delivered test must PASS against the delivered helper, and really
-      // execute at least one case.
+      // execute at least one case. A zero-test file (no `test()` call, or every
+      // registration commented out) exits 0 with `pass 0`, which must NOT pass.
       const positive = await runSandboxedTests({
-        testFile,
-        helper,
+        files: deliveredTree,
         label: "the delivered test against the delivered helper",
       });
-      if (!positive.ok) return positive.verification;
+      if (!positive.verification.passed) return positive.verification;
+      if (positive.passed < 1 || positive.failed !== 0) {
+        return {
+          passed: false,
+          detail: `test/math.test.ts executed ${positive.passed} passing and ${positive.failed} failing case(s); it must execute at least one passing case`,
+        };
+      }
 
       // (b) It must FAIL against a deliberately broken helper. A test file with
       // no assertions (or only comments) passes both runs, which is exactly the
-      // spoofing this rejects.
+      // spoofing this rejects. A TIMEOUT does not count as catching the mutant.
       const negative = await runSandboxedTests({
-        testFile,
+        files: deliveredTree.filter(([relativePath]) => relativePath !== "src/math.ts"),
         helper: SUM_BROKEN,
         label: "the delivered test against a broken helper",
       });
+      if (negative.timedOut) {
+        return {
+          passed: false,
+          detail:
+            "test/math.test.ts timed out against a broken helper, so it does not prove its assertions",
+        };
+      }
       if (negative.ok) {
         return {
           passed: false,
@@ -334,21 +533,32 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
 
 interface SandboxedTestRun {
   ok: boolean;
+  timedOut: boolean;
   passed: number;
+  failed: number;
+  /** Present only when the POSITIVE run is acceptable (>=1 pass, 0 fail). */
   verification: TaskVerification;
 }
 
-/** Runs a delivered `node:test` file in the sandbox against a given helper. */
+/**
+ * Runs a delivered `node:test` file in the sandbox.
+ *
+ * `files` is the whole delivered tree; `helper` (optional) REPLACES `src/math.ts`
+ * so the same test can be run against a mutated helper.
+ */
 async function runSandboxedTests(input: {
-  testFile: string;
-  helper: string;
+  files: readonly (readonly [string, string])[];
+  helper?: string;
   label: string;
 }): Promise<SandboxedTestRun> {
+  const files = input.files
+    .filter(([relativePath]) => relativePath !== "src/math.ts" || input.helper === undefined)
+    .map(([relativePath, content]) => ({ path: relativePath, content }));
+  if (input.helper !== undefined) {
+    files.push({ path: "src/math.ts", content: input.helper });
+  }
   const result = await runInSandbox({
-    files: [
-      { path: "test/math.test.ts", content: input.testFile },
-      { path: "src/math.ts", content: input.helper },
-    ],
+    files,
     // Importing the delivered test file executes it with node:test's in-process
     // runner: no child process, so the sandbox grants no spawn permission.
     script: `
@@ -361,22 +571,29 @@ async function runSandboxedTests(input: {
       if (importError !== null) console.error(importError);
     `,
   });
-  const passedMatch = /\bpass(?:ed)?\s+(\d+)/.exec(result.stdout);
-  const failedMatch = /\bfail(?:ed)?\s+(\d+)/.exec(result.stdout);
-  const passed = passedMatch === null ? 0 : Number.parseInt(passedMatch[1] ?? "0", 10);
-  const failed = failedMatch === null ? 0 : Number.parseInt(failedMatch[1] ?? "0", 10);
-  const ok = result.code === 0 && !result.timedOut;
-  const evidence = result.timedOut
+  // The spec reporter prints `ℹ pass N` / `ℹ fail N`; TAP prints `# pass N`.
+  const count = (label: string): number => {
+    const match = new RegExp(`(?:^|\\s)${label}\\s+(\\d+)`, "m").exec(result.stdout);
+    return match === null ? 0 : Number.parseInt(match[1] ?? "0", 10);
+  };
+  const passed = count("pass");
+  const failed = count("fail");
+  const timedOut = result.timedOut;
+  const ok = result.code === 0 && !timedOut;
+  const evidence = timedOut
     ? "the test run timed out"
     : `${result.stderr.trim() || result.stdout.trim()}`.slice(0, 400);
   return {
     ok,
+    timedOut,
     passed,
+    failed,
     verification: {
-      passed: false,
-      detail: ok
-        ? `${input.label} ran ${passed} passing case(s)`
-        : `${input.label} failed: ${evidence}`,
+      passed: ok && passed >= 1 && failed === 0,
+      detail:
+        ok && passed >= 1 && failed === 0
+          ? `${input.label} ran ${passed} passing case(s)`
+          : `${input.label} failed: ${evidence}`,
     },
   };
 }

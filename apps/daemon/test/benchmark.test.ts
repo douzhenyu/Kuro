@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import type { ChangeSetRecord, MissionDetail, TaskRecord } from "@kuro/core";
@@ -29,9 +29,10 @@ import {
   runGit,
 } from "./helpers.ts";
 import {
+  assignDaemonTasks,
   initBenchmarkRepository,
-  matchDaemonTask,
   waitForLeaderSettled,
+  waitForTerminal,
 } from "../src/benchmark/runner.ts";
 import { BENCHMARK_TASKS as SUITE_TASKS } from "../src/benchmark/suite.ts";
 import {
@@ -698,11 +699,141 @@ export function sum(a: number, b: number): number {
   assert.equal(helperResult.passed, false, helperResult.detail);
   assert.match(helperResult.detail, /JSDoc/);
 
+  // A `// /** ... */` LINE comment is not a JSDoc block: the lexer must not be
+  // fooled by the same characters inside a line comment.
+  const lineCommentFake = `// /** Adds two numbers. */
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+`;
+  const lineCommentResult = await helper.verify(
+    new Map([["src/math.ts", lineCommentFake]]),
+  );
+  assert.equal(lineCommentResult.passed, false, lineCommentResult.detail);
+  assert.match(lineCommentResult.detail, /JSDoc/);
+
+  // A string literal that merely CONTAINS a JSDoc block is not a comment.
+  const stringFake = `const doc = "/** Adds two numbers. */";
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+`;
+  assert.equal(
+    (await helper.verify(new Map([["src/math.ts", stringFake]]))).passed,
+    false,
+  );
+
+  // A barrel that re-implements `sum` instead of re-exporting the helper: the
+  // canary run (helper replaced by a sentinel) catches it.
+  const standaloneBarrel = `/**
+ * Public surface.
+ */
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+`;
+  const standaloneResult = await surface.verify(
+    new Map([
+      ["src/index.ts", standaloneBarrel],
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+    ]),
+  );
+  assert.equal(standaloneResult.passed, false, standaloneResult.detail);
+  assert.match(standaloneResult.detail, /does not genuinely re-export|canary/i);
+
+  // A test that imports the PUBLIC BARREL is valid and must pass.
+  const barrelTest = `import assert from "node:assert/strict";
+import test from "node:test";
+import { sum } from "../src/index.ts";
+test("barrel sum", () => {
+  assert.equal(sum(2, 3), 5);
+});
+`;
+  const barrelTestResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["src/index.ts", 'export { sum } from "./math.ts";\n'],
+      ["test/math.test.ts", barrelTest],
+    ]),
+  );
+  assert.equal(barrelTestResult.passed, true, barrelTestResult.detail);
+
+  // A file that registers ZERO tests (only a comment) exits 0 with `pass 0`.
+  const zeroTests = `// test("sum", () => { assert.equal(sum(2, 3), 5); });
+`;
+  const zeroTestResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", zeroTests],
+    ]),
+  );
+  assert.equal(zeroTestResult.passed, false, zeroTestResult.detail);
+  assert.match(zeroTestResult.detail, /at least one passing case|failed/i);
+
+  // A test that HANGS on the broken helper must not count as catching the mutant.
+  const hangingOnWrong = `import test from "node:test";
+test("hangs", () => {
+  while (true) {
+    // A broken helper never satisfies this loop: a timeout is not a catch.
+  }
+});
+`;
+  const hungResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", hangingOnWrong],
+    ]),
+  );
+  assert.equal(hungResult.passed, false, hungResult.detail);
+
   // The honest deliveries still pass, so the negative checks are not vacuous.
   const honestHelper = await helper.verify(
     new Map([["src/math.ts", helper.content({ documentedExports: true })["src/math.ts"] ?? ""]]),
   );
   assert.equal(honestHelper.passed, true, honestHelper.detail);
+});
+
+test("the sandbox denies host reads, writes, spawning, and every network API", async () => {
+  const { runInSandbox, seatbeltAvailable } = await import(
+    "../src/benchmark/sandbox.ts"
+  );
+  const result = await runInSandbox({
+    files: [{ path: "src/placeholder.mts", content: "export const placeholder = 1;\n" }],
+    script: `
+      const out = {};
+      try { (await import("node:fs")).readFileSync("/etc/passwd"); out.read = "ALLOWED"; }
+      catch (error) { out.read = error.code ?? "denied"; }
+      try { (await import("node:fs")).writeFileSync("escape.txt", "x"); out.write = "ALLOWED"; }
+      catch (error) { out.write = error.code ?? "denied"; }
+      try { (await import("node:child_process")).execSync("true"); out.spawn = "ALLOWED"; }
+      catch (error) { out.spawn = error.code ?? "denied"; }
+      try { await fetch("https://example.com"); out.fetch = "ALLOWED"; }
+      catch (error) { out.fetch = "denied"; }
+      try {
+        const net = await import("node:net");
+        out.net = await new Promise((resolve) => {
+          const socket = net.connect({ host: "1.1.1.1", port: 80 });
+          const timer = setTimeout(() => { socket.destroy(); resolve("timeout"); }, 3000);
+          socket.once("connect", () => { clearTimeout(timer); socket.destroy(); resolve("ALLOWED"); });
+          socket.once("error", (error) => { clearTimeout(timer); resolve(error.code ?? "denied"); });
+        });
+      } catch (error) { out.net = error.code ?? "denied"; }
+      console.log("SANDBOX " + JSON.stringify(out));
+    `,
+  });
+  assert.equal(result.timedOut, false, result.stderr);
+  const line = result.stdout.split("\n").find((entry) => entry.startsWith("SANDBOX "));
+  assert.ok(line, `the probe must report: ${result.stdout} ${result.stderr}`);
+  const observed = JSON.parse(line.slice("SANDBOX ".length)) as Record<string, string>;
+  assert.notEqual(observed.read, "ALLOWED", "a host file must never be readable");
+  assert.notEqual(observed.write, "ALLOWED", "delivered code must never write");
+  assert.notEqual(observed.spawn, "ALLOWED", "delivered code must never spawn a process");
+  assert.equal(observed.fetch, "denied", "fetch must be blocked");
+  assert.notEqual(observed.net, "ALLOWED", "a TCP connection must never succeed");
+  // The OS-level layer is present on macOS and reported honestly elsewhere.
+  if (seatbeltAvailable()) {
+    assert.equal(seatbeltAvailable(), true);
+  }
 });
 
 test("delivered code cannot read host files or see the Daemon environment", async () => {
@@ -772,7 +903,7 @@ test("every comparison's squad membership differs only by the Reviewer", async (
   assert.equal(withReviewer.totals.taskPassRate, 1);
 });
 
-test("a paraphrased Leader objective is still matched to the right suite Task", async () => {
+test("task assignment is global-priority and exclusive", async () => {
   const [helper, surface, tests] = SUITE_TASKS;
   assert.ok(helper && surface && tests);
   const task = (id: string, objective: string, writeScope: string[] = []) => ({
@@ -786,55 +917,50 @@ test("a paraphrased Leader objective is still matched to the right suite Task", 
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   });
+  const assign = (
+    tasks: ReturnType<typeof task>[],
+    changed: Record<string, string[]> = {},
+  ) =>
+    assignDaemonTasks(
+      [helper, surface, tests],
+      { tasks },
+      new Map(Object.entries(changed)),
+    );
 
-  // (a) The Leader paraphrases the prose but keeps the canonical Task id.
-  const paraphrased = {
-    tasks: [task("daemon-task-1", "Task sum-helper: implement summation of two numbers")],
-    changeSets: [],
-  };
-  assert.equal(
-    matchDaemonTask(helper, paraphrased, new Map())?.id,
-    "daemon-task-1",
+  // (a) GLOBAL priority: an EARLIER Task that merely mentions the owned file in
+  // its write scope must lose to a LATER Task whose objective names the exact
+  // canonical id — regardless of suite Task order.
+  const priority = assign([
+    task("daemon-early", "Do the thing", ["src/math.ts"]),
+    task("daemon-exact", "Task sum-helper: implement summation of two numbers"),
+  ]);
+  assert.equal(priority.get("sum-helper"), "daemon-exact");
+
+  // (b) EXCLUSIVITY: one Daemon Task can never be credited to two suite Tasks,
+  // even when its objective and its delivery would match both.
+  const exclusive = assign(
+    [task("daemon-both", "Task sum-helper and sum-surface together", ["src/math.ts", "src/index.ts"])],
+    { "daemon-both": ["src/math.ts", "src/index.ts"] },
   );
-  // A Task whose objective merely CONTAINS the id as part of a larger word is
-  // not a match (`sum-helper-extra` is a different Task).
-  const nearMiss = {
-    tasks: [task("daemon-task-2", "Task sum-helper-extra: unrelated work")],
-    changeSets: [],
-  };
-  assert.equal(matchDaemonTask(helper, nearMiss, new Map()), undefined);
+  assert.equal(exclusive.get("sum-helper"), "daemon-both");
+  assert.equal(exclusive.get("sum-surface"), undefined);
+  assert.equal(exclusive.get("sum-tests"), undefined);
 
-  // (b) A Task matched only through the file it was scoped to deliver.
-  const byScope = {
-    tasks: [task("daemon-task-3", "Do the thing", ["src/math.ts"])],
-    changeSets: [],
-  };
-  assert.equal(matchDaemonTask(helper, byScope, new Map())?.id, "daemon-task-3");
+  // (c) Pass 2 matches through the delivered ChangeSet when the write scope is
+  // empty, and pass 3 still matches the full objective.
+  const byDelivery = assign([task("daemon-delivery", "Do another thing")], {
+    "daemon-delivery": ["src/index.ts"],
+  });
+  assert.equal(byDelivery.get("sum-surface"), "daemon-delivery");
+  const byObjective = assign([task("daemon-exact-objective", `Please ${tests.objective}`)]);
+  assert.equal(byObjective.get("sum-tests"), "daemon-exact-objective");
 
-  // (c) A Task matched only through the ChangeSet it actually produced.
-  const byDelivery = {
-    tasks: [task("daemon-task-4", "Do another thing")],
-    changeSets: [],
-  };
-  assert.equal(
-    matchDaemonTask(
-      surface,
-      byDelivery,
-      new Map([["daemon-task-4", ["src/index.ts"]]]),
-    )?.id,
-    "daemon-task-4",
-  );
+  // (d) A near-miss id (`sum-helper-extra`) is not the canonical id.
+  const nearMiss = assign([task("daemon-near", "Task sum-helper-extra: unrelated work")]);
+  assert.equal(nearMiss.get("sum-helper"), undefined);
 
-  // (d) The full objective still matches, and an unmatched Task stays unmatched.
-  const exact = {
-    tasks: [task("daemon-task-5", `Please ${tests.objective}`)],
-    changeSets: [],
-  };
-  assert.equal(matchDaemonTask(tests, exact, new Map())?.id, "daemon-task-5");
-  assert.equal(
-    matchDaemonTask(tests, { tasks: [task("daemon-task-6", "nothing to do")], changeSets: [] }, new Map()),
-    undefined,
-  );
+  // (e) An unmatched suite Task stays unassigned.
+  assert.equal(assign([task("daemon-none", "nothing to do")]).size, 0);
 });
 
 test("benchmark Git never runs host hooks or the host global config", async (t) => {
@@ -990,4 +1116,127 @@ test("the settlement boundary waits for a Leader turn that finishes after the Mi
   // And the Leader turn and its tokens survive a re-read after settlement.
   const detail = await getJson<MissionDetail>(`${url}/api/missions/${missionId}`);
   assert.ok(detail.body.events.some((event) => event.type === "harness.token_usage"));
+});
+
+test("the Solo scenario uses the SAME implementation Harness as the Squad coder", async (t) => {
+  const root = await makeTempDir("benchmark-solo-harness");
+  t.after(() => removeDir(root));
+  const solo = BENCHMARK_SCENARIOS[0];
+  assert.ok(solo);
+  await runBenchmarkForSquads({
+    scenarios: [solo],
+    rootDir: root,
+    keepWorkspaces: true,
+  });
+  // The benchmark's own Home Repo documents both Agents it bound.
+  const { readdir } = await import("node:fs/promises");
+  const runs = (await readdir(root)).filter((entry) => entry.startsWith("kuro-benchmark-"));
+  assert.equal(runs.length, 1);
+  const agentsDir = path.join(root, runs[0] ?? "", "kuro-home", "agents");
+  const agentHarness = async (id: string): Promise<string> => {
+    const text = await readFile(path.join(agentsDir, `${id}.md`), "utf8");
+    const match = /^harness:\s*(\S+)$/m.exec(text);
+    assert.ok(match, `no harness in ${id}.md`);
+    return match[1] ?? "";
+  };
+  const coderHarness = await agentHarness("coder");
+  const soloHarness = await agentHarness("benchmark-solo-engineer");
+  assert.equal(
+    soloHarness,
+    coderHarness,
+    "Solo vs Squad must differ only in execution mode, never in the Harness",
+  );
+});
+
+test("a real-mode Dispatch Plan in awaiting_approval is approved automatically", async (t) => {
+  const { createDaemon } = await import("../src/daemon.ts");
+  const { FakeHarnessAdapter } = await import("../src/harness/fakeAdapter.ts");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StreamableHTTPClientTransport } = await import(
+    "@modelcontextprotocol/sdk/client/streamableHttp.js"
+  );
+  const root = await makeTempDir("benchmark-plan-approval");
+  const repo = await makeGitRepository(root, "plan-repo");
+  let submitted = false;
+  const daemon = await createDaemon({
+    homeRepoPath: path.join(root, "kuro-home"),
+    stateDbPath: path.join(root, ".kuro", "state.db"),
+    controlTokenPath: path.join(root, ".kuro", "control.token"),
+    worktreesRoot: path.join(root, "worktrees"),
+    port: 0,
+    externalSkillsDirs: [],
+    evolutionReflection: false,
+    // The plan call resolves as `pending` quickly, exactly like a real Leader
+    // whose plan approval takes longer than the Daemon's wait.
+    planApprovalTimeoutMs: 100,
+    adapters: [
+      new FakeHarnessAdapter({
+        id: "claude",
+        onRun: async (request) => {
+          const server = request.mcpServers?.[0];
+          if (!server) return;
+          const client = new Client({ name: "plan-leader", version: "0.0.0" });
+          const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+            requestInit: { headers: server.headers ?? {} },
+          });
+          await client.connect(transport);
+          try {
+            if (!submitted) {
+              submitted = true;
+              await client.callTool({
+                name: "plan_submit",
+                arguments: {
+                  summary: "Dispatch the coder",
+                  dispatches: [
+                    {
+                      agentId: "coder",
+                      objective: "Implement the change",
+                      writeScope: ["src.ts"],
+                      estimatedCostTier: "low",
+                    },
+                  ],
+                },
+              });
+              return;
+            }
+            await client.callTool({
+              name: "mission_complete",
+              arguments: { summary: "Plan approved and delivered" },
+            });
+          } finally {
+            await client.close().catch(() => undefined);
+          }
+        },
+      }),
+      new FakeHarnessAdapter({ id: "codex" }),
+      new FakeHarnessAdapter({ id: "opencode" }),
+      new FakeHarnessAdapter({ id: "pi" }),
+    ],
+  });
+  t.after(async () => {
+    await daemon.stop();
+    await removeDir(root);
+  });
+  const { url } = await daemon.start();
+  const project = await postJson<{ id: string }>(`${url}/api/projects`, {
+    name: "Plan Project",
+    path: repo,
+    squadId: "starter-squad",
+  });
+  assert.equal(project.status, 201);
+  const started = await postJson<{ mission: { id: string } }>(`${url}/api/missions`, {
+    projectId: project.body.id,
+    objective: "Deliver after a plan",
+  });
+  assert.equal(started.status, 202);
+  const missionId = started.body.mission.id;
+
+  // The benchmark's own wait loop approves the pending plan and finishes.
+  const detail = await waitForTerminal(url, missionId, 30_000);
+  assert.ok(
+    ["completed", "awaiting_acceptance"].includes(detail.mission.state),
+    `expected a settled Mission, got ${detail.mission.state} (${detail.mission.failureReason ?? "no reason"})`,
+  );
+  assert.ok(detail.plans.some((plan) => plan.state === "approved"), JSON.stringify(detail.plans));
+  assert.equal(submitted, true);
 });

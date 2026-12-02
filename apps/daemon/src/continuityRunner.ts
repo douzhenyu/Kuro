@@ -282,6 +282,7 @@ export class ContinuityRunner {
       project,
       agent,
       `leader-turn-${this.idFactory()}`,
+      signal,
       async (workspacePath) => {
         const commander = this.openCommanderSession(mission, squad);
         try {
@@ -313,6 +314,8 @@ export class ContinuityRunner {
     project: ProjectBinding,
     agent: AgentDefinition,
     runId: string,
+    /** The follow-up turn's abort signal: its setup hook must be abortable. */
+    signal: AbortSignal,
     run: (workspacePath: string) => Promise<T>,
   ): Promise<T> {
     if (agent.worktreePreference !== "always" || this.worktrees === null) {
@@ -324,6 +327,7 @@ export class ContinuityRunner {
         missionId: mission.id,
         workerRunId: runId,
         ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+        signal,
       },
       (provision) => run(provision.worktreePath),
     );

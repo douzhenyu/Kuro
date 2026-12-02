@@ -38,6 +38,11 @@ const HANGING_HARNESS = path.join(
   "fixtures",
   "hangingHarness.mjs",
 );
+const HANGING_SETUP_HOOK = path.join(
+  import.meta.dirname,
+  "fixtures",
+  "hangingSetupHook.mjs",
+);
 const LATE_HANGING_HARNESS = path.join(
   import.meta.dirname,
   "fixtures",
@@ -704,4 +709,101 @@ test("parent-EOF shutdown aborts a live FOLLOW-UP Leader turn and reaps its Harn
   });
   onCleanup(() => restarted.stop());
   assert.equal(restarted.recovery.missions, 0);
+});
+
+test("parent-EOF shutdown aborts a hanging read-only `always` setup hook", async (t) => {
+  const root = await makeTempDir("supervised-hanging-setup-hook");
+  const onCleanup = trackedCleanup(t, root);
+  const businessRepo = await makeGitRepository(root, "hook-repo");
+  const hookPidFile = path.join(root, "hook.pids.json");
+
+  const daemon = await spawnDaemon({
+    entry: SUPERVISED_ENTRY,
+    root,
+    stdin: "pipe",
+    args: ["--exit-on-stdin-eof"],
+    env: {
+      KURO_TEST_HOME_REPO: path.join(root, "kuro-home"),
+      KURO_TEST_STATE_DB: path.join(root, ".kuro", "state.db"),
+      KURO_TEST_WORKTREES: path.join(root, "worktrees"),
+      KURO_TEST_HARNESS_BINARY: HANGING_HARNESS,
+      KURO_TEST_PID_FILE: path.join(root, "harness.pids.json"),
+      KURO_TEST_HOOK_PID_FILE: hookPidFile,
+    },
+  });
+  onCleanup(() => killDaemon(daemon));
+
+  // A read-only Agent that always runs in a disposable checkout, so its turn
+  // provisions through the shared read-only helper and runs the setup hook.
+  const agent = await postJson<{ agent: { id: string } }>(
+    `${daemon.url}/api/agents`,
+    {
+      id: "always-reader",
+      name: "Always Reader",
+      role: "Reads the repository in an isolated checkout",
+      harness: "claude",
+      permissionMode: "read-only",
+      locked: false,
+      skills: [],
+      args: [],
+      worktreePreference: "always",
+      instructions: "Read the repository.",
+    },
+  );
+  const project = await postJson<ProjectBinding & { mode: string }>(
+    `${daemon.url}/api/projects`,
+    {
+      name: "Hook Project",
+      path: businessRepo,
+      agentId: agent.body.agent.id,
+      setupHook: `${process.execPath} ${HANGING_SETUP_HOOK}`,
+    },
+  );
+  assert.equal(project.status, 201);
+
+  const started = await postJson<{ mission: MissionRecord }>(
+    `${daemon.url}/api/missions`,
+    { projectId: project.body.id, objective: "Hold the setup hook open" },
+  );
+  assert.equal(started.status, 202);
+
+  const hookPids = await waitFor(
+    async () => {
+      try {
+        const parsed = JSON.parse(await readFile(hookPidFile, "utf8")) as {
+          hook: number;
+          descendant: number | null;
+        };
+        return parsed.descendant === null ? null : parsed;
+      } catch {
+        return null;
+      }
+    },
+    { label: "the hanging setup hook", timeoutMs: 30_000 },
+  );
+  assert.ok(hookPids.descendant !== null);
+  const hookPid = hookPids.hook;
+  const hookDescendantPid = hookPids.descendant;
+  assert.equal(processExists(hookPid), true);
+  assert.equal(processExists(hookDescendantPid), true);
+
+  // The shell disappears: the Daemon must abort provisioning (the setup hook now
+  // receives the attempt's signal) instead of waiting for the hook's own timeout.
+  const startedShutdown = Date.now();
+  daemon.child.stdin?.end();
+  const outcome = await daemon.exited;
+  const elapsed = Date.now() - startedShutdown;
+  assert.equal(outcome.code, 0, daemon.stderr());
+  assert.ok(
+    elapsed < 10_000,
+    `shutdown must not wait for the hook, took ${elapsed}ms`,
+  );
+
+  await waitFor(
+    async () =>
+      !processExists(hookPid) && !processExists(hookDescendantPid)
+        ? true
+        : null,
+    { label: "the setup hook process group to be reaped", timeoutMs: 15_000 },
+  );
 });

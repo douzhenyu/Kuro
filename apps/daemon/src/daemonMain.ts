@@ -98,6 +98,28 @@ export async function runDaemonMain(
   // just like an explicit signal does.
   process.on("SIGHUP", () => void shutdown("Received SIGHUP"));
 
+  // The startup banner is written BEFORE the ready handshake is published, so any
+  // process that waits for the handshake to appear can rely on the banner
+  // already being in its stdout pipe. Publishing first made a test (or a shell)
+  // that reads stdout immediately after readiness race an empty buffer.
+  console.log(
+    [
+      `Kuro Daemon listening on ${address.url}`,
+      `Home Repo: ${daemon.paths.homeRepoPath}`,
+      `Runtime store: ${daemon.paths.stateDbPath}`,
+      // Only the FILE is printed: the token itself must never reach stdout logs.
+      `Control token file: ${daemon.paths.controlTokenPath}`,
+      `Harnesses: ${daemon.descriptors
+        .map(
+          (descriptor) =>
+            `${descriptor.id}${descriptor.installed ? `@${descriptor.version ?? "unknown"}` : " (not installed)"}`,
+        )
+        .join(", ")}`,
+      `Recovered in-flight state: ${daemon.recovery.missions} mission(s), ${daemon.recovery.tasks} task(s), ${daemon.recovery.workerRuns} Worker Run(s)`,
+      `Daemon pid: ${process.pid}`,
+    ].join("\n"),
+  );
+
   if (supervision.readyFile !== null) {
     try {
       await publishReadyHandshake(supervision.readyFile, {
@@ -137,21 +159,4 @@ export async function runDaemonMain(
   // stdin; in that case the shutdown above is already draining this Daemon.
   if (shuttingDown) watchdog.stop();
 
-  console.log(
-    [
-      `Kuro Daemon listening on ${address.url}`,
-      `Home Repo: ${daemon.paths.homeRepoPath}`,
-      `Runtime store: ${daemon.paths.stateDbPath}`,
-      // Only the FILE is printed: the token itself must never reach stdout logs.
-      `Control token file: ${daemon.paths.controlTokenPath}`,
-      `Harnesses: ${daemon.descriptors
-        .map(
-          (descriptor) =>
-            `${descriptor.id}${descriptor.installed ? `@${descriptor.version ?? "unknown"}` : " (not installed)"}`,
-        )
-        .join(", ")}`,
-      `Recovered in-flight state: ${daemon.recovery.missions} mission(s), ${daemon.recovery.tasks} task(s), ${daemon.recovery.workerRuns} Worker Run(s)`,
-      `Daemon pid: ${process.pid}`,
-    ].join("\n"),
-  );
 }

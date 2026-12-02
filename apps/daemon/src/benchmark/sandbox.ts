@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,19 +13,86 @@ import path from "node:path";
  * Benchmark holds the Daemon's control token and the user's environment, and
  * nothing in a delivered module should ever be able to touch either.
  *
- * Every verification therefore runs in a separate `node` process with:
+ * Every verification therefore runs in a separate `node` process, behind FOUR
+ * layers, each of which independently denies the same class of access:
  *
- * - a minimal environment (no `KURO_*`, no provider API keys, no tokens);
- * - Node's built-in permission model, with read access to the throwaway
- *   verification directory and nothing else — so the delivered code cannot read
- *   host files, and (because no write/child/worker permissions are granted)
- *   cannot write, spawn processes, or open a worker thread;
- * - a hard wall-clock timeout, escalated to a process-group SIGKILL.
+ * 1. **A minimal environment** — no `KURO_*`, no provider API keys, no tokens.
+ * 2. **`--permission`** — read access to the throwaway verification directory and
+ *    nothing else. No write, child-process, or worker permission is granted, and
+ *    Node's network permission is not granted either (a `net.connect` or `fetch`
+ *    is refused with `ERR_ACCESS_DENIED`).
+ * 3. **A preloaded runtime guard** — `fetch`, `WebSocket`, and `EventSource` are
+ *    replaced with throwing stubs, so even a future Node that relaxes the
+ *    permission model still cannot reach the network by the common APIs.
+ * 4. **macOS Seatbelt** (when `/usr/bin/sandbox-exec` exists) — a profile that
+ *    denies `network*` and `file-write*` at the OS level, so a native addon or an
+ *    API the runtime guard misses is still confined.
+ *
+ * Only layer 2 is available on every platform; layers 3 and 4 are defense in
+ * depth, and `sandboxIsolationReport()` records which ones were active for a run.
+ * None of these is a general-purpose hostile-code sandbox against the same OS
+ * user (that is out of scope, as in ADR-0012), but a delivered benchmark module
+ * can neither read host files, nor write, nor spawn a process, nor open a socket.
+ *
+ * A hard wall-clock timeout escalates to a process-group SIGKILL.
  *
  * Note on `--allow-fs-read`: Node canonicalizes the entry path's ancestors, so the
  * allowed path must be the REAL path of the verification directory. Passing the
  * uncanonicalized `mkdtemp` path makes Node demand read access to `/var`.
  */
+
+/** True when macOS Seatbelt is available on this machine. */
+export function seatbeltAvailable(): boolean {
+    return process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
+}
+
+/**
+ * The Seatbelt profile used on macOS: allow everything (Node must load its
+ * libraries) except network access and filesystem writes.
+ */
+export function seatbeltProfile(): string {
+    return [
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+        "(deny file-write*)",
+        // `/dev/null` is opened for writing by ordinary library code.
+        '(allow file-write* (literal "/dev/null"))',
+        "",
+    ].join("\n");
+}
+
+/** The runtime guard preloaded into every verification child. */
+export const NETWORK_GUARD_SOURCE = `const deny = () => {
+  throw new Error("KURO_VERIFY: network access is disabled in the verifier");
+};
+for (const name of ["fetch", "WebSocket", "EventSource"]) {
+  if (name in globalThis) {
+    try {
+      Object.defineProperty(globalThis, name, {
+        value: name === "fetch" ? deny : class { constructor() { deny(); } },
+        configurable: true,
+        writable: true,
+      });
+    } catch {
+      // A non-configurable global cannot be replaced; layer 2 still applies.
+    }
+  }
+}
+`;
+
+/** Which isolation layers were active for a run (reported in evidence). */
+export interface SandboxIsolation {
+    nodePermission: true;
+    runtimeNetworkGuard: true;
+    seatbelt: boolean;
+}
+
+export function sandboxIsolationReport(
+    seatbelt = seatbeltAvailable(),
+): SandboxIsolation {
+    return { nodePermission: true, runtimeNetworkGuard: true, seatbelt };
+}
 
 /** The only environment a verification child gets. */
 export function sandboxEnv(): NodeJS.ProcessEnv {
@@ -76,18 +144,40 @@ export async function runInSandbox(
       await mkdir(path.dirname(absolute), { recursive: true });
       await writeFile(absolute, file.content, "utf8");
     }
+    // Layer 3: the network guard is part of the verification directory.
+    const guardFile = path.join(root, ".kuro-network-guard.mjs");
+    await writeFile(guardFile, NETWORK_GUARD_SOURCE, "utf8");
+
+    const nodeArgs = [
+      // Layer 2: no write/child/worker/network permission is granted; the
+      // delivered code may read only the verification directory.
+      "--permission",
+      `--allow-fs-read=${root}`,
+      "--no-warnings",
+      // Layer 3: preloaded throw-on-use network stubs.
+      "--import",
+      guardFile,
+      "--input-type=module",
+      "-e",
+      options.script,
+    ];
+
+    if (seatbeltAvailable()) {
+      // Layer 4: OS-level denial of network and filesystem writes.
+      const profileFile = path.join(root, ".kuro-seatbelt.sb");
+      await writeFile(profileFile, seatbeltProfile(), "utf8");
+      // The wrapped run is the run: if Seatbelt itself refuses, the evidence
+      // says so instead of silently falling back to the weaker layers.
+      return await runNode({
+        cwd: root,
+        executable: "/usr/bin/sandbox-exec",
+        args: ["-f", profileFile, process.execPath, ...nodeArgs],
+        timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+      });
+    }
     return await runNode({
       cwd: root,
-      args: [
-        // `--permission` with no write/child-process permission granted: the
-        // delivered code may read only the verification directory.
-        "--permission",
-        `--allow-fs-read=${root}`,
-        "--no-warnings",
-        "--input-type=module",
-        "-e",
-        options.script,
-      ],
+      args: nodeArgs,
       timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
     });
   } finally {
@@ -99,9 +189,10 @@ function runNode(input: {
   cwd: string;
   args: readonly string[];
   timeoutMs: number;
+  executable?: string;
 }): Promise<SandboxResult> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [...input.args], {
+    const child = spawn(input.executable ?? process.execPath, [...input.args], {
       cwd: input.cwd,
       env: sandboxEnv(),
       stdio: ["ignore", "pipe", "pipe"],

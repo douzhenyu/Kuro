@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -79,6 +79,36 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
     await readFile(sibling, "utf8"),
     "keep me\n",
     "staging must not delete unrelated files in its destination",
+  );
+
+  // A destination owned by ANOTHER project is refused outright: neither its
+  // `package.json` nor its `main.mjs` may be overwritten.
+  const foreign = path.join(root, "foreign-project");
+  await mkdir(foreign, { recursive: true });
+  const foreignPackage = path.join(foreign, "package.json");
+  const foreignBundle = path.join(foreign, "main.mjs");
+  await writeFile(
+    foreignPackage,
+    `${JSON.stringify({ name: "someones-app", private: true }, null, 2)}\n`,
+    "utf8",
+  );
+  await writeFile(foreignBundle, "// -- this is another project's entry --\n", "utf8");
+
+  const refused = spawn(process.execPath, [STAGE_SCRIPT, "--out", foreign], {
+    cwd: DESKTOP_DIR,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let refusedStderr = "";
+  refused.stderr?.on("data", (chunk: Buffer | string) => {
+    refusedStderr += chunk.toString();
+  });
+  const [refusedCode] = await once(refused, "exit");
+  assert.notEqual(refusedCode, 0, "a foreign destination must be refused");
+  assert.match(refusedStderr, /refusing to overwrite a foreign/);
+  assert.match(await readFile(foreignPackage, "utf8"), /someones-app/);
+  assert.equal(
+    await readFile(foreignBundle, "utf8"),
+    "// -- this is another project's entry --\n",
   );
 
   // Self-contained: no import of the workspace packages or source tree survives

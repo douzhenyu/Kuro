@@ -12,7 +12,11 @@ import {
 } from "@kuro/core";
 import { createDaemon, type CreateDaemonOptions } from "../daemon.ts";
 import type { KuroDaemon } from "../daemon.ts";
-import { BENCHMARK_SOLO_AGENT_ID, createBenchmarkAdapters } from "./agents.ts";
+import {
+  BENCHMARK_CODER_AGENT_ID,
+  BENCHMARK_SOLO_AGENT_ID,
+  createBenchmarkAdapters,
+} from "./agents.ts";
 import {
   BENCHMARK_COMPARISONS,
   BENCHMARK_SCENARIOS,
@@ -291,6 +295,9 @@ async function runScenario(
       ...input.daemonOptions,
       homeRepoPath: path.join(root, "kuro-home"),
       stateDbPath: path.join(root, ".kuro", "state.db"),
+      // Explicit, so a developer's shell KURO_CONTROL_TOKEN_FILE can never be
+      // written to (and deleted) by a benchmark run.
+      controlTokenPath: path.join(root, ".kuro", "control.token"),
       worktreesRoot: path.join(root, "worktrees"),
       port: 0,
       externalSkillsDirs: [],
@@ -399,6 +406,27 @@ async function ensureBenchmarkSquad(input: {
   );
 }
 
+/**
+ * The Harness the Squad's `coder` Agent is bound to.
+ *
+ * The Solo scenario must use this exact Harness: binding Solo to a different CLI
+ * would confound "Solo vs. Squad" with "claude vs. codex" in `--real` mode.
+ */
+export async function implementationHarness(url: string): Promise<string> {
+  const response = await getJson<{ agents: { id: string; harness: string }[] }>(
+    `${url}/api/agents`,
+  );
+  const coder = response.body.agents.find(
+    (candidate) => candidate.id === BENCHMARK_CODER_AGENT_ID,
+  );
+  if (!coder) {
+    throw new Error(
+      `the benchmark Squad's ${BENCHMARK_CODER_AGENT_ID} Agent is missing from the Home Repo`,
+    );
+  }
+  return coder.harness;
+}
+
 async function registerBenchmarkProject(input: {
   url: string;
   repo: string;
@@ -407,14 +435,17 @@ async function registerBenchmarkProject(input: {
 }): Promise<ProjectBinding> {
   if (input.solo) {
     // A Solo Project needs a WRITABLE Agent of its own: the starter Solo Agent is
-    // read-only on purpose. Real mode binds it to a real installed Harness.
+    // read-only on purpose. It is bound to the SAME Harness the Squad's `coder`
+    // uses, so a Solo-vs-Squad comparison changes exactly one variable (the
+    // execution mode), never the implementation CLI.
+    const coderHarness = await implementationHarness(input.url);
     const agent = await postJson<{ agent: { id: string } }>(
       `${input.url}/api/agents`,
       {
         id: BENCHMARK_SOLO_AGENT_ID,
         name: "Benchmark Solo Engineer",
         role: "Delivers the whole benchmark task suite in one Mission",
-        harness: "claude",
+        harness: coderHarness,
         permissionMode: "workspace-write",
         locked: false,
         skills: [],
@@ -581,17 +612,37 @@ const TERMINAL_MISSION_STATES = new Set([
   "awaiting_acceptance",
 ]);
 
-async function waitForTerminal(
+export async function waitForTerminal(
   url: string,
   missionId: string,
   timeoutMs: number,
 ): Promise<MissionDetail> {
   const deadline = Date.now() + timeoutMs;
   let last: MissionDetail | null = null;
+  // A REAL Leader may submit a Dispatch Plan, which parks the Mission in
+  // `awaiting_approval` until a human decides. The benchmark's scripted human
+  // approves it (once per revision) so `--real` runs are not blocked forever.
+  const approvedRevisions = new Set<number>();
   while (Date.now() < deadline) {
     const detail = (await getJson<MissionDetail>(`${url}/api/missions/${missionId}`))
       .body;
     if (TERMINAL_MISSION_STATES.has(detail.mission.state)) return detail;
+    if (detail.mission.state === "awaiting_approval") {
+      const pending = detail.plans.filter((plan) => plan.state === "pending").at(-1);
+      const revision = pending?.revision ?? 0;
+      if (pending && !approvedRevisions.has(revision)) {
+        approvedRevisions.add(revision);
+        const approved = await postJson<unknown>(
+          `${url}/api/missions/${missionId}/plan/approve`,
+          { note: "benchmark: approved automatically" },
+        );
+        if (approved.status !== 200) {
+          throw new Error(
+            `Failed to approve the scratch Dispatch Plan: ${approved.status} ${JSON.stringify(approved.body)}`,
+          );
+        }
+      }
+    }
     last = detail;
     await delay(25);
   }
@@ -670,48 +721,60 @@ async function waitForEvolution(
 }
 
 /**
- * Resolves a suite Task to the Daemon Task that delivered it.
+ * Assigns Daemon Tasks to suite Tasks with GLOBAL PRIORITY PASSES, so the
+ * strongest evidence wins across the whole Mission instead of being consumed by
+ * whichever suite Task happens to be graded first.
  *
- * The Daemon owns Task ids (a Leader's dispatch creates them), and a REAL Leader
- * may paraphrase the objective in its own words. Matching therefore tries, in
- * order:
+ * Pass 1: the canonical suite Task id as a whole word in the objective.
+ * Pass 2: a file the suite Task owns, in the Daemon Task's write scope or in the
+ *         files its latest ChangeSet actually changed.
+ * Pass 3: the full objective / display name.
  *
- *  1. the canonical suite Task id as a word (`Task sum-helper: ...`);
- *  2. a file the suite Task owns, found in the Daemon Task's write scope or in the
- *     files its latest ChangeSet actually changed;
- *  3. the full objective / display name.
- *
- * A match requires evidence, so a Task cannot inherit another Task's delivery by
- * accident; an unmatched Task simply has no ChangeSet and fails on its own.
+ * Every Daemon Task can be claimed by exactly ONE suite Task
+ * (`claimedTaskIds`), so a delivery is never credited twice — a real Leader that
+ * splits work unusually cannot make two Tasks look delivered by one ChangeSet.
  */
-export function matchDaemonTask(
-  spec: BenchmarkTaskSpec,
-  detail: Pick<MissionDetail, "tasks" | "changeSets">,
+export function assignDaemonTasks(
+  specs: readonly BenchmarkTaskSpec[],
+  detail: Pick<MissionDetail, "tasks">,
   changedFilesByTask: ReadonlyMap<string, readonly string[]>,
-): { id: string } | undefined {
-  const owns = (candidate: { id: string; objective: string; writeScope: string[] }): boolean => {
-    // 1. Canonical id as a whole word in the objective (paraphrasing allowed).
-    const idPattern = new RegExp(`(^|[^\\w-])${spec.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w-]|$)`);
-    if (idPattern.test(candidate.objective)) return true;
-    // 2. A file this Task owns, named in its write scope or actually changed.
-    const files = new Set([
-      ...candidate.writeScope,
-      ...(changedFilesByTask.get(candidate.id) ?? []),
-    ]);
-    if (spec.writeScope.some((file) => files.has(file))) return true;
-    // 3. The full objective or display name.
-    return (
-      candidate.objective.includes(spec.objective) ||
-      candidate.objective.includes(spec.name)
-    );
+): Map<string, string> {
+  const claimed = new Set<string>();
+  const assigned = new Map<string, string>();
+  const wordBoundary = (needle: string): RegExp => {
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(^|[^\\w-])${escaped}([^\\w-]|$)`);
   };
-  const seen = new Set<string>();
-  const candidates = detail.tasks.filter((candidate) => {
-    if (seen.has(candidate.id)) return false;
-    seen.add(candidate.id);
-    return true;
-  });
-  return candidates.find(owns);
+  const unclaimed = (): MissionDetail["tasks"] =>
+    detail.tasks.filter((candidate) => !claimed.has(candidate.id));
+
+  const passes: ((spec: BenchmarkTaskSpec, candidate: MissionDetail["tasks"][number]) => boolean)[] = [
+    // 1. Canonical id (paraphrasing allowed, the id is preserved).
+    (spec, candidate) => wordBoundary(spec.id).test(candidate.objective),
+    // 2. An owned file, in the write scope or in the delivered ChangeSet.
+    (spec, candidate) => {
+      const files = new Set([
+        ...candidate.writeScope,
+        ...(changedFilesByTask.get(candidate.id) ?? []),
+      ]);
+      return spec.writeScope.some((file) => files.has(file));
+    },
+    // 3. The full objective or the display name.
+    (spec, candidate) =>
+      candidate.objective.includes(spec.objective) ||
+      candidate.objective.includes(spec.name),
+  ];
+
+  for (const matches of passes) {
+    for (const spec of specs) {
+      if (assigned.has(spec.id)) continue;
+      const match = unclaimed().find((candidate) => matches(spec, candidate));
+      if (!match) continue;
+      claimed.add(match.id);
+      assigned.set(spec.id, match.id);
+    }
+  }
+  return assigned;
 }
 
 /**
@@ -749,10 +812,13 @@ export async function verifyDelivery(input: {
   const soloTask = input.solo ? input.detail.tasks[0] : undefined;
   const soloDelivery =
     soloTask !== undefined ? byTaskId.get(soloTask.id) : undefined;
+  const assignments = input.solo
+    ? new Map<string, string>()
+    : assignDaemonTasks(input.tasks, input.detail, changedFilesByTask);
   const deliveryFor = (task: BenchmarkTaskSpec): ChangeSetRecord | undefined => {
     if (input.solo) return soloDelivery;
-    const daemonTask = matchDaemonTask(task, input.detail, changedFilesByTask);
-    return daemonTask === undefined ? undefined : byTaskId.get(daemonTask.id);
+    const daemonTaskId = assignments.get(task.id);
+    return daemonTaskId === undefined ? undefined : byTaskId.get(daemonTaskId);
   };
 
   // Collect the whole delivered tree first: each file is read from the ChangeSet
@@ -881,6 +947,11 @@ export function sanitizedGitEnv(): NodeJS.ProcessEnv {
   env.GIT_CONFIG_SYSTEM = "/dev/null";
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_TEMPLATE_DIR = "";
+  // `$XDG_CONFIG_HOME/git/ignore` (or `~/.config/git/ignore`) is read as the
+  // global excludes file even when the config files are disabled. A host rule
+  // ignoring `README.md` would make the benchmark's own initial commit fail, so
+  // the XDG config location is cleared as well.
+  delete env.XDG_CONFIG_HOME;
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_OPTIONAL_LOCKS = "0";
   return env;
@@ -897,6 +968,9 @@ const HERMETIC_GIT_ARGS = [
   "core.hooksPath=/dev/null",
   "-c",
   "init.templateDir=",
+  "-c",
+  // Belt and braces: no global excludes file, no matter how Git was configured.
+  "core.excludesFile=/dev/null",
   "-c",
   "commit.gpgsign=false",
 ] as const;

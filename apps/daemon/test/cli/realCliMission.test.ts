@@ -15,6 +15,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createDaemon } from "../../src/daemon.ts";
 import { CliHarnessAdapter } from "../../src/harness/cliAdapter.ts";
 import { FakeHarnessAdapter } from "../../src/harness/fakeAdapter.ts";
+import { waitForLeaderSettled } from "../../src/benchmark/runner.ts";
 import { LocalHarnessDiscovery } from "../../src/harness/discovery.ts";
 import {
   getJson,
@@ -307,6 +308,12 @@ test("a real claude Leader delegates to a real codex Worker and delivers a verif
     ),
     `the coder Worker Run must run on codex: ${evidence}`,
   );
+  // The Mission can reach `awaiting_acceptance` MID-TURN (a Commander tool call
+  // moved it), while the Leader Harness is still streaming its final assistant
+  // message. Reading the transcript before TRUE Leader-turn settlement would race
+  // that write, so the boundary the benchmark uses is awaited here too.
+  await waitForLeaderSettled(url, detail.mission.id, MISSION_TIMEOUT_MS);
+
   // A Leader Session is NOT a Worker Run: its evidence lives in the persisted
   // canonical transcript, which records the Harness that produced each turn.
   const turns = await getJson<{ turns: MissionTurnRecord[] }>(

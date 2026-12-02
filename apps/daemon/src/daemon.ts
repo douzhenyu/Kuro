@@ -479,11 +479,16 @@ export async function createDaemon(
       options.allowedOrigins !== undefined
         ? options.allowedOrigins.map((origin) => origin.trim()).filter((origin) => origin.length > 0)
         : envPaths.allowedOrigins,
-    // The default token file follows the EFFECTIVE store path, unless the
-    // operator named one explicitly.
+    // The default token file follows the EFFECTIVE store path. A caller that
+    // names an explicit `stateDbPath` gets a token file beside THAT store, even
+    // when the developer's shell exports `KURO_CONTROL_TOKEN_FILE`: otherwise an
+    // in-process test (or the benchmark) would write to — and then DELETE — a
+    // live Daemon's real token file. `KURO_CONTROL_TOKEN_FILE` only applies when
+    // no state path was passed and no token path was named explicitly.
     controlTokenPath: path.resolve(
       options.controlTokenPath ??
-        (process.env.KURO_CONTROL_TOKEN_FILE?.trim()
+        (options.stateDbPath === undefined &&
+        process.env.KURO_CONTROL_TOKEN_FILE?.trim()
           ? envPaths.controlTokenPath
           : defaultControlTokenPath(
               path.resolve(options.stateDbPath ?? envPaths.stateDbPath),

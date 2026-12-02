@@ -301,6 +301,7 @@ export class MissionRunner {
           project,
           agent,
           `leader-session-${this.idFactory()}`,
+          controller.signal,
           (workspacePath) =>
             this.executeSquad(
               created,
@@ -640,6 +641,7 @@ export class MissionRunner {
             project,
             agent,
             workerRun.id,
+            controller.signal,
             (projectPath) => runTurn(projectPath, "read-only"),
           );
         }
@@ -786,6 +788,8 @@ export class MissionRunner {
     project: ProjectBinding,
     agent: AgentDefinition,
     runId: string,
+    /** The attempt's abort signal: a hanging setup hook must be abortable. */
+    signal: AbortSignal,
     run: (workspacePath: string) => Promise<T>,
   ): Promise<T> {
     if (agent.worktreePreference !== "always" || this.worktrees === null) {
@@ -797,6 +801,9 @@ export class MissionRunner {
         missionId: mission.id,
         workerRunId: runId,
         ...(project.setupHook ? { setupHook: project.setupHook } : {}),
+        // Without this, a read-only `always` turn's setup hook runs with no
+        // AbortSignal and survives daemon shutdown in its own process group.
+        signal,
       },
       (provision) => run(provision.worktreePath),
     );
@@ -1158,6 +1165,8 @@ export class MissionRunner {
         project,
         leader,
         `leader-turn-${this.idFactory()}`,
+        // The controller this resume registered above; shutdown aborts it.
+        controller.signal,
         (workspacePath) =>
           this.executeSquad(
             mission,
