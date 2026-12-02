@@ -1357,7 +1357,9 @@ function buildReflectionPrompt(input: {
     "- If nothing durable emerged, answer exactly {\"lesson\": null}.",
     "",
     "## Answer with ONE JSON object and no other text",
-    '{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|manual-revert|friction","title":"<short title>","rationale":"<why, citing the evidence>","authorityImpact":"none|reinforce|weaken","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}',
+    // The enum is interpolated from the core contract so the prompt can never
+    // drift from the Zod schema it must satisfy.
+    `{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|manual-revert|friction","title":"<short title>","rationale":"<why, citing the evidence>","authorityImpact":"${EVOLUTION_AUTHORITY_IMPACTS.join("|")}","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}`,
   );
   return lines.join("\n");
 }

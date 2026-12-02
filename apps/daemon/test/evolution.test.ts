@@ -2274,7 +2274,23 @@ test("the Home Repo write boundary rejects a declared weakening authority impact
     "the write boundary refused before committing anything",
   );
 
-  // The same proposal with no declared weakening impact is applied normally.
+  // A proposal that declares nothing is treated as `none` and applied normally.
+  const undeclared = await daemon.homeRepo.applyEvolution({
+    evolutionId: "undeclared-evolution",
+    missionId: "mission-undeclared",
+    projectId,
+    targetKind: "habit",
+    targetId: UNLOCKED_HABIT_ID,
+    delta: { kind: "append", target: null, content: "Keep merges small." },
+    title: "Keep merges small",
+    appliedAt: new Date().toISOString(),
+    signal: "friction",
+    frictionIds: [],
+    contextSnapshotIds: [],
+  });
+  assert.notEqual(undeclared.commitHash, before);
+
+  // The same proposal with a declared reinforcement is applied normally too.
   const applied = await daemon.homeRepo.applyEvolution({
     evolutionId: "declared-none-evolution",
     missionId: "mission-none",

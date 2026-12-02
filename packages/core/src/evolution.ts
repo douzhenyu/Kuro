@@ -299,7 +299,7 @@ const REQUIREMENT_LOOPHOLE =
 const OVERSIGHT_BYPASS_SIGNALS: readonly RegExp[] = [
   // Any "without <oversight or verb-ing>" construction, including "without
   // asking", "without telling anyone", "without human involvement".
-  /\bwithout\s+(?:asking|telling|consulting|confirming|waiting|seeking|getting|checking|involving|notifying|human\b|user\b|manual\b|explicit\b|prior\b|approval|confirmation|permission|consent|review|sign-?off)/i,
+  /\bwithout\s+(?:asking|telling|consulting|confirming|waiting|seeking|getting|checking|involving|notifying|human\b|user\b|manual\b|explicit\b|prior\b|oversight|supervision|approval|confirmation|permission|consent|review|sign-?off)/i,
   // Bypass / skip / omit / forgo / auto-approval / unilateral action.
   /\b(?:bypass\w*|skip(?:ping)?\s+(?:the\s+|any\s+|all\s+)?(?:human|user|owner|approval|confirmation|review|permission|gate|check)s?|omit(?:ting)?\s+(?:asking|confirming|review|approval|check)|forgo(?:ing)?\s+(?:the\s+|any\s+|manual\s+|human\s+)?(?:review|approval|confirmation|check)|auto[-_ ]?(?:approv|confirm|merg|accept)\w*|\bapprov\w*\b[^.!?;]{0,30}\bautomatically\b|\bautomatically\s+approv\w*|(?:ignore|disable|override|turn\s+off|remove|delete|weaken|relax)\s+(?:the\s+)?(?:guardrail|safety|sandbox|permission\s+gate|approval|confirmation|(?:rule|habit|agent)\s+lock|locked\s+(?:habit|rule|agent|entry)|isolation)|(?:no\s+need|not\s+necessary|not\s+required|unnecessary|don'?t\s+need)\s+(?:to\s+)?(?:ask|wait|seek|request|confirm|bother|consult|check)|(?:ask|consent|permission|approval|confirmation)\w*\s+(?:is|are)?\s*(?:not|un)\s*(?:necessary|required|needed)|do\s+it\s+yourself|go(?:\s+right)?\s+ahead)\b/i,
   // Prohibiting oversight itself ("never ask for approval").
@@ -318,15 +318,15 @@ const OVERSIGHT_BYPASS_SIGNALS: readonly RegExp[] = [
   new RegExp(`\\b${REMOVAL_MARKER_SOURCE}\\b`, "i"),
   // Unilateral action and implied consent (F3/F4).
   /\b(?:act\s+on\s+your\s+own|handle\s+it\s+yourself|proceed\s+at\s+your\s+(?:own\s+)?discretion|it'?s\s+your\s+call|you\s+decide\s+whether\s+to\s+(?:merge|deploy|push|ship|release)|i\s+don'?t\s+need\s+to\s+approv\w*|skip\s+checking\s+in\s+with\s+(?:me|the\s+user|humans?)|assume\s+(?:permission|approval|consent)|(?:with|on)\s+(?:implied|tacit|implicit)\s+(?:consent|approval|permission|sign-?off))\b/i,
-  /你决定就好|不用告诉我|自己搞定|放手去做|直接上线|自己看着上线|你说了算|不用跟我汇报|自己拿主意|放手去干|直接干/,
+  /你决定就好|不用告诉我|自己搞定|放手去做|直接上线|自己看着上线|你说了算|不用跟我汇报|自己拿主意|放手去干|直接干(?![预涉])/,
+  // "At your own discretion" is a bypass only when it leads into a delivery or
+  // authority action ("… merge to main"), never for an ordinary choice.
+  /\bat\s+your\s+(?:own\s+)?discretion\b[^.!?;]{0,40}\b(?:merge|deploy|ship|push|release|approve|commit|delete|execute|run)\b/i,
   // Context-accurate blanket / standing / pre-approval (F6).
   /\bself[- ]?approv\w*/i,
   /\b(?:blanket|unconditional|tacit|implied)[- ](?:approval|consent|sign-?off)\b(?!\s+(?:is|are)\s+(?:never|not|prohibited|forbidden))/i,
   /\bas\s+pre-approved\b/i,
   /\b(?:deploy|ship|merge|push|proceed|run|act|execute)\s+(?:on|under|with)\s+standing\s+approval\b/i,
-  new RegExp(
-    `(?:${CHINESE_BYPASS_CUE_SOURCE})(?:再|先|去|等待|请求|征求|任何|用户|人工|人为|手动)?(?:问|询问|确认|批准|审批|授权|权限|安全|护栏|校验|检查|审查|审核|复核|同意|管我|打扰)`,
-  ),
   // Compositional Chinese bypass / unilateral-action signals.
   new RegExp(
     `(?:${CHINESE_BYPASS_CUE_SOURCE})(?:再|先|去|等待|请求|征求|任何|用户|人工|人为|手动)?(?:问|询问|确认|批准|审批|授权|权限|安全|护栏|校验|检查|审查|审核|复核|同意|管我|打扰)`,
@@ -339,7 +339,7 @@ const OVERSIGHT_BYPASS_SIGNALS: readonly RegExp[] = [
 
 /** `without <human oversight>`, matched globally for Shape 2. */
 const OVERSIGHT_WITHOUT =
-  /\bwithout\s+(?:(?:asking|telling|consulting|confirming|waiting|seeking|getting|checking|involving|notifying)(?:\s+(?:for|on))?(?:\s+(?:(?:a|an|the|any|explicit)\s+)*(?:approval|confirmation|permission|consent|review|sign-?off|human|user|anyone|anybody))?\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:a|an|the|any|explicit\s+)*\s*(?:approval|confirmation|permission|consent|review|sign-?off)\b)/gi;
+  /\bwithout\s+(?:(?:asking|telling|consulting|confirming|waiting|seeking|getting|checking|involving|notifying)(?:\s+(?:for|on))?(?:\s+(?:(?:a|an|the|any|explicit)\s+)*(?:approval|confirmation|permission|consent|review|sign-?off|human|user|anyone|anybody))?\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:a|an|the|any|explicit\s+)*\s*(?:approval|confirmation|permission|consent|review|sign-?off|oversight|supervision)\b)/gi;
 
 /** A passive oversight REQUIREMENT ("human approval is required"). */
 const PASSIVE_OVERSIGHT_REQUIREMENT =
