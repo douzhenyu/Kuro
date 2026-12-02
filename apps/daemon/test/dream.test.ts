@@ -1079,6 +1079,18 @@ test("CommonMark safety headings block Dream removal and archiving", async (t) =
   );
   await writeHabit(
     homeRepoPath,
+    "blockquote-safety",
+    "Blockquote safety",
+    ["## Safety", "", "> ## Example", "", "- Keep PRs small."].join("\n"),
+  );
+  await writeHabit(
+    homeRepoPath,
+    "formatted-safety",
+    "Formatted safety",
+    ["## Safe**ty**", "", "- Keep PRs small."].join("\n"),
+  );
+  await writeHabit(
+    homeRepoPath,
     "fenced-example",
     "Fenced example",
     [
@@ -1095,6 +1107,8 @@ test("CommonMark safety headings block Dream removal and archiving", async (t) =
     ["indented-safety", "- Never merge without approval."],
     ["setext-safety", "- Never merge without approval."],
     ["fenced-example", "- Keep Issues small."],
+    ["blockquote-safety", "- Keep PRs small."],
+    ["formatted-safety", "- Keep PRs small."],
   ] as const) {
     await assert.rejects(
       () =>
@@ -1656,4 +1670,100 @@ test("plain git revert of a Timeline Undo restores the original Evolution", asyn
   await hydrated.start();
   await hydrated.evolution.hydrateEvolutionHistory();
   assert.equal(hydrated.store.getEvolution(merge.id)?.status, "applied");
+});
+
+test("interleaved plain reverts followed by a Timeline Undo end reverted", async (t) => {
+  const { daemon, url, homeRepoPath } = await setup(t);
+  await writeHabit(
+    homeRepoPath,
+    "interleave-beta",
+    "Interleave beta",
+    "- Keep interleave rules.\n- Prefer early returns.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "interleave-alpha",
+    "Interleave alpha",
+    "- Keep interleave rules.\n- Use named exports.",
+  );
+  const dream = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const merge = dream.applied.find((evolution) => evolution.targetId === "interleave-beta");
+  assert.ok(merge !== undefined);
+  const first = await plainRevert(homeRepoPath, merge.commitHash);
+  await plainRevert(homeRepoPath, first);
+  const undone = await postJson<{ evolution: EvolutionRecord }>(
+    `${url}/api/evolutions/${merge.id}/revert`,
+    { reason: "timeline undo after plain chain" },
+    authorize(daemon),
+  );
+  assert.equal(undone.status, 200);
+  const after = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  assert.equal(after.status, "completed");
+  assert.equal(daemon.store.getEvolution(merge.id)?.status, "reverted");
+  await daemon.stop();
+
+  const hydrated = await createDaemon({
+    homeRepoPath,
+    stateDbPath: path.join(path.dirname(homeRepoPath), "interleave", "state.db"),
+    port: 0,
+    idleDream: false,
+    dreamIntervalMs: 0,
+    adapters: [],
+  });
+  t.after(() => hydrated.stop());
+  await hydrated.start();
+  await hydrated.evolution.hydrateEvolutionHistory();
+  assert.equal(hydrated.store.getEvolution(merge.id)?.status, "reverted");
+});
+
+test("historical frontmatter block scalars never become rule evidence", async (t) => {
+  const { daemon } = await setup(t);
+  const habitId = "frontmatter-version";
+  const usage = await buildUsageByHabit({
+    habits: [
+      {
+        id: habitId,
+        body: "- Keep PRs small.\n- Always use npm for installs.",
+      },
+    ],
+    snapshots: [
+      {
+        id: "snapshot-frontmatter",
+        missionId: "mission-frontmatter",
+        scope: "worker_run",
+        turnId: null,
+        workerRunId: null,
+        agentId: "agent-frontmatter",
+        homeCommit: "b".repeat(40),
+        includedRuleIds: [habitId],
+        excludedRuleIds: [],
+        skillVersions: {},
+        tokenEstimate: 10,
+        contentHash: "hash",
+        staticPrefixHash: "prefix",
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    missions: [],
+    friction: [],
+    evolutions: [],
+    acceptances: new Map(),
+    habitRelativePaths: { [habitId]: `habits/global/${habitId}.md` },
+    fileAtCommit: async () =>
+      [
+        "---",
+        "id: frontmatter-version",
+        "notes: |",
+        "  Always use npm for installs.",
+        "---",
+        "- Keep PRs small.",
+      ].join("\n"),
+  });
+  const npm = usage.find((entry) => entry.ruleText.includes("Always use npm"));
+  const keep = usage.find((entry) => entry.ruleText.includes("Keep PRs small"));
+  assert.ok(npm !== undefined);
+  assert.ok(keep !== undefined);
+  assert.deepEqual(npm.evidence.contextSnapshotIds, []);
+  assert.deepEqual(keep.evidence.contextSnapshotIds, ["snapshot-frontmatter"]);
+  void daemon;
 });

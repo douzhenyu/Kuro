@@ -467,3 +467,22 @@ test("CommonMark AST handles multi-line Setext, thematic breaks, HTML, and neste
     true,
   );
 });
+
+test("blockquote headings and inline-formatted safety headings preserve outer protection", () => {
+  const quoted = analyzeMarkdownDocument(
+    ["## Safety", "", "> ## Example", "", "- Keep PRs small."].join("\n"),
+  );
+  const quotedRule = quoted.find((line) => line.text === "- Keep PRs small.");
+  assert.equal(quotedRule?.protectedBySection, true);
+  assert.equal(quotedRule?.headingStack.includes("Example"), false);
+  assert.equal(quotedRule?.headingStack.includes("Safety"), true);
+
+  const formatted = analyzeMarkdownDocument(
+    ["## Safe**ty**", "", "- Keep PRs small."].join("\n"),
+  );
+  const formattedRule = formatted.find(
+    (line) => line.text === "- Keep PRs small.",
+  );
+  assert.equal(formattedRule?.protectedBySection, true);
+  assert.equal(formattedRule?.headingStack.includes("Safety"), true);
+});

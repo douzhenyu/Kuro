@@ -40,10 +40,10 @@ import {
   gitCommitPaths,
   gitEvolutionCommits,
   gitIsAncestor,
-  gitPlainReverts,
+  gitRevertEvents,
   gitShowCommitPatch,
-  resolvePlainRevertState,
   gitShowFile,
+  resolveRevertChain,
   type GitEvolutionCommit,
 } from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
@@ -289,18 +289,13 @@ export class EvolutionService {
     // (including after a fresh SQLite rebuild) instead of silently staying
     // "applied" and being re-applied by the next Dream pass.
     if (!this.shuttingDown) {
-      // Net plain-revert state: reverting a revert restores the Evolution.
-      const plainReverts = await gitPlainReverts(this.homeRepo.path);
+      // Unified revert chain: Kuro Undo and plain git revert events in true
+      // commit-history order, so arbitrary interleavings reconcile correctly.
+      const revertEvents = await gitRevertEvents(this.homeRepo.path);
       const rows = this.store.listEvolutions();
-      const state = resolvePlainRevertState(
-        plainReverts,
+      const state = resolveRevertChain(
+        revertEvents,
         rows.map((evolution) => evolution.commitHash),
-        commits
-          .filter((commit) => commit.revertOf !== null)
-          .map((commit) => ({
-            commitHash: commit.commitHash,
-            revertsCommit: commit.revertOf!,
-          })),
       );
       for (const row of rows) {
         if (state.reverted.has(row.commitHash)) {

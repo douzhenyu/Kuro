@@ -767,11 +767,32 @@ interface HeadingEvent {
   title: string;
 }
 
+const BLOCK_NODE_TYPES = new Set([
+  "paragraph",
+  "heading",
+  "blockquote",
+  "list",
+  "listItem",
+  "code",
+  "html",
+  "thematicBreak",
+  "table",
+  "tableRow",
+  "tableCell",
+]);
+
 function markdownNodeText(node: MarkdownNode): string {
-  const text =
-    typeof node.value === "string"
-      ? node.value
-      : (node.children ?? []).map(markdownNodeText).join(" ");
+  if (node.type === "break") return " ";
+  if (typeof node.value === "string") return node.value;
+  let text = "";
+  for (const child of node.children ?? []) {
+    const block = BLOCK_NODE_TYPES.has(child.type);
+    if (block && text.length > 0 && !text.endsWith(" ")) text += " ";
+    text += markdownNodeText(child);
+    if (block && !text.endsWith(" ")) text += " ";
+  }
+  // Inline siblings join with "" (`Safe**ty**` => `Safety`); block/line
+  // separation becomes a single space, preserving multi-line Setext titles.
   return text.replace(/\s+/g, " ").trim();
 }
 
@@ -789,7 +810,7 @@ export function analyzeMarkdownDocument(body: string): MarkdownLineAnalysis[] {
   const headingLines = new Set<number>();
   const headings: HeadingEvent[] = [];
 
-  const collect = (node: MarkdownNode): void => {
+  const collect = (node: MarkdownNode, topLevel: boolean): void => {
     const start = node.position?.start.line;
     const end = node.position?.end.line;
     if (start !== undefined && end !== undefined) {
@@ -807,17 +828,22 @@ export function analyzeMarkdownDocument(body: string): MarkdownLineAnalysis[] {
           headingLines.add(line);
           structuralLines.add(line);
         }
-        headings.push({
-          startLine: start,
-          endLine: end,
-          level: node.depth ?? 1,
-          title: markdownNodeText(node),
-        });
+        // Only TOP-LEVEL headings own the document section stack. A quoted
+        // `> ## Example` inside `## Safety` stays structural but must never
+        // clear the outer Safety protection.
+        if (topLevel) {
+          headings.push({
+            startLine: start,
+            endLine: end,
+            level: node.depth ?? 1,
+            title: markdownNodeText(node),
+          });
+        }
       }
     }
-    for (const child of node.children ?? []) collect(child);
+    for (const child of node.children ?? []) collect(child, false);
   };
-  collect(tree);
+  for (const child of tree.children ?? []) collect(child, true);
   headings.sort((left, right) => left.startLine - right.startLine);
 
   const stack: { level: number; title: string }[] = [];

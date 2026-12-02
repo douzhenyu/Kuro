@@ -807,55 +807,65 @@ export async function gitEvolutionCommits(
   return commits;
 }
 
-export interface GitPlainRevert {
+export interface GitRevertEvent {
   commitHash: string;
-  /** The commit the standard `This reverts commit <sha>.` body names. */
+  /** The commit this event reverts (Evolution commit or a previous revert). */
   revertsCommit: string;
   committedAt: string | null;
   subject: string;
+  /** `kuro` for a `Kuro-Evolution-Revert-Of` trailer, `plain` for git revert. */
+  source: "kuro" | "plain";
 }
 
 /**
- * Standard `git revert` commits Kuro did not author. They carry no
- * `Kuro-Evolution-*` trailers, but their body names the reverted SHA. Kuro uses
- * this to keep the Timeline/hydration honest after a user runs plain Git.
+ * ALL revert commits in true history order (oldest first), in ONE `git log`
+ * pass: Kuro Undo commits (`Kuro-Evolution-Revert-Of`) and plain Git reverts
+ * (`This reverts commit <sha>`), deduplicated by commit hash. Evaluating the
+ * chain in this exact order makes arbitrary interleavings deterministic.
  */
-export async function gitPlainReverts(
+export async function gitRevertEvents(
   cwd: string,
-  limit = 200,
-): Promise<GitPlainRevert[]> {
+  limit = 500,
+): Promise<GitRevertEvent[]> {
   if ((await gitHead(cwd)) === null) return [];
   const output = await git(cwd, [
     "-c",
     DISABLED_HOOKS_PATH,
     "log",
     `-n${limit}`,
+    "--grep=Kuro-Evolution-Revert-Of:",
     "--grep=This reverts commit ",
     `--format=${EVOLUTION_RECORD_SEPARATOR}%H${EVOLUTION_FIELD_SEPARATOR}%aI${EVOLUTION_FIELD_SEPARATOR}%B`,
   ], { trim: false });
-  const reverts: GitPlainRevert[] = [];
+  const events: GitRevertEvent[] = [];
+  const seen = new Set<string>();
   for (const record of output.split(EVOLUTION_RECORD_SEPARATOR)) {
     if (record.trim().length === 0) continue;
     const [commitHash, committedAt, ...bodyParts] = record
       .replace(/^\n+/, "")
       .split(EVOLUTION_FIELD_SEPARATOR);
-    if (commitHash === undefined || commitHash.trim().length === 0) continue;
+    const hash = (commitHash ?? "").trim();
+    if (hash.length === 0 || seen.has(hash)) continue;
     const body = bodyParts.join(EVOLUTION_FIELD_SEPARATOR);
-    const match = /This reverts commit ([0-9a-f]{7,40})/i.exec(body);
-    if (match === null) continue;
-    const subject =
-      body
-        .split("\n")
-        .map((line) => line.trim())
-        .find((line) => line.length > 0) ?? "";
-    reverts.push({
-      commitHash: commitHash.trim(),
-      revertsCommit: match[1]!,
+    const trailer = /^Kuro-Evolution-Revert-Of:[ \t]*(.*)$/m.exec(body);
+    const plain = /This reverts commit ([0-9a-f]{7,40})/i.exec(body);
+    const revertsCommit = trailer?.[1]?.trim() || plain?.[1]?.trim() || "";
+    if (revertsCommit.length === 0) continue;
+    seen.add(hash);
+    events.push({
+      commitHash: hash,
+      revertsCommit,
       committedAt: (committedAt ?? "").trim() || null,
-      subject,
+      subject:
+        body
+          .split("\n")
+          .map((line) => line.trim())
+          .find((line) => line.length > 0) ?? "",
+      source: trailer !== null ? "kuro" : "plain",
     });
   }
-  return reverts;
+  // `git log` is newest-first; reverse for true chronological order.
+  return events.reverse();
 }
 
 /** True when a full commit hash equals or starts with a recorded short hash. */
@@ -864,26 +874,18 @@ export function commitHashesMatch(full: string, short: string): boolean {
 }
 
 /**
- * Net effect of plain `git revert` chains. Reverting a revert toggles the
- * original Evolution back to active, so a naive "any revert wins" pass would
- * leave the Timeline wrong.
+ * Net effect of a UNIFIED revert chain, applied strictly in the supplied
+ * history order. A revert of a revert toggles the original Evolution back on,
+ * regardless of whether each hop was Kuro's Undo or plain `git revert`.
  */
-export function resolvePlainRevertState(
-  reverts: readonly GitPlainRevert[],
+export function resolveRevertChain(
+  events: readonly GitRevertEvent[],
   evolutionCommitHashes: readonly string[],
-  kuroReverts: readonly { commitHash: string; revertsCommit: string }[] = [],
 ): {
-  /** Evolution commit hashes whose net state is reverted. */
   reverted: Set<string>;
-  /** The last revert commit that left an Evolution reverted. */
   lastRevertByEvolution: Map<string, string>;
-  /** Evolutions touched by at least one plain revert (including net-active). */
   touched: Set<string>;
 } {
-  // `gitEvolutionCommits`/`gitPlainReverts` return newest-first; reverse for
-  // chronological toggle order. Never sort by author date: two reverts often
-  // share a second, and arbitrary hash tie-breaking breaks revert chains.
-  const sorted = [...reverts].reverse();
   const reverted = new Set<string>();
   const lastRevertByEvolution = new Map<string, string>();
   const touched = new Set<string>();
@@ -896,33 +898,19 @@ export function resolvePlainRevertState(
     }
     return undefined;
   };
-  // Seed the net state with Kuro's own Undo commits (`Kuro-Evolution-Revert-Of`)
-  // so a later plain `git revert` of that Undo can toggle the original back on.
-  for (const undo of kuroReverts) {
-    const original =
-      findEvolution(undo.revertsCommit) ?? findRevertTarget(undo.revertsCommit);
-    if (original === undefined) continue;
-    reverted.add(original);
-    lastRevertByEvolution.set(original, undo.commitHash);
-    revertTargets.set(undo.commitHash, original);
-    touched.add(original);
-  }
-  for (const revert of sorted) {
-    const direct = findEvolution(revert.revertsCommit);
-    const original = direct ?? findRevertTarget(revert.revertsCommit);
+  for (const event of events) {
+    const direct = findEvolution(event.revertsCommit);
+    const original = direct ?? findRevertTarget(event.revertsCommit);
     if (original === undefined) continue;
     touched.add(original);
-    if (direct !== undefined) {
+    if (direct !== undefined || !reverted.has(original)) {
       reverted.add(original);
-      lastRevertByEvolution.set(original, revert.commitHash);
-    } else if (reverted.has(original)) {
+      lastRevertByEvolution.set(original, event.commitHash);
+    } else {
       reverted.delete(original);
       lastRevertByEvolution.delete(original);
-    } else {
-      reverted.add(original);
-      lastRevertByEvolution.set(original, revert.commitHash);
     }
-    revertTargets.set(revert.commitHash, original);
+    revertTargets.set(event.commitHash, original);
   }
   return { reverted, lastRevertByEvolution, touched };
 }

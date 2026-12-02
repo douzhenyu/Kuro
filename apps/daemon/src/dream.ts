@@ -3,6 +3,7 @@ import {
   analyzeDreamPlan,
   analyzeMarkdownDocument,
   EvolutionGuardrailError,
+  parseFrontmatter,
   isActiveMissionState,
   type ContextSnapshotMetadata,
   type DreamAction,
@@ -18,12 +19,7 @@ import {
   type MissionRecord,
 } from "@kuro/core";
 import type { EvolutionEventBus } from "./eventBus.ts";
-import {
-  gitEvolutionCommits,
-  gitPlainReverts,
-  gitShowFile,
-  resolvePlainRevertState,
-} from "./git.ts";
+import { gitRevertEvents, gitShowFile, resolveRevertChain } from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
 import type { RuntimeStore } from "./store.ts";
 
@@ -243,18 +239,11 @@ export class DreamService {
       let evolutions = this.store.listEvolutions();
       // Plain `git revert` commits carry no Kuro trailers. Reconcile them before
       // planning so a user's undo is reflected immediately, not after a restart.
-      const plainReverts = await gitPlainReverts(this.homeRepo.path);
-      if (plainReverts.length > 0) {
-        const kuroReverts = (await gitEvolutionCommits(this.homeRepo.path))
-          .filter((commit) => commit.revertOf !== null)
-          .map((commit) => ({
-            commitHash: commit.commitHash,
-            revertsCommit: commit.revertOf!,
-          }));
-        const state = resolvePlainRevertState(
-          plainReverts,
+      const revertEvents = await gitRevertEvents(this.homeRepo.path);
+      if (revertEvents.length > 0) {
+        const state = resolveRevertChain(
+          revertEvents,
           evolutions.map((evolution) => evolution.commitHash),
-          kuroReverts,
         );
         let reconciled = false;
         for (const evolution of evolutions) {
@@ -632,7 +621,13 @@ function describeDreamAction(action: DreamAction): string {
 }
 
 /** Rule-like lines of a Habit body, using the shared CommonMark analyzer. */
-function ruleLinesOf(body: string): Set<string> {
+function ruleLinesOf(bodyOrRaw: string): Set<string> {
+  // Historical `git show` content includes frontmatter. Strip it with the real
+  // gray-matter/yaml parser, never a naive `---` split, so a YAML block scalar
+  // can never leak into rule lines.
+  const parsed = parseFrontmatter(bodyOrRaw);
+  const body =
+    parsed.status === "frontmatter" ? parsed.block.body : bodyOrRaw;
   return new Set(
     analyzeMarkdownDocument(body)
       .filter((entry) => !entry.isStructural)
