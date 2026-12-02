@@ -2082,3 +2082,107 @@ test("a pipe or colon in a title or rollback reason survives hydration intact", 
   assert.equal(hydrated.revertCommit, reverted.body.evolution.revertCommit);
   assert.equal(hydrated.rollbackReason, reason, "the reason round-trips verbatim");
 });
+
+test("a control character in an Evolution title can never corrupt the commit framing", async (t) => {
+  const { daemon, url, root, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      evolutionScript({
+        missionObjective: "Add a health check endpoint",
+        target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+        delta: { kind: "append", content: "State the command you ran." },
+        // U+001E/U+001F frame the hydration records: a title must never carry
+        // them into a commit trailer.
+        title: "Framing \u001f hazard \u001e title",
+      }),
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "No command evidence.",
+      );
+    },
+  });
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+  const [evolution] = await listEvolutions(url);
+  assert.ok(evolution);
+
+  const message = await runGit(homeRepoPath, ["log", "-1", "--format=%B"]);
+  assert.equal(message.includes("\u001f"), false, "no field separator in a trailer");
+  assert.equal(message.includes("\u001e"), false, "no record separator in a trailer");
+  assert.match(message, /Kuro-Evolution-Title: Framing hazard title/);
+
+  await daemon.stop();
+  const fresh = await bootFreshStore(
+    t,
+    homeRepoPath,
+    path.join(root, ".kuro-controls", "state.db"),
+  );
+  const [hydrated] = await listEvolutions(fresh.url);
+  assert.ok(hydrated);
+  assert.equal(hydrated.title, "Framing hazard title");
+  assert.equal(hydrated.appliedAt, evolution.appliedAt);
+  assert.equal(hydrated.status, "applied");
+});
+
+test("hydration keeps a hand-edited frontmatter id instead of the file stem", async (t) => {
+  const { daemon, homeRepoPath, projectId } = await setup(t, { reflections: [] });
+  const relativePath = "habits/global/renamed.md";
+  const content = [
+    "---",
+    "id: renamed-frontmatter",
+    "title: Renamed habit",
+    "scope: global",
+    "priority: normal",
+    "locked: false",
+    "tags: []",
+    "---",
+    "",
+    "# Renamed habit",
+    "",
+    "- Keep diffs reviewable.",
+    "",
+  ].join("\n");
+  await writeFile(path.join(homeRepoPath, relativePath), content, "utf8");
+  await runGit(homeRepoPath, ["add", "--", relativePath]);
+  await runGit(homeRepoPath, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "--no-verify",
+    "-m",
+    "test: add a habit whose id differs from its file stem",
+  ]);
+
+  // A crash between the commit and the row: only Git knows this Evolution.
+  await daemon.homeRepo.applyEvolution({
+    evolutionId: "renamed-evolution",
+    missionId: "mission-renamed",
+    projectId,
+    targetKind: "habit",
+    targetId: "renamed-frontmatter",
+    delta: { kind: "append", target: null, content: "Prefer small commits." },
+    title: "Prefer small commits",
+    appliedAt: new Date().toISOString(),
+    signal: "friction",
+    frictionIds: ["friction-renamed"],
+    contextSnapshotIds: ["snapshot-renamed"],
+  });
+
+  const summary = await daemon.evolution.hydrateEvolutionHistory();
+  assert.deepEqual(summary.hydrated, ["renamed-evolution"]);
+  const [hydrated] = await daemon.evolution.listEvolutions();
+  assert.ok(hydrated);
+  assert.equal(hydrated.targetPath, relativePath);
+  assert.equal(
+    hydrated.targetId,
+    "renamed-frontmatter",
+    "the document's own frontmatter id wins over the file stem",
+  );
+  assert.equal(hydrated.targetTitle, "Renamed habit");
+  assert.deepEqual(hydrated.evidence.frictionIds, ["friction-renamed"]);
+});

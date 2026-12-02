@@ -59,6 +59,7 @@ import { EvolutionGuardrailError, planEvolutionDelta } from "@kuro/core";
 import { parseDocument, parseMarkdownFrontmatter, serializeDocument } from "./documents.ts";
 import { InvalidDocumentError } from "./documents.ts";
 import {
+  commitTrailerValue,
   gitAdd,
   gitClearAssumeUnchanged,
   gitCommit,
@@ -418,28 +419,31 @@ function evolutionCommitMessage(
   input: ApplyEvolutionInput,
   target: EvolutionTargetDocument,
 ): string {
-  const subject = input.title.replace(/\s+/g, " ").trim();
+  const subject = commitTrailerValue(input.title);
+  const trailer = commitTrailerValue;
   const lines = [
     `evolution(${target.kind}): ${subject}`,
     "",
-    `Autonomous Evolution ${input.evolutionId} refining ${target.relativePath}.`,
+    `Autonomous Evolution ${trailer(input.evolutionId)} refining ${target.relativePath}.`,
     "",
-    `Kuro-Evolution-Id: ${input.evolutionId}`,
-    `Kuro-Evolution-Mission: ${input.missionId}`,
-    `Kuro-Evolution-Project: ${input.projectId}`,
+    `Kuro-Evolution-Id: ${trailer(input.evolutionId)}`,
+    `Kuro-Evolution-Mission: ${trailer(input.missionId)}`,
+    `Kuro-Evolution-Project: ${trailer(input.projectId)}`,
     // The title is a trailer (not only the subject) because hydration must be
     // able to rebuild the Timeline row from the commit alone.
     `Kuro-Evolution-Title: ${subject}`,
-    `Kuro-Evolution-Target: ${target.kind}:${target.id}`,
-    `Kuro-Evolution-Signal: ${input.signal}`,
-    `Kuro-Evolution-Applied-At: ${input.appliedAt}`,
+    `Kuro-Evolution-Target: ${trailer(`${target.kind}:${target.id}`)}`,
+    `Kuro-Evolution-Signal: ${trailer(input.signal)}`,
+    `Kuro-Evolution-Applied-At: ${trailer(input.appliedAt)}`,
   ];
   if (input.frictionIds.length > 0) {
-    lines.push(`Kuro-Evolution-Friction: ${input.frictionIds.join(",")}`);
+    lines.push(
+      `Kuro-Evolution-Friction: ${trailer(input.frictionIds.join(","))}`,
+    );
   }
   if (input.contextSnapshotIds.length > 0) {
     lines.push(
-      `Kuro-Evolution-Snapshots: ${input.contextSnapshotIds.join(",")}`,
+      `Kuro-Evolution-Snapshots: ${trailer(input.contextSnapshotIds.join(","))}`,
     );
   }
   return lines.join("\n");
@@ -1624,6 +1628,28 @@ export class HomeRepo {
     input: ApplyEvolutionInput,
   ): Promise<ApplyEvolutionResult> {
     return this.enqueueWrite(() => this.applyEvolutionUnlocked(input));
+  }
+
+  /**
+   * The frontmatter id of the document at `relativePath`, or `null` when no
+   * readable Habit/Agent document lives there. Evolution hydration uses it so a
+   * hand-edited frontmatter id (which may differ from the file stem) stays
+   * accurate instead of being derived from the file name alone.
+   */
+  async documentIdAtPath(relativePath: string): Promise<string | null> {
+    const directory = relativePath.split("/")[0];
+    const documents =
+      directory === "habits"
+        ? await this.readDocumentFiles("habits", habitFrontmatterSchema)
+        : directory === "agents"
+          ? await this.readDocumentFiles("agents", agentFrontmatterSchema)
+          : [];
+    const document = documents.find(
+      (entry) => entry.relativePath === relativePath,
+    );
+    if (!document) return null;
+    const id = (document.data as { id?: unknown }).id;
+    return typeof id === "string" && id.length > 0 ? id : null;
   }
 
   /** Locks or unlocks a reusable Agent document (same rules as a Habit lock). */

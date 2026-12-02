@@ -681,6 +681,18 @@ export interface GitEvolutionCommit {
   subject: string;
 }
 
+/**
+ * One commit-trailer VALUE: a single line with no ASCII control character. The
+ * hydration framing uses U+001E/U+001F, so a value must never be able to carry
+ * one — nor a newline, which would split the trailer into two lines.
+ */
+export function commitTrailerValue(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /** Record and field separators: no printable character can shift a field. */
 const EVOLUTION_RECORD_SEPARATOR = "\u001e";
 const EVOLUTION_FIELD_SEPARATOR = "\u001f";

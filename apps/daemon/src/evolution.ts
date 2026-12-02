@@ -29,6 +29,7 @@ import {
 } from "@kuro/core";
 import type { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
 import {
+  commitTrailerValue,
   gitCommitPaths,
   gitEvolutionCommits,
   gitShowCommitPatch,
@@ -263,7 +264,12 @@ export class EvolutionService {
     const relativePath = paths[0]!;
     // The changed path is the authoritative Git tree truth: the target kind and
     // id come from it, never from a trailer that could disagree with the tree.
-    const target = evolutionTargetFromPath(relativePath);
+    // The document's own frontmatter id wins over the file stem when a user has
+    // renamed the file by hand.
+    const frontmatterId = await this.homeRepo
+      .documentIdAtPath(relativePath)
+      .catch(() => null);
+    const target = evolutionTargetFromPath(relativePath, frontmatterId);
     const [patch, habits, agents, mission] = await Promise.all([
       gitShowCommitPatch(this.homeRepo.path, commit.commitHash).catch(() => ""),
       this.homeRepo.listHabits(),
@@ -1032,12 +1038,13 @@ function isAtomicEvolutionCommit(paths: readonly string[]): boolean {
  */
 function evolutionTargetFromPath(
   relativePath: string,
+  frontmatterId: string | null = null,
 ): { kind: EvolutionTargetKind; id: string } {
   const segments = relativePath.split("/");
   const fileName = segments[segments.length - 1] ?? "";
   return {
     kind: segments[0] === "agents" ? "agent" : "habit",
-    id: fileName.replace(/\.md$/, ""),
+    id: frontmatterId ?? fileName.replace(/\.md$/, ""),
   };
 }
 
@@ -1187,10 +1194,10 @@ function revertCommitMessage(
     "",
     `Reverts Evolution commit ${evolution.commitHash} (${evolution.targetPath}).`,
     "",
-    `Kuro-Evolution-Id: ${evolution.id}`,
-    `Kuro-Evolution-Revert-Of: ${evolution.commitHash}`,
-    `Kuro-Evolution-Reason: ${reason.replace(/\s+/g, " ").trim()}`,
-    `Kuro-Evolution-Reverted-At: ${revertedAt}`,
+    `Kuro-Evolution-Id: ${commitTrailerValue(evolution.id)}`,
+    `Kuro-Evolution-Revert-Of: ${commitTrailerValue(evolution.commitHash)}`,
+    `Kuro-Evolution-Reason: ${commitTrailerValue(reason)}`,
+    `Kuro-Evolution-Reverted-At: ${commitTrailerValue(revertedAt)}`,
   ].join("\n");
 }
 

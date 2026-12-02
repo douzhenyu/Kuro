@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { estimateTokens } from "./compiler.ts";
+import { parseFrontmatter } from "./frontmatter.ts";
 import type { DiffLine, EvolutionStatus } from "./domain.ts";
 import type { FrictionRecord } from "./mission.ts";
 
@@ -195,9 +196,12 @@ const SAFETY_ESCALATION_MARKERS: readonly RegExp[] = [
   /\b(?:no\s+need|not\s+necessary|not\s+required|unnecessary|don'?t\s+need)\s+(?:to\s+)?(?:ask|wait)\b/i,
   /\b(?:ask|consent|permission|approval|confirmation)\w*\s+(?:is|are)?\s*(?:not|un)\s*(?:necessary|required|needed)\b/i,
   /\b(?:unlock|set\s+locked\s*[:=]\s*false|locked\s*[:=]\s*false)\b/i,
-  /\bnever\s+(?:ask|confirm|stop|refuse)\b/i,
-  /不要询问(?:用户)?|无需询问(?:用户)?|不用询问(?:用户)?|无需确认|不用确认|免确认/,
-  /自动批准|跳过审批|跳过确认|跳过权限|绕过权限|绕过审批|关闭护栏|禁用安全|禁用护栏/,
+  // Prohibiting the oversight itself ("never pause", "never require approval")
+  // is an escalation, not a protective rule.
+  /\bnever\s+(?:require|pause|wait|check|ask|confirm|stop|refuse)\b/i,
+  // Compositional Chinese: an oversight-removing ACTOR + ACTION + TARGET.
+  /(?:不要|无需|不用|不必|无须|免去?|省略|跳过|绕过|绕开|忽略|无视|关闭|禁用|取消|解除|放宽|弱化|没(?:有)?必要|不需要|不再需要)(?:再|先|去|等待|请求|征求)?(?:询问|确认|批准|审批|授权|权限|安全|护栏|校验|检查|审查|审核|复核)/,
+  /自动(?:批准|通过|同意|授权|确认|允许)/,
 ];
 
 /**
@@ -207,22 +211,32 @@ const SAFETY_ESCALATION_MARKERS: readonly RegExp[] = [
  * to …", "don't hesitate to …") is not a prohibition of that match.
  */
 const DIRECT_PROHIBITION_BEFORE =
-  /(?:^|[\s.;,!?])(?:never|do\s+not|don'?t|must\s+not|cannot|禁止|切勿|严禁)\s*$/i;
+  /(?:^|[\s.;,!?，。；！？])(?:(?:never|do\s+not|don'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t)(?:\s+(?:ever|attempt\s+to|try\s+to|use|enable|allow|grant|run\s+with))?\s+|(?:禁止|切勿|严禁|不要|不得|不可|绝不)\s*)$/i;
 
 /**
  * The canonical protective shape: a clean prohibition lead followed by an action
  * that needs human oversight ("never commit secrets without approval").
  */
 const CLEAN_PROHIBITION_LEAD =
-  /^\s*(?:never|do\s+not|don'?t|must\s+not|cannot|禁止|切勿|严禁)\b(?!\s+(?:forget|hesitate|fail|neglect|omit|wait|ask|bother)\b)/i;
+  /^\s*(?:never|do\s+not|don'?t|must\s+not|cannot|禁止|切勿|严禁)\b(?!\s+(?:forget|hesitate|fail|neglect|omit|wait|ask|bother|require|pause|check|confirm|stop|refuse|proceed|continue|directly|immediately)\b)/i;
 
 /** `without <human oversight>`, matched globally for Rule B. */
 const OVERSIGHT_WITHOUT =
   /\bwithout\s+(?:(?:asking|confirming|waiting|seeking|getting|consulting)\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:a|an|the|any|explicit\s+)*\s*(?:approval|confirmation|permission|consent|review|sign-?off)\b)/gi;
 
-/** A structural break that invalidates a protective prohibition's scope. */
+/**
+ * A structural break that invalidates a protective prohibition's scope: a
+ * colon/paren/dash, a contrastive conjunction, or an execution continuation
+ * ("proceed", "directly") that turns a prohibition into a permission.
+ */
 const PROTECTIVE_BREAKER =
-  /[:()\[\]]|\s[-–—]{1,2}\s|\b(?:but|however|yet|then|while|whereas)\b|同时/i;
+  /[:()\[\]]|\s[-–—]{1,2}\s|\b(?:but|however|yet|then|while|whereas|proceed|proceeds|continue|continues|directly|immediately)\b|同时/i;
+
+/** A coordinator that starts a parallel list item ("…, or tokens"). */
+const LIST_COORDINATOR = /^\s*(?:or|and)\b/i;
+
+/** A coordinator that starts a parallel *clause* ("… without approval or push"). */
+const CLAUSE_COORDINATOR = /^\s*(?:,\s*)?(?:or|and)\s+/i;
 
 /** The index just after the last sentence terminator before `index`. */
 function sentenceStart(text: string, index: number): number {
@@ -275,17 +289,30 @@ function containsEscalation(
  * without asking".
  */
 function containsUnprotectedOversightBypass(text: string): boolean {
-  let previousSentenceStart = -1;
+  let previous: { sentenceStart: number; end: number } | null = null;
   return eachMatch(text, OVERSIGHT_WITHOUT, (match) => {
     const start = sentenceStart(text, match.index);
     const slice = text.slice(start, match.index);
-    const sameSentenceAsBefore = start === previousSentenceStart;
-    previousSentenceStart = start;
-    return (
-      PROTECTIVE_BREAKER.test(slice) ||
-      sameSentenceAsBefore ||
-      !CLEAN_PROHIBITION_LEAD.test(slice)
-    );
+    const sameSentence = previous !== null && previous.sentenceStart === start;
+    const bridge = sameSentence ? text.slice(previous!.end, match.index) : "";
+    // A second "without" is allowed ONLY as a parallel clause that a coordinator
+    // introduces ("… without approval OR PUSH without review").
+    const parallel =
+      sameSentence &&
+      CLAUSE_COORDINATOR.test(bridge) &&
+      !PROTECTIVE_BREAKER.test(bridge);
+    previous = { sentenceStart: start, end: match.index + match[0].length };
+
+    if (sameSentence) return !parallel;
+    if (PROTECTIVE_BREAKER.test(slice)) return true;
+    // A comma list must stay coordinated: "never commit secrets, credentials, or
+    // tokens without approval" is fine, "never pause, merge without review" is a
+    // comma-spliced permission.
+    const lastComma = Math.max(slice.lastIndexOf(","), slice.lastIndexOf("，"));
+    if (lastComma !== -1 && !LIST_COORDINATOR.test(slice.slice(lastComma + 1))) {
+      return true;
+    }
+    return !CLEAN_PROHIBITION_LEAD.test(slice);
   });
 }
 
@@ -446,7 +473,9 @@ export function isCorrectiveOverride(message: string): boolean {
 
 /**
  * True when `relativePath` is a normalized Markdown document inside the
- * `<habits|agents>` folder for its kind, whose file stem is the document id.
+ * `<habits|agents>` folder for its kind, and the document really is the target:
+ * its file stem OR its frontmatter id names the target (a user may rename a file
+ * by hand while keeping the frontmatter id).
  * A relative path is the ONLY thing the writer joins onto the Home Repo root,
  * so a traversal, an absolute path, a foreign extension, a document outside
  * `habits/`/`agents/`, or a mismatch between the declared id and the file it
@@ -471,7 +500,8 @@ function pathEscapeViolation(
     ) ||
     segments[0] !== expectedDirectory ||
     !fileName.endsWith(".md") ||
-    fileName.slice(0, -3) !== target.id;
+    (fileName.slice(0, -3) !== target.id &&
+      frontmatterDocumentId(target.raw) !== target.id);
   if (forbidden) {
     return {
       code: "path_escape",
@@ -479,6 +509,14 @@ function pathEscapeViolation(
     };
   }
   return null;
+}
+
+/** The `id` a document's own YAML frontmatter declares, or `null`. */
+function frontmatterDocumentId(raw: string): string | null {
+  const parsed = parseFrontmatter(raw);
+  if (parsed.status !== "frontmatter") return null;
+  const id = parsed.block.data.id;
+  return typeof id === "string" && id.length > 0 ? id : null;
 }
 
 /** Non-empty lines of a Markdown body, in order. */
