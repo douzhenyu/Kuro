@@ -115,7 +115,7 @@ An evidence-backed, atomic incremental improvement committed to the Home Repo (H
 _Avoid_: Approval ticket, full memory rewrite
 
 **Dream**:
-An asynchronous idle-time consolidation pass in which the model audits accumulated Home Repo knowledge to merge duplicates, resolve conflicts, and archive obsolete rules without deleting useful low-frequency knowledge.
+An asynchronous idle-time consolidation pass that audits accumulated Home Repo knowledge and persisted Context Snapshot outcomes to merge duplicates, resolve conflicts, and archive obsolete rules without deleting useful low-frequency knowledge.
 _Avoid_: Cron cleanup, blind pruning
 
 **Local History Scan**:

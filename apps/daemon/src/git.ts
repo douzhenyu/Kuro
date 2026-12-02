@@ -670,6 +670,14 @@ export interface GitEvolutionCommit {
   action: string | null;
   /** The single rule line a Dream/onboarding commit touched, when recorded. */
   rule: string | null;
+  /** True when the commit archived a whole Habit document. */
+  archived: boolean;
+  /** Redaction categories applied to an onboarding seed before persistence. */
+  redactions: string[];
+  /** Local history attribution recorded by an onboarding seed. */
+  historySource: string | null;
+  historyProject: string | null;
+  historyTranscript: string | null;
   /** The exact ISO instant the Evolution was applied (author date is seconds). */
   appliedAt: string | null;
   /** The exact ISO instant a revert happened. */
@@ -776,6 +784,11 @@ export async function gitEvolutionCommits(
       origin: trailers.Origin?.trim() || null,
       action: trailers.Action?.trim() || null,
       rule: trailers.Rule?.trim() || null,
+      archived: trailers.Archived?.trim() === "true",
+      redactions: trailerIds(trailers.Redactions),
+      historySource: trailers["History-Source"]?.trim() || null,
+      historyProject: trailers["History-Project"]?.trim() || null,
+      historyTranscript: trailers["History-Transcript"]?.trim() || null,
       appliedAt: trailers["Applied-At"]?.trim() || null,
       revertedAt: trailers["Reverted-At"]?.trim() || null,
       title: trailers.Title?.trim() || null,

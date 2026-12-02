@@ -182,7 +182,10 @@ export class MissionContextService {
         content: turn.content,
       }));
 
+    // A Dream-archived Habit stays in the Home Repo for audit/revert but is
+    // never compiled into a new Context Snapshot.
     const habits: ContextRule[] = habitDocuments
+      .filter((habit) => !habit.archived)
       .map((habit): ContextRule => ({
         id: habit.id,
         title: habit.title,

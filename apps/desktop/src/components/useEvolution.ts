@@ -318,6 +318,16 @@ export function useEvolution(
         );
         return;
       }
+      if (result.status === "failed") {
+        showNotice(
+          {
+            text: `Dream 失败：${result.reason ?? "Home Repo 读取/写入失败"}`,
+            tone: "warning",
+          },
+          9_000,
+        );
+        return;
+      }
       if (result.applied.length === 0) {
         showNotice(
           {

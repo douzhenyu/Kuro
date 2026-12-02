@@ -4,7 +4,7 @@ Kuro's slow cadence (ADR-0005) and first-run bootstrap need a design that is bot
 
 ## Idle Dream is a deterministic Home Repo policy, not a free-form model rewrite
 
-`@kuro/core` owns the consolidation policy. `analyzeDreamPlan()` reads Habit documents plus persisted `Context Snapshot` provenance and `Friction`, then proposes exactly three action shapes: `merge` (remove one duplicate line), `resolve-conflict` (remove the losing side of a direct polarity contradiction), and `archive` (remove one line that opens with an explicit deprecation marker). The Daemon applies each action through the existing single-line Evolution write boundary, so a full-file rewrite is structurally impossible.
+Dream operates inside Kuro's pure control plane (ADR-0001): it does **not** embed a first-party LLM loop. `@kuro/core` owns the consolidation policy as a deterministic function of Home Repo text plus persisted Context Snapshot outcomes. `analyzeDreamPlan()` reads Habit documents plus persisted `Context Snapshot` provenance and `Friction`, then proposes exactly three action shapes: `merge` (remove one duplicate line), `resolve-conflict` (remove the losing side of a direct polarity contradiction), and `archive` (remove one line that opens with an explicit deprecation marker). The Daemon applies each action through the existing single-line Evolution write boundary, so a full-file rewrite is structurally impossible.
 
 Hard rules:
 
@@ -13,6 +13,8 @@ Hard rules:
 - Runtime Context Budget exclusion (`excludedRuleIds`) is only reported. It is never a reason to archive a rule; low frequency alone never deletes knowledge.
 - A pass is admitted only when no Mission is in flight. A manual trigger may bypass the idle check because it writes only the separate Home Repo, and `HomeRepo` serializes its Git writes.
 - Each action is one atomic `Kuro-Evolution-*` commit with `Origin: dream` and `Action: merge|resolve-conflict|archive`, so the Evolution Timeline lists it and one-click `git revert` restores it.
+- Dream commits participate in ADR-0005's regression auto-rollback: a later Mission whose compiled Context Snapshot actually carried the consolidated Habit, and whose corrective Friction follows the Dream commit, withdraws it automatically. Onboarding seeds are excluded because they are explicit user preferences, not autonomous lessons.
+- A user's manual `git revert` is fed back into the next Dream plan, so the same consolidation is not immediately re-applied.
 
 `archive` retires a line from active compilation while its full text remains in the reversible commit diff, the commit's `Kuro-Evolution-Rule` trailer, and the Evolution record. Git history is the archive; a second archive document would break the atomic single-document commit shape that makes hydration and rollback reliable.
 
@@ -33,5 +35,6 @@ Import re-runs redaction and the authority gate on each rule, so a tampered clie
 
 - Dream cannot be prompted into deleting a useful low-frequency rule; the worst case of an idle pass is a reviewable, revertible duplicate/contradiction/archive commit.
 - Dream and onboarding records use `missionId: "dream" | "onboarding"` and `projectId: "global"` sentinels, because they are global knowledge maintenance rather than Mission outcomes.
-- Regression auto-rollback only considers `origin: "reflection"` records; a later Mission's friction can never withdraw a Dream consolidation or an onboarding seed.
+- Regression auto-rollback covers `reflection` and `dream`; onboarding seeds are excluded because they are user-chosen. Dream regression evidence is global (any Project whose snapshot carried the Habit), while reflection evidence stays Project-scoped.
 - The local history roots are Daemon options, so deterministic tests point them at fixtures and the real user roots are never touched.
+- Daemon discovery/scan require explicit consent, scanning returns a short-lived server-side `scanId`, and import trusts only that preview record. Opaque transcript/project ids and redaction-before-persistence keep raw paths and secrets out of the UI, Git, SQLite, SSE, and error responses.

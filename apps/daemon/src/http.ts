@@ -104,6 +104,7 @@ import {
 import { EvolutionNotFoundError, type EvolutionService } from "./evolution.ts";
 import type { DreamService } from "./dream.ts";
 import {
+  HistoryConsentRequiredError,
   HistoryImportRejectedError,
   HistoryRootUnavailableError,
   HistoryScanDisabledError,
@@ -256,6 +257,9 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     }
     if (error instanceof HistoryScanDisabledError) {
       return jsonError(c, 403, "history_scan_disabled", error.message);
+    }
+    if (error instanceof HistoryConsentRequiredError) {
+      return jsonError(c, 403, "history_consent_required", error.message);
     }
     if (error instanceof HistoryRootUnavailableError) {
       return jsonError(c, 404, "history_root_unavailable", error.message);
@@ -1266,7 +1270,11 @@ export function createHttpApp(deps: HttpDependencies): Hono {
         "Query parameter `source` must be claude or codex",
       );
     }
-    return c.json({ catalog: await deps.onboarding.catalog(parsedSource.data) });
+    // Consent is a first-class query parameter, not merely a UI checkbox.
+    const consent = c.req.query("consent") === "true";
+    return c.json({
+      catalog: await deps.onboarding.catalog(parsedSource.data, consent),
+    });
   });
 
   // Reads and redacts ONLY the transcripts named in the body.
@@ -1282,7 +1290,7 @@ export function createHttpApp(deps: HttpDependencies): Hono {
     if (unauthorized !== null) return unauthorized;
     const parsed = await readJson(c, historyImportInputSchema);
     if (!parsed.ok) return parsed.response;
-    return c.json(await deps.onboarding.import(parsed.data.candidates));
+    return c.json(await deps.onboarding.import(parsed.data));
   });
 
   app.get("/api/missions/:missionId/events", async (c) => {

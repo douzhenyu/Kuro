@@ -357,6 +357,10 @@ export class EvolutionService {
         includedRuleIds: [],
         lesson: delta.content ?? delta.target ?? title,
         quote: delta.target ?? delta.content ?? title,
+        redactions: commit.redactions,
+        historySource: commit.historySource,
+        historyProject: commit.historyProject,
+        historyTranscript: commit.historyTranscript,
       },
       diffLines: diffLinesFromPatch(patch),
       tokenDelta: 0,
@@ -462,11 +466,21 @@ export class EvolutionService {
         ? habits.find((habit) => habit.id === evolution.targetId)
         : agents.find((agent) => agent.id === evolution.targetId);
     const friction = evolution.evidence.frictionIds
-      .map((id) => this.store.getFriction(evolution.missionId, id))
+      .map(
+        (id) =>
+          this.store.getFriction(evolution.missionId, id) ??
+          // Dream/onboarding evidence legitimately spans several Missions, so
+          // a global id lookup is the authoritative fallback.
+          this.store.findFriction(id),
+      )
       .filter((record): record is FrictionRecord => record !== null);
     const snapshots: EvolutionSnapshotAttribution[] =
       evolution.evidence.contextSnapshotIds
-        .map((id) => this.store.getContextSnapshot(evolution.missionId, id))
+        .map(
+          (id) =>
+            this.store.getContextSnapshot(evolution.missionId, id) ??
+            this.store.findContextSnapshot(id),
+        )
         .filter(
           (snapshot): snapshot is ContextSnapshotRecord => snapshot !== null,
         )
@@ -537,10 +551,12 @@ export class EvolutionService {
     );
     for (const evolution of applied) {
       if (this.shuttingDown) return [];
-      // Dream consolidation and onboarding seeds are not post-Mission lessons;
-      // a later Mission's friction must never auto-revert them. Their own
-      // one-click rollback stays available in the Timeline.
-      if (evolution.origin !== "reflection") continue;
+      // An onboarding seed is a user-approved personal preference; it is never
+      // withdrawn by a later Mission's friction. Dream consolidation, by
+      // contrast, participates in ADR-0005's regression auto-rollback because
+      // it is an autonomous knowledge change attributable to later Context
+      // Snapshots that actually carried the consolidated Habit.
+      if (evolution.origin === "onboarding") continue;
       if (this.store.getEvolution(evolution.id)?.status !== "applied") continue;
       const evidence = this.findRegressionEvidence(evolution);
       if (evidence === null) continue;
@@ -1009,8 +1025,13 @@ export class EvolutionService {
    *   merely "some rule was in the Mission".
    */
   private findRegressionEvidence(evolution: EvolutionRecord): string | null {
+    // Reflection evidence is Project-scoped; Dream is global knowledge, so its
+    // regression evidence may come from any Project that later carried the
+    // consolidated Habit in a compiled Context Snapshot.
     const missions = this.store
-      .listMissions(evolution.projectId)
+      .listMissions(
+        evolution.origin === "dream" ? undefined : evolution.projectId,
+      )
       .filter(
         (mission) =>
           mission.id !== evolution.missionId &&

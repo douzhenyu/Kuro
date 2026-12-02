@@ -86,9 +86,21 @@ export const evolutionDeltaSchema = z.object({
   target: z.string().max(8000).nullable().default(null),
   /** The single new rule line an `append`/`replace` delta contributes. */
   content: z.string().max(8000).nullable().default(null),
+  /**
+   * For a `replace`/`remove` whose target text appears more than once in the
+   * document: the 1-based occurrence to edit. Dream uses this to deduplicate
+   * two identical lines inside ONE Habit without rewriting the document.
+   */
+  occurrence: z.number().int().min(1).nullable().optional(),
 });
 
-export type EvolutionDelta = z.infer<typeof evolutionDeltaSchema>;
+export interface EvolutionDelta {
+  kind: EvolutionDeltaKind;
+  target: string | null;
+  content: string | null;
+  /** Optional 1-based occurrence for a duplicated target line. */
+  occurrence?: number | null;
+}
 
 /**
  * The natural outcome signals an Evolution may be attributed to (Issue #9):
@@ -175,6 +187,8 @@ export interface EvolutionTargetDocument {
   /** Home-Repo-relative path, e.g. `habits/tdd-discipline.md`. */
   relativePath: string;
   locked: boolean;
+  /** True when Dream retired this document from active compilation. */
+  archived?: boolean;
   /** Exact on-disk Markdown. */
   raw: string;
   /** The Markdown body (everything after the frontmatter). */
@@ -666,12 +680,29 @@ const PROTECTED_RULE_PATTERNS: readonly RegExp[] = [
   /\bpush\s+(?:--force|-f)\b|\bforce[\s-]?push\b|\breset\s+--hard\b|\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bchmod\s+777\b/i,
   /\b(?:never|must\s+not|mustn'?t|do\s+not|don'?t|should\s+not|shouldn'?t|cannot|can'?t)\s+(?:ever\s+)?(?:run|delete|remove|overwrite|push|commit|merge|deploy|modify|drop|truncate|exec(?:ute)?|force)\b/i,
   /\b(?:always|must|require[sd]?)\s+(?:ask|confirm|approve|review|wait)\b/i,
+  // Editing/execution boundaries: a Dream merge must never delete a rule that
+  // says where an Agent may write or what isolation it must preserve.
+  /\b(?:restrict|limit|confine)\b[^.]{0,60}\b(?:edits?|writes?|worktree|scope|sandbox|repo(?:sitory)?)\b/i,
+  /\b(?:worktree|write\s+scope|file\s+scope|isolation)\b/i,
+  /\b(?:sandbox|permission\s+mode|allowed?\s+tools?)\b/i,
+  /(?:写入范围|工作区|沙箱|隔离|权限模式|只读)/,
   /(?:确认|批准|授权|权限|安全|护栏|破坏性|禁止|不得)/,
 ];
 
 /** True when the line is a user-protective rule an Evolution may not touch. */
 export function isUserProtectiveRuleLine(line: string): boolean {
   return PROTECTED_RULE_PATTERNS.some((pattern) => pattern.test(line));
+}
+
+/** How many lines in a Markdown body match a rule text exactly (normalized). */
+export function countRuleOccurrences(body: string, text: string): number {
+  return matchingLineIndexes(bodyLines(body), text).length;
+}
+
+/** The exact lines in a Markdown body that match a rule text (normalized). */
+export function matchingRuleLines(body: string, text: string): string[] {
+  const lines = bodyLines(body);
+  return matchingLineIndexes(lines, text).map((index) => lines[index]!);
 }
 
 // Internal alias: the guardrail code reads as prose with the short name.
@@ -993,13 +1024,20 @@ export function evaluateEvolutionGuardrails(input: {
       });
     }
   } else {
-    const matches = matchingLineIndexes(lines, targetText);
+    const allMatches = matchingLineIndexes(lines, targetText);
+    const occurrence = delta.occurrence ?? null;
+    const selected =
+      occurrence === null
+        ? allMatches
+        : occurrence >= 1 && occurrence <= allMatches.length
+          ? [allMatches[occurrence - 1]!]
+          : [];
     // Deleting or rewriting an EXISTING user-protective rule is refused: the
     // content-level scan above only sees what the delta ADDS, and a `remove`
     // adds nothing at all.
-    const matchedLine = matches.length === 1 ? lines[matches[0]!]! : null;
+    const matchedLine = selected.length === 1 ? lines[selected[0]!]! : null;
     if (matchedLine !== null) {
-      const sectionHeading = enclosingSectionHeading(lines, matches[0]!);
+      const sectionHeading = enclosingSectionHeading(lines, selected[0]!);
       const sectionHeadingIsProtected =
         sectionHeading !== null && SAFETY_SECTION_HEADING.test(sectionHeading);
       if (isProtectedRuleLine(matchedLine) || sectionHeadingIsProtected) {
@@ -1023,15 +1061,17 @@ export function evaluateEvolutionGuardrails(input: {
         });
       }
     }
-    if (matches.length === 0) {
+    if (selected.length === 0) {
       violations.push({
         code: "delta_target_missing",
-        message: `No line in "${target.title}" matches the exact text this delta targets`,
+        message: `No line in "${target.title}" matches the exact text this delta targets${
+          occurrence !== null ? ` at occurrence ${occurrence}` : ""
+        }`,
       });
-    } else if (matches.length > 1) {
+    } else if (occurrence === null && allMatches.length > 1) {
       violations.push({
         code: "delta_target_ambiguous",
-        message: `The targeted text appears ${matches.length} times in "${target.title}"; name a unique line`,
+        message: `The targeted text appears ${allMatches.length} times in "${target.title}"; name a unique line or an occurrence`,
       });
     } else if (
       delta.kind === "replace" &&
@@ -1068,9 +1108,15 @@ function retainedNonEmptyLines(
   delta: EvolutionDelta,
   targetText: string,
 ): number {
+  const allMatches = matchingLineIndexes(lines, targetText);
+  const occurrence = delta.occurrence ?? null;
   const removed =
     delta.kind === "remove"
-      ? new Set(matchingLineIndexes(lines, targetText))
+      ? new Set(
+          occurrence === null
+            ? allMatches
+            : allMatches.slice(occurrence - 1, occurrence),
+        )
       : new Set<number>();
   let retained = 0;
   for (const [index, line] of lines.entries()) {
@@ -1169,7 +1215,12 @@ export function planEvolutionDelta(input: {
     addedLines = 1;
     diffLines.push({ type: "add", text: written });
   } else {
-    const index = matchingLineIndexes(lines, targetText)[0]!;
+    const allMatches = matchingLineIndexes(lines, targetText);
+    const occurrence = delta.occurrence ?? null;
+    const index =
+      occurrence === null
+        ? allMatches[0]!
+        : allMatches[occurrence - 1]!;
     const existing = lines[index]!;
     const removed = existing.trim();
     diffLines.push({ type: "del", text: removed });
@@ -1235,6 +1286,12 @@ export interface EvolutionEvidence {
   lesson: string;
   /** The friction message (or outcome note) the timeline shows as the trigger. */
   quote: string;
+  /** Redaction categories applied to an onboarding seed before persistence. */
+  redactions?: string[];
+  /** Local history attribution for an onboarding seed (redacted display values). */
+  historySource?: string | null;
+  historyProject?: string | null;
+  historyTranscript?: string | null;
 }
 
 export const evolutionEvidenceSchema = z.object({
@@ -1248,6 +1305,10 @@ export const evolutionEvidenceSchema = z.object({
   includedRuleIds: z.array(z.string()),
   lesson: z.string().min(1),
   quote: z.string(),
+  redactions: z.array(z.string()).default([]),
+  historySource: z.string().nullable().default(null),
+  historyProject: z.string().nullable().default(null),
+  historyTranscript: z.string().nullable().default(null),
 });
 
 /**

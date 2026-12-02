@@ -61,8 +61,11 @@ import type {
 import {
   evaluateAuthorityGate,
   EvolutionGuardrailError,
+  isUserProtectiveRuleLine,
+  matchingRuleLines,
   MAX_EVOLUTION_RULE_LENGTH,
   planEvolutionDelta,
+  redactSensitiveText,
 } from "@kuro/core";
 import { parseDocument, parseMarkdownFrontmatter, serializeDocument } from "./documents.ts";
 import { InvalidDocumentError } from "./documents.ts";
@@ -466,12 +469,18 @@ function seedHabitCommitMessage(
   input: SeedHabitInput,
   relativePath: string,
 ): string {
-  const subject = commitTrailerValue(`Habit: ${input.title}`).slice(0, 160);
+  const safeTitle = redactSensitiveText(input.title).text;
+  const safeRule = redactSensitiveText(input.rule).text;
+  const safeSource = redactSensitiveText(input.source).text;
+  const safeProject = redactSensitiveText(input.projectId).text;
+  const safeTranscript = redactSensitiveText(input.transcriptId).text;
+  const safeCandidate = redactSensitiveText(input.candidateId).text;
+  const subject = commitTrailerValue(`Habit: ${safeTitle}`).slice(0, 160);
   return [
     `evolution(habit): ${subject}`,
     "",
-    `Onboarding seed from local ${commitTrailerValue(input.source)} history (${relativePath}).`,
-    `Candidate ${commitTrailerValue(input.candidateId)} from transcript ${commitTrailerValue(input.transcriptId)}.`,
+    `Onboarding seed from local ${commitTrailerValue(safeSource)} history (${relativePath}).`,
+    `Candidate ${commitTrailerValue(safeCandidate)} from transcript ${commitTrailerValue(safeTranscript)}.`,
     "",
     `Kuro-Evolution-Id: ${commitTrailerValue(input.evolutionId)}`,
     `Kuro-Evolution-Mission: onboarding`,
@@ -484,10 +493,46 @@ function seedHabitCommitMessage(
     `Kuro-Evolution-Origin: onboarding`,
     `Kuro-Evolution-Action: seed`,
     `Kuro-Evolution-Applied-At: ${commitTrailerValue(input.appliedAt)}`,
-    `Kuro-Evolution-Rule: ${commitTrailerValue(input.rule)}`,
-    `Kuro-Evolution-History-Source: ${commitTrailerValue(input.source)}`,
-    `Kuro-Evolution-History-Project: ${commitTrailerValue(input.projectId)}`,
+    `Kuro-Evolution-Rule: ${commitTrailerValue(safeRule)}`,
+    `Kuro-Evolution-History-Source: ${commitTrailerValue(safeSource)}`,
+    `Kuro-Evolution-History-Project: ${commitTrailerValue(safeProject)}`,
+    `Kuro-Evolution-History-Transcript: ${commitTrailerValue(safeTranscript)}`,
     `Kuro-Evolution-Redactions: ${commitTrailerValue(input.redactions.join(",") || "none")}`,
+  ].join("\n");
+}
+
+/** The commit message of one whole-document Dream archive. */
+function archiveHabitCommitMessage(
+  input: ArchiveHabitInput,
+  target: EvolutionTargetDocument,
+): string {
+  const subject = commitTrailerValue(input.title);
+  return [
+    `evolution(habit): ${subject}`,
+    "",
+    `Dream ${input.action} archived ${target.relativePath} (${target.title}).`,
+    "",
+    `Kuro-Evolution-Id: ${commitTrailerValue(input.evolutionId)}`,
+    `Kuro-Evolution-Mission: dream`,
+    `Kuro-Evolution-Project: global`,
+    `Kuro-Evolution-Title: ${subject}`,
+    `Kuro-Evolution-Target: ${commitTrailerValue(`habit:${target.id}`)}`,
+    `Kuro-Evolution-Signal: idle-dream`,
+    `Kuro-Evolution-Origin: dream`,
+    `Kuro-Evolution-Action: ${commitTrailerValue(input.action)}`,
+    `Kuro-Evolution-Applied-At: ${commitTrailerValue(input.appliedAt)}`,
+    `Kuro-Evolution-Rule: ${commitTrailerValue(input.ruleText)}`,
+    `Kuro-Evolution-Archived: true`,
+    ...(input.frictionIds.length > 0
+      ? [
+          `Kuro-Evolution-Friction: ${commitTrailerValue(input.frictionIds.join(","))}`,
+        ]
+      : []),
+    ...(input.contextSnapshotIds.length > 0
+      ? [
+          `Kuro-Evolution-Snapshots: ${commitTrailerValue(input.contextSnapshotIds.join(","))}`,
+        ]
+      : []),
   ].join("\n");
 }
 
@@ -831,6 +876,15 @@ export interface ApplyEvolutionInput {
   authorityImpact?: EvolutionAuthorityImpact;
   frictionIds: readonly string[];
   contextSnapshotIds: readonly string[];
+  /**
+   * Dream only: the partner rule that must still exist inside the write lock
+   * before the losing rule is removed.
+   */
+  keptRule?: {
+    targetKind: "habit";
+    targetId: string;
+    text: string;
+  } | null;
 }
 
 export interface ApplyEvolutionResult {
@@ -855,6 +909,30 @@ export interface RevertEvolutionResult {
   baseCommit: string;
   /** The revert commit Git created. */
   commitHash: string;
+}
+
+/** One whole-document consolidation archive (single-rule Habit). */
+export interface ArchiveHabitInput {
+  evolutionId: string;
+  habitId: string;
+  action: "merge" | "resolve-conflict" | "archive";
+  title: string;
+  appliedAt: string;
+  ruleText: string;
+  keptRule?: {
+    targetKind: "habit";
+    targetId: string;
+    text: string;
+  } | null;
+  frictionIds: readonly string[];
+  contextSnapshotIds: readonly string[];
+}
+
+export interface ArchiveHabitResult {
+  baseCommit: string;
+  commitHash: string;
+  relativePath: string;
+  habit: HabitDocument;
 }
 
 /** One onboarding-seeded Habit: a NEW document created from a redacted finding. */
@@ -1726,6 +1804,87 @@ export class HomeRepo {
   }
 
   /**
+   * Archives ONE whole Habit document (`archived: true`) for a Dream action.
+   * This is how a SINGLE-RULE Habit is consolidated without violating the
+   * "never leave the body empty" invariant: the body stays intact, the Context
+   * Compiler ignores the document, and `git revert` restores `archived: false`.
+   */
+  async archiveHabit(input: ArchiveHabitInput): Promise<ArchiveHabitResult> {
+    return this.enqueueWrite(() => this.archiveHabitUnlocked(input));
+  }
+
+  private async archiveHabitUnlocked(
+    input: ArchiveHabitInput,
+  ): Promise<ArchiveHabitResult> {
+    const target = await this.readEvolutionTarget("habit", input.habitId);
+    if (!target) {
+      throw new EvolutionTargetNotFoundError("habit", input.habitId);
+    }
+    if (target.locked || target.archived === true) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "locked_target",
+          message: `"${target.title}" is locked or already archived; Dream may never touch it`,
+        },
+      ]);
+    }
+    await this.assertPathClean(target.relativePath);
+    this.assertDreamLinesSafe(target, input.ruleText);
+    // A whole-document archive must not retire a document that also carries a
+    // user-protective rule, even if the targeted rule itself is benign.
+    for (const line of target.body.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0 || /^#{1,6}\s+/.test(trimmed)) continue;
+      this.assertDreamLinesSafe(target, trimmed);
+    }
+    if (input.keptRule !== null && input.keptRule !== undefined) {
+      await this.assertKeptRuleStillExists(input.keptRule, target);
+    }
+    const filePath = path.join(this.path, ...target.relativePath.split("/"));
+    const content = withFrontmatterValues(filePath, target.raw, {
+      archived: true,
+    });
+    assertAssembledDocument(filePath, content, habitFrontmatterSchema);
+    const baseCommit = await gitHead(this.path);
+    await this.transact(
+      [{ kind: "write", relativePath: target.relativePath, content }],
+      archiveHabitCommitMessage(input, target),
+    );
+    const commitHash = await gitHead(this.path);
+    if (commitHash === null || commitHash === baseCommit) {
+      throw new Error(
+        `Archived Habit commit did not change the Home Repo HEAD (${target.relativePath})`,
+      );
+    }
+    const documents = await this.readDocumentFiles(
+      "habits",
+      habitFrontmatterSchema,
+    );
+    const document = documents.find(
+      (entry) => entry.relativePath === target.relativePath,
+    );
+    return {
+      baseCommit: baseCommit ?? commitHash,
+      commitHash,
+      relativePath: target.relativePath,
+      habit: {
+        ...(document?.data ?? {
+          id: target.id,
+          title: target.title,
+          scope: "global" as const,
+          priority: "normal" as const,
+          locked: false,
+          archived: true,
+          tags: [],
+        }),
+        body: document?.body ?? target.body,
+        rawMarkdown: document?.raw ?? content,
+        revision: contentRevision(document?.raw ?? content),
+      },
+    };
+  }
+
+  /**
    * Creates ONE new Habit document from an explicitly selected onboarding
    * finding and commits it atomically. The same guardrail boundary as an
    * Evolution applies: a rule that escalates permissions or weakens oversight
@@ -1746,7 +1905,20 @@ export class HomeRepo {
     if (habitId.length === 0) {
       throw new Error("A seeded Habit needs a non-empty document id");
     }
-    const rule = input.rule.trim();
+    // The write boundary redacts client/transcript-derived strings itself: a
+    // caller that bypassed the onboarding service still cannot persist a secret.
+    const titleRedaction = redactSensitiveText(input.title.trim());
+    const ruleRedaction = redactSensitiveText(input.rule.trim());
+    if (ruleRedaction.text !== input.rule.trim()) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "safety_guardrail",
+          message:
+            "A seeded Habit rule still contains sensitive content; nothing was written",
+        },
+      ]);
+    }
+    const rule = ruleRedaction.text;
     if (rule.length === 0 || rule.length > MAX_EVOLUTION_RULE_LENGTH) {
       throw new EvolutionGuardrailError([
         {
@@ -1784,10 +1956,11 @@ export class HomeRepo {
     }
     const frontmatter: HabitFrontmatter = {
       id: habitId,
-      title: input.title.trim().slice(0, MAX_DOCUMENT_NAME_LENGTH),
+      title: titleRedaction.text.slice(0, MAX_DOCUMENT_NAME_LENGTH),
       scope,
       priority: input.priority ?? "normal",
       locked: input.locked ?? false,
+      archived: false,
       tags: [...new Set(input.tags ?? [])].slice(0, 8),
     };
     const content = serializeDocument(
@@ -2111,6 +2284,10 @@ export class HomeRepo {
       id,
       relativePath: document.relativePath,
       locked: document.data.locked,
+      archived:
+        kind === "habit"
+          ? (document.data as HabitFrontmatter).archived
+          : false,
       raw: document.raw,
       body: document.body,
       title,
@@ -2144,6 +2321,17 @@ export class HomeRepo {
         : {}),
     });
     if (!plan.ok) throw new EvolutionGuardrailError(plan.violations);
+    // Defence in depth for Dream: the shared protective classifier and the
+    // kept-rule proof run again inside the Home Repo write lock, even though the
+    // planner already applied them.
+    if (input.origin === "dream") {
+      if (input.delta.kind !== "append") {
+        this.assertDreamLinesSafe(target, input.delta.target ?? "");
+      }
+      if (input.keptRule !== null && input.keptRule !== undefined) {
+        await this.assertKeptRuleStillExists(input.keptRule, target);
+      }
+    }
 
     const content = replaceDocumentBody(target.raw, plan.body);
     const filePath = path.join(this.path, ...target.relativePath.split("/"));
@@ -2173,6 +2361,81 @@ export class HomeRepo {
       diffLines: plan.diffLines,
       tokenDelta: plan.tokenDelta,
     };
+  }
+
+  /**
+   * Refuses a Dream removal/archive when ANY matched line is a user-protective
+   * rule. The planner filters these too, but the write boundary is the last
+   * authority (ADR-0005): an unlocked safety rule is still immutable.
+   */
+  private assertDreamLinesSafe(
+    target: EvolutionTargetDocument,
+    ruleText: string,
+  ): void {
+    const matched = matchingRuleLines(target.body, ruleText);
+    if (matched.length === 0) return;
+    for (const line of matched) {
+      if (isUserProtectiveRuleLine(line)) {
+        throw new EvolutionGuardrailError([
+          {
+            code: "safety_guardrail",
+            message:
+              "Dream may never delete or rewrite a user-protective rule, even when it is unlocked",
+          },
+        ]);
+      }
+      const gate = evaluateAuthorityGate(line);
+      if (gate.permissionEscalation || gate.safetyGuardrail) {
+        throw new EvolutionGuardrailError([
+          {
+            code: gate.permissionEscalation
+              ? "permission_escalation"
+              : "safety_guardrail",
+            message:
+              "Dream may never withdraw a rule that protects the approval, permission, or safety boundary",
+          },
+        ]);
+      }
+    }
+  }
+
+  /** Verifies the kept partner document/rule still exists inside the write lock. */
+  private async assertKeptRuleStillExists(
+    keptRule: { targetKind: "habit"; targetId: string; text: string },
+    losingTarget: EvolutionTargetDocument,
+  ): Promise<void> {
+    const kept = await this.readEvolutionTarget(
+      keptRule.targetKind,
+      keptRule.targetId,
+    );
+    if (!kept) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "delta_target_missing",
+          message: `The surviving rule's document ${keptRule.targetId} no longer exists; Dream refuses to delete knowledge`,
+        },
+      ]);
+    }
+    if (kept.locked || kept.archived === true) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "locked_target",
+          message: `The surviving document ${keptRule.targetId} is locked or archived; Dream refuses to delete knowledge`,
+        },
+      ]);
+    }
+    const occurrences = matchingRuleLines(kept.body, keptRule.text).length;
+    const minimum = kept.relativePath === losingTarget.relativePath ? 2 : 1;
+    if (occurrences < minimum) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "delta_target_missing",
+          message: `The surviving rule is no longer present in ${keptRule.targetId}; Dream refuses to delete the only remaining copy`,
+        },
+      ]);
+    }
+    // The partner must be committed/clean as well, not merely present on disk.
+    await this.assertPathClean(kept.relativePath);
   }
 
   private async setAgentLockedUnlocked(

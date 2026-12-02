@@ -11,6 +11,7 @@ import { canonicalPath } from "./paths.ts";
 import type {
   AgentPermissionMode,
   ChangeSetRecord,
+  ContextSnapshotMetadata,
   ContextSnapshotRecord,
   ContextSnapshotScope,
   FrictionKind,
@@ -2370,17 +2371,41 @@ export class RuntimeStore {
   }
 
   /**
-   * Every persisted Context Snapshot, oldest first. Idle `Dream` needs the whole
-   * accumulated usage history to judge which of two duplicate rules is actually
-   * delivered, so this is a single ordered read rather than N Mission queries.
+   * Every persisted Context Snapshot's METADATA, oldest first (no `prompt`).
+   * Idle `Dream` must not load megabytes of compiled prompt text on the main
+   * thread; it only needs attribution ids, budget flags, and timestamps.
    */
-  listAllContextSnapshots(): ContextSnapshotRecord[] {
+  listAllContextSnapshotMetadata(): ContextSnapshotMetadata[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM context_snapshots ORDER BY created_at, rowid",
+        `SELECT id, mission_id, scope, turn_id, worker_run_id, agent_id,
+                home_commit, included_rule_ids, excluded_rule_ids,
+                skill_versions, token_estimate, content_hash,
+                static_prefix_hash, created_at
+           FROM context_snapshots
+          ORDER BY created_at, rowid`,
       )
       .all() as unknown as ContextSnapshotRow[];
-    return rows.map(toSnapshot);
+    return rows.map((row) => {
+      const { prompt: _prompt, ...metadata } = toSnapshot(row);
+      return metadata;
+    });
+  }
+
+  /** Resolves one Friction id without knowing its Mission (Dream attribution). */
+  findFriction(frictionId: string): FrictionRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM friction_events WHERE id = ?")
+      .get(frictionId) as FrictionRow | undefined;
+    return row ? toFriction(row) : null;
+  }
+
+  /** Resolves one Context Snapshot id across Missions (Dream attribution). */
+  findContextSnapshot(snapshotId: string): ContextSnapshotRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM context_snapshots WHERE id = ?")
+      .get(snapshotId) as ContextSnapshotRow | undefined;
+    return row ? toSnapshot(row) : null;
   }
 
   createHumanIntervention(

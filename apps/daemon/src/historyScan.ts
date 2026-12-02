@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
@@ -7,12 +8,17 @@ import {
   EvolutionGuardrailError,
   extractHistoryCandidates,
   historyCandidateId,
+  MAX_IMPORT_CANDIDATES,
+  MAX_SCAN_TRANSCRIPTS,
   mergeHistoryCandidates,
   parseHistoryTranscript,
+  redactSensitiveText,
   validateImportRule,
   type EvolutionRecord,
   type HabitDocument,
+  type HistoryCandidate,
   type HistoryImportCandidate,
+  type HistoryImportInput,
   type HistoryImportResult,
   type HistoryProjectRef,
   type HistoryScanInput,
@@ -41,12 +47,21 @@ export class HistoryScanDisabledError extends Error {
   }
 }
 
+export class HistoryConsentRequiredError extends Error {
+  constructor() {
+    super(
+      "Explicit consent is required to discover or scan local history. Nothing was read.",
+    );
+    this.name = "HistoryConsentRequiredError";
+  }
+}
+
 export class HistoryRootUnavailableError extends Error {
   readonly source: HistorySource;
 
   constructor(source: HistorySource) {
     super(
-      `No local ${source} history directory was found. Nothing was scanned and nothing was written.`,
+      `No usable local ${source} history directory was found. Nothing was scanned and nothing was written.`,
     );
     this.name = "HistoryRootUnavailableError";
     this.source = source;
@@ -66,11 +81,12 @@ export class HistoryTranscriptNotAllowedError extends Error {
   readonly transcriptId: string;
 
   constructor(transcriptId: string) {
+    const safe = redactSensitiveText(transcriptId).text;
     super(
-      `Transcript is not a selectable file inside the allowed local history root: ${transcriptId}`,
+      `Transcript is not a selectable file inside the allowed local history root: ${safe}`,
     );
     this.name = "HistoryTranscriptNotAllowedError";
-    this.transcriptId = transcriptId;
+    this.transcriptId = safe;
   }
 }
 
@@ -78,9 +94,10 @@ export class HistoryImportRejectedError extends Error {
   readonly rule: string;
 
   constructor(rule: string, reason: string) {
+    const safeRule = redactSensitiveText(rule).text;
     super(`Onboarding import refused: ${reason}`);
     this.name = "HistoryImportRejectedError";
-    this.rule = rule;
+    this.rule = safeRule;
   }
 }
 
@@ -88,9 +105,7 @@ export interface HistoryScanServiceOptions {
   store: RuntimeStore;
   homeRepo: HomeRepo;
   bus: EvolutionEventBus;
-  /** Defaults to `~/.claude/projects`. */
   claudeRoot?: string;
-  /** Defaults to `~/.codex/sessions`. */
   codexRoot?: string;
   enabled?: boolean;
   now?: () => Date;
@@ -102,15 +117,35 @@ export interface HistoryScanServiceOptions {
 }
 
 const MAX_DIRECTORY_DEPTH = 6;
+/** A preview is a short-lived server-side consent record, not a persistent cache. */
+const PREVIEW_TTL_MS = 15 * 60 * 1000;
+const MAX_PREVIEWS = 20;
+
+interface ScanPreview {
+  id: string;
+  source: HistorySource;
+  createdAt: string;
+  expiresAt: string;
+  candidates: Map<string, HistoryCandidate>;
+}
+
+/** A small deterministic hash for opaque ids: no filesystem paths in the UI. */
+function opaqueId(prefix: string, value: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${prefix}-${(hash >>> 0).toString(16).padStart(8, "0")}`;
+}
 
 /**
  * Opt-in local history onboarding (Issue #10).
  *
- * The service is constructed with the local roots, but it NEVER reads them at
- * startup: `catalog()`, `scan()`, and `import()` only ever run because an
- * explicit HTTP request named the source and the transcripts. Every candidate is
- * redacted in `@kuro/core` before it can reach a response, and re-redacted at
- * import time before a Home Repo byte is written.
+ * The service holds only root paths until an explicit consenting request names
+ * a source. Discovery returns opaque metadata; a scan reads only the selected
+ * files, redacts before extraction, and returns a server-side `scanId`. Import
+ * trusts ONLY that preview record, never client-fabricated attribution.
  */
 export class HistoryScanService {
   private readonly store: RuntimeStore;
@@ -122,7 +157,12 @@ export class HistoryScanService {
   private readonly idFactory: () => string;
   private readonly maxTranscriptBytes: number;
   private readonly maxTranscripts: number;
-  private catalogCache = new Map<HistorySource, HistorySourceCatalog>();
+  private readonly catalogCache = new Map<HistorySource, HistorySourceCatalog>();
+  /** Canonical roots after rejecting a symlinked final component. */
+  private readonly resolvedRoots = new Map<HistorySource, string>();
+  /** Opaque transcript id → real path. Never leaves the Daemon. */
+  private readonly transcriptPaths = new Map<HistorySource, Map<string, string>>();
+  private readonly previews = new Map<string, ScanPreview>();
 
   constructor(options: HistoryScanServiceOptions) {
     this.store = options.store;
@@ -139,16 +179,22 @@ export class HistoryScanService {
     this.maxTranscripts = options.maxTranscripts ?? 400;
   }
 
-  /** Discovery is metadata-only and never reads a transcript's bytes. */
-  async catalog(source: HistorySource): Promise<HistorySourceCatalog> {
+  /** Discovery is metadata-only and requires explicit consent. */
+  async catalog(
+    source: HistorySource,
+    consent: boolean,
+  ): Promise<HistorySourceCatalog> {
     if (!this.enabled) throw new HistoryScanDisabledError();
+    if (!consent) throw new HistoryConsentRequiredError();
+    // Root validation runs on EVERY catalog/scan, even a cached one: a root
+    // swapped for a symlink after discovery must not stay trusted.
+    const root = await assertDirectoryRoot(this.roots[source], source);
+    this.resolvedRoots.set(source, root);
     const cached = this.catalogCache.get(source);
     if (cached !== undefined) return cached;
-    const root = this.roots[source];
-    const available = await directoryExists(root);
-    if (!available) throw new HistoryRootUnavailableError(source);
     const transcripts: HistoryTranscriptRef[] = [];
-    await this.walk(root, root, source, transcripts, 0);
+    const pathById = new Map<string, string>();
+    await this.walk(root, root, source, transcripts, pathById, 0);
     transcripts.sort(
       (left, right) =>
         right.modifiedAt.localeCompare(left.modifiedAt) ||
@@ -158,22 +204,28 @@ export class HistoryScanService {
     const projects = projectRefsFrom(limited);
     const catalog: HistorySourceCatalog = {
       source,
-      root,
+      // A display path only: never a finding or a Git/SQLite value.
+      root: redactSensitiveText(root).text,
       available: true,
       projects,
       transcripts: limited,
     };
     this.catalogCache.set(source, catalog);
+    this.transcriptPaths.set(source, pathById);
     return catalog;
   }
 
-  /**
-   * Reads and extracts the SELECTED transcripts. The scan is bounded, local, and
-   * returns only redacted candidates plus redaction notices.
-   */
+  /** Reads and extracts the SELECTED transcripts. */
   async scan(input: HistoryScanInput): Promise<HistoryScanResult> {
     if (!this.enabled) throw new HistoryScanDisabledError();
-    const catalog = await this.catalog(input.source);
+    if (input.consent !== true) throw new HistoryConsentRequiredError();
+    if (
+      (input.transcriptIds === undefined || input.transcriptIds.length === 0) &&
+      input.projectId === undefined
+    ) {
+      throw new HistorySelectionRequiredError();
+    }
+    const catalog = await this.catalog(input.source, true);
     const byId = new Map(
       catalog.transcripts.map((transcript) => [transcript.id, transcript] as const),
     );
@@ -187,26 +239,26 @@ export class HistoryScanService {
             }
             return transcript;
           })
-        : input.projectId === undefined
-          ? []
-          : catalog.transcripts.filter(
-              (transcript) => transcript.projectId === input.projectId,
-            );
+        : catalog.transcripts.filter(
+            (transcript) => transcript.projectId === input.projectId,
+          );
     if (selected.length === 0) throw new HistorySelectionRequiredError();
+    const limitedSelection = selected.slice(0, MAX_SCAN_TRANSCRIPTS);
 
-    const candidates = [];
+    const candidates: HistoryCandidate[] = [];
     const redactionCounts = new Map<string, number>();
     let scannedBytes = 0;
-    for (const transcript of selected) {
+    for (const transcript of limitedSelection) {
       const content = await this.readTranscript(transcript);
       scannedBytes += Buffer.byteLength(content, "utf8");
       const entries = parseHistoryTranscript(input.source, content);
-      const extracted = extractHistoryCandidates(entries, {
-        source: input.source,
-        projectId: transcript.projectId,
-        transcriptId: transcript.id,
-      });
-      candidates.push(...extracted);
+      candidates.push(
+        ...extractHistoryCandidates(entries, {
+          source: input.source,
+          projectId: transcript.projectId,
+          transcriptId: transcript.id,
+        }),
+      );
     }
     const merged = mergeHistoryCandidates(candidates);
     for (const candidate of merged) {
@@ -214,61 +266,96 @@ export class HistoryScanService {
         redactionCounts.set(kind, (redactionCounts.get(kind) ?? 0) + 1);
       }
     }
+    const now = this.now();
+    const scanId = this.idFactory();
+    const expiresAt = new Date(now.getTime() + PREVIEW_TTL_MS).toISOString();
+    this.prunePreviews(now.getTime());
+    this.previews.set(scanId, {
+      id: scanId,
+      source: input.source,
+      createdAt: now.toISOString(),
+      expiresAt,
+      candidates: new Map(merged.map((candidate) => [candidate.id, candidate])),
+    });
     return {
+      scanId,
+      expiresAt,
       source: input.source,
       projects: catalog.projects,
       transcripts: catalog.transcripts,
-      selectedTranscriptIds: selected.map((transcript) => transcript.id),
+      selectedTranscriptIds: limitedSelection.map((transcript) => transcript.id),
       candidates: merged,
       redactions: [...redactionCounts.entries()]
         .map(([kind, count]) => ({ kind, count }))
         .sort((left, right) => left.kind.localeCompare(right.kind)),
-      scannedTranscriptCount: selected.length,
+      scannedTranscriptCount: limitedSelection.length,
       scannedBytes,
     };
   }
 
   /**
-   * Seeds ONLY the candidates the user ticked. Every rule is re-redacted and
-   * re-checked against the authority guardrails here, so a tampered request can
-   * neither smuggle a secret nor an escalation into the Home Repo.
+   * Seeds ONLY candidates bound to a live server-side preview. Rule/title edits
+   * are allowed, but they remain bound to a real previewed candidate and are
+   * re-redacted plus authority-checked here.
    */
-  async import(
-    candidates: readonly HistoryImportCandidate[],
-  ): Promise<HistoryImportResult> {
+  async import(input: HistoryImportInput): Promise<HistoryImportResult> {
     if (!this.enabled) throw new HistoryScanDisabledError();
-    const catalogs = new Map<HistorySource, HistorySourceCatalog>();
+    if (input.consent !== true) throw new HistoryConsentRequiredError();
+    if (input.candidates.length > MAX_IMPORT_CANDIDATES) {
+      throw new HistoryImportRejectedError(
+        "",
+        `at most ${MAX_IMPORT_CANDIDATES} candidates may be imported at once`,
+      );
+    }
+    const preview = this.previews.get(input.scanId);
+    if (preview === undefined) {
+      throw new HistoryImportRejectedError(
+        "",
+        "this preview expired or was never created; run an explicit scan again",
+      );
+    }
+    if (this.now().toISOString() > preview.expiresAt) {
+      this.previews.delete(preview.id);
+      throw new HistoryImportRejectedError(
+        "",
+        "this preview expired; run an explicit scan again",
+      );
+    }
+
     const habits: HabitDocument[] = [];
     const evolutions: EvolutionRecord[] = [];
     const rejected: { rule: string; reason: string }[] = [];
 
-    for (const candidate of candidates) {
-      // Attribution must name a real selectable transcript: an arbitrary path
-      // or an invented project is refused instead of being recorded as evidence.
-      let catalog = catalogs.get(candidate.source);
-      if (catalog === undefined) {
-        catalog = await this.catalog(candidate.source);
-        catalogs.set(candidate.source, catalog);
+    for (const selection of input.candidates) {
+      const previewed = preview.candidates.get(selection.id);
+      if (previewed === undefined) {
+        throw new HistoryImportRejectedError(
+          selection.id,
+          "this candidate was not part of the previewed scan",
+        );
       }
-      const transcript = catalog.transcripts.find(
-        (entry) => entry.id === candidate.transcriptId,
-      );
-      if (
-        transcript === undefined ||
-        transcript.projectId !== candidate.projectId
-      ) {
-        throw new HistoryTranscriptNotAllowedError(candidate.transcriptId);
-      }
-
-      const validation = validateImportRule(candidate.rule);
+      const rawRule = selection.rule ?? previewed.rule;
+      const rawTitle = selection.title ?? previewed.title;
+      const validation = validateImportRule(rawRule);
       if (!validation.ok) {
         rejected.push({
-          rule: candidate.rule,
+          rule: redactSensitiveText(rawRule).text,
           reason: validation.reason ?? "the rule is not importable",
         });
         continue;
       }
-      const gate = evaluateAuthorityGate(validation.rule);
+      const titleValidation = redactSensitiveText(rawTitle);
+      const ruleRedaction = redactSensitiveText(validation.rule);
+      const quoteRedaction = redactSensitiveText(previewed.evidenceQuote);
+      const redactions = [
+        ...new Set([
+          ...previewed.redactions,
+          ...titleValidation.redactions.map((entry) => entry.kind),
+          ...ruleRedaction.redactions.map((entry) => entry.kind),
+          ...quoteRedaction.redactions.map((entry) => entry.kind),
+        ]),
+      ].sort();
+      const gate = evaluateAuthorityGate(`${titleValidation.text}\n${validation.rule}`);
       if (gate.permissionEscalation || gate.safetyGuardrail) {
         throw new EvolutionGuardrailError([
           {
@@ -284,28 +371,25 @@ export class HistoryScanService {
       const evolutionId = this.idFactory();
       const appliedAt = this.now().toISOString();
       const habitId = historyCandidateId(validation.rule);
-      const title = (candidate.title ?? validation.rule).slice(0, 120);
       let seeded;
       try {
         seeded = await this.homeRepo.seedHabit({
           evolutionId,
           habitId,
-          title,
+          title: titleValidation.text.slice(0, 120),
           rule: validation.rule,
           scope: "global",
           priority: "normal",
           locked: false,
-          tags: ["onboarding", candidate.source],
-          source: candidate.source,
-          projectId: candidate.projectId,
-          transcriptId: candidate.transcriptId,
-          candidateId: candidate.id ?? habitId,
-          redactions: [],
+          tags: ["onboarding", preview.source],
+          source: preview.source,
+          projectId: previewed.projectId,
+          transcriptId: previewed.transcriptId,
+          candidateId: previewed.id,
+          redactions,
           appliedAt,
         });
       } catch (error) {
-        // "This exact preference is already a Habit" is benign for a repeated
-        // import: it is reported, not treated as a failure of the whole batch.
         if (error instanceof HabitExistsError) {
           rejected.push({
             rule: validation.rule,
@@ -320,7 +404,6 @@ export class HistoryScanService {
       try {
         record = this.store.createEvolution({
           id: evolutionId,
-          // Onboarding is a human-approved import, not a Mission.
           missionId: "onboarding",
           projectId: "global",
           targetKind: "habit",
@@ -331,13 +414,13 @@ export class HistoryScanService {
           action: "seed",
           title: `Seed Habit: ${seeded.habit.title}`,
           signal: "onboarding-import",
-          rationale: `The user explicitly selected this finding from local ${candidate.source} history during opt-in onboarding.`,
+          rationale: `The user explicitly selected this finding from local ${preview.source} history during opt-in onboarding.`,
           delta: { kind: "append", target: null, content: validation.rule },
           baseCommit: seeded.baseCommit,
           commitHash: seeded.commitHash,
           evidence: {
             missionObjective: "Onboarding import from local history",
-            outcome: `seeded one Habit from ${candidate.source} transcript ${candidate.transcriptId}`,
+            outcome: `seeded one Habit from ${preview.source} history; redactions: ${redactions.join(", ") || "none"}`,
             signal: "onboarding-import",
             harnessId: null,
             frictionIds: [],
@@ -345,14 +428,20 @@ export class HistoryScanService {
             homeCommit: seeded.baseCommit,
             includedRuleIds: [seeded.habit.id],
             lesson: validation.rule,
-            quote: candidate.evidenceQuote ?? validation.rule,
+            quote: quoteRedaction.text,
+            redactions,
+            historySource: preview.source,
+            historyProject: previewed.projectId,
+            historyTranscript: previewed.transcriptId,
           },
-          diffLines: appliedDiffFor(validation.rule),
+          diffLines: [{ type: "add", text: validation.rule }],
           tokenDelta: 0,
           appliedAt,
         });
       } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
+        const detail = redactSensitiveText(
+          error instanceof Error ? error.message : String(error),
+        ).text;
         const rolledBack = await this.homeRepo
           .revertEvolution({
             commitHash: seeded.commitHash,
@@ -389,22 +478,60 @@ export class HistoryScanService {
     return { habits, evolutions, rejected };
   }
 
-  /** Reads one catalogued transcript after proving it still stays in its root. */
+  /** Reads one catalogued transcript with a non-following fd open (no TOCTOU). */
   private async readTranscript(
     transcript: HistoryTranscriptRef,
   ): Promise<string> {
-    const root = this.roots[transcript.source];
-    const target = path.resolve(root, ...transcript.relativePath.split("/"));
-    const info = await stat(target);
-    if (!info.isFile() || info.size > this.maxTranscriptBytes) {
+    const root =
+      this.resolvedRoots.get(transcript.source) ?? this.roots[transcript.source];
+    const relativePath = this.transcriptPaths.get(transcript.source)?.get(
+      transcript.id,
+    );
+    if (relativePath === undefined) {
       throw new HistoryTranscriptNotAllowedError(transcript.id);
     }
+    const target = path.resolve(root, ...relativePath.split("/"));
     const canonicalRoot = canonicalPath(root);
-    const canonicalTarget = canonicalPath(target);
-    if (!isPathInside(canonicalTarget, canonicalRoot)) {
+    // The parent must still resolve inside the allowed root; O_NOFOLLOW then
+    // refuses a final-component symlink swapped in after discovery.
+    const parentReal = await realpath(path.dirname(target)).catch(() => null);
+    if (parentReal === null || !isPathInside(parentReal, canonicalRoot)) {
       throw new HistoryTranscriptNotAllowedError(transcript.id);
     }
-    return readFile(canonicalTarget, "utf8");
+    let handle;
+    try {
+      handle = await open(
+        target,
+        constants.O_RDONLY | constants.O_NOFOLLOW,
+      );
+    } catch {
+      throw new HistoryTranscriptNotAllowedError(transcript.id);
+    }
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > this.maxTranscriptBytes) {
+        throw new HistoryTranscriptNotAllowedError(transcript.id);
+      }
+      return await handle.readFile("utf8");
+    } catch (error) {
+      if (error instanceof HistoryTranscriptNotAllowedError) throw error;
+      throw new HistoryTranscriptNotAllowedError(transcript.id);
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  private prunePreviews(nowMs: number): void {
+    for (const [id, preview] of this.previews) {
+      if (new Date(preview.expiresAt).getTime() <= nowMs) {
+        this.previews.delete(id);
+      }
+    }
+    while (this.previews.size >= MAX_PREVIEWS) {
+      const oldest = this.previews.keys().next().value;
+      if (oldest === undefined) break;
+      this.previews.delete(oldest);
+    }
   }
 
   private async walk(
@@ -412,6 +539,7 @@ export class HistoryScanService {
     directory: string,
     source: HistorySource,
     found: HistoryTranscriptRef[],
+    pathById: Map<string, string>,
     depth: number,
   ): Promise<void> {
     if (depth > MAX_DIRECTORY_DEPTH || found.length >= this.maxTranscripts) {
@@ -425,12 +553,11 @@ export class HistoryScanService {
     }
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
       const absolute = path.join(directory, entry.name);
-      // A symlink is never followed: the allowed root is the only writable or
-      // readable boundary this feature may ever cross.
+      // lstat via Dirent semantics: never follow a symlink out of the root.
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         if (entry.name === ".git" || entry.name === "node_modules") continue;
-        await this.walk(root, absolute, source, found, depth + 1);
+        await this.walk(root, absolute, source, found, pathById, depth + 1);
         continue;
       }
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
@@ -438,32 +565,32 @@ export class HistoryScanService {
       if (relative.startsWith("..") || path.isAbsolute(relative)) continue;
       let info;
       try {
-        info = await stat(absolute);
+        info = await lstat(absolute);
       } catch {
         continue;
       }
+      if (!info.isFile() || info.isSymbolicLink()) continue;
       if (info.size > this.maxTranscriptBytes) continue;
-      const segments = relative.split("/");
-      const projectId =
-        segments.length > 1
-          ? segments.slice(0, -1).join("/")
-          : source;
+      const directorySegments = relative.split("/").slice(0, -1);
+      const rawProject = directorySegments.length > 0
+        ? directorySegments.join("/")
+        : source;
+      const id = opaqueId("transcript", `${source}:${relative}`);
+      pathById.set(id, relative);
       found.push({
-        id: relative,
+        id,
         source,
-        projectId,
-        label: entry.name.replace(/\.jsonl$/, ""),
-        relativePath: relative,
+        projectId: opaqueId("project", `${source}:${rawProject}`),
+        projectLabel: redactSensitiveText(
+          rawProject.split("/").at(-1) ?? source,
+        ).text,
+        label: redactSensitiveText(entry.name.replace(/\.jsonl$/, "")).text,
         sizeBytes: info.size,
         modifiedAt: info.mtime.toISOString(),
       });
       if (found.length >= this.maxTranscripts) return;
     }
   }
-}
-
-function appliedDiffFor(rule: string): { type: "add"; text: string }[] {
-  return [{ type: "add", text: rule }];
 }
 
 function projectRefsFrom(
@@ -475,8 +602,7 @@ function projectRefsFrom(
     if (existing === undefined) {
       byProject.set(transcript.projectId, {
         id: transcript.projectId,
-        label:
-          transcript.projectId.split("/").at(-1) ?? transcript.projectId,
+        label: transcript.projectLabel,
         transcriptCount: 1,
         lastModifiedAt: transcript.modifiedAt,
       });
@@ -497,11 +623,29 @@ function projectRefsFrom(
   );
 }
 
-async function directoryExists(target: string): Promise<boolean> {
+/**
+ * Refuses a configured root whose FINAL component is a symlink or not a plain
+ * directory, then returns its canonical path. Ancestor symlinks (for example
+ * macOS `/var` → `/private/var`) are collapsed by `realpath`; every component
+ * at or below the canonical root is still lstat-checked during traversal, so a
+ * symlink created inside the history tree is never followed.
+ */
+async function assertDirectoryRoot(
+  root: string,
+  source: HistorySource,
+): Promise<string> {
+  let info;
   try {
-    const info = await stat(target);
-    return info.isDirectory();
+    info = await lstat(root);
   } catch {
-    return false;
+    throw new HistoryRootUnavailableError(source);
+  }
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw new HistoryRootUnavailableError(source);
+  }
+  try {
+    return await realpath(root);
+  } catch {
+    throw new HistoryRootUnavailableError(source);
   }
 }

@@ -255,7 +255,17 @@ export function EvolutionTimelineView({
             </span>
             {dream.lastRun !== null && (
               <span className="text-[#86868B]">
-                上次：{dream.lastRun.status === "skipped" ? "暂缓" : `提交 ${dream.lastRun.applied.length} 条`}
+                上次：
+                {dream.lastRun.status === "skipped"
+                  ? "暂缓"
+                  : dream.lastRun.status === "failed"
+                    ? "失败"
+                    : `提交 ${dream.lastRun.applied.length} 条`}
+              </span>
+            )}
+            {dream.lastError !== null && (
+              <span className="max-w-[280px] truncate text-[#B91C1C]" title={dream.lastError}>
+                上次失败：{dream.lastError}
               </span>
             )}
           </div>

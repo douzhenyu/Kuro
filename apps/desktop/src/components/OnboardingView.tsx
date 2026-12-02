@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -10,12 +10,14 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type {
-  HistoryCandidate,
-  HistoryImportResult,
-  HistoryScanResult,
-  HistorySource,
-  HistorySourceCatalog,
+import {
+  MAX_IMPORT_CANDIDATES,
+  MAX_SCAN_TRANSCRIPTS,
+  type HistoryCandidate,
+  type HistoryImportResult,
+  type HistoryScanResult,
+  type HistorySource,
+  type HistorySourceCatalog,
 } from "@kuro/core";
 import { KuroApiError, type KuroApiClient } from "../lib/api";
 import { cn } from "../lib/cn";
@@ -54,6 +56,11 @@ export function OnboardingView({ api }: OnboardingViewProps) {
   const [controlTokenRequired, setControlTokenRequired] = useState(false);
   const [controlToken, setControlToken] = useState("");
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  // Consent and request sequencing: a late catalog/scan response must NEVER
+  // render an importable preview after the user revoked consent.
+  const optInRef = useRef(false);
+  const catalogRequestRef = useRef(0);
+  const scanRequestRef = useRef(0);
 
   const resetScan = useCallback(() => {
     setScan(null);
@@ -63,35 +70,41 @@ export function OnboardingView({ api }: OnboardingViewProps) {
   }, []);
 
   const discover = useCallback(async () => {
-    if (!optIn) return;
+    if (!optInRef.current) return;
+    const request = ++catalogRequestRef.current;
     setCatalogLoading(true);
     setCatalogError(null);
     resetScan();
     try {
-      const next = await api.getHistoryCatalog(source);
+      const next = await api.getHistoryCatalog(source, true);
+      if (!optInRef.current || request !== catalogRequestRef.current) return;
       setCatalog(next);
       setSelectedTranscriptIds([]);
       setScanNotice(
         `只在本地发现了 ${next.transcripts.length} 份记录；尚未读取任何内容。`,
       );
     } catch (cause) {
+      if (!optInRef.current || request !== catalogRequestRef.current) return;
       setCatalog(null);
       setCatalogError(describeOnboardingError(cause));
     } finally {
-      setCatalogLoading(false);
+      if (request === catalogRequestRef.current) setCatalogLoading(false);
     }
-  }, [api, optIn, resetScan, source]);
+  }, [api, resetScan, source]);
 
   const runScan = useCallback(async () => {
-    if (!optIn || selectedTranscriptIds.length === 0) return;
+    if (!optInRef.current || selectedTranscriptIds.length === 0) return;
+    const request = ++scanRequestRef.current;
     setScanLoading(true);
     setScanError(null);
     resetScan();
     try {
       const result = await api.scanHistory({
         source,
-        transcriptIds: selectedTranscriptIds,
+        consent: true,
+        transcriptIds: selectedTranscriptIds.slice(0, MAX_SCAN_TRANSCRIPTS),
       });
+      if (!optInRef.current || request !== scanRequestRef.current) return;
       setScan(result);
       // Nothing is selected for import by default: seeding a Habit is an
       // explicit act, not a side effect of previewing findings.
@@ -100,14 +113,15 @@ export function OnboardingView({ api }: OnboardingViewProps) {
         `已在本机解析 ${result.scannedTranscriptCount} 份记录，${result.redactions.length > 0 ? "并完成敏感内容脱敏" : "未发现敏感内容"}。`,
       );
     } catch (cause) {
+      if (!optInRef.current || request !== scanRequestRef.current) return;
       setScanError(describeOnboardingError(cause));
     } finally {
-      setScanLoading(false);
+      if (request === scanRequestRef.current) setScanLoading(false);
     }
-  }, [api, optIn, resetScan, selectedTranscriptIds, source]);
+  }, [api, resetScan, selectedTranscriptIds, source]);
 
   const runImport = useCallback(async () => {
-    if (scan === null) return;
+    if (scan === null || !optInRef.current) return;
     const chosen = scan.candidates.filter((candidate) =>
       selectedCandidateIds.includes(candidate.id),
     );
@@ -115,18 +129,16 @@ export function OnboardingView({ api }: OnboardingViewProps) {
     setImporting(true);
     setImportError(null);
     try {
-      const result = await api.importHistoryCandidates(
-        chosen.map((candidate) => ({
+      const result = await api.importHistoryCandidates({
+        scanId: scan.scanId,
+        consent: true,
+        candidates: chosen.slice(0, MAX_IMPORT_CANDIDATES).map((candidate) => ({
           id: candidate.id,
           rule: candidate.rule,
           title: candidate.title,
-          source: candidate.source,
-          projectId: candidate.projectId,
-          transcriptId: candidate.transcriptId,
-          evidenceQuote: candidate.evidenceQuote,
-          occurrences: candidate.occurrences,
         })),
-      );
+      });
+      if (!optInRef.current) return;
       setImportResult(result);
       setControlTokenRequired(false);
     } catch (cause) {
@@ -150,20 +162,42 @@ export function OnboardingView({ api }: OnboardingViewProps) {
     await runImport();
   }, [api, controlToken, runImport]);
 
+  const revokeConsent = useCallback(() => {
+    optInRef.current = false;
+    catalogRequestRef.current += 1;
+    scanRequestRef.current += 1;
+    setCatalog(null);
+    setSelectedTranscriptIds([]);
+    resetScan();
+    setScanError(null);
+    setCatalogError(null);
+    setScanNotice("已撤销同意：任何仍在进行中的发现/扫描响应都会被忽略。");
+  }, [resetScan]);
+
   const toggleTranscript = (id: string) => {
-    setSelectedTranscriptIds((current) =>
-      current.includes(id)
-        ? current.filter((entry) => entry !== id)
-        : [...current, id],
-    );
+    setSelectedTranscriptIds((current) => {
+      if (current.includes(id)) {
+        return current.filter((entry) => entry !== id);
+      }
+      if (current.length >= MAX_SCAN_TRANSCRIPTS) {
+        setScanNotice(`最多选择 ${MAX_SCAN_TRANSCRIPTS} 份记录。`);
+        return current;
+      }
+      return [...current, id];
+    });
   };
 
   const toggleCandidate = (id: string) => {
-    setSelectedCandidateIds((current) =>
-      current.includes(id)
-        ? current.filter((entry) => entry !== id)
-        : [...current, id],
-    );
+    setSelectedCandidateIds((current) => {
+      if (current.includes(id)) {
+        return current.filter((entry) => entry !== id);
+      }
+      if (current.length >= MAX_IMPORT_CANDIDATES) {
+        setScanNotice(`一次最多导入 ${MAX_IMPORT_CANDIDATES} 条候选。`);
+        return current;
+      }
+      return [...current, id];
+    });
   };
 
   return (
@@ -205,10 +239,9 @@ export function OnboardingView({ api }: OnboardingViewProps) {
                   checked={optIn}
                   onChange={(event) => {
                     setOptIn(event.target.checked);
+                    optInRef.current = event.target.checked;
                     if (!event.target.checked) {
-                      setCatalog(null);
-                      setSelectedTranscriptIds([]);
-                      resetScan();
+                      revokeConsent();
                     }
                   }}
                   className="mt-0.5 h-4 w-4"
@@ -236,6 +269,8 @@ export function OnboardingView({ api }: OnboardingViewProps) {
                   type="button"
                   disabled={!optIn}
                   onClick={() => {
+                    catalogRequestRef.current += 1;
+                    scanRequestRef.current += 1;
                     setSource(entry);
                     setCatalog(null);
                     setSelectedTranscriptIds([]);
@@ -292,7 +327,11 @@ export function OnboardingView({ api }: OnboardingViewProps) {
                   const projectTranscripts = catalog.transcripts.filter(
                     (transcript) => transcript.projectId === project.id,
                   );
-                  const allSelected = projectTranscripts.every((transcript) =>
+                  const projectCapped = projectTranscripts.slice(
+                    0,
+                    MAX_SCAN_TRANSCRIPTS,
+                  );
+                  const allSelected = projectCapped.every((transcript) =>
                     selectedTranscriptIds.includes(transcript.id),
                   );
                   return (
@@ -308,23 +347,28 @@ export function OnboardingView({ api }: OnboardingViewProps) {
                           type="button"
                           data-project-id={project.id}
                           onClick={() =>
-                            setSelectedTranscriptIds((current) =>
-                              allSelected
-                                ? current.filter(
-                                    (id) =>
-                                      !projectTranscripts.some(
-                                        (transcript) => transcript.id === id,
-                                      ),
-                                  )
-                                : [
-                                    ...new Set([
-                                      ...current,
-                                      ...projectTranscripts.map(
-                                        (transcript) => transcript.id,
-                                      ),
-                                    ]),
-                                  ],
-                            )
+                            setSelectedTranscriptIds((current) => {
+                              if (allSelected) {
+                                return current.filter(
+                                  (id) =>
+                                    !projectTranscripts.some(
+                                      (transcript) => transcript.id === id,
+                                    ),
+                                );
+                              }
+                              const remaining =
+                                MAX_SCAN_TRANSCRIPTS - current.length;
+                              const additions = projectCapped
+                                .map((transcript) => transcript.id)
+                                .filter((id) => !current.includes(id))
+                                .slice(0, Math.max(0, remaining));
+                              if (additions.length < projectTranscripts.length) {
+                                setScanNotice(
+                                  `最多选择 ${MAX_SCAN_TRANSCRIPTS} 份记录，已截断。`,
+                                );
+                              }
+                              return [...current, ...additions];
+                            })
                           }
                           className="shrink-0 text-[10.5px] text-[#6E6E73] underline decoration-[#D4D4D0] underline-offset-2 hover:text-[#1D1D1F]"
                         >
@@ -381,14 +425,21 @@ export function OnboardingView({ api }: OnboardingViewProps) {
                   type="button"
                   onClick={() =>
                     setSelectedTranscriptIds(
-                      selectedTranscriptIds.length === catalog.transcripts.length
+                      selectedTranscriptIds.length ===
+                        Math.min(
+                          catalog.transcripts.length,
+                          MAX_SCAN_TRANSCRIPTS,
+                        )
                         ? []
-                        : catalog.transcripts.map((transcript) => transcript.id),
+                        : catalog.transcripts
+                            .map((transcript) => transcript.id)
+                            .slice(0, MAX_SCAN_TRANSCRIPTS),
                     )
                   }
                   className="text-[11.5px] text-[#6E6E73] underline decoration-[#D4D4D0] underline-offset-2 hover:text-[#1D1D1F]"
                 >
-                  {selectedTranscriptIds.length === catalog.transcripts.length
+                  {selectedTranscriptIds.length ===
+                  Math.min(catalog.transcripts.length, MAX_SCAN_TRANSCRIPTS)
                     ? "清空选择"
                     : "全选"}
                 </button>

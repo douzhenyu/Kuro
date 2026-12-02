@@ -216,12 +216,15 @@ export interface KuroApiClient {
   // Opt-in local history-scan onboarding
   // -------------------------------------------------------------------------
   /** Discovery only: metadata, never transcript content. */
-  getHistoryCatalog(source: HistorySource): Promise<HistorySourceCatalog>;
+  getHistoryCatalog(
+    source: HistorySource,
+    consent: boolean,
+  ): Promise<HistorySourceCatalog>;
   /** Reads and redacts ONLY the selected transcripts. */
   scanHistory(input: HistoryScanInput): Promise<HistoryScanResult>;
   /** Seeds the explicitly selected candidates into the Home Repo. */
   importHistoryCandidates(
-    candidates: HistoryImportInput["candidates"],
+    input: HistoryImportInput,
   ): Promise<HistoryImportResult>;
 
   // -------------------------------------------------------------------------
@@ -642,9 +645,9 @@ export function createKuroApiClient(
     // -----------------------------------------------------------------------
     // Opt-in local history-scan onboarding
     // -----------------------------------------------------------------------
-    async getHistoryCatalog(source) {
+    async getHistoryCatalog(source, consent) {
       const body = await request<{ catalog: HistorySourceCatalog }>(
-        `/api/onboarding/history?source=${encodeURIComponent(source)}`,
+        `/api/onboarding/history?source=${encodeURIComponent(source)}&consent=${consent ? "true" : "false"}`,
       );
       return body.catalog;
     },
@@ -655,10 +658,10 @@ export function createKuroApiClient(
       );
       return body.scan;
     },
-    async importHistoryCandidates(candidates) {
+    async importHistoryCandidates(input) {
       return request<HistoryImportResult>(
         "/api/onboarding/history/import",
-        { method: "POST", body: JSON.stringify({ candidates }) },
+        { method: "POST", body: JSON.stringify(input) },
         { control: true },
       );
     },

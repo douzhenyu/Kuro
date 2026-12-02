@@ -25,15 +25,20 @@ export type HistorySource = (typeof HISTORY_SOURCES)[number];
 
 export const historySourceSchema = z.enum(HISTORY_SOURCES);
 
+/** Exact API limits shared by the Daemon, the Desktop, and the validation schemas. */
+export const MAX_SCAN_TRANSCRIPTS = 50;
+export const MAX_IMPORT_CANDIDATES = 25;
+
 /** One discovered local transcript file (metadata only, never its content). */
 export interface HistoryTranscriptRef {
+  /** Opaque server-generated id; never a raw filesystem path. */
   id: string;
   source: HistorySource;
   projectId: string;
-  /** Human label shown in the picker (a file stem, never an absolute path). */
+  /** Redacted human label for the project folder. */
+  projectLabel: string;
+  /** Human label shown in the picker (redacted, never an absolute path). */
   label: string;
-  /** Root-relative path; the Daemon proves it stays inside the allowed root. */
-  relativePath: string;
   sizeBytes: number;
   modifiedAt: string;
 }
@@ -84,6 +89,10 @@ export interface HistoryCandidate {
 }
 
 export interface HistoryScanResult {
+  /** Server-side preview token the import endpoint must validate. */
+  scanId: string;
+  /** The preview expires; an expired token is refused at import time. */
+  expiresAt: string;
   source: HistorySource;
   projects: HistoryProjectRef[];
   transcripts: HistoryTranscriptRef[];
@@ -102,29 +111,29 @@ export interface HistoryTranscriptEntry {
   timestamp: string | null;
 }
 
-/** Selectable transcripts; an empty selection is a validation error. */
+/** Selectable transcripts; consent and a non-empty selection are required. */
 export const historyScanInputSchema = z.object({
   source: historySourceSchema,
+  consent: z.literal(true),
   projectId: z.string().trim().min(1).max(400).optional(),
-  transcriptIds: z.array(z.string().trim().min(1).max(600)).max(50).optional(),
+  transcriptIds: z
+    .array(z.string().trim().min(1).max(600))
+    .max(MAX_SCAN_TRANSCRIPTS)
+    .optional(),
 });
 
 export type HistoryScanInput = z.infer<typeof historyScanInputSchema>;
 
 /**
- * The import body only names the candidates the user ticked. The Daemon
- * re-redacts and re-runs the authority guardrails on every rule, so a tampered
- * client cannot smuggle a secret or an escalation into the Home Repo.
+ * The import body only names PREVIEWED candidate ids and a server `scanId`.
+ * Attribution, transcript ids, and the original redacted text come from the
+ * Daemon's own scan record; the optional rule/title are user edits that are
+ * still bound to that real candidate and re-redacted plus guardrail-checked.
  */
 export const historyImportCandidateSchema = z.object({
-  id: z.string().trim().min(1).max(160).optional(),
-  rule: z.string().trim().min(1).max(500),
+  id: z.string().trim().min(1).max(160),
+  rule: z.string().trim().min(1).max(500).optional(),
   title: z.string().trim().min(1).max(160).optional(),
-  source: historySourceSchema,
-  projectId: z.string().trim().min(1).max(400),
-  transcriptId: z.string().trim().min(1).max(600),
-  evidenceQuote: z.string().max(600).optional(),
-  occurrences: z.number().int().min(1).max(10_000).optional(),
 });
 
 export type HistoryImportCandidate = z.infer<
@@ -132,7 +141,12 @@ export type HistoryImportCandidate = z.infer<
 >;
 
 export const historyImportInputSchema = z.object({
-  candidates: z.array(historyImportCandidateSchema).min(1).max(25),
+  scanId: z.string().trim().min(1).max(200),
+  consent: z.literal(true),
+  candidates: z
+    .array(historyImportCandidateSchema)
+    .min(1)
+    .max(MAX_IMPORT_CANDIDATES),
 });
 
 export type HistoryImportInput = z.infer<typeof historyImportInputSchema>;
@@ -187,9 +201,19 @@ const REDACTION_RULES: readonly RedactionRule[] = [
   },
   {
     kind: "secret-assignment",
+    // Covers JSON (`"apiKey": "…"`), YAML/TOML (`secret = '…'`), env
+    // (`DB_PASSWORD=…`), query (`?token=…`), and camelCase/snake_case keys.
     pattern:
-      /(?<![A-Za-z0-9])(password|passwd|passphrase|secret|client[_-]?secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|session[_-]?token)\b(\s*[:=]\s*)(?!\[REDACTED)("[^"\n]*"|'[^'\n]*'|[^\s,;，。]{6,})/gi,
+      /(?<![A-Za-z0-9])["']?((?:password|passwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credentials?))["']?(\s*[:=]\s*)(?!\[REDACTED)("[^"\n]*"|'[^'\n]*'|[^\s,;，。&]{6,})/gi,
     replacement: "$1$2[REDACTED:secret]",
+  },
+  {
+    kind: "json-secret",
+    // A JSON object value may contain spaces; match the quoted value so the
+    // assignment rule above cannot leave the inside of the string visible.
+    pattern:
+      /(["'](?:password|passwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credentials?)["']\s*:\s*)(["'])(?:\\.|(?!\2)[\s\S])*?\2/gi,
+    replacement: "$1[REDACTED:secret]",
   },
   {
     kind: "email",
@@ -232,10 +256,6 @@ export function redactSensitiveText(text: string): RedactionResult {
   };
 }
 
-/** True when redaction is idempotent for this text (a second pass is a no-op). */
-export function redactSensitiveTextFully(text: string): string {
-  return redactSensitiveText(text).text;
-}
 
 // ---------------------------------------------------------------------------
 // Transcript parsing

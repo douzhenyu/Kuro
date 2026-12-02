@@ -6,10 +6,16 @@ import test, { type TestContext } from "node:test";
 import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionGlobalConfig } from "framer-motion";
-import type { DreamStatus, HabitDocument } from "@kuro/core";
+import type { DreamStatus } from "@kuro/core";
 import { createDaemon, type KuroDaemon } from "../../daemon/src/daemon.ts";
-import { makeTempDir, removeDir } from "../../daemon/test/helpers.ts";
-import { EvolutionTimelineView } from "../src/components/EvolutionTimelineView.tsx";
+import { serializeDocument } from "../../daemon/src/documents.ts";
+import {
+  gitCommit,
+  makeTempDir,
+  removeDir,
+  runGit,
+} from "../../daemon/test/helpers.ts";
+import { App } from "../src/App.tsx";
 import { OnboardingView } from "../src/components/OnboardingView.tsx";
 import { createKuroApiClient, type KuroApiClient } from "../src/lib/api.ts";
 
@@ -48,6 +54,51 @@ async function waitFor(
     });
   }
   throw new Error(`Timed out waiting for ${label}`);
+}
+
+async function writeHabit(
+  homeRepoPath: string,
+  id: string,
+  body: string,
+): Promise<void> {
+  const relativePath = `habits/global/${id}.md`;
+  const target = path.join(homeRepoPath, relativePath);
+  await mkdir(path.dirname(target), { recursive: true });
+  await writeFile(
+    target,
+    serializeDocument(
+      {
+        id,
+        title: id,
+        scope: "global",
+        priority: "normal",
+        locked: false,
+        tags: ["test"],
+      },
+      body,
+    ),
+    "utf8",
+  );
+  await runGit(homeRepoPath, ["add", relativePath]);
+  await gitCommit(homeRepoPath, `test: add habit ${id}`);
+}
+
+function buttonByText(
+  container: HTMLElement,
+  text: string,
+): HTMLElement | undefined {
+  return ([...container.querySelectorAll("button")] as HTMLElement[]).find(
+    (button) => button.textContent?.trim() === text,
+  );
+}
+
+function buttonContainingText(
+  container: HTMLElement,
+  text: string,
+): HTMLElement | undefined {
+  return ([...container.querySelectorAll("button")] as HTMLElement[]).find(
+    (button) => button.textContent?.includes(text) === true,
+  );
 }
 
 function byTestId(container: HTMLElement, id: string): HTMLElement | null {
@@ -139,7 +190,7 @@ test("onboarding is opt-in and previews redacted findings before importing", asy
     "the transcript picker",
   );
   const transcriptCheckbox = view.container.querySelector(
-    'input[data-transcript-id="repo-alpha/session-1.jsonl"]',
+    "input[data-transcript-id]",
   );
   assert.ok(transcriptCheckbox !== null);
   await click(transcriptCheckbox);
@@ -184,46 +235,100 @@ test("onboarding is opt-in and previews redacted findings before importing", asy
   assert.equal(health.status, 200);
 });
 
-test("the Evolution Timeline shows Dream status and can trigger a pass", async (t) => {
-  const { daemon, api } = await setup(t);
-  const status = await api.getDreamStatus();
-  assert.equal(status.enabled, true);
-  assert.equal(status.cadence, "idle");
-
-  let triggered = 0;
-  const dream: DreamStatus = status;
-  const view = await mount(
-    createElement(EvolutionTimelineView, {
-      api,
-      evolutions: [],
-      habits: [] as HabitDocument[],
-      agents: [],
-      loading: false,
-      error: null,
-      focusedEvolutionId: null,
-      pendingEvolutionId: null,
-      onRefresh: () => undefined,
-      onRevert: () => undefined,
-      onToggleLock: () => undefined,
-      dream,
-      dreamRunning: false,
-      onRunDream: () => {
-        triggered += 1;
-        void api.runDream();
-      },
-    }),
+test("the app's Dream button hits the live API, renders the commit, and rolls it back", async (t) => {
+  const { daemon, api, url } = await setup(t);
+  // Put a real duplicate in the Home Repo so the live pass has something to do.
+  const homeRepoPath = daemon.paths.homeRepoPath;
+  await writeHabit(
+    homeRepoPath,
+    "alpha-habits",
+    "- Keep commits small.\n- Prefer early returns.",
   );
+  await writeHabit(
+    homeRepoPath,
+    "beta-habits",
+    "- Keep commits small.\n- Use named exports.",
+  );
+
+  const app = await mount(createElement(App, { api }));
+  t.after(() => app.unmount());
+  // Navigate to the Evolution Timeline through the real Sidebar.
+  await waitFor(
+    () => buttonContainingText(app.container, "Evolution Timeline") !== undefined,
+    "the Sidebar navigation",
+  );
+  await click(buttonContainingText(app.container, "Evolution Timeline"));
+  await waitFor(
+    () => byTestId(app.container, "dream-status-strip") !== null,
+    "the Dream status strip on the timeline",
+  );
+  const runButton = buttonByText(app.container, "立即整合");
+  assert.ok(runButton !== undefined);
+  await click(runButton);
+  await waitFor(
+    () => daemon.store.listEvolutions().length > 0,
+    "the live Dream pass to create a commit",
+  );
+  await waitFor(
+    () => app.container.textContent?.includes("空闲 Dream") === true,
+    "the Dream cadence badge on the commit row",
+  );
+  await waitFor(
+    () => buttonContainingText(app.container, "一键 Git Revert") !== undefined,
+    "the Dream commit detail and its rollback action",
+  );
+  await click(buttonContainingText(app.container, "一键 Git Revert"));
+  await waitFor(
+    () => daemon.store.listEvolutions()[0]?.status === "reverted",
+    "the real git revert of the Dream commit",
+  );
+  const evolutions = daemon.store.listEvolutions();
+  assert.equal(evolutions[0]?.origin, "dream");
+  assert.equal(evolutions[0]?.status, "reverted");
+});
+
+test("revoking onboarding consent discards an in-flight scan response", async (t) => {
+  const { daemon, url } = await setup(t);
+  let releaseScan: (() => void) | null = null;
+  const scanGate = new Promise<void>((resolve) => {
+    releaseScan = resolve;
+  });
+  const delayedFetch: typeof fetch = async (input, init) => {
+    const target = String(input);
+    if (target.includes("/api/onboarding/history/scan")) {
+      await scanGate;
+    }
+    return fetch(input, init);
+  };
+  const api = createKuroApiClient({
+    baseUrl: url,
+    controlToken: daemon.controlToken,
+    fetchImpl: delayedFetch,
+  });
+  const view = await mount(createElement(OnboardingView, { api }));
   t.after(() => view.unmount());
 
-  const strip = byTestId(view.container, "dream-status-strip");
-  assert.ok(strip !== null);
-  assert.ok(strip.textContent?.includes("空闲 Dream 整合"));
-  const runButton = strip.querySelector("button");
-  await click(runButton);
-  await waitFor(() => triggered === 1, "the manual Dream trigger");
+  await click(byTestId(view.container, "onboarding-optin-checkbox"));
   await waitFor(
-    () => daemon.dream.status().lastRun !== null,
-    "the Dream pass to settle",
+    () => (byTestId(view.container, "onboarding-discover") as HTMLButtonElement).disabled === false,
+    "the opt-in to enable discovery",
   );
-  assert.equal(daemon.dream.status().lastRun?.status, "completed");
+  await click(byTestId(view.container, "onboarding-discover"));
+  await waitFor(
+    () => byTestId(view.container, "onboarding-transcripts") !== null,
+    "the transcript picker",
+  );
+  await click(view.container.querySelector("input[data-transcript-id]"));
+  await click(byTestId(view.container, "onboarding-scan"));
+  // Revoke consent BEFORE the delayed scan response is allowed to return.
+  await click(byTestId(view.container, "onboarding-optin-checkbox"));
+  releaseScan?.();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  });
+  assert.equal(byTestId(view.container, "onboarding-preview"), null);
+  assert.ok(
+    view.container.textContent?.includes("已撤销同意") === true,
+    "the revocation notice is shown",
+  );
 });

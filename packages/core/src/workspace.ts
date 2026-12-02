@@ -49,6 +49,12 @@ export const habitFrontmatterSchema = z.object({
   scope: habitScopeSchema.default("global"),
   priority: habitPrioritySchema.default("normal"),
   locked: z.boolean().default(false),
+  /**
+   * A consolidated Habit that Dream retired from active compilation. The body
+   * stays intact (and `git revert` restores `archived: false`), so a single-line
+   * Habit can be archived without violating the non-empty-body invariant.
+   */
+  archived: z.boolean().default(false),
   tags: z.array(z.string().min(1)).default([]),
 });
 
