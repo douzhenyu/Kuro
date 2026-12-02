@@ -53,6 +53,13 @@ test("environment supervision flags are parsed and argv wins over them", () => {
     },
   );
 
+  // An environment-provided path is normalized to an absolute one, so every
+  // later comparison (and the shell) agrees on the same file.
+  assert.equal(
+    parseSupervisionOptions([], { KURO_READY_FILE: "relative/ready.json" }).readyFile,
+    path.resolve("relative/ready.json"),
+  );
+
   const parsed = parseSupervisionOptions(
     ["--ready-file", "relative/ready.json", "--parent-pid", "7", "--parent-poll-ms", "100"],
     { KURO_PARENT_PID: "4242", KURO_EXIT_ON_STDIN_EOF: "true" },
@@ -218,7 +225,59 @@ test("the ready handshake is published atomically, removed, and never carries th
 
   await writeFile(path.join(root, "unrelated"), "kept\n", "utf8");
   await removeReadyHandshake(readyFile);
+  // A missing handshake is not an error (shutdown is idempotent).
   await removeReadyHandshake(readyFile);
+  // Any OTHER failure is surfaced: a directory where the file should be is a
+  // real problem, not "already gone".
+  const blocked = path.join(root, "blocked");
+  await import("node:fs/promises").then((fs) => fs.mkdir(blocked));
+  await assert.rejects(removeReadyHandshake(blocked));
+
+  // The shell's private per-launch directory is removed once it is empty, so a
+  // shell killed outright does not leave one directory behind per crash.
+  const launchDir = path.join(root, "kuro-shell-1234-abc");
+  await import("node:fs/promises").then((fs) => fs.mkdir(launchDir));
+  const launchFile = path.join(launchDir, "ready.json");
+  await publishReadyHandshake(launchFile, handshake);
+  assert.equal(
+    await import("node:fs/promises").then((fs) =>
+      fs.stat(launchDir).then(
+        () => true,
+        () => false,
+      ),
+    ),
+    true,
+  );
+  await removeReadyHandshake(launchFile);
+  assert.equal(
+    await import("node:fs/promises").then((fs) =>
+      fs.stat(launchDir).then(
+        () => true,
+        () => false,
+      ),
+    ),
+    false,
+    "an empty private launch directory must not survive the handshake",
+  );
+  // A directory with anything else in it is never deleted.
+  const keptDir = path.join(root, "kuro-shell-1234-kept");
+  await import("node:fs/promises").then((fs) => fs.mkdir(keptDir));
+  await import("node:fs/promises").then((fs) =>
+    fs.writeFile(path.join(keptDir, "other"), "x"),
+  );
+  const keptFile = path.join(keptDir, "ready.json");
+  await publishReadyHandshake(keptFile, handshake);
+  await removeReadyHandshake(keptFile);
+  assert.equal(
+    await import("node:fs/promises").then((fs) =>
+      fs.stat(keptDir).then(
+        () => true,
+        () => false,
+      ),
+    ),
+    true,
+    "a non-empty handshake directory is left alone",
+  );
   assert.equal(
     await import("node:fs/promises").then((fs) =>
       fs.access(readyFile).then(

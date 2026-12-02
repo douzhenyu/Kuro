@@ -42,9 +42,12 @@ import {
   deniedHarnessReadPaths,
   isPathInside,
   resolveDaemonPaths,
+  resolveHarnessDiscoveryMode,
   type DaemonPaths,
+  type HarnessDiscoveryMode,
   RuntimeStoreIsolationError,
 } from "./paths.ts";
+import { DEFAULT_WORKER_TIMEOUT_MS } from "./attemptSettlement.ts";
 import { DaemonAlreadyRunningError, RuntimeStore } from "./store.ts";
 import {
   defaultExternalLauncher,
@@ -68,6 +71,12 @@ export interface CreateDaemonOptions {
   adapters?: readonly HarnessAdapter[];
   /** Replace host CLI discovery entirely (takes precedence over adapters). */
   discovery?: HarnessDiscovery;
+  /**
+   * `none` reports every Harness as not installed WITHOUT executing a host
+   * binary. Defaults to `KURO_HARNESS_DISCOVERY` (`local` unless it says
+   * `none`, or `KURO_SKIP_HARNESS_DISCOVERY=1` is set).
+   */
+  harnessDiscovery?: HarnessDiscoveryMode;
   /** Runtime Context Budget cap in tokens passed to the Context Compiler. */
   contextCapTokens?: number;
   /** Read-only external Skill roots (default `KURO_EXTERNAL_SKILLS_DIRS`). */
@@ -495,8 +504,11 @@ export async function createDaemon(
   });
 
   // Discovery runs before Home Repo seeding so starter Agents can bind to a
-  // Harness that is actually usable on this machine.
-  const descriptors = await resolveDescriptors(options);
+  // Harness that is actually usable on this machine. The mode is resolved before
+  // anything can spawn a host binary, so `none` really means zero host CLI runs.
+  const harnessDiscovery =
+    options.harnessDiscovery ?? resolveHarnessDiscoveryMode(process.env);
+  const descriptors = await resolveDescriptors(options, harnessDiscovery);
   const injectedAdapters = options.adapters;
   // The published control token is human authority: a Harness process must never
   // be able to READ it (nor the runtime state directory around it), so every real
@@ -627,6 +639,9 @@ export async function createDaemon(
       ],
     });
 
+    // One shared wall-clock bound for EVERY writable attempt, delegated or Solo.
+    const defaultWorkerTimeoutMs =
+      options.defaultWorkerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
     const dispatch = new WorkerDispatchService({
       store,
       homeRepo,
@@ -637,9 +652,7 @@ export async function createDaemon(
       auth: commanderAuth,
       permissions,
       idFactory: options.idFactory,
-      ...(options.defaultWorkerTimeoutMs !== undefined
-        ? { defaultTimeoutMs: options.defaultWorkerTimeoutMs }
-        : {}),
+      defaultTimeoutMs: defaultWorkerTimeoutMs,
     });
     const continuity = new ContinuityRunner({
       store,
@@ -664,6 +677,7 @@ export async function createDaemon(
       dispatch,
       worktrees,
       permissions,
+      defaultWorkerTimeoutMs,
       commanderAuth,
       leaderChannels,
       commanderBaseUrl: () => daemon?.url() ?? null,
@@ -867,6 +881,7 @@ async function closeServer(server: ServerType): Promise<void> {
  */
 async function resolveDescriptors(
   options: CreateDaemonOptions,
+  mode: HarnessDiscoveryMode,
 ): Promise<HarnessDescriptor[]> {
   if (options.discovery) return options.discovery.discover();
   if (options.adapters) {
@@ -881,6 +896,17 @@ async function resolveDescriptors(
           version: null,
           binaryPath: null,
         }),
+    );
+  }
+  // `none` never probes the host: every Harness is reported as not installed,
+  // so a deterministic run cannot execute a real CLI.
+  if (mode === "none") {
+    return HARNESS_SPECS.map((spec) =>
+      descriptorFor(spec, {
+        installed: false,
+        version: null,
+        binaryPath: null,
+      }),
     );
   }
   return new LocalHarnessDiscovery().discover();

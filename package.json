@@ -12,7 +12,8 @@
     "test:cli": "KURO_REAL_CLI_TESTS=1 pnpm --filter @kuro/daemon test:cli",
     "benchmark": "pnpm --filter @kuro/daemon benchmark",
     "tauri:dev": "pnpm --filter @kuro/desktop tauri:dev",
-    "tauri:build": "pnpm --filter @kuro/desktop tauri:build"
+    "tauri:build": "pnpm --filter @kuro/desktop tauri:build",
+    "stage:daemon": "pnpm --filter @kuro/desktop stage:daemon"
   },
   "engines": {
     "node": ">=24.0.0",

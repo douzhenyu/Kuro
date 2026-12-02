@@ -12,10 +12,7 @@ import {
 } from "@kuro/core";
 import { createDaemon, type CreateDaemonOptions } from "../daemon.ts";
 import type { KuroDaemon } from "../daemon.ts";
-import {
-  BENCHMARK_SOLO_AGENT_ID,
-  createBenchmarkAdapters,
-} from "./agents.ts";
+import { BENCHMARK_SOLO_AGENT_ID, createBenchmarkAdapters } from "./agents.ts";
 import {
   BENCHMARK_COMPARISONS,
   BENCHMARK_SCENARIOS,
@@ -28,7 +25,13 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-/** A `generatedAt` is the only intentionally non-reproducible report field. */
+/**
+ * The only non-reproducible fields of a report are `generatedAt`, the per-pass
+ * `missionId`, each `tasks[].changeSetId`, and every `durationMs`: they identify
+ * or time one execution. Everything else (pass rates, rework rates, intervention
+ * counts, Token usage, Evolution commit counts) is a deterministic function of
+ * the controlled task suite.
+ */
 export const BENCHMARK_SCHEMA_VERSION = 1;
 
 export type BenchmarkMode = "fake" | "real";
@@ -37,7 +40,7 @@ export interface BenchmarkTaskOutcome {
   taskId: string;
   name: string;
   passed: boolean;
-  /** Human-readable evidence: which files matched, or exactly what was wrong. */
+  /** Human-readable evidence: which checks matched, or exactly what failed. */
   detail: string;
   changeSetId: string | null;
 }
@@ -94,26 +97,26 @@ export interface BenchmarkScenarioMetrics {
   totals: BenchmarkTotals;
 }
 
+/** The five metrics every comparison reports, for BOTH sides and their delta. */
+export interface BenchmarkMetricSet {
+  taskPassRate: number;
+  reworkRate: number;
+  humanInterventions: number;
+  totalTokens: number;
+  durationMs: number;
+}
+
 export interface BenchmarkComparisonResult {
   axis: BenchmarkAxis;
   label: string;
   left: string;
   right: string;
   description: string;
-  metrics: {
-    taskPassRate: number;
-    reworkRate: number;
-    humanInterventions: number;
-    totalTokens: number;
-    durationMs: number;
-  };
-  delta: {
-    taskPassRate: number;
-    reworkRate: number;
-    humanInterventions: number;
-    totalTokens: number;
-    durationMs: number;
-  };
+  /** The baseline scenario's totals, never only the candidate's. */
+  leftMetrics: BenchmarkMetricSet;
+  rightMetrics: BenchmarkMetricSet;
+  /** `rightMetrics - leftMetrics`, so a positive delta favours the right side. */
+  delta: BenchmarkMetricSet;
 }
 
 export interface BenchmarkReport {
@@ -123,6 +126,22 @@ export interface BenchmarkReport {
   tasks: { id: string; name: string; writeScope: string[] }[];
   scenarios: BenchmarkScenarioMetrics[];
   comparisons: BenchmarkComparisonResult[];
+}
+
+/**
+ * An optional automation seam. It runs once per pass AFTER a writable Worker Run
+ * is in flight, so a caller (the deterministic test) can inject a real,
+ * authenticated human intervention through the Daemon's HTTP control endpoint.
+ * Deliberately not used by the reproducible matrix: an intervention that appears
+ * in only some scenarios would confound every axis.
+ */
+export interface BenchmarkInterventionContext {
+  pass: number;
+  missionId: string;
+  url: string;
+  workerRunId: string;
+  /** The human control token; the caller attaches it to a control endpoint. */
+  controlToken: string;
 }
 
 export interface RunBenchmarkOptions {
@@ -142,6 +161,15 @@ export interface RunBenchmarkOptions {
   missionTimeoutMs?: number;
   /** Extra Daemon options (for example a model override in real mode). */
   daemonOptions?: CreateDaemonOptions;
+  /** Test/automation seam: inject a real human intervention mid-Mission. */
+  intervene?: (context: BenchmarkInterventionContext) => Promise<void>;
+  /**
+   * Makes the scripted Worker await that intervention, so a test can prove the
+   * metric without racing the run. Never enabled by the matrix.
+   */
+  awaitInterjection?: boolean;
+  /** Fires when the scripted Worker's interjection pipe is really attached. */
+  onInterjectionAwaiting?: () => void;
 }
 
 export class BenchmarkTimeoutError extends Error {
@@ -151,12 +179,23 @@ export class BenchmarkTimeoutError extends Error {
   }
 }
 
+/** A Git infrastructure failure, as opposed to a file absent from a delivery. */
+export class BenchmarkGitError extends Error {
+  constructor(command: string, stderr: string) {
+    super(
+      `git ${command} failed while verifying a delivery${
+        stderr.trim() ? `: ${stderr.trim()}` : ""
+      }`,
+    );
+    this.name = "BenchmarkGitError";
+  }
+}
+
 /**
  * Runs the full comparative benchmark: one real Daemon per scenario, real Git
  * repositories per Project, and `FakeHarnessAdapter` (or real Harnesses in
  * `real` mode) driving the same controlled task suite. Nothing about the task
- * suite or the metrics changes between modes, so a real-CLI run is directly
- * comparable to the deterministic one.
+ * suite, the verification, or the metrics changes between modes.
  */
 export async function runBenchmark(
   options: RunBenchmarkOptions = {},
@@ -172,6 +211,11 @@ export async function runBenchmark(
   const results: BenchmarkScenarioMetrics[] = [];
   for (const scenario of scenarios) {
     log(`benchmark: running ${scenario.id} (${mode} mode)`);
+    if (options.intervene && !options.awaitInterjection) {
+      throw new Error(
+        "intervene requires awaitInterjection: a Worker Run that is not awaiting a message would degrade it to another attempt",
+      );
+    }
     results.push(
       await runScenario({
         scenario,
@@ -182,6 +226,11 @@ export async function runBenchmark(
         keepWorkspaces: options.keepWorkspaces ?? false,
         ...(options.daemonOptions !== undefined
           ? { daemonOptions: options.daemonOptions }
+          : {}),
+        ...(options.intervene ? { intervene: options.intervene } : {}),
+        ...(options.awaitInterjection ? { awaitInterjection: true } : {}),
+        ...(options.onInterjectionAwaiting
+          ? { onInterjectionAwaiting: options.onInterjectionAwaiting }
           : {}),
         log,
       }),
@@ -210,6 +259,9 @@ interface RunScenarioInput {
   rootDir?: string;
   keepWorkspaces: boolean;
   daemonOptions?: CreateDaemonOptions;
+  intervene?: (context: BenchmarkInterventionContext) => Promise<void>;
+  awaitInterjection?: boolean;
+  onInterjectionAwaiting?: () => void;
   log: (message: string) => void;
 }
 
@@ -226,6 +278,10 @@ async function runScenario(
           scenario: input.scenario,
           tasks: input.tasks,
           workerTimeoutMs: Math.min(input.missionTimeoutMs, 60_000),
+          ...(input.awaitInterjection ? { awaitInterjection: true } : {}),
+          ...(input.onInterjectionAwaiting
+            ? { onInterjectionAwaiting: input.onInterjectionAwaiting }
+            : {}),
         })
       : undefined;
 
@@ -256,7 +312,6 @@ async function runScenario(
       url,
       repo,
       solo: input.scenario.solo,
-      mode: input.mode,
     });
 
     const passes: BenchmarkPassMetrics[] = [];
@@ -275,6 +330,7 @@ async function runScenario(
           // Pass 1 is where Reviewer friction teaches the Habit; later passes
           // run with it already in force.
           expectEvolution: input.scenario.evolution && pass === 1,
+          ...(input.intervene ? { intervene: input.intervene } : {}),
         }),
       );
     }
@@ -306,7 +362,6 @@ async function registerBenchmarkProject(input: {
   url: string;
   repo: string;
   solo: boolean;
-  mode: BenchmarkMode;
 }): Promise<ProjectBinding> {
   if (input.solo) {
     // A Solo Project needs a WRITABLE Agent of its own: the starter Solo Agent is
@@ -369,6 +424,7 @@ interface RunPassInput {
   pass: number;
   missionTimeoutMs: number;
   expectEvolution: boolean;
+  intervene?: (context: BenchmarkInterventionContext) => Promise<void>;
 }
 
 async function runPass(input: RunPassInput): Promise<BenchmarkPassMetrics> {
@@ -384,6 +440,21 @@ async function runPass(input: RunPassInput): Promise<BenchmarkPassMetrics> {
     );
   }
   const missionId = started.body.mission.id;
+
+  if (input.intervene) {
+    const workerRun = await waitForInflightWritableRun(
+      input.url,
+      missionId,
+      input.missionTimeoutMs,
+    );
+    await input.intervene({
+      pass: input.pass,
+      missionId,
+      url: input.url,
+      workerRunId: workerRun.id,
+      controlToken: input.daemon.controlToken,
+    });
+  }
 
   let detail = await waitForTerminal(input.url, missionId, input.missionTimeoutMs);
   // A reviewed delivery stops at the Acceptance Boundary. Accepting it here (as
@@ -471,8 +542,7 @@ async function waitForTerminal(
     `Mission ${missionId} to settle (state ${stalled?.mission.state ?? "unknown"}; ` +
       `tasks ${stalled?.tasks.map((task) => task.state).join(",") ?? "-"}; ` +
       `worker runs ${stalled?.workerRuns.map((run) => run.state).join(",") ?? "-"}; ` +
-      `last events ${stalled?.events.slice(-6).map((event) => event.type).join(",") ?? "-"}; ` +
-      `last turn ${JSON.stringify(stalled?.events.at(-1)?.payload ?? null).slice(0, 400)})`,
+      `last events ${stalled?.events.slice(-6).map((event) => event.type).join(",") ?? "-"})`,
     timeoutMs,
   );
 }
@@ -491,6 +561,34 @@ async function waitForState(
     await delay(25);
   }
   throw new BenchmarkTimeoutError(`Mission ${missionId} to reach ${state}`, timeoutMs);
+}
+
+/**
+ * The first in-flight writable Worker Run of a Mission. Used only by the
+ * intervention seam: the scripted Worker blocks on its interjection pipe, so the
+ * run stays in flight until the caller's message arrives.
+ */
+async function waitForInflightWritableRun(
+  url: string,
+  missionId: string,
+  timeoutMs: number,
+): Promise<{ id: string }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const detail = (await getJson<MissionDetail>(`${url}/api/missions/${missionId}`))
+      .body;
+    const run = detail.workerRuns.find(
+      (candidate) =>
+        candidate.permissionMode === "workspace-write" &&
+        candidate.state === "running",
+    );
+    if (run) return { id: run.id };
+    await delay(20);
+  }
+  throw new BenchmarkTimeoutError(
+    `an in-flight writable Worker Run for Mission ${missionId}`,
+    timeoutMs,
+  );
 }
 
 /** Waits for the post-Mission Evolution pass and reports how many commits applied. */
@@ -513,23 +611,49 @@ async function waitForEvolution(
 }
 
 /**
- * Verifies a delivery against the controlled task suite by reading the committed
- * files out of the Project's own Git object database. A commit created in a
- * disposable worktree shares that object database, so this works even after the
- * worktree and its delivery branch were cleaned up.
+ * Verifies a delivery against the controlled task suite by reading each Task's
+ * OWN ChangeSet `headCommit` out of the Project's Git object database and
+ * evaluating the delivered code.
+ *
+ * A commit created in a disposable worktree shares that object database, so this
+ * works after the worktree and its delivery branch were cleaned up. ChangeSets
+ * are matched by `taskId` (never by array position): a Task that delivers nothing,
+ * or a Task reworked after a later Task already delivered, must still be graded
+ * against its own latest delivery.
+ *
+ * The Daemon owns Task ids (a Leader's dispatch creates them), so a suite Task is
+ * first resolved to its Daemon Task through the objective the suite told the
+ * Leader to dispatch; the ChangeSet is then looked up by that authoritative id.
  */
-async function verifyDelivery(input: {
+export async function verifyDelivery(input: {
   repo: string;
   detail: MissionDetail;
   tasks: readonly BenchmarkTaskSpec[];
   solo: boolean;
 }): Promise<BenchmarkTaskOutcome[]> {
-  const current = latestChangeSetPerTask(input.detail.changeSets);
+  const latest = latestChangeSetPerTask(input.detail.changeSets);
+  const byTaskId = new Map<string, ChangeSetRecord>(
+    latest.map((changeSet) => [changeSet.taskId, changeSet]),
+  );
+  // A Solo Mission delivers the whole multi-step objective in ONE Worker Run, so
+  // its single ChangeSet covers every Task.
+  const soloDelivery = latest.length === 1 ? latest[0] : undefined;
+  const daemonTaskFor = (spec: BenchmarkTaskSpec) =>
+    input.detail.tasks.find((candidate) => candidate.id === spec.id) ??
+    input.detail.tasks.find(
+      (candidate) =>
+        candidate.objective.includes(spec.objective) ||
+        candidate.objective.includes(spec.name),
+    );
+
   const outcomes: BenchmarkTaskOutcome[] = [];
-  for (const [index, task] of input.tasks.entries()) {
-    // A Solo Mission delivers the whole multi-step objective in one Worker Run,
-    // so every Task is verified against that single ChangeSet.
-    const changeSet = input.solo ? current[0] : current[index];
+  for (const task of input.tasks) {
+    const daemonTask = input.solo ? undefined : daemonTaskFor(task);
+    const changeSet = input.solo
+      ? soloDelivery
+      : daemonTask
+        ? byTaskId.get(daemonTask.id)
+        : undefined;
     if (!changeSet) {
       outcomes.push({
         taskId: task.id,
@@ -544,11 +668,7 @@ async function verifyDelivery(input: {
       continue;
     }
     outcomes.push(
-      await verifyTaskAgainstChangeSet({
-        repo: input.repo,
-        task,
-        changeSet,
-      }),
+      await verifyTaskAgainstChangeSet({ repo: input.repo, task, changeSet }),
     );
   }
   return outcomes;
@@ -559,34 +679,45 @@ async function verifyTaskAgainstChangeSet(input: {
   task: BenchmarkTaskSpec;
   changeSet: ChangeSetRecord;
 }): Promise<BenchmarkTaskOutcome> {
-  const expected = input.task.content({ documentedExports: true });
-  const mismatches: string[] = [];
-  for (const [relativePath, content] of Object.entries(expected)) {
-    const delivered = await readCommitFile(
+  const expectedPaths = Object.keys(
+    input.task.content({ documentedExports: true }),
+  );
+  const delivered = new Map<string, string>();
+  const missing: string[] = [];
+  for (const relativePath of expectedPaths) {
+    const content = await readCommitFile(
       input.repo,
       input.changeSet.headCommit,
       relativePath,
     );
-    if (delivered === null) {
-      mismatches.push(`${relativePath} is missing from the delivery`);
-      continue;
-    }
-    if (delivered !== content) {
-      mismatches.push(`${relativePath} does not match the acceptance criteria`);
-    }
+    if (content === null) missing.push(relativePath);
+    else delivered.set(relativePath, content);
   }
+  if (missing.length > 0) {
+    return {
+      taskId: input.task.id,
+      name: input.task.name,
+      passed: false,
+      detail: `Missing from the delivery: ${missing.join(", ")}`,
+      changeSetId: input.changeSet.id,
+    };
+  }
+  const verification = await input.task.verify(delivered);
   return {
     taskId: input.task.id,
     name: input.task.name,
-    passed: mismatches.length === 0,
-    detail:
-      mismatches.length === 0
-        ? `Delivered ${Object.keys(expected).join(", ")} at ${input.changeSet.headCommit.slice(0, 12)}`
-        : mismatches.join("; "),
+    passed: verification.passed,
+    detail: `${verification.detail} (${input.changeSet.headCommit.slice(0, 12)})`,
     changeSetId: input.changeSet.id,
   };
 }
 
+/**
+ * Reads one file out of a commit. A path the commit genuinely does not contain is
+ * `null`; anything else (a missing `git` binary, a corrupt repository, a rejected
+ * command) is an INFRASTRUCTURE error that must fail the benchmark loudly instead
+ * of being reported as a failed Task.
+ */
 async function readCommitFile(
   repo: string,
   commit: string,
@@ -596,12 +727,50 @@ async function readCommitFile(
     const { stdout } = await execFileAsync(
       "git",
       ["-C", repo, "show", `${commit}:${relativePath}`],
-      { maxBuffer: 8 * 1024 * 1024 },
+      { maxBuffer: 8 * 1024 * 1024, env: sanitizedGitEnv() },
     );
     return stdout;
-  } catch {
-    return null;
+  } catch (error) {
+    const stderr = String(
+      (error as { stderr?: unknown }).stderr ?? "",
+    );
+    if (isMissingCommitPath(stderr)) return null;
+    throw new BenchmarkGitError(`show ${commit}:${relativePath}`, stderr);
   }
+}
+
+/** Git's own wording for "this commit does not contain that path". */
+function isMissingCommitPath(stderr: string): boolean {
+  return /does not exist in|exists on disk, but not in|path .* does not exist/i.test(
+    stderr,
+  );
+}
+
+/**
+ * The same repository-locator sanitization the Daemon uses: an inherited
+ * `GIT_DIR`/`GIT_WORK_TREE` could otherwise make a verification read a DIFFERENT
+ * repository than the Project under test.
+ */
+function sanitizedGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_SUPER_PREFIX",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+  ]) {
+    delete env[name];
+  }
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  return env;
 }
 
 function totalise(passes: readonly BenchmarkPassMetrics[]): BenchmarkTotals {
@@ -650,6 +819,16 @@ function ratio(numerator: number, denominator: number): number {
   return Math.round((numerator / denominator) * 10_000) / 10_000;
 }
 
+function metricSet(totals: BenchmarkTotals): BenchmarkMetricSet {
+  return {
+    taskPassRate: totals.taskPassRate,
+    reworkRate: totals.reworkRate,
+    humanInterventions: totals.humanInterventions,
+    totalTokens: totals.totalTokens,
+    durationMs: totals.durationMs,
+  };
+}
+
 function compareScenarios(
   scenarios: readonly BenchmarkScenarioMetrics[],
 ): BenchmarkComparisonResult[] {
@@ -661,27 +840,23 @@ function compareScenarios(
     // A caller may run a subset of scenarios; a comparison only exists when BOTH
     // sides did run, so a partial run never reports a fabricated delta.
     if (!left || !right) continue;
-    const metrics = {
-      taskPassRate: right.totals.taskPassRate,
-      reworkRate: right.totals.reworkRate,
-      humanInterventions: right.totals.humanInterventions,
-      totalTokens: right.totals.totalTokens,
-      durationMs: right.totals.durationMs,
-    };
+    const leftMetrics = metricSet(left.totals);
+    const rightMetrics = metricSet(right.totals);
     results.push({
       axis: comparison.axis,
       label: comparison.label,
       left: comparison.left,
       right: comparison.right,
       description: comparison.description,
-      metrics,
+      leftMetrics,
+      rightMetrics,
       delta: {
-        taskPassRate: round(right.totals.taskPassRate - left.totals.taskPassRate),
-        reworkRate: round(right.totals.reworkRate - left.totals.reworkRate),
+        taskPassRate: round(rightMetrics.taskPassRate - leftMetrics.taskPassRate),
+        reworkRate: round(rightMetrics.reworkRate - leftMetrics.reworkRate),
         humanInterventions:
-          right.totals.humanInterventions - left.totals.humanInterventions,
-        totalTokens: right.totals.totalTokens - left.totals.totalTokens,
-        durationMs: right.totals.durationMs - left.totals.durationMs,
+          rightMetrics.humanInterventions - leftMetrics.humanInterventions,
+        totalTokens: rightMetrics.totalTokens - leftMetrics.totalTokens,
+        durationMs: rightMetrics.durationMs - leftMetrics.durationMs,
       },
     });
   }
@@ -699,6 +874,10 @@ export function renderBenchmarkReport(report: BenchmarkReport): string {
   lines.push("");
   lines.push(
     `Mode: **${report.mode}** · Task suite: ${report.tasks.length} Tasks per Mission · Generated: ${report.generatedAt}`,
+  );
+  lines.push("");
+  lines.push(
+    "Reproducibility: pass rates, rework rates, intervention counts, Token usage, and Evolution commit counts are deterministic. Only `generatedAt`, each pass's `missionId`, each Task outcome's `changeSetId`, and every `durationMs` vary between runs.",
   );
   lines.push("");
   lines.push("## Scenario results");
@@ -731,7 +910,7 @@ export function renderBenchmarkReport(report: BenchmarkReport): string {
   }
   lines.push("");
   lines.push(
-    "Task pass rate = verified Task deliveries / Tasks attempted. Rework rate = rework Worker Run attempts / delivered ChangeSets. Human interventions counts every recorded `HumanIntervention` (a user message or a Leader follow-up). Token usage is the Daemon's own persisted `harness.token_usage` sum.",
+    "Task pass rate = verified Task deliveries / Tasks attempted (verification imports the delivered module and calls it). Rework rate = rework Worker Run attempts / delivered ChangeSets. Human interventions counts every recorded `HumanIntervention` (a user message or a Leader follow-up); the reproducible matrix injects none, so every axis differs in exactly one variable. Token usage is the Daemon's own persisted `harness.token_usage` sum.",
   );
   lines.push("");
   lines.push("## Required comparisons");
@@ -741,16 +920,26 @@ export function renderBenchmarkReport(report: BenchmarkReport): string {
     lines.push("");
     lines.push(comparison.description);
     lines.push("");
-    lines.push(`- left: \`${comparison.left}\``);
-    lines.push(`- right: \`${comparison.right}\``);
+    lines.push(`- left (baseline): \`${comparison.left}\``);
+    lines.push(`- right (candidate): \`${comparison.right}\``);
     lines.push("");
-    lines.push("| Metric | Delta (right − left) |");
-    lines.push("| --- | --- |");
-    lines.push(`| Task pass rate | ${percent(comparison.delta.taskPassRate)} |`);
-    lines.push(`| Rework rate | ${percent(comparison.delta.reworkRate)} |`);
-    lines.push(`| Human interventions | ${comparison.delta.humanInterventions} |`);
-    lines.push(`| Token usage | ${comparison.delta.totalTokens} |`);
-    lines.push(`| Wall-clock duration | ${comparison.delta.durationMs}ms |`);
+    lines.push("| Metric | Left | Right | Delta (right − left) |");
+    lines.push("| --- | --- | --- | --- |");
+    lines.push(
+      `| Task pass rate | ${percent(comparison.leftMetrics.taskPassRate)} | ${percent(comparison.rightMetrics.taskPassRate)} | ${percent(comparison.delta.taskPassRate)} |`,
+    );
+    lines.push(
+      `| Rework rate | ${percent(comparison.leftMetrics.reworkRate)} | ${percent(comparison.rightMetrics.reworkRate)} | ${percent(comparison.delta.reworkRate)} |`,
+    );
+    lines.push(
+      `| Human interventions | ${comparison.leftMetrics.humanInterventions} | ${comparison.rightMetrics.humanInterventions} | ${comparison.delta.humanInterventions} |`,
+    );
+    lines.push(
+      `| Token usage | ${comparison.leftMetrics.totalTokens} | ${comparison.rightMetrics.totalTokens} | ${comparison.delta.totalTokens} |`,
+    );
+    lines.push(
+      `| Wall-clock duration | ${comparison.leftMetrics.durationMs}ms | ${comparison.rightMetrics.durationMs}ms | ${comparison.delta.durationMs}ms |`,
+    );
   }
   lines.push("");
   lines.push("## Per-pass evidence");
@@ -808,18 +997,10 @@ async function initBenchmarkRepository(root: string): Promise<string> {
 }
 
 async function git(cwd: string, args: readonly string[]): Promise<string> {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const name of [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-  ]) {
-    delete env[name];
-  }
-  const { stdout } = await execFileAsync("git", [...args], { cwd, env });
+  const { stdout } = await execFileAsync("git", [...args], {
+    cwd,
+    env: sanitizedGitEnv(),
+  });
   return stdout.trim();
 }
 
@@ -831,10 +1012,11 @@ async function getJson<T>(url: string): Promise<{ status: number; body: T }> {
 async function postJson<T>(
   url: string,
   body: unknown,
+  headers: Record<string, string> = {},
 ): Promise<{ status: number; body: T }> {
   const response = await fetch(url, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
   return { status: response.status, body: (await response.json()) as T };

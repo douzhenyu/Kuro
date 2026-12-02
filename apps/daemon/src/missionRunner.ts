@@ -8,6 +8,7 @@ import {
   type AgentDefinition,
   type AgentPermissionMode,
   type HarnessAdapter,
+  type HarnessPermissionGate,
   type HarnessRunRequest,
   type MissionDetail,
   type MissionEvent,
@@ -36,6 +37,10 @@ import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "./harness/consume.ts
 import type { HarnessAdapterRegistry } from "./harness/registry.ts";
 import type { LeaderInterjectionChannels } from "./harness/liveChannel.ts";
 import { UnknownAgentError, type HomeRepo } from "./homeRepo.ts";
+import {
+  settleFailedAttempt,
+  type AttemptFailure,
+} from "./attemptSettlement.ts";
 import type { MissionContextService } from "./missionContext.ts";
 import type { RuntimeStore } from "./store.ts";
 
@@ -96,6 +101,11 @@ export interface MissionRunnerOptions {
   worktrees?: WorktreeManager;
   /** Daemon-owned permission gate for a writable Solo Worker Run. */
   permissions?: PermissionGateService;
+  /**
+   * Wall-clock bound for a writable Solo Worker Run. Delegated attempts use the
+   * dispatcher's own bound; a Solo attempt must be bounded the same way.
+   */
+  defaultWorkerTimeoutMs?: number;
   /** Live Leader Session pipes so a Worker interjection can sync the team. */
   leaderChannels?: LeaderInterjectionChannels;
   idFactory?: () => string;
@@ -136,6 +146,7 @@ export class MissionRunner {
   private readonly commanderAuth: CommanderSessionAuth | null;
   private readonly worktrees: WorktreeManager | null;
   private readonly permissions: PermissionGateService | null;
+  private readonly defaultWorkerTimeoutMs: number | null;
   private readonly leaderChannels: LeaderInterjectionChannels | null;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
@@ -161,6 +172,7 @@ export class MissionRunner {
     this.commanderAuth = options.commanderAuth ?? null;
     this.worktrees = options.worktrees ?? null;
     this.permissions = options.permissions ?? null;
+    this.defaultWorkerTimeoutMs = options.defaultWorkerTimeoutMs ?? null;
     this.leaderChannels = options.leaderChannels ?? null;
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date());
@@ -334,12 +346,21 @@ export class MissionRunner {
       // ADR-0007, ADR-0014).
       const writableSolo = agent.permissionMode === "workspace-write";
       let provision: WorktreeProvision | null = null;
+      let attemptTimer: NodeJS.Timeout | null = null;
+      let attemptTimedOut = false;
+      // True once the attempt's terminal row (completed or failed) was written,
+      // so the failure path never settles the same Worker Run twice.
+      let attemptSettled = false;
 
       const runTurn = async (
         projectPath: string,
         permissionMode: AgentPermissionMode,
-        completeOnFinish = true,
+        options: {
+          permissionGate?: HarnessPermissionGate | null;
+          completeOnFinish?: boolean;
+        } = {},
       ): Promise<string | undefined> => {
+        const completeOnFinish = options.completeOnFinish ?? true;
         // The canonical transcript exists before the Harness is invoked, so even
         // a broken run leaves an inspectable user turn behind.
         const userTurn = this.store.appendMissionTurn({
@@ -375,24 +396,6 @@ export class MissionRunner {
           contextSnapshotId,
         });
 
-        const permissionGate =
-          writableSolo && provision !== null
-            ? this.permissions?.gateFor({
-                missionId: created.id,
-                workerRunId: workerRun.id,
-                taskId: task.id,
-                agentId: agent.id,
-                permissionMode,
-                worktreePath: provision.worktreePath,
-                signal: controller.signal,
-                onDenied: (record) => {
-                  controller.abort(
-                    `permission denied: ${record.kind} ${record.action}`,
-                  );
-                },
-              })
-            : undefined;
-
         const request: HarnessRunRequest = {
           missionId: created.id,
           taskId: task.id,
@@ -407,7 +410,7 @@ export class MissionRunner {
           objective: created.objective,
           contextPrompt: prepared.compiled.prompt,
           permissionMode,
-          ...(permissionGate ? { permissionGate } : {}),
+          ...(options.permissionGate ? { permissionGate: options.permissionGate } : {}),
           ...harnessScopedAgentOptions(agent, agent.harness),
           worktreePreference: agent.worktreePreference,
           continuity: {
@@ -458,55 +461,99 @@ export class MissionRunner {
             branch: provision.branch,
             baseCommit: provision.baseCommit,
           });
-          const summary = await runTurn(
-            provision.worktreePath,
-            "workspace-write",
-            false,
-          );
-          const captured = provision;
-          // The delivery is captured as a ChangeSet before the checkout is
-          // released: the branch keeps the commit, so the diff stays reviewable
-          // from the Mission and from the Project's own object database.
-          const commit = await this.worktrees.commit(
-            captured,
-            `feat(${agent.id}): ${created.objective.slice(0, 72)}`,
-            { signal: controller.signal },
-          );
-          if (commit !== null) {
-            this.commitTerminal(created.id, (append) => {
-              const changeSet = this.store.createChangeSet({
-                id: this.idFactory(),
-                missionId: created.id,
-                taskId: task.id,
-                workerRunId: workerRun.id,
-                baseCommit: captured.baseCommit,
-                headCommit: commit.headCommit,
-                branch: captured.branch,
-                changedFiles: commit.changedFiles,
-                diffStat: commit.diffStat,
-                patch: commit.patch,
-              });
-              append("changeset.created", {
-                changeSetId: changeSet.id,
-                workerRunId: workerRun.id,
-                taskId: task.id,
-                branch: changeSet.branch,
-                baseCommit: changeSet.baseCommit,
-                headCommit: changeSet.headCommit,
-              });
-            });
+          // The same authorization boundary a delegated Worker Run gets. Its
+          // prompt bearer token is live authority, so it is ALWAYS released in
+          // the `finally` below — never left valid until Daemon shutdown.
+          const permissionGate =
+            this.permissions?.gateFor({
+              missionId: created.id,
+              workerRunId: workerRun.id,
+              taskId: task.id,
+              agentId: agent.id,
+              permissionMode: "workspace-write",
+              worktreePath: provision.worktreePath,
+              signal: controller.signal,
+              onDenied: (record) => {
+                controller.abort(
+                  `permission denied: ${record.kind} ${record.action}`,
+                );
+              },
+            }) ?? null;
+          // A writable Solo attempt is wall-clock bounded exactly like a
+          // delegated one, so a hung CLI cannot hold the Mission forever.
+          if (this.defaultWorkerTimeoutMs !== null) {
+            const timeoutMs = this.defaultWorkerTimeoutMs;
+            attemptTimer = setTimeout(() => {
+              attemptTimedOut = true;
+              controller.abort(`Worker Run timed out after ${timeoutMs}ms`);
+            }, timeoutMs);
+            attemptTimer.unref?.();
           }
-          // Only now, with the delivery durably captured, does the Solo Mission
-          // reach its own completion boundary.
-          this.complete(created.id, summary);
-          // The branch keeps the delivery; only the disposable checkout goes.
-          provision = null;
-          await this.worktrees
-            .release({ repoPath: project.path, worktreePath: captured.worktreePath })
-            .catch(() => {
-              // A cleanup failure must never turn a captured delivery into a
-              // failed Mission; the managed worktrees root is swept at boot.
-            });
+          try {
+            const summary = await runTurn(
+              provision.worktreePath,
+              "workspace-write",
+              { permissionGate, completeOnFinish: false },
+            );
+            const captured = provision;
+            // The delivery is captured as a ChangeSet before the checkout is
+            // released: the branch keeps the commit, so the diff stays reviewable
+            // from the Mission and from the Project's own object database.
+            const commit = await this.worktrees.commit(
+              captured,
+              `feat(${agent.id}): ${created.objective.slice(0, 72)}`,
+              { signal: controller.signal },
+            );
+            if (commit !== null) {
+              this.commitTerminal(created.id, (append) => {
+                const changeSet = this.store.createChangeSet({
+                  id: this.idFactory(),
+                  missionId: created.id,
+                  taskId: task.id,
+                  workerRunId: workerRun.id,
+                  baseCommit: captured.baseCommit,
+                  headCommit: commit.headCommit,
+                  branch: captured.branch,
+                  changedFiles: commit.changedFiles,
+                  diffStat: commit.diffStat,
+                  patch: commit.patch,
+                });
+                append("changeset.created", {
+                  changeSetId: changeSet.id,
+                  workerRunId: workerRun.id,
+                  taskId: task.id,
+                  branch: changeSet.branch,
+                  baseCommit: changeSet.baseCommit,
+                  headCommit: changeSet.headCommit,
+                });
+              });
+            }
+            // From here the branch may be cited by a persisted ChangeSet, so the
+            // failure path below must never discard it, even if completing the
+            // Mission fails. The attempt itself is also settled: its delivery is
+            // durable, so a Mission-level completion failure must not re-settle
+            // the Worker Run as failed.
+            provision = null;
+            attemptSettled = true;
+            // Only now, with the delivery durably captured, does the Solo Mission
+            // reach its own completion boundary.
+            this.complete(created.id, summary);
+            // The branch keeps the delivery; only the disposable checkout goes.
+            await this.worktrees
+              .release({
+                repoPath: project.path,
+                worktreePath: captured.worktreePath,
+              })
+              .catch(() => {
+                // A cleanup failure must never turn a captured delivery into a
+                // failed Mission; the managed worktrees root is swept at boot.
+              });
+          } finally {
+            // Releasing the gate expires any pending request, deletes the prompt
+            // bearer token, and marks the Worker Run released so a late
+            // `authorize()` can never create another pending row.
+            permissionGate?.release?.();
+          }
         } else {
           await this.runWithReadOnlyWorkspace(
             created,
@@ -517,6 +564,29 @@ export class MissionRunner {
           );
         }
       } catch (error) {
+        // A failed writable attempt is settled exactly like a delegated one: a
+        // terminal Worker Run row, its Task, and structured Friction evidence.
+        let soloFailure: AttemptFailure | null = null;
+        if (writableSolo && !attemptSettled) {
+          const failure = this.soloAttemptFailure(error, attemptTimedOut);
+          soloFailure = failure;
+          try {
+            this.commitTerminal(created.id, (append) =>
+              settleFailedAttempt({
+                store: this.store,
+                idFactory: this.idFactory,
+                missionId: created.id,
+                workerRun,
+                failure,
+                transitionTask: (record) =>
+                  this.settleTask(task, "failed", record),
+                append,
+              }),
+            );
+          } catch {
+            // The Mission-level failure below is the authoritative record.
+          }
+        }
         // A failed writable attempt must never leave a half-finished checkout or
         // a branch that looks like a deliverable.
         if (provision !== null) {
@@ -532,7 +602,13 @@ export class MissionRunner {
               // Best effort: boot recovery reclaims an abandoned checkout.
             });
         }
-        throw error;
+        // A timeout/interruption is the reason the attempt ended, not whatever
+        // message the adapter happened to produce while being aborted.
+        throw soloFailure !== null
+          ? new MissionExecutionError(soloFailure.reason)
+          : error;
+      } finally {
+        if (attemptTimer !== null) clearTimeout(attemptTimer);
       }
     } catch (error) {
       if (userTurnId !== null) {
@@ -555,6 +631,39 @@ export class MissionRunner {
     } finally {
       this.controllers.delete(created.id);
     }
+  }
+
+  /**
+   * The terminal failure of a writable Solo attempt. A timeout outranks an
+   * abort: the deadline is what stopped the run, and the abort it triggered is
+   * only how it stopped.
+   */
+  private soloAttemptFailure(error: unknown, timedOut: boolean): AttemptFailure {
+    const reason = error instanceof Error ? error.message : String(error);
+    if (timedOut) {
+      return {
+        state: "timed_out",
+        kind: "worker_timed_out",
+        reason: `Worker Run timed out after ${this.defaultWorkerTimeoutMs ?? 0}ms`,
+        event: "worker_run.timed_out",
+      };
+    }
+    if (this.shuttingDown) {
+      return {
+        state: "interrupted",
+        kind: "worker_interrupted",
+        reason: "Daemon stopped while the Solo Worker Run was in flight",
+        // There is no `worker_run.interrupted` event: the terminal state column
+        // carries the interruption, and the event reports the settled failure.
+        event: "worker_run.failed",
+      };
+    }
+    return {
+      state: "failed",
+      kind: "worker_failed",
+      reason,
+      event: "worker_run.failed",
+    };
   }
 
   /**

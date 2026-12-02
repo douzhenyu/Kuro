@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import {
+  makeTempDir,
+  removeDir,
+  waitFor,
+} from "../../daemon/test/helpers.ts";
+
+/**
+ * The packaged Daemon bundle (ADR-0014).
+ *
+ * A built `.app` has no `apps/daemon` source tree and no workspace
+ * `node_modules`, so the shell ships ONE dependency-free ES module under
+ * `Resources/daemon/main.mjs`. This test stages that exact bundle with the exact
+ * script `tauri.conf.json` runs, boots it with Node, and talks to its real HTTP
+ * API — if the bundle is ever missing a dependency, or the shell would have
+ * nothing to launch, this fails instead of shipping a broken desktop app.
+ */
+
+const DESKTOP_DIR = path.resolve(import.meta.dirname, "..");
+const STAGE_SCRIPT = path.join(DESKTOP_DIR, "scripts", "stage-daemon.mjs");
+
+interface StagedBundle {
+  directory: string;
+  entry: string;
+}
+
+async function stageBundle(root: string): Promise<StagedBundle> {
+  const directory = path.join(root, "daemon");
+  const child = spawn(process.execPath, [STAGE_SCRIPT, "--out", directory], {
+    cwd: DESKTOP_DIR,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    stderr += chunk.toString();
+  });
+  const [code] = await once(child, "exit");
+  assert.equal(code, 0, `staging the Daemon bundle failed: ${stderr}`);
+  return { directory, entry: path.join(directory, "main.mjs") };
+}
+
+test("the staged Daemon bundle is self-contained and boots a real Daemon", async (t) => {
+  const root = await makeTempDir("kuro-daemon-bundle");
+  let child: ReturnType<typeof spawn> | null = null;
+  t.after(async () => {
+    if (child !== null && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await once(child, "exit").catch(() => undefined);
+    }
+    await removeDir(root);
+  });
+
+  const bundle = await stageBundle(root);
+
+  // Self-contained: no import of the workspace packages or source tree survives
+  // bundling, so the app needs nothing but the one file.
+  const source = await readFile(bundle.entry, "utf8");
+  // Only Node builtins may remain as top-level module imports; the workspace
+  // packages and the source tree must be inlined, not referenced.
+  assert.equal(
+    /^import\s[^;]*from\s+["'](?!node:)/m.test(source),
+    false,
+    "the bundle must not import a workspace or third-party module by name",
+  );
+  assert.equal(/require\(\s*["'](?:@kuro\/|\.\.\/)/.test(source), false);
+  assert.match(source, /createRequire/, "CommonJS interop must be wired in");
+  assert.ok(
+    (await stat(bundle.entry)).size > 100_000,
+    "the bundle must contain the Daemon, not a stub",
+  );
+  // The wrapper pins the file to ESM regardless of its directory.
+  assert.match(
+    await readFile(path.join(bundle.directory, "package.json"), "utf8"),
+    /"type":\s*"module"/,
+  );
+
+  const readyFile = path.join(root, "ready.json");
+  child = spawn(
+    process.execPath,
+    // The exact supervision flags the Rust shell uses; closing the parent pipe
+    // is what stops this Daemon.
+    [bundle.entry, "--exit-on-stdin-eof", "--ready-file", readyFile],
+    {
+    // A piped stdin is held open for the run: it is the shell's liveness signal,
+    // and closing it is how this test shuts the Daemon down at the end.
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        KURO_HOME_REPO: path.join(root, "kuro-home"),
+        KURO_STATE_DB: path.join(root, ".kuro", "state.db"),
+        KURO_EXTERNAL_SKILLS_DIRS: path.join(root, "external-skills"),
+        KURO_PORT: "0",
+        // The bundle must boot without probing the host PATH in this test.
+        KURO_HARNESS_DISCOVERY: "none",
+      },
+    },
+  );
+  let stderr = "";
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    stderr += chunk.toString();
+  });
+  const exited = once(child, "exit");
+
+  const handshake = await waitFor(
+    async () => {
+      try {
+        const parsed = JSON.parse(await readFile(readyFile, "utf8")) as {
+          version: number;
+          url: string;
+          pid: number;
+        };
+        return parsed.version === 1 ? parsed : null;
+      } catch {
+        return null;
+      }
+    },
+    {
+      label: `the staged Daemon bundle to boot (${stderr})`,
+      timeoutMs: 30_000,
+    },
+  );
+  assert.match(handshake.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal(handshake.pid, child.pid);
+
+  const health = await fetch(`${handshake.url}/health`);
+  assert.equal(health.status, 200);
+  const body = (await health.json()) as { status: string; stateDbPath: string };
+  assert.equal(body.status, "ok");
+  assert.equal(body.stateDbPath, path.join(root, ".kuro", "state.db"));
+
+  // Closing the parent pipe is the same signal the Tauri shell gives on quit.
+  child.stdin?.end();
+  const [code] = await exited;
+  assert.equal(code, 0, `the bundled Daemon must stop cleanly: ${stderr}`);
+  await assert.rejects(stat(readyFile), "the handshake is retracted on shutdown");
+  await assert.rejects(
+    stat(path.join(root, ".kuro", "control.token")),
+    "the control token never outlives the Daemon",
+  );
+});

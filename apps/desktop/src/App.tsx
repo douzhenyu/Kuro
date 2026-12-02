@@ -6,6 +6,7 @@ import { HomeRepoView } from "./components/HomeRepoView";
 import { OnboardingView } from "./components/OnboardingView";
 import { SquadStudioView } from "./components/SquadStudioView";
 import { useEvolution } from "./components/useEvolution";
+import { ShellErrorBanner } from "./components/ShellErrorBanner";
 import { ControlTokenPrompt } from "./workbench/ControlTokenPrompt";
 import { createKuroApiClient, type KuroApiClient } from "./lib/api";
 import { WorkbenchView } from "./workbench/WorkbenchView";
@@ -17,7 +18,10 @@ import { useWorkbench } from "./workbench/useWorkbench";
  * Mission state lives in `useWorkbench` and autonomous-evolution state in
  * `useEvolution`, so this file only routes between pages and lays out the frame.
  */
-export function App({ api: injectedApi }: { api?: KuroApiClient } = {}) {
+export function App({
+  api: injectedApi,
+  shellError = null,
+}: { api?: KuroApiClient; shellError?: string | null } = {}) {
   // A test mounts the shell against a live ephemeral Daemon; the app itself
   // always creates the real HTTP client.
   const api = useMemo(() => injectedApi ?? createKuroApiClient(), [injectedApi]);
@@ -51,6 +55,9 @@ export function App({ api: injectedApi }: { api?: KuroApiClient } = {}) {
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-white text-[#1D1D1F]">
+      {/* A native shell that could not start its Daemon reports it here, not as
+          a silent fallback to the default URL. */}
+      {shellError !== null && <ShellErrorBanner message={shellError} />}
       <Sidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((value) => !value)}

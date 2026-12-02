@@ -75,10 +75,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # `tauri::generate_context!` embeds the frontend, so `dist/` must exist
-      # before the Rust crate is compiled.
-      - name: Build the React Workbench
-        run: pnpm --filter @kuro/desktop build
+      # `tauri::generate_context!` embeds the frontend (`dist/`) and validates the
+      # packaged Daemon resource mapping, so BOTH must exist before the crate is
+      # compiled: `build:tauri` builds the Workbench and stages the Daemon bundle.
+      - name: Build the Workbench and stage the Daemon bundle
+        run: pnpm --filter @kuro/desktop build:tauri
 
       - uses: dtolnay/rust-toolchain@stable
         with:

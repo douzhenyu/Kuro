@@ -69,6 +69,9 @@ async function spawnDaemon(options: {
         KURO_STATE_DB: path.join(options.root, ".kuro", "state.db"),
         KURO_EXTERNAL_SKILLS_DIRS: path.join(options.root, "external-skills"),
         KURO_PORT: "0",
+        // `pnpm test` must never execute a host coding CLI: the real entry point
+        // still boots, but every Harness is reported as not installed.
+        KURO_HARNESS_DISCOVERY: "none",
         // A deterministic baseline: no host MCP/origin configuration leaks in.
         KURO_ALLOWED_ORIGINS: "http://127.0.0.1:1420",
         ...options.env,
@@ -141,6 +144,41 @@ async function assertPortReleased(port: number): Promise<void> {
   }
 }
 
+/**
+ * One ordered teardown per test. `node:test` runs `after` hooks in registration
+ * order, so two independent hooks would delete the workspace before the process
+ * holding it was killed. Every step is registered in acquisition order and run
+ * in reverse; the workspace is always removed LAST, after every process that
+ * could still be writing to it is gone.
+ */
+function trackedCleanup(
+  t: { after: (fn: () => Promise<void> | void) => void },
+  root: string,
+): (step: () => Promise<void> | void) => void {
+  const steps: (() => Promise<void> | void)[] = [];
+  t.after(async () => {
+    for (const step of [...steps].reverse()) {
+      try {
+        await step();
+      } catch {
+        // Recovery cleanup must never hide the test's own failure.
+      }
+    }
+    await removeDir(root);
+  });
+  return (step) => {
+    steps.push(step);
+  };
+}
+
+/** Kills a spawned Daemon and waits for it, so no process outlives the test. */
+async function killDaemon(daemon: DaemonProcess): Promise<void> {
+  if (daemon.child.exitCode === null && daemon.child.signalCode === null) {
+    daemon.child.kill("SIGKILL");
+    await daemon.exited.catch(() => undefined);
+  }
+}
+
 async function stopCleanly(
   daemon: DaemonProcess,
   signal: NodeJS.Signals = "SIGTERM",
@@ -166,20 +204,28 @@ async function stopCleanly(
 
 test("a headless Daemon starts without Tauri, serves HTTP and SSE, and shuts down cleanly", async (t) => {
   const root = await makeTempDir("headless-daemon");
-  t.after(() => removeDir(root));
+  const onCleanup = trackedCleanup(t, root);
   // stdin is /dev/null here: headless mode must not depend on an open parent.
   const daemon = await spawnDaemon({ entry: DAEMON_ENTRY, root });
-  t.after(() => {
-    if (daemon.child.exitCode === null && daemon.child.signalCode === null) {
-      daemon.child.kill("SIGKILL");
-    }
-  });
+  onCleanup(() => killDaemon(daemon));
 
   assert.match(daemon.url, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(daemon.ready.port > 0, true);
   assert.equal(daemon.ready.controlTokenPath, path.join(root, ".kuro", "control.token"));
   assert.match(daemon.stdout(), /Kuro Daemon listening on http/);
   assert.match(daemon.stdout(), /Control token file:/);
+  // `KURO_HARNESS_DISCOVERY=none` really means no host probe ran: no Harness
+  // reports a version, so the deterministic suite may spawn this real entry
+  // point without ever executing a host coding CLI (ADR-0014).
+  assert.match(
+    daemon.stdout(),
+    /Harnesses: claude \(not installed\), codex \(not installed\)/,
+  );
+  assert.equal(
+    /@\d+\.\d+/.test(daemon.stdout()),
+    false,
+    "no discovered Harness version may appear when discovery is disabled",
+  );
   // The token itself is never printed, only the file that holds it.
   assert.equal(daemon.stdout().includes(`"token"`), false);
   const tokenFile = await readFile(daemon.ready.controlTokenPath, "utf8");
@@ -227,22 +273,18 @@ test("a headless Daemon starts without Tauri, serves HTTP and SSE, and shuts dow
     port: 0,
     adapters: [new FakeHarnessAdapter()],
   });
-  t.after(() => restarted.stop());
+  onCleanup(() => restarted.stop());
   assert.equal(restarted.recovery.missions, 0);
 });
 
 test("headless Daemon ignores closed stdin unless --exit-on-stdin-eof opts in", async (t) => {
   const root = await makeTempDir("headless-stdin-closed");
-  t.after(() => removeDir(root));
+  const onCleanup = trackedCleanup(t, root);
   // stdin is a pipe that is already closed by the test: a standalone Daemon must
   // keep serving (the flag is opt-in), which is what makes `node src/main.ts`
   // usable under a supervisor that redirects stdin from /dev/null.
   const daemon = await spawnDaemon({ entry: DAEMON_ENTRY, root, stdin: "pipe" });
-  t.after(() => {
-    if (daemon.child.exitCode === null && daemon.child.signalCode === null) {
-      daemon.child.kill("SIGKILL");
-    }
-  });
+  onCleanup(() => killDaemon(daemon));
   daemon.child.stdin?.end();
   await new Promise((resolve) => setTimeout(resolve, 750));
   assert.equal(daemon.child.exitCode, null, "the Daemon must still be running");
@@ -256,18 +298,14 @@ test("headless Daemon ignores closed stdin unless --exit-on-stdin-eof opts in", 
 
 test("--exit-on-stdin-eof tears the Daemon down when the parent pipe closes", async (t) => {
   const root = await makeTempDir("exit-on-eof");
-  t.after(() => removeDir(root));
+  const onCleanup = trackedCleanup(t, root);
   const daemon = await spawnDaemon({
     entry: DAEMON_ENTRY,
     root,
     stdin: "pipe",
     args: ["--exit-on-stdin-eof"],
   });
-  t.after(() => {
-    if (daemon.child.exitCode === null && daemon.child.signalCode === null) {
-      daemon.child.kill("SIGKILL");
-    }
-  });
+  onCleanup(() => killDaemon(daemon));
   assert.equal((await getJson<{ status: string }>(`${daemon.url}/health`)).status, 200);
 
   // The parent's pipe closing is exactly what a crashed Desktop shell leaves
@@ -288,7 +326,7 @@ test("--exit-on-stdin-eof tears the Daemon down when the parent pipe closes", as
 
 test("--parent-pid stops the Daemon when the supervising process is killed", async (t) => {
   const root = await makeTempDir("exit-on-parent-pid");
-  t.after(() => removeDir(root));
+  const onCleanup = trackedCleanup(t, root);
   // A stand-in for the Desktop shell: a live process that owns nothing else.
   const supervisor = spawn(
     process.execPath,
@@ -296,9 +334,10 @@ test("--parent-pid stops the Daemon when the supervising process is killed", asy
     { stdio: "ignore" },
   );
   assert.ok(supervisor.pid !== undefined);
-  t.after(() => {
+  onCleanup(async () => {
     if (supervisor.exitCode === null && supervisor.signalCode === null) {
       supervisor.kill("SIGKILL");
+      await once(supervisor, "exit").catch(() => undefined);
     }
   });
 
@@ -307,11 +346,7 @@ test("--parent-pid stops the Daemon when the supervising process is killed", asy
     root,
     args: ["--parent-pid", String(supervisor.pid), "--parent-poll-ms", "100"],
   });
-  t.after(() => {
-    if (daemon.child.exitCode === null && daemon.child.signalCode === null) {
-      daemon.child.kill("SIGKILL");
-    }
-  });
+  onCleanup(() => killDaemon(daemon));
   assert.equal((await getJson<{ status: string }>(`${daemon.url}/health`)).status, 200);
 
   const supervisorExited = once(supervisor, "exit");
@@ -325,7 +360,7 @@ test("--parent-pid stops the Daemon when the supervising process is killed", asy
 
 test("losing the parent's stdin tears down a live child Harness process group with no orphans", async (t) => {
   const root = await makeTempDir("supervised-orphans");
-  t.after(() => removeDir(root));
+  const onCleanup = trackedCleanup(t, root);
   const businessRepo = await makeGitRepository(root, "orphan-repo");
   const pidFile = path.join(root, "harness.pids.json");
 
@@ -342,11 +377,7 @@ test("losing the parent's stdin tears down a live child Harness process group wi
       KURO_TEST_PID_FILE: pidFile,
     },
   });
-  t.after(() => {
-    if (daemon.child.exitCode === null && daemon.child.signalCode === null) {
-      daemon.child.kill("SIGKILL");
-    }
-  });
+  onCleanup(() => killDaemon(daemon));
 
   // A Solo Project keeps the Mission on the Leader Harness itself: the child we
   // are about to observe IS a real spawned CLI process group.
@@ -411,7 +442,7 @@ test("losing the parent's stdin tears down a live child Harness process group wi
     port: 0,
     adapters: [new FakeHarnessAdapter()],
   });
-  t.after(() => restarted.stop());
+  onCleanup(() => restarted.stop());
   // The graceful stop already settled the in-flight Mission (and recorded the
   // abort as its failure evidence), so nothing is left in-flight to recover.
   assert.equal(restarted.recovery.missions, 0);
@@ -427,8 +458,9 @@ test("losing the parent's stdin tears down a live child Harness process group wi
   );
 });
 
-test("an unknown Daemon option refuses to boot instead of silently dropping supervision", async () => {
+test("an unknown Daemon option refuses to boot instead of silently dropping supervision", async (t) => {
   const root = await makeTempDir("bad-daemon-option");
+  const onCleanup = trackedCleanup(t, root);
   try {
     const child = spawn(process.execPath, [DAEMON_ENTRY, "--unknown-flag"], {
       cwd: path.join(import.meta.dirname, ".."),
@@ -438,23 +470,24 @@ test("an unknown Daemon option refuses to boot instead of silently dropping supe
     child.stderr?.on("data", (chunk: Buffer | string) => {
       stderr = `${stderr}${chunk.toString()}`;
     });
+    onCleanup(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    });
     const [code] = await once(child, "exit");
     assert.equal(code, 2);
     assert.match(stderr, /Unknown Daemon option: --unknown-flag/);
   } finally {
-    await removeDir(root);
+    // `onCleanup` removes the workspace after any spawned process is gone.
   }
 });
 
 test("the ready handshake names the runtime store and token file the Daemon really uses", async (t) => {
   const root = await makeTempDir("handshake-paths");
-  t.after(() => removeDir(root));
+  const onCleanup = trackedCleanup(t, root);
   const daemon = await spawnDaemon({ entry: DAEMON_ENTRY, root });
-  t.after(() => {
-    if (daemon.child.exitCode === null && daemon.child.signalCode === null) {
-      daemon.child.kill("SIGKILL");
-    }
-  });
+  onCleanup(() => killDaemon(daemon));
 
   assert.equal(daemon.ready.stateDbPath, path.join(root, ".kuro", "state.db"));
   assert.equal(daemon.ready.homeRepoPath, path.join(root, "kuro-home"));

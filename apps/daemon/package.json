@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
-    "test:cli": "node --test test/cli/*.test.ts",
+    "test:cli": "KURO_REAL_CLI_TESTS=1 node --test test/cli/*.test.ts",
     "benchmark": "node src/benchmark/main.ts"
   },
   "dependencies": {

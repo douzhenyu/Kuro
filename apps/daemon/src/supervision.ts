@@ -1,4 +1,4 @@
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -103,7 +103,11 @@ export function parseSupervisionOptions(
     exitOnStdinEof: envFlag(env.KURO_EXIT_ON_STDIN_EOF),
     parentPid: null,
     parentPollMs: DEFAULT_PARENT_POLL_MS,
-    readyFile: env.KURO_READY_FILE?.trim() || null,
+    // Normalized to an absolute path at parse time, so every later comparison
+    // (and the shell's expectation) sees the same file.
+    readyFile: env.KURO_READY_FILE?.trim()
+      ? path.resolve(env.KURO_READY_FILE.trim())
+      : null,
   };
   if (env.KURO_PARENT_PID?.trim()) {
     options.parentPid = positiveInt(env.KURO_PARENT_PID, "KURO_PARENT_PID");
@@ -271,15 +275,27 @@ export function installParentWatchdog(
 }
 
 /**
- * Whether `pid` is still alive. `EPERM` means it exists but belongs to another
- * user, which is still alive; only `ESRCH` is "gone".
+ * Whether `pid` is still alive.
+ *
+ * Only `ESRCH` means the process is gone. `EPERM` means it exists but belongs to
+ * another user (still alive). Any OTHER errno is unexpected and is treated
+ * fail-safe as alive — with a single warning, because killing a Daemon whose
+ * parent might still be there is worse than a late shutdown — instead of
+ * silently declaring the parent dead on an unrelated probe failure.
  */
 export function processExists(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    if (code !== "EPERM") {
+      console.warn(
+        `Kuro Daemon: parent-liveness probe for pid ${pid} failed with ${code ?? "an unknown error"}; assuming it is alive`,
+      );
+    }
+    return true;
   }
 }
 
@@ -300,9 +316,23 @@ export async function publishReadyHandshake(
   await rename(temporary, readyFile);
 }
 
-/** Removes a published handshake; a missing file is not an error. */
+/**
+ * Removes a published handshake. `force: true` ignores ONLY a missing file;
+ * any other failure (permissions, a directory in the way) is a real error the
+ * caller must see, so it is not swallowed here.
+ *
+ * When the handshake lives in the shell's private per-launch directory
+ * (`kuro-shell-*`), an empty directory is removed too: a shell killed outright
+ * cannot clean its own workspace, and leaving one tiny directory per crash is
+ * needless. `rmdir` only ever removes an EMPTY directory, so anything else the
+ * shell may still own is left alone.
+ */
 export async function removeReadyHandshake(readyFile: string): Promise<void> {
-  await rm(readyFile, { force: true }).catch(() => {
-    // Already gone: nothing to retract.
-  });
+  await rm(readyFile, { force: true });
+  const directory = path.dirname(readyFile);
+  if (path.basename(directory).startsWith("kuro-shell-")) {
+    await rmdir(directory).catch(() => {
+      // Not empty (or already gone): the shell owns the rest of its directory.
+    });
+  }
 }

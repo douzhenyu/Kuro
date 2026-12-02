@@ -7,6 +7,7 @@ import type {
   HarnessDescriptor,
   MissionDetail,
   MissionRecord,
+  MissionTurnRecord,
   ProjectBinding,
 } from "@kuro/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -51,7 +52,10 @@ const MISSION_TIMEOUT_MS = 15 * 60_000;
  * instead of pretending the integration works.
  */
 function isAuthFailure(reason: string | null | undefined): boolean {
-  return /not logged in|please run \/login|authentication|unauthorized|api key/i.test(
+  // Concrete CLI wording only. A broad `unauthorized`/`api key` match would also
+  // swallow genuine adapter bugs (a rejected request shape, a bad header), so it
+  // is deliberately not used.
+  return /not logged in|please run \/login|login required|authentication required|no api key (?:found|configured)|invalid api key|missing api key|invalid_authentication/i.test(
     reason ?? "",
   );
 }
@@ -78,12 +82,14 @@ test("real claude and codex adapters stream a terminal event and report tokens",
   t.after(() => removeDir(root));
   const repo = await makeGitRepository(root, "adapter-repo");
 
+  let tested = 0;
   for (const id of ["claude", "codex"] as const) {
     const descriptor = await installedDescriptor(id);
     if (descriptor === null) {
       t.diagnostic(`${id} is not installed; skipping its adapter smoke test`);
       continue;
     }
+    tested += 1;
     const adapter = new CliHarnessAdapter(descriptor);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), HARNESS_TIMEOUT_MS);
@@ -149,6 +155,11 @@ test("real claude and codex adapters stream a terminal event and report tokens",
       "",
       `${id} must not modify the Project checkout in read-only mode`,
     );
+  }
+  if (tested === 0) {
+    // A vacuous pass would claim the adapter plumbing works on a machine where
+    // no CLI was ever executed.
+    t.skip("neither claude nor codex is installed on this machine");
   }
 });
 
@@ -282,11 +293,28 @@ test("a real claude Leader delegates to a real codex Worker and delivers a verif
     ),
     `the coder Worker Run must run on codex: ${evidence}`,
   );
+  // A Leader Session is NOT a Worker Run: its evidence lives in the persisted
+  // canonical transcript, which records the Harness that produced each turn.
+  const turns = await getJson<{ turns: MissionTurnRecord[] }>(
+    `${url}/api/missions/${detail.mission.id}/turns`,
+  );
+  assert.equal(turns.status, 200);
   assert.ok(
-    detail.workerRuns.some(
-      (run) => run.agentId === "solo-engineer" && run.harnessId === "claude",
+    turns.body.turns.some(
+      (turn) => turn.role === "assistant" && turn.harnessId === "claude",
     ),
-    `the Leader Session must run on claude: ${evidence}`,
+    `the Leader Session must be a persisted claude turn: ${JSON.stringify(
+      turns.body.turns.map((turn) => ({
+        role: turn.role,
+        harnessId: turn.harnessId,
+      })),
+    )}`,
+  );
+  assert.ok(
+    turns.body.turns.some(
+      (turn) => turn.role === "user" && /Worker|deliver/i.test(turn.content),
+    ),
+    "the Mission objective must be the opening user turn of the Leader Session",
   );
   // The primary checkout is still pristine until a human accepts the delivery.
   const after = await repositoryFingerprint(repo);

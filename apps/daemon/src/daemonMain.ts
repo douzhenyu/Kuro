@@ -70,9 +70,16 @@ export async function runDaemonMain(
     watchdog.stop();
     console.log(`\n${reason}; stopping Kuro Daemon…`);
     // Retract the handshake BEFORE the listener goes away, so a shell that reads
-    // it can never be pointed at a Daemon that is already decommissioned.
+    // it can never be pointed at a Daemon that is already decommissioned. A
+    // retraction failure is reported but must never skip the Daemon teardown.
     if (supervision.readyFile !== null) {
-      await removeReadyHandshake(supervision.readyFile);
+      await removeReadyHandshake(supervision.readyFile).catch((error: unknown) => {
+        console.warn(
+          `Kuro Daemon: could not retract the ready handshake: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      });
     }
     // `daemon.stop()` aborts and drains every Leader turn, Worker Run, and child
     // Harness process group, then releases the runtime store. Exiting without it
@@ -116,7 +123,11 @@ export async function runDaemonMain(
     }
     // A shutdown that raced the publication must not leave a handshake pointing
     // at a decommissioned listener.
-    if (shuttingDown) await removeReadyHandshake(supervision.readyFile);
+    if (shuttingDown) {
+      await removeReadyHandshake(supervision.readyFile).catch(() => {
+        // Shutdown is already under way; the retraction is best effort.
+      });
+    }
   }
 
   watchdog = installParentWatchdog(supervision, {

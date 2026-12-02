@@ -1,0 +1,3 @@
+# `pnpm stage:daemon` bundle (packaged Daemon resources)
+src-tauri/resources/daemon/*
+!src-tauri/resources/daemon/.gitkeep

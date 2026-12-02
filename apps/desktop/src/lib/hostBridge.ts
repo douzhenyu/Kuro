@@ -38,6 +38,12 @@ export interface KuroHostBridge {
   connect(): Promise<HostDaemonConnection | null>;
   /** Liveness of the supervised Daemon, or `null` outside the shell. */
   status(): Promise<HostDaemonStatus | null>;
+  /**
+   * The most recent failure the shell reported (or `null`). The Workbench shows
+   * it verbatim, so a packaged app that could not start its Daemon explains why
+   * instead of looking merely empty.
+   */
+  lastError(): string | null;
 }
 
 /** The exact IPC command names the Rust side registers. */
@@ -78,6 +84,11 @@ async function defaultInvoke<T>(
   return invoke<T>(command, args);
 }
 
+/**
+ * Literal loopback only. `localhost` is deliberately refused: it resolves through
+ * the name resolver, which can be pointed at a non-loopback address, so a host
+ * shell could otherwise hand the human control token to another machine.
+ */
 function isLoopbackHttpUrl(value: string): boolean {
   let parsed: URL;
   try {
@@ -85,9 +96,9 @@ function isLoopbackHttpUrl(value: string): boolean {
   } catch {
     return false;
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.protocol !== "http:") return false;
   const host = parsed.hostname.toLowerCase();
-  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  return host === "127.0.0.1" || host === "[::1]";
 }
 
 /**
@@ -144,10 +155,17 @@ export function resolveHostBridge(
       async status() {
         return null;
       },
+      lastError() {
+        return null;
+      },
     };
   }
 
   const invoke: InvokeFn = options.invoke ?? defaultInvoke;
+  let lastError: string | null = null;
+
+  const message = (error: unknown): string =>
+    error instanceof Error ? error.message : String(error);
 
   return {
     kind: "tauri",
@@ -156,16 +174,17 @@ export function resolveHostBridge(
         const raw = await invoke<unknown>(DAEMON_CONNECTION_COMMAND);
         const connection = validateHostConnection(raw);
         if (connection === null) {
+          lastError =
+            "the Kuro shell returned unusable Daemon connection details";
           warn(
             "Kuro shell returned an unusable Daemon connection; falling back to the default local Daemon URL",
           );
         }
         return connection;
       } catch (error) {
+        lastError = message(error);
         warn(
-          `Kuro shell could not provide the Daemon connection: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
+          `Kuro shell could not provide the Daemon connection: ${message(error)}`,
         );
         return null;
       }
@@ -173,9 +192,13 @@ export function resolveHostBridge(
     async status() {
       try {
         return normaliseStatus(await invoke<unknown>(DAEMON_STATUS_COMMAND));
-      } catch {
+      } catch (error) {
+        lastError ??= message(error);
         return null;
       }
+    },
+    lastError() {
+      return lastError;
     },
   };
 }

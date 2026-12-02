@@ -119,9 +119,19 @@ test("a failing or malformed shell never breaks the app or misroutes the token",
   assert.equal(validateHostConnection("nope"), null);
   // A local http URL and a token are the minimum.
   assert.deepEqual(validateHostConnection(CONNECTION), CONNECTION);
-  assert.deepEqual(
+  // Literal loopback only: `localhost` resolves through the name resolver and
+  // could point at another machine, so it must never receive the token.
+  assert.equal(
     validateHostConnection({ ...CONNECTION, url: "http://localhost:4317/" }),
-    { ...CONNECTION, url: "http://localhost:4317/" },
+    null,
+  );
+  assert.equal(
+    validateHostConnection({ ...CONNECTION, url: "https://127.0.0.1:4317" }),
+    null,
+  );
+  assert.deepEqual(
+    validateHostConnection({ ...CONNECTION, url: "http://[::1]:4317" }),
+    { ...CONNECTION, url: "http://[::1]:4317" },
   );
 
   const malformed = resolveHostBridge({
@@ -132,11 +142,65 @@ test("a failing or malformed shell never breaks the app or misroutes the token",
   assert.equal(await malformed.connect(), null);
   assert.match(warnings.at(-1) ?? "", /unusable Daemon connection/);
 
-  // The app falls back to the default URL rather than failing to render.
-  const { api, connection } = await bootstrapKuroApi({ bridge: failing });
+  // The app falls back to the default URL rather than failing to render, AND
+  // reports the shell's own startup error so a packaged app is not just "empty".
+  const { api, connection, shellError } = await bootstrapKuroApi({
+    bridge: failing,
+  });
   assert.equal(connection, null);
   assert.equal(api.baseUrl, DEFAULT_DAEMON_URL);
   assert.equal(api.hasControlToken, false);
+  // The real reason is surfaced verbatim, not a generic fallback message.
+  assert.match(shellError ?? "", /the Kuro Daemon is not running/);
+});
+
+test("bootstrap reports the shell startup error and never invents one in a browser", async () => {
+  // The shell failed to spawn a Daemon: `daemon_status` carries the reason.
+  const failedShell = resolveHostBridge({
+    isShell: () => true,
+    warn: () => {},
+    invoke: async <T,>(command: string) => {
+      if (command === DAEMON_STATUS_COMMAND) {
+        return {
+          running: false,
+          pid: null,
+          url: null,
+          error: "Kuro Daemon bundle not found: run `pnpm stage:daemon`",
+        } as T;
+      }
+      throw new Error("the Kuro Daemon is not running");
+    },
+  });
+  const failed = await bootstrapKuroApi({ bridge: failedShell });
+  assert.equal(failed.connection, null);
+  assert.match(failed.shellError ?? "", /bundle not found/);
+  // `connection === null` for a shell that provided nothing at all still reports
+  // the generic reason rather than a silent fallback.
+  const emptyShell = resolveHostBridge({
+    isShell: () => true,
+    warn: () => {},
+    invoke: async () => null,
+  });
+  const empty = await bootstrapKuroApi({ bridge: emptyShell });
+  assert.match(empty.shellError ?? "", /unusable Daemon connection details/);
+
+  // A browser has no shell, so there is nothing to report and nothing to break.
+  const browser = await bootstrapKuroApi({
+    bridge: resolveHostBridge({ isShell: () => false }),
+  });
+  assert.equal(browser.shellError, null);
+
+  // A bridge that throws during connect is reported, not rethrown.
+  const throwing = resolveHostBridge({
+    isShell: () => true,
+    warn: () => {},
+    invoke: async () => {
+      throw new Error("ipc exploded");
+    },
+  });
+  const crashed = await bootstrapKuroApi({ bridge: throwing });
+  assert.match(crashed.shellError ?? "", /ipc exploded/);
+  assert.equal(crashed.api.baseUrl, DEFAULT_DAEMON_URL);
 });
 
 test("daemon_status reports shell liveness without inventing a connection", async () => {

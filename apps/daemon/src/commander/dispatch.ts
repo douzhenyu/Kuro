@@ -24,6 +24,11 @@ import {
   type WorkerDispatchInput,
   type HumanInterventionRecord,
 } from "@kuro/core";
+import {
+  DEFAULT_WORKER_TIMEOUT_MS,
+  settleFailedAttempt,
+  type AttemptFailure,
+} from "../attemptSettlement.ts";
 import type { CommanderSessionAuth } from "./auth.ts";
 import type { MissionEventBus } from "../eventBus.ts";
 import { EMPTY_HARNESS_OUTPUT, consumeHarnessStream } from "../harness/consume.ts";
@@ -173,23 +178,12 @@ interface ActiveRun {
 }
 
 /** The terminal outcome a failed attempt is settled with. */
-interface AttemptFailure {
-  state: "failed" | "cancelled" | "timed_out";
-  kind:
-    | "worker_failed"
-    | "worker_cancelled"
-    | "worker_timed_out"
-    | "worktree_setup_failed"
-    | "write_scope_violation"
-    | "permission_denied";
-  reason: string;
-  event: "worker_run.failed" | "worker_run.cancelled" | "worker_run.timed_out";
-  /** The denied request this settlement is attributed to, when any. */
-  permissionRequestId?: string | null;
-  action?: string | null;
-}
-
-const DEFAULT_WORKER_TIMEOUT_MS = 15 * 60 * 1000;
+/**
+ * A delegated attempt's failure is the same shape the shared settlement helper
+ * records for a writable Solo attempt (`../attemptSettlement.ts`), including the
+ * `permission_denied` request it is attributed to.
+ */
+export type { AttemptFailure };
 
 /**
  * Executes Mission-scoped Worker Runs under Daemon control (ADR-0007): it owns
@@ -1412,51 +1406,27 @@ export class WorkerDispatchService {
       handle?.checkpointRequested === true &&
       (handle.checkpointError !== null || handle.keepCheckpointWorktree);
 
-    return this.commit(input.mission.id, (append) => {
-      const failed = this.store.updateWorkerRunState(
-        input.workerRun.id,
-        input.failure.state,
-        { failureReason: input.failure.reason, preservedWorktree },
-      );
-      this.transitionTaskIfLatest(
-        input.task.id,
-        input.workerRun,
-        "failed",
+    return this.commit(input.mission.id, (append) =>
+      // The terminal rows, the Task transition, the event, and the Friction are
+      // recorded by the SAME helper a writable Solo attempt uses, so the two
+      // writable-attempt lifecycles cannot drift apart (ADR-0014).
+      settleFailedAttempt({
+        store: this.store,
+        idFactory: this.idFactory,
+        missionId: input.mission.id,
+        workerRun: input.workerRun,
+        failure: input.failure,
+        preservedWorktree,
+        transitionTask: (record) =>
+          this.transitionTaskIfLatest(
+            input.task.id,
+            input.workerRun,
+            "failed",
+            record,
+          ),
         append,
-      );
-      append(input.failure.event, {
-        workerRunId: input.workerRun.id,
-        taskId: input.task.id,
-        attempt: input.workerRun.attempt,
-        reason: input.failure.reason,
-        ...(input.failure.permissionRequestId
-          ? {
-              permissionRequestId: input.failure.permissionRequestId,
-              action: input.failure.action ?? null,
-            }
-          : {}),
-      });
-      // A `permission_denied` Friction record is persisted atomically with the
-      // decision itself (PermissionGateService.settle), so it already exists in
-      // SQLite even if the Daemon crashed before reaching this terminal row. It
-      // is deliberately NOT duplicated here.
-      if (input.failure.kind !== "permission_denied") {
-        const friction = this.store.addFriction({
-          id: this.idFactory(),
-          missionId: input.mission.id,
-          workerRunId: input.workerRun.id,
-          kind: input.failure.kind,
-          message: input.failure.reason,
-        });
-        append("friction.recorded", {
-          frictionId: friction.id,
-          workerRunId: input.workerRun.id,
-          kind: friction.kind,
-          message: friction.message,
-        });
-      }
-      return failed;
-    });
+      }),
+    );
   }
 
   /**

@@ -2,11 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type {
-  HarnessAdapter,
-  HarnessInterjection,
-  HarnessRunRequest,
-} from "@kuro/core";
+import type { HarnessAdapter, HarnessInterjection, HarnessRunRequest } from "@kuro/core";
 import { FakeHarnessAdapter } from "../harness/fakeAdapter.ts";
 import {
   DOCUMENTED_EXPORTS_MARKER,
@@ -93,8 +89,9 @@ async function waitForWorkerTerminal(
 /**
  * The scripted Leader Session: it talks to the REAL Commander MCP endpoint
  * through the REAL MCP client, so the benchmark exercises the same contract an
- * external Harness does. It dispatches one Task at a time, optionally asks a
- * read-only Reviewer to audit the ChangeSet, and records the Reviewer's verdict.
+ * external Harness does. It dispatches one Task at a time, asks a read-only
+ * Reviewer to audit each ChangeSet, and records only a REJECTION (an approval of
+ * a single delivery would legitimately close the Mission to further dispatches).
  */
 async function runBenchmarkLeader(
   request: HarnessRunRequest,
@@ -102,10 +99,6 @@ async function runBenchmarkLeader(
     scenario: BenchmarkScenario;
     tasks: readonly BenchmarkTaskSpec[];
     workerTimeoutMs: number;
-    /** Mission ids that already received the one Leader follow-up. */
-    intervenedMissions: Set<string>;
-    /** True once the Worker's adapter is awaiting its interjection pipe. */
-    waitForWorkerAttachment: (missionId: string) => Promise<boolean>;
     /** The deterministic Agent behaviour used when no Commander is available. */
     deliverTasks: (request: HarnessRunRequest) => Promise<void>;
   },
@@ -136,7 +129,7 @@ async function runBenchmarkLeader(
   };
 
   try {
-    for (const [index, task] of options.tasks.entries()) {
+    for (const task of options.tasks) {
       const dispatched = (await tools.call("worker_dispatch", {
         objective: task.objective,
         acceptanceCriteria: [
@@ -146,26 +139,6 @@ async function runBenchmarkLeader(
         writeScope: task.writeScope,
         agentId: BENCHMARK_CODER_AGENT_ID,
       })) as { workerRunId: string };
-      if (
-        index === 0 &&
-        options.scenario.humanIntervention &&
-        !options.intervenedMissions.has(request.missionId)
-      ) {
-        // A Leader follow-up intervention (never a human override): recorded as a
-        // HumanIntervention and delivered to the live Worker Run. Exactly one per
-        // Mission, so the metric is comparable across scenarios and passes.
-        options.intervenedMissions.add(request.missionId);
-        // Only send once the Worker is really awaiting its interjection pipe;
-        // `push()` never buffers, so an early message would degrade to a queued
-        // follow-up attempt and change the measured rework rate.
-        const attached = await options.waitForWorkerAttachment(request.missionId);
-        if (attached) {
-          await tools.call("worker_message", {
-            workerRunId: dispatched.workerRunId,
-            message: "Use the named export style the Project already follows.",
-          });
-        }
-      }
       const status = await waitForWorkerTerminal(
         tools,
         dispatched.workerRunId,
@@ -183,10 +156,6 @@ async function runBenchmarkLeader(
         const approved =
           !taskRequiresDocumentedExports(task) ||
           patch.includes(DOCUMENTED_EXPORTS_MARKER);
-        // Only a REJECTION is recorded per ChangeSet: an approval of a single
-        // delivery would move the Mission to `verifying` and legitimately block
-        // the remaining dispatches. The integrated delivery is approved once, at
-        // the end of the Mission.
         if (!approved) {
           const verdict = (await tools.call("mission_verify", {
             verdict: "rejected",
@@ -226,49 +195,30 @@ async function runBenchmarkLeader(
   }
 }
 
-/**
- * A same-process rendezvous between the scripted Leader and the scripted Worker.
- *
- * The Daemon hands a Leader follow-up to a live Worker Run only when the Worker's
- * adapter is actually awaiting the interjection pipe; otherwise it honestly
- * degrades to a queued follow-up attempt. Under load that 250ms startup window
- * can be missed, which would add a spurious rework attempt and make the
- * benchmark's rework rate non-reproducible. The Worker therefore registers its
- * awaiting pipe here, and the Leader waits for that registration before sending.
- */
-function attachmentRegistry() {
-  const attached = new Set<string>();
-  return {
-    markAttached(missionId: string): void {
-      attached.add(missionId);
-    },
-    markDetached(missionId: string): void {
-      attached.delete(missionId);
-    },
-    async waitForAttachment(
-      missionId: string,
-      timeoutMs: number,
-    ): Promise<boolean> {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        if (attached.has(missionId)) return true;
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-      return false;
-    },
-  };
+export interface BenchmarkAdaptersOptions {
+  scenario: BenchmarkScenario;
+  tasks: readonly BenchmarkTaskSpec[];
+  workerTimeoutMs: number;
+  /**
+   * Makes the scripted Worker await one live interjection on the first writable
+   * attempt of every Mission. The Benchmark test enables this to inject a real,
+   * authenticated user message through the Daemon's HTTP control endpoint.
+   */
+  awaitInterjection?: boolean;
+  /** Fired once the Worker is really awaiting its interjection pipe. */
+  onInterjectionAwaiting?: () => void;
 }
 
-/** Awaits one live Leader intervention, or resolves on timeout. */
-async function consumeFirstInterjection(
+/**
+ * Consumes one live interjection (or resolves on timeout), announcing attachment
+ * AFTER `next()` registered the waiter so a sender can never find the pipe empty.
+ */
+async function consumeInterjection(
   interjections: AsyncIterable<HarnessInterjection>,
   onAttached: () => void,
-  onDetached: () => void,
   timeoutMs: number,
 ): Promise<void> {
   const iterator = interjections[Symbol.asyncIterator]();
-  // `next()` registers the waiter synchronously, so a `push()` that observes
-  // `onAttached` can never find the pipe empty.
   const pending = iterator.next();
   onAttached();
   let timer: NodeJS.Timeout | null = null;
@@ -281,16 +231,7 @@ async function consumeFirstInterjection(
     ]);
   } finally {
     if (timer !== null) clearTimeout(timer);
-    onDetached();
-    // A closed channel ends the iteration cleanly; a live one stays attached and
-    // is closed by the Daemon when the attempt settles.
   }
-}
-
-export interface BenchmarkAdaptersOptions {
-  scenario: BenchmarkScenario;
-  tasks: readonly BenchmarkTaskSpec[];
-  workerTimeoutMs: number;
 }
 
 /**
@@ -301,11 +242,7 @@ export interface BenchmarkAdaptersOptions {
 export function createBenchmarkAdapters(
   options: BenchmarkAdaptersOptions,
 ): HarnessAdapter[] {
-  // One live intervention per Mission; the Coder waits for it on the first
-  // writable attempt of that Mission so delivery can never race the message.
   const waitedMissions = new Set<string>();
-  const intervenedMissions = new Set<string>();
-  const rendezvous = attachmentRegistry();
 
   const writeTasks = async (request: HarnessRunRequest): Promise<void> => {
     const documentedExports =
@@ -334,21 +271,25 @@ export function createBenchmarkAdapters(
 
   const coder = async (request: HarnessRunRequest): Promise<void> => {
     if (
-      options.scenario.humanIntervention &&
+      options.awaitInterjection &&
       request.interjections &&
       !waitedMissions.has(request.missionId)
     ) {
       waitedMissions.add(request.missionId);
-      await consumeFirstInterjection(
+      await consumeInterjection(
         request.interjections,
-        () => rendezvous.markAttached(request.missionId),
-        () => rendezvous.markDetached(request.missionId),
+        () => options.onInterjectionAwaiting?.(),
         5_000,
       );
     }
     if (request.agentId === BENCHMARK_REVIEWER_AGENT_ID) return;
     await writeTasks(request);
   };
+
+  const isReflectionTurn = (request: HarnessRunRequest): boolean =>
+    request.turnId === null &&
+    request.taskId === null &&
+    request.workerRunId === null;
 
   const leader = async (request: HarnessRunRequest): Promise<void> => {
     // The post-Mission reflection turn is not part of the Mission: it only READS
@@ -358,17 +299,9 @@ export function createBenchmarkAdapters(
       scenario: options.scenario,
       tasks: options.tasks,
       workerTimeoutMs: options.workerTimeoutMs,
-      intervenedMissions,
-      waitForWorkerAttachment: (missionId) =>
-        rendezvous.waitForAttachment(missionId, 5_000),
       deliverTasks: writeTasks,
     });
   };
-
-  const isReflectionTurn = (request: HarnessRunRequest): boolean =>
-    request.turnId === null &&
-    request.taskId === null &&
-    request.workerRunId === null;
 
   return [
     new FakeHarnessAdapter({
@@ -386,10 +319,12 @@ export function createBenchmarkAdapters(
     }),
     new FakeHarnessAdapter({
       id: "codex",
-      // Live interjection is declared so a Leader follow-up is delivered to the
-      // running Worker Run instead of degrading to another attempt.
-      capabilities: { liveInterjection: true },
       onRun: coder,
+      // The intervention seam needs the strongest strategy the Harness can
+      // offer; the reproducible matrix keeps real Codex's declared capabilities.
+      ...(options.awaitInterjection
+        ? { capabilities: { liveInterjection: true } }
+        : {}),
     }),
     new FakeHarnessAdapter({ id: "opencode" }),
     new FakeHarnessAdapter({ id: "pi" }),
