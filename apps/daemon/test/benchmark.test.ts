@@ -52,6 +52,9 @@ import {
  * verification, and metrics are reused.
  */
 
+/** Every direct task verification in this file runs the deterministic mode. */
+const FAKE_CONTEXT = { mode: "fake" } as const;
+
 let cached: Promise<BenchmarkReport> | null = null;
 
 function benchmark(): Promise<BenchmarkReport> {
@@ -719,7 +722,7 @@ export function sum(a: number, b: number): number {
 }
 `;
   assert.equal(
-    (await helper.verify(new Map([["src/math.ts", stringFake]]))).passed,
+    (await helper.verify(new Map([["src/math.ts", stringFake]]), FAKE_CONTEXT)).passed,
     false,
   );
 
@@ -826,6 +829,70 @@ test("sum with the exported constant", () => {
   );
   assert.equal(richerResult.passed, true, richerResult.detail);
   assert.match(richerResult.detail, /fails when sum is broken/);
+
+  // A helper with a DEFAULT export plus `sum`, imported by a test that uses both:
+  // the mutant/canary shims must forward `default` as well as every named export.
+  const defaultHelper = `/**
+ * Adds two numbers.
+ */
+export function sum(a: number, b: number): number {
+  return a + b;
+}
+export const TITLE = "math";
+export default sum;
+`;
+  const defaultTest = `import assert from "node:assert/strict";
+import test from "node:test";
+import math, { sum, TITLE } from "../src/math.ts";
+test("default and named exports", () => {
+  assert.equal(math(2, 3), 5);
+  assert.equal(sum(4, 1), 5);
+  assert.equal(TITLE, "math");
+});
+`;
+  const defaultResult = await tests.verify(
+    new Map([
+      ["src/math.ts", defaultHelper],
+      ["test/math.test.ts", defaultTest],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(defaultResult.passed, true, defaultResult.detail);
+
+  // A barrel that re-exports `sum` AND another name must still pass the canary:
+  // the canary only shadows `sum`, so `TITLE` keeps resolving.
+  const richBarrel = `/**
+ * Public surface.
+ */
+export { sum, TITLE } from "./math.ts";
+`;
+  const richBarrelResult = await surface.verify(
+    new Map([
+      ["src/index.ts", richBarrel],
+      ["src/math.ts", defaultHelper],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(richBarrelResult.passed, true, richBarrelResult.detail);
+
+  // A mutant run that CRASHES at import time (non-zero exit, fail 0) proves
+  // nothing about assertions and must be rejected.
+  const crashingTest = `import { missingExport } from "../src/math.ts";
+import test from "node:test";
+test("never runs", () => {});
+`;
+  const crashingResult = await tests.verify(
+    new Map([
+      ["src/math.ts", "export function sum(a: number, b: number): number { return a + b; }\n"],
+      ["test/math.test.ts", crashingTest],
+    ]),
+    FAKE_CONTEXT,
+  );
+  assert.equal(crashingResult.passed, false, crashingResult.detail);
+  assert.match(
+    crashingResult.detail,
+    /at least one passing case|without a failing test case|does not fail|failed:/i,
+  );
 
   // A subprocess that prints a success report and then exits non-zero is NOT a
   // pass: the exit status outranks the report.
@@ -945,7 +1012,7 @@ export function sum(a: number, b: number): number {
   return a + b;
 }
 `;
-  const result = await helper.verify(new Map([["src/math.ts", probe]]));
+  const result = await helper.verify(new Map([["src/math.ts", probe]]), FAKE_CONTEXT);
   // The probe module's top-level import of node:fs is allowed (it is the module
   // import), but the READ must be denied, so the module still loads and sum works.
   assert.equal(result.passed, true, result.detail);
@@ -960,7 +1027,7 @@ export function sum(a: number, b: number): number {
   return a + b + contents.length;
 }
 `;
-  const denied = await helper.verify(new Map([["src/math.ts", mustFail]]));
+  const denied = await helper.verify(new Map([["src/math.ts", mustFail]]), FAKE_CONTEXT);
   assert.equal(denied.passed, false, denied.detail);
   assert.match(denied.detail, /does not load|access/i);
 });
@@ -1071,6 +1138,33 @@ test("task assignment is global-priority and exclusive", async () => {
   ]);
   assert.equal(conflicting.get("sum-helper"), undefined);
   assert.equal(conflicting.get("sum-surface"), "daemon-stolen");
+
+  // (g) A Task that only DECLARED a file it never delivered must not steal it
+  // from the Task that actually delivered that file.
+  const declaredVsDelivered = assign(
+    [
+      task("daemon-declared", "Do the surface", ["src/index.ts", "src/math.ts"]),
+      task("daemon-delivered", "Do the helper"),
+    ],
+    {
+      // The declared Task only delivered index.ts; the other delivered math.ts.
+      "daemon-declared": ["src/index.ts"],
+      "daemon-delivered": ["src/math.ts"],
+    },
+  );
+  assert.equal(declaredVsDelivered.get("sum-helper"), "daemon-delivered");
+  assert.equal(declaredVsDelivered.get("sum-surface"), "daemon-declared");
+
+  // (h) Two Tasks declare the canonical id, but only the SECOND delivered: the
+  // earlier no-delivery attempt must never shadow it.
+  const preferDelivered = assign(
+    [
+      task("daemon-failed", "Task sum-helper: first attempt that failed"),
+      task("daemon-retry", "Task sum-helper: retried and delivered"),
+    ],
+    { "daemon-retry": ["src/math.ts"] },
+  );
+  assert.equal(preferDelivered.get("sum-helper"), "daemon-retry");
 
   // (f) An unmatched suite Task stays unassigned.
   assert.equal(assign([task("daemon-none", "nothing to do")]).size, 0);
@@ -1352,4 +1446,49 @@ test("a real-mode Dispatch Plan in awaiting_approval is approved automatically",
   );
   assert.ok(detail.plans.some((plan) => plan.state === "approved"), JSON.stringify(detail.plans));
   assert.equal(submitted, true);
+});
+
+test("the sandbox refuses untrusted real-mode runs without OS-level isolation", async () => {
+  const { runInSandbox, SandboxUnavailableError, detectOsSandbox } =
+    await import("../src/benchmark/sandbox.ts");
+  const files = [{ path: "src/x.mts", content: "export const x = 1;\n" }];
+  const script = `console.log("ran");`;
+
+  // A host with NO OS-level sandbox must refuse an untrusted (real-LLM) run
+  // instead of silently falling back to the JS guard + --permission alone.
+  await assert.rejects(
+    runInSandbox({ files, script, osSandbox: null, requireOsSandbox: true }),
+    (error: unknown) => error instanceof SandboxUnavailableError,
+  );
+  // The deterministic mode may still run on such a host (defense in depth).
+  const deterministic = await runInSandbox({
+    files,
+    script,
+    osSandbox: null,
+    timeoutMs: 10_000,
+  });
+  assert.equal(deterministic.code, 0, deterministic.stderr);
+  assert.match(deterministic.stdout, /ran/);
+
+  // The detected OS sandbox on this host is reported honestly, and a real-mode
+  // run through the real detection path succeeds wherever one exists.
+  const detected = detectOsSandbox();
+  assert.ok(detected === null || detected === "seatbelt" || detected === "unshare");
+  if (detected !== null) {
+    const hardened = await runInSandbox({
+      files,
+      script: `const fs = await import("node:fs");
+        let read = "ALLOWED";
+        try { fs.readFileSync("/etc/passwd"); } catch (error) { read = "denied"; }
+        console.log("HARDENED " + read);`,
+      timeoutMs: 20_000,
+      requireOsSandbox: true,
+    });
+    assert.equal(hardened.code, 0, hardened.stderr);
+    assert.match(hardened.stdout, /HARDENED denied/);
+  }
+
+  // The Linux path uses `unshare -r -n`; on a macOS host it must not be claimed.
+  const { unshareAvailable } = await import("../src/benchmark/sandbox.ts");
+  if (process.platform !== "linux") assert.equal(unshareAvailable(), false);
 });

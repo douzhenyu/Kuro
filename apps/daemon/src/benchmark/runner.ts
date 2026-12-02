@@ -335,6 +335,7 @@ async function runScenario(
           tasks: input.tasks,
           pass,
           missionTimeoutMs: input.missionTimeoutMs,
+          mode: input.mode,
           // Pass 1 is where Reviewer friction teaches the Habit; later passes
           // run with it already in force.
           expectEvolution: input.scenario.evolution && pass === 1,
@@ -501,6 +502,8 @@ interface RunPassInput {
   pass: number;
   missionTimeoutMs: number;
   expectEvolution: boolean;
+  /** The run mode: `real` verification requires an OS-level sandbox. */
+  mode: "fake" | "real";
   intervene?: (context: BenchmarkInterventionContext) => Promise<void>;
 }
 
@@ -577,6 +580,7 @@ async function runPass(input: RunPassInput): Promise<BenchmarkPassMetrics> {
     detail,
     tasks: input.tasks,
     solo: input.scenario.solo,
+    mode: input.mode,
   });
 
   const usage = input.daemon.workbench.missionTokenUsage(missionId);
@@ -726,19 +730,20 @@ async function waitForEvolution(
  * whichever suite Task happens to be graded first.
  *
  * 1a. The PRIMARY declared id: `Task sum-helper: ...` — an id at the START of the
- *     objective (or the bare id, or `<id>: ...`). An id that merely appears
- *     later in the prose is not a declaration: `"Task sum-surface: re-export sum
+ *     objective (or the bare id, or `<id>: ...`). An id that merely appears later
+ *     in the prose is not a declaration: `"Task sum-surface: re-export sum
  *     delivered by sum-helper"` must stay with `sum-surface`.
- * 1b. An objective that names exactly ONE suite id anywhere (and no primary id)
- *     belongs to that id.
- * 2.  A file the suite Task owns, in the Daemon Task's write scope or in the
- *     files its latest ChangeSet actually changed.
+ * 1b. An objective that names exactly ONE suite id anywhere (and no primary id).
+ * 2a. A file the Task ACTUALLY delivered (its latest ChangeSet contains an owned
+ *     file).
+ * 2b. A declared write scope (fallback only: a Task that merely LISTED a file it
+ *     never delivered must not beat one that delivered it).
  * 3.  The full objective / display name.
  *
- * Every Daemon Task can be claimed by exactly ONE suite Task (`claimedTaskIds`),
- * so a delivery is never credited twice. Passes 1a/1b also refuse a candidate
- * whose files belong exclusively to a DIFFERENT suite Task, so a mention in prose
- * cannot steal another Task's delivery.
+ * Every tier prefers a candidate that really has a persisted ChangeSet, so an
+ * earlier failed/no-delivery attempt declaring the same canonical id can never
+ * shadow the later Task that delivered. Every Daemon Task can be claimed by
+ * exactly ONE suite Task (`claimedTaskIds`).
  */
 export function assignDaemonTasks(
   specs: readonly BenchmarkTaskSpec[],
@@ -751,18 +756,23 @@ export function assignDaemonTasks(
     value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const wordBoundary = (needle: string): RegExp =>
     new RegExp(`(^|[^\\w-])${escape(needle)}([^\\w-]|$)`);
+  const delivered = (taskId: string): boolean => changedFilesByTask.has(taskId);
+  const changedFiles = (taskId: string): readonly string[] =>
+    changedFilesByTask.get(taskId) ?? [];
   const unclaimed = (): MissionDetail["tasks"] =>
-    detail.tasks.filter((candidate) => !claimed.has(candidate.id));
-  const filesOf = (candidate: MissionDetail["tasks"][number]): string[] => [
-    ...candidate.writeScope,
-    ...(changedFilesByTask.get(candidate.id) ?? []),
-  ];
+    detail.tasks
+      .filter((candidate) => !claimed.has(candidate.id))
+      // Prefer a Task that actually delivered, in EVERY tier.
+      .sort(
+        (left, right) =>
+          Number(delivered(right.id)) - Number(delivered(left.id)),
+      );
   /** True when the candidate's files belong exclusively to a DIFFERENT spec. */
   const conflicts = (
     spec: BenchmarkTaskSpec,
     candidate: MissionDetail["tasks"][number],
   ): boolean => {
-    const files = filesOf(candidate);
+    const files = [...candidate.writeScope, ...changedFiles(candidate.id)];
     if (files.length === 0) return false;
     const ownedByThis = files.some((file) => spec.writeScope.includes(file));
     const ownedByOther = files.some((file) =>
@@ -797,9 +807,13 @@ export function assignDaemonTasks(
         !conflicts(spec, candidate)
       );
     },
-    // 2. An owned file, in the write scope or in the delivered ChangeSet.
+    // 2a. A file the Task ACTUALLY delivered.
     (spec, candidate) =>
-      spec.writeScope.some((file) => filesOf(candidate).includes(file)),
+      delivered(candidate.id) &&
+      spec.writeScope.some((file) => changedFiles(candidate.id).includes(file)),
+    // 2b. A declared write scope (only a fallback).
+    (spec, candidate) =>
+      spec.writeScope.some((file) => candidate.writeScope.includes(file)),
     // 3. The full objective or the display name.
     (spec, candidate) =>
       candidate.objective.includes(spec.objective) ||
@@ -838,6 +852,8 @@ export async function verifyDelivery(input: {
   detail: MissionDetail;
   tasks: readonly BenchmarkTaskSpec[];
   solo: boolean;
+  /** `real` model-written code requires OS-level isolation (fails closed). */
+  mode?: "fake" | "real";
 }): Promise<BenchmarkTaskOutcome[]> {
   const latest = latestChangeSetPerTask(input.detail.changeSets);
   const byTaskId = new Map<string, ChangeSetRecord>(
@@ -911,7 +927,9 @@ export async function verifyDelivery(input: {
       });
       continue;
     }
-    const verification = await task.verify(deliveredFiles);
+    const verification = await task.verify(deliveredFiles, {
+      mode: input.mode ?? "fake",
+    });
     outcomes.push({
       taskId: task.id,
       name: task.name,

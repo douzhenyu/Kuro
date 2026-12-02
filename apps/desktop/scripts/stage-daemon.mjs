@@ -13,7 +13,7 @@
  *
  *   node scripts/stage-daemon.mjs [--out <dir>]
  */
-import { readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { lstat, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { build } from "esbuild";
 
@@ -79,11 +79,25 @@ const STAGED_MARKER = "kuroStaged";
  * byte-for-byte untouched.
  */
 async function assertOwnedOrAbsent(target, isOwned) {
+  let stats;
+  try {
+    stats = await lstat(target);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return;
+    throw error;
+  }
+  // `lstat` (not `stat`): a symlink must be refused, never followed. Otherwise a
+  // `--out` directory could redirect a write to a file outside itself.
+  if (stats.isSymbolicLink()) {
+    throw new Error(
+      `stage-daemon: refusing to overwrite symlink ${target}. ` +
+        `Remove it, or point --out at a dedicated staging directory.`,
+    );
+  }
   let existing;
   try {
     existing = await readFile(target, "utf8");
   } catch (error) {
-    if (error && error.code === "ENOENT") return;
     throw error;
   }
   if (!isOwned(existing)) {

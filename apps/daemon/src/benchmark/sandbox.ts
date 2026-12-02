@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -44,9 +44,66 @@ import path from "node:path";
  * uncanonicalized `mkdtemp` path makes Node demand read access to `/var`.
  */
 
+/** The OS-level confinement layer available on this host, if any. */
+export type OsSandboxKind = "seatbelt" | "unshare" | null;
+
 /** True when macOS Seatbelt is available on this machine. */
 export function seatbeltAvailable(): boolean {
     return process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
+}
+
+let unshareProbe: boolean | undefined;
+
+/**
+ * True when `unshare -r -n` can create a user + network namespace.
+ *
+ * `-r` maps the caller to root inside a new user namespace (no root required on
+ * hosts that allow unprivileged user namespaces, which is the Ubuntu CI default),
+ * and `-n` gives the child an EMPTY network namespace: no interfaces at all, not
+ * even loopback. That is kernel-enforced network isolation on Linux.
+ */
+export function unshareAvailable(): boolean {
+    if (unshareProbe !== undefined) return unshareProbe;
+    if (process.platform !== "linux") {
+        unshareProbe = false;
+        return false;
+    }
+    try {
+        const probe = spawnSync("unshare", ["-r", "-n", "/bin/true"], {
+            stdio: "ignore",
+            timeout: 3_000,
+        });
+        unshareProbe = probe.status === 0;
+    } catch {
+        unshareProbe = false;
+    }
+    return unshareProbe;
+}
+
+let detectedOsSandbox: OsSandboxKind | undefined;
+
+/** Detects the strongest OS-level sandbox this host can actually run. */
+export function detectOsSandbox(): OsSandboxKind {
+    if (detectedOsSandbox !== undefined) return detectedOsSandbox;
+    detectedOsSandbox = seatbeltAvailable()
+        ? "seatbelt"
+        : unshareAvailable()
+          ? "unshare"
+          : null;
+    return detectedOsSandbox;
+}
+
+/** Raised when untrusted (real-LLM) verification has no OS-level sandbox. */
+export class SandboxUnavailableError extends Error {
+    constructor() {
+        super(
+            "Refusing to execute model-written benchmark code without OS-level isolation: " +
+                "this host has neither macOS `sandbox-exec` nor a working Linux " +
+                "`unshare -r -n`. Install/enable one (on Linux, allow unprivileged user " +
+                "namespaces), or run the deterministic `fake` mode instead.",
+        );
+        this.name = "SandboxUnavailableError";
+    }
 }
 
 /**
@@ -130,13 +187,14 @@ patch(dns.promises, ["lookup", "resolve"]);
 export interface SandboxIsolation {
     nodePermission: true;
     runtimeNetworkGuard: true;
-    seatbelt: boolean;
+    /** The OS-level layer, or `null` when only the runtime layers are active. */
+    osSandbox: OsSandboxKind;
 }
 
 export function sandboxIsolationReport(
-    seatbelt = seatbeltAvailable(),
+    osSandbox: OsSandboxKind = detectOsSandbox(),
 ): SandboxIsolation {
-    return { nodePermission: true, runtimeNetworkGuard: true, seatbelt };
+    return { nodePermission: true, runtimeNetworkGuard: true, osSandbox };
 }
 
 /** The only environment a verification child gets. */
@@ -154,6 +212,13 @@ export interface SandboxFile {
 }
 
 export interface SandboxRunOptions {
+  /**
+   * True for UNTRUSTED (real-LLM) verification: refuse to run when no OS-level
+   * sandbox is available instead of falling back to the JS guard alone.
+   */
+  requireOsSandbox?: boolean;
+  /** Test seam: overrides the detected OS sandbox (never used in production). */
+  osSandbox?: OsSandboxKind;
   /** Files to materialize inside the isolated verification directory. */
   files: readonly SandboxFile[];
   /** ESM source the child runs with `node -e` (may use top-level `await`). */
@@ -207,8 +272,15 @@ export async function runInSandbox(
       options.script,
     ];
 
-    if (seatbeltAvailable()) {
-      // Layer 4: OS-level denial of network and filesystem writes.
+    const osSandbox =
+      options.osSandbox !== undefined ? options.osSandbox : detectOsSandbox();
+    // Untrusted (real-LLM) verification fails CLOSED: the JS guard and
+    // `--permission` are defense in depth, not a hostile-code boundary.
+    if (options.requireOsSandbox === true && osSandbox === null) {
+      throw new SandboxUnavailableError();
+    }
+    if (osSandbox === "seatbelt") {
+      // Layer 4a (macOS): OS-level denial of network and filesystem writes.
       const profileFile = path.join(root, ".kuro-seatbelt.sb");
       await writeFile(profileFile, seatbeltProfile(), "utf8");
       // The wrapped run is the run: if Seatbelt itself refuses, the evidence
@@ -217,6 +289,15 @@ export async function runInSandbox(
         cwd: root,
         executable: "/usr/bin/sandbox-exec",
         args: ["-f", profileFile, process.execPath, ...nodeArgs],
+        timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+      });
+    }
+    if (osSandbox === "unshare") {
+      // Layer 4b (Linux): a user + network namespace with zero interfaces.
+      return await runNode({
+        cwd: root,
+        executable: "unshare",
+        args: ["-r", "-n", process.execPath, ...nodeArgs],
         timeoutMs: options.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS,
       });
     }

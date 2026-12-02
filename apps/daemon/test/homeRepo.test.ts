@@ -79,17 +79,23 @@ test("gitEnvironment isolates config overrides, user/system config, hooks, and l
     GIT_CONFIG_GLOBAL: "/tmp/evil-global-config",
     GIT_CONFIG_SYSTEM: "/tmp/evil-system-config",
     GIT_CONFIG_NOSYSTEM: "0",
+    XDG_CONFIG_HOME: "/tmp/evil-xdg",
   });
 
-  for (const name of [
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_KEY_0",
-    "GIT_CONFIG_VALUE_0",
-    "GIT_CONFIG_SYSTEM",
-  ]) {
+  for (const name of ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM"]) {
     assert.equal(env[name], undefined, `${name} must not reach a Kuro Git call`);
   }
+  // The host global ignore file is the ONE config entry Kuro injects: without it a
+  // host `$XDG_CONFIG_HOME/git/ignore` could break the Home Repo commit or empty
+  // every ChangeSet. Repository-local `.gitignore` files keep working.
+  assert.equal(env.GIT_CONFIG_COUNT, "1");
+  assert.equal(env.GIT_CONFIG_KEY_0, "core.excludesFile");
+  assert.equal(env.GIT_CONFIG_VALUE_0, devNull);
+  assert.equal(
+    env.XDG_CONFIG_HOME,
+    undefined,
+    "the host XDG config root must not reach a Kuro Git call",
+  );
   assert.equal(
     env.GIT_CONFIG_GLOBAL,
     devNull,

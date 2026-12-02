@@ -59,6 +59,21 @@ export function gitEnvironment(
   const sanitized: NodeJS.ProcessEnv = sanitizeGitEnv(env);
   sanitized.GIT_CONFIG_NOSYSTEM = "1";
   sanitized.GIT_CONFIG_GLOBAL = devNull;
+  // `$XDG_CONFIG_HOME/git/ignore` (and `~/.config/git/ignore`) is the HOST's
+  // global excludes file, and Git reads it even when the config files are
+  // disabled. A host rule such as `*.md` would make the Home Repo's initial
+  // commit fail, and `*.ts` would silently drop every ChangeSet file. The XDG
+  // config location is cleared and `core.excludesFile` is pinned through Git's
+  // config-in-environment mechanism (appended to whatever count survived
+  // sanitization), so no Kuro-managed Git invocation can inherit it. Repository
+  // `.gitignore` files keep working: only the host global ignore is disabled.
+  delete sanitized.XDG_CONFIG_HOME;
+  const existingCount = Number.parseInt(sanitized.GIT_CONFIG_COUNT ?? "0", 10);
+  const nextIndex =
+    Number.isInteger(existingCount) && existingCount > 0 ? existingCount : 0;
+  sanitized.GIT_CONFIG_COUNT = String(nextIndex + 1);
+  sanitized[`GIT_CONFIG_KEY_${nextIndex}`] = "core.excludesFile";
+  sanitized[`GIT_CONFIG_VALUE_${nextIndex}`] = devNull;
   sanitized.GIT_TERMINAL_PROMPT = "0";
   sanitized.GIT_OPTIONAL_LOCKS = "0";
   // Git diagnostics are matched to tell "not a repository" apart from a real

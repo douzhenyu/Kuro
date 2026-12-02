@@ -129,6 +129,29 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
   assert.match(markerStderr, /refusing to overwrite a foreign/);
   assert.equal(await readFile(foreignMarker, "utf8"), "another project\n");
 
+  // A symlink target is refused (never followed), so staging cannot be tricked
+  // into writing outside `--out`.
+  const linkDir = path.join(root, "symlinked");
+  await mkdir(linkDir, { recursive: true });
+  const outside = path.join(root, "outside-main.js");
+  await writeFile(outside, "// outside the staging directory\n", "utf8");
+  await (await import("node:fs/promises")).symlink(
+    outside,
+    path.join(linkDir, "main.mjs"),
+  );
+  const linkRun = spawn(process.execPath, [STAGE_SCRIPT, "--out", linkDir], {
+    cwd: DESKTOP_DIR,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let linkStderr = "";
+  linkRun.stderr?.on("data", (chunk: Buffer | string) => {
+    linkStderr += chunk.toString();
+  });
+  const [linkCode] = await once(linkRun, "exit");
+  assert.notEqual(linkCode, 0, "a symlinked target must be refused");
+  assert.match(linkStderr, /refusing to overwrite symlink/);
+  assert.equal(await readFile(outside, "utf8"), "// outside the staging directory\n");
+
   // Self-contained: no import of the workspace packages or source tree survives
   // bundling, so the app needs nothing but the one file.
   const source = await readFile(bundle.entry, "utf8");

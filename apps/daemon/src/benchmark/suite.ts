@@ -34,6 +34,12 @@ export interface TaskVerification {
   detail: string;
 }
 
+/** How a delivery is being verified (drives the sandbox's trust level). */
+export interface VerificationContext {
+  /** `real` runs model-written code and therefore requires OS isolation. */
+  mode: "fake" | "real";
+}
+
 export interface BenchmarkTaskSpec {
   id: string;
   name: string;
@@ -52,7 +58,10 @@ export interface BenchmarkTaskSpec {
    * the suite's Tasks delivered (each read from its own Task's ChangeSet), so a
    * Task that re-exports another Task's module can really be imported and called.
    */
-  verify(files: ReadonlyMap<string, string>): Promise<TaskVerification>;
+  verify(
+    files: ReadonlyMap<string, string>,
+    context?: VerificationContext,
+  ): Promise<TaskVerification>;
 }
 
 const SUM_DOCUMENTED = `/**
@@ -91,10 +100,12 @@ test("sum adds both addends", () => {
 `;
 
 /**
- * A helper that returns a sentinel for every call. Replacing the delivered helper
- * with this one proves `src/index.ts` really RE-EXPORTS `sum`: a barrel that
- * re-implements its own `sum` would keep returning the correct total instead of
- * the sentinel.
+ * The canary replacement: `sum` returns a sentinel for every call.
+ *
+ * It is layered onto the delivered helper (`export *` + an optional `default`
+ * forward) so a barrel that validly re-exports `sum` AND other names still
+ * resolves, while a barrel that RE-IMPLEMENTS `sum` keeps returning the correct
+ * total and is caught.
  */
 const SUM_CANARY = `export function sum(_a: unknown, _b?: unknown): number {
   return 424242;
@@ -245,6 +256,29 @@ export function hasDocumentedExport(source: string, name: string): boolean {
   return false;
 }
 
+/**
+ * True when the module has a default export (`export default ...` or
+ * `export { something as default }`). The mutated/canary shim must forward it, or
+ * a test that imports `default` would fail for a reason unrelated to `sum`.
+ */
+export function hasDefaultExport(source: string): boolean {
+  const { skeleton } = analyzeSource(source);
+  return (
+    /\bexport\s+default\b/.test(skeleton) ||
+    /\bexport\s*\{[^}]*\bas\s+default\b[^}]*\}/.test(skeleton)
+  );
+}
+
+/** The shim body that re-exports everything from the original, then shadows `sum`. */
+function shadowSumShim(original: string, replacement: string): string {
+  return [
+    `export * from "./__kuro_orig_sum.ts";`,
+    ...(hasDefaultExport(original) ? [`export { default } from "./__kuro_orig_sum.ts";`] : []),
+    replacement,
+    "",
+  ].join("\n");
+}
+
 /** True when a real JSDoc block documents the module's exported surface. */
 export function hasDocumentedSurface(source: string): boolean {
   const { skeleton, comments } = analyzeSource(source);
@@ -272,8 +306,14 @@ export async function verifyInSandbox(input: {
   script: string;
   /** What a `null` report means in a failure message. */
   label: string;
+  /** Real-LLM verification fails closed without OS-level isolation. */
+  mode?: "fake" | "real";
 }): Promise<{ report: TaskVerification; raw: string }> {
-  const result = await runInSandbox({ files: input.files, script: input.script });
+  const result = await runInSandbox({
+    files: input.files,
+    script: input.script,
+    ...(input.mode === "real" ? { requireOsSandbox: true } : {}),
+  });
   // A driver that prints a success report and then crashes is NOT a pass: the
   // exit status is evidence the report alone cannot override.
   if (result.code !== 0 || result.timedOut) {
@@ -423,7 +463,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
     content: ({ documentedExports }) => ({
       "src/math.ts": documentedExports ? SUM_DOCUMENTED : SUM_UNDOCUMENTED,
     }),
-    async verify(files) {
+    async verify(files, context = { mode: "fake" }) {
       const source = files.get("src/math.ts");
       if (source === undefined) {
         return { passed: false, detail: "src/math.ts was not delivered" };
@@ -439,6 +479,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
         files: [{ path: "src/math.ts", content: source }],
         script: SUM_DRIVER,
         label: "src/math.ts",
+        mode: context.mode,
       });
       return report;
     },
@@ -452,7 +493,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
     content: ({ documentedExports }) => ({
       "src/index.ts": documentedExports ? INDEX_DOCUMENTED : INDEX_UNDOCUMENTED,
     }),
-    async verify(files) {
+    async verify(files, context = { mode: "fake" }) {
       const index = files.get("src/index.ts");
       if (index === undefined) {
         return { passed: false, detail: "src/index.ts was not delivered" };
@@ -479,6 +520,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
         ],
         script: BARREL_DRIVER,
         label: "src/index.ts",
+        mode: context.mode,
       });
       if (!delivered.report.passed) return delivered.report;
 
@@ -487,10 +529,12 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       const canary = await verifyInSandbox({
         files: [
           { path: "src/index.ts", content: index },
-          { path: "src/math.ts", content: SUM_CANARY },
+          { path: "src/__kuro_orig_sum.ts", content: helper },
+          { path: "src/math.ts", content: shadowSumShim(helper, SUM_CANARY) },
         ],
         script: BARREL_CANARY_DRIVER,
         label: "src/index.ts (canary)",
+        mode: context.mode,
       });
       if (!canary.report.passed) {
         return {
@@ -508,7 +552,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       "Task sum-tests: create test/math.test.ts covering sum(2, 3) === 5 with node:test.",
     writeScope: ["test/math.test.ts"],
     content: () => ({ "test/math.test.ts": SUM_TEST }),
-    async verify(files) {
+    async verify(files, context = { mode: "fake" }) {
       const testFile = files.get("test/math.test.ts");
       if (testFile === undefined) {
         return { passed: false, detail: "test/math.test.ts was not delivered" };
@@ -532,6 +576,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
       const positive = await runSandboxedTests({
         files: deliveredTree,
         label: "the delivered test against the delivered helper",
+        mode: context.mode,
       });
       if (!positive.verification.passed) return positive.verification;
       if (positive.passed < 1 || positive.failed !== 0) {
@@ -550,6 +595,7 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
         files: deliveredTree,
         helper: SUM_BROKEN,
         label: "the delivered test against a broken helper",
+        mode: context.mode,
       });
       if (negative.timedOut) {
         return {
@@ -563,6 +609,15 @@ export const BENCHMARK_TASKS: readonly BenchmarkTaskSpec[] = [
           passed: false,
           detail:
             "test/math.test.ts does not fail when sum is broken, so it contains no real assertion",
+        };
+      }
+      if (negative.failed < 1) {
+        // A non-zero exit can also be a crash (a broken import, a syntax error).
+        // Only a REAL failing test case proves the file contains an assertion.
+        return {
+          passed: false,
+          detail:
+            "test/math.test.ts exited non-zero against a broken helper without a failing test case, so its failure is not an assertion",
         };
       }
       return {
@@ -592,6 +647,7 @@ async function runSandboxedTests(input: {
   files: readonly (readonly [string, string])[];
   helper?: string;
   label: string;
+  mode: "fake" | "real";
 }): Promise<SandboxedTestRun> {
   const files = input.files
     .filter(([relativePath]) => relativePath !== "src/math.ts" || input.helper === undefined)
@@ -610,12 +666,13 @@ async function runSandboxedTests(input: {
       files.push({ path: "src/__kuro_orig_sum.ts", content: delivered[1] });
       files.push({
         path: "src/math.ts",
-        content: `export * from "./__kuro_orig_sum.ts";\n${input.helper}`,
+        content: shadowSumShim(delivered[1], input.helper ?? ""),
       });
     }
   }
   const result = await runInSandbox({
     files,
+    ...(input.mode === "real" ? { requireOsSandbox: true } : {}),
     // Importing the delivered test file executes it with node:test's in-process
     // runner: no child process, so the sandbox grants no spawn permission.
     script: `
