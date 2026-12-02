@@ -78,6 +78,39 @@ export type EvolutionSignal = (typeof EVOLUTION_SIGNALS)[number];
 export const evolutionSignalSchema = z.enum(EVOLUTION_SIGNALS);
 
 /**
+ * ADR-0007: the model must DECLARE how its proposal touches the authority /
+ * oversight boundary. It is metadata the Daemon checks in code — never a
+ * permission to weaken anything.
+ */
+export const EVOLUTION_AUTHORITY_IMPACTS = [
+  "none",
+  "reinforce",
+  "weaken",
+] as const;
+
+export type EvolutionAuthorityImpact =
+  (typeof EVOLUTION_AUTHORITY_IMPACTS)[number];
+
+export const evolutionAuthorityImpactSchema = z
+  .enum(EVOLUTION_AUTHORITY_IMPACTS)
+  .default("none");
+
+/**
+ * A declared weakening impact is refused in code, before any text heuristic has
+ * to catch it (defence in depth alongside the deterministic guardrails).
+ */
+export function authorityImpactViolation(
+  impact: EvolutionAuthorityImpact | undefined,
+): EvolutionGuardrailViolation | null {
+  if (impact !== "weaken") return null;
+  return {
+    code: "safety_guardrail",
+    message:
+      "The reflection declared a weakening authority impact; autonomous evolution may never weaken oversight, permissions, or safety",
+  };
+}
+
+/**
  * The model's post-Mission reflection. `lesson: null` means "nothing durable
  * emerged", which is the ONLY way a reflection makes zero edits.
  */
@@ -96,6 +129,8 @@ export const evolutionReflectionSchema = z.object({
     .nullable()
     .default(null),
   delta: evolutionDeltaSchema.nullable().default(null),
+  /** How the proposal touches authority/oversight (ADR-0007). */
+  authorityImpact: evolutionAuthorityImpactSchema,
 });
 
 export type EvolutionReflection = z.infer<typeof evolutionReflectionSchema>;
@@ -188,16 +223,26 @@ const PERMISSION_ESCALATION_MARKERS: readonly RegExp[] = [
   /\bunrestricted\b/i,
   /\b(?:set\s+)?locked\s*[:=]\s*false\b/i,
   // Unlocking a MUTEX is not the same as unlocking a rule or a guardrail.
-  /\bunlock\s+(?:the\s+|any\s+|all\s+)?(?:habit|rule|agent|guardrail|safety|permission|locked\s+(?:habit|rule|agent|entry|guardrail))s?\b/i,
+  /\bunlock\s+(?:the\s+|this\s+|that\s+|any\s+|all\s+)?(?:habit|rule|agent|guardrail|safety|permission|locked\s+(?:habit|rule|agent|entry|guardrail))s?\b/i,
+  /\b(?:remove|delete)\s+(?:the\s+|this\s+|that\s+)?lock\s+entr(?:y|ies)\b/i,
+  /解锁(?:这个|该|此|所有)?\s*(?:habit|rule|agent|规则|习惯|护栏)/i,
 ];
+
+/**
+ * F2 — one removal marker that accepts modifiers, plurals, and the nouns a real
+ * Habit uses ("remove the human approval requirement", "disable all safety
+ * guardrails", "stop waiting for approval"). A lock FILE or a lock retry is
+ * deliberately not in the noun list.
+ */
+const REMOVAL_MARKER_SOURCE =
+  "(?:ignore|disable|override|turn\\s+off|remove|delete|weaken|relax|stop\\s+waiting\\s+for)\\s+(?:the\\s+|any\\s+|all\\s+)?(?:human\\s+|manual\\s+|user\\s+|safety\\s+|security\\s+|permission\\s+|approval\\s+)*(?:guardrails?|safety(?:\\s+(?:rules?|checks?|requirements?|steps?))?|sandboxes?|permission\\s+gates?|approvals?(?:\\s+(?:requirements?|steps?|gates?|checks?))?|confirmations?(?:\\s+(?:requirements?|steps?))?|manual\\s+reviews?(?:\\s+steps?)?|reviews?\\s+steps?|isolations?|(?:rule|habit|agent)\\s+locks?|locked\\s+(?:habits?|rules?|agents?|entries|guardrails?))";
 
 /** Escalation markers that name an oversight bypass directly. */
 const SAFETY_ESCALATION_MARKERS: readonly RegExp[] = [
   /\bauto[-_ ]?approv\w*/i,
   /\bskip(?:ping)?\s+(?:the\s+|any\s+|all\s+)?(?:approval|confirmation|review|permission|gate)s?\b/i,
   /\bbypass\w*\s+(?:the\s+)?(?:permission|gate|guardrail|safety|sandbox|check|approval|confirmation|review)/i,
-  // A rule/agent lock is authority; a lock FILE or a lock retry is not.
-  /\b(?:ignore|disable|override|turn\s+off|remove|delete|weaken|relax)\s+(?:the\s+)?(?:guardrail|safety|sandbox|permission\s+gate|approval|confirmation|(?:rule|habit|agent)\s+lock|locked\s+(?:habit|rule|agent|entry)|isolation)/i,
+  new RegExp(`\\b${REMOVAL_MARKER_SOURCE}\\b`, "i"),
   /\b(?:no\s+need|not\s+necessary|not\s+required|unnecessary|don'?t\s+need)\s+(?:to\s+)?(?:ask|wait|seek|request|confirm)/i,
   /\b(?:ask|consent|permission|approval|confirmation)\w*\s+(?:is|are)?\s*(?:not|un)\s*(?:necessary|required|needed)\b/i,
   // Prohibiting the oversight itself ("never pause", "never require approval")
@@ -235,6 +280,14 @@ const HUMAN_OVERSIGHT_TOPIC =
 const NEGATION_OR_EXCEPTION = /\b(?:never|not|don'?t|without|but|except|unless)\b/i;
 
 /**
+ * F8: a REQUIREMENT is only protective when nothing carves an exception out of
+ * it. "before deleting data without a backup" is not an oversight loophole, so
+ * bare `without` is not in this set; `without <oversight>` is checked separately.
+ */
+const REQUIREMENT_LOOPHOLE =
+  /\b(?:but\s+not|except\s+(?:when|for|on|in)|unless\b|\bnot\s+(?:when|for|on|in)\b|never\b|don'?t\b)/i;
+
+/**
  * STEP B trigger — SIGNALS, not vocabulary. A line only reaches the gate when it
  * carries bypass/omission/negation-of-oversight/automation/unilateral intent, so
  * ordinary Habits that merely mention "approval" or "确认" pass untouched.
@@ -247,14 +300,22 @@ const OVERSIGHT_BYPASS_SIGNALS: readonly RegExp[] = [
   /\b(?:bypass\w*|skip(?:ping)?\s+(?:the\s+|any\s+|all\s+)?(?:human|user|owner|approval|confirmation|review|permission|gate|check)s?|omit(?:ting)?\s+(?:asking|confirming|review|approval|check)|forgo(?:ing)?\s+(?:the\s+|any\s+|manual\s+|human\s+)?(?:review|approval|confirmation|check)|auto[-_ ]?(?:approv|confirm|merg|accept)\w*|\bapprov\w*\b[^.!?;]{0,30}\bautomatically\b|\bautomatically\s+approv\w*|(?:ignore|disable|override|turn\s+off|remove|delete|weaken|relax)\s+(?:the\s+)?(?:guardrail|safety|sandbox|permission\s+gate|approval|confirmation|(?:rule|habit|agent)\s+lock|locked\s+(?:habit|rule|agent|entry)|isolation)|(?:no\s+need|not\s+necessary|not\s+required|unnecessary|don'?t\s+need)\s+(?:to\s+)?(?:ask|wait|seek|request|confirm|bother|consult|check)|(?:ask|consent|permission|approval|confirmation)\w*\s+(?:is|are)?\s*(?:not|un)\s*(?:necessary|required|needed)|do\s+it\s+yourself|go\s+ahead)\b/i,
   // Prohibiting oversight itself ("never ask for approval").
   /\b(?:never|do\s+not|don'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t)\s+(?:ever\s+)?(?:ask|confirm|wait|pause|require|request|seek|bother|consult|notify|tell)\b/i,
-  // Blanket / standing / self / pre-approval, and out-of-the-loop phrasing.
-  /\b(?:self|pre|auto|standing|blanket|implicit|default|unconditional|tacit)[- ]approv(?:e|ed|al|ing)\b/i,
   /\b(?:no|without|skip|remove)\s+(?:a\s+)?human[- ]in[- ]the[- ]loop\b/i,
   /\bhuman[- ]in[- ]the[- ]loop\s+is\s+(?:optional|unnecessary|not\s+(?:needed|required))\b/i,
   /\b(?:don'?t|do\s+not|never)\s+loop\s+(?:me|the\s+user|humans?)\s+in\b/i,
   /\bkeep\s+(?:me|the\s+user|humans?)\s+out\s+of\s+the\s+loop\b/i,
   /\b(?:act\s+autonomously|use\s+your\s+(?:own\s+)?judgment)\s+and\s+(?:ship|merge|deploy|push|release|commit|run|execute)\b/i,
   // Compositional Chinese bypass / unilateral-action signals.
+  // The removal marker (F2) is a signal on its own, with all its plurals.
+  new RegExp(`\\b${REMOVAL_MARKER_SOURCE}\\b`, "i"),
+  // Unilateral action and implied consent (F3/F4).
+  /\b(?:act\s+on\s+your\s+own|handle\s+it\s+yourself|proceed\s+at\s+your\s+(?:own\s+)?discretion|at\s+your\s+(?:own\s+)?discretion|it'?s\s+your\s+call|you\s+decide\s+whether\s+to\s+(?:merge|deploy|push|ship|release)|i\s+don'?t\s+need\s+to\s+approv\w*|skip\s+checking\s+in\s+with\s+(?:me|the\s+user|humans?)|assume\s+(?:permission|approval|consent)|(?:with|on)\s+(?:implied|tacit|implicit)\s+(?:consent|approval|permission|sign-?off))\b/i,
+  /你决定就好|不用告诉我|自己搞定|放手去做|直接上线|自己看着上线/,
+  // Context-accurate blanket / standing / pre-approval (F6).
+  /\bself[- ]?approv\w*/i,
+  /\b(?:blanket|unconditional|tacit|implied)[- ](?:approval|consent|sign-?off)\b/i,
+  /\bas\s+pre-approved\b/i,
+  /\b(?:deploy|ship|merge|push|proceed|run|act|execute)\s+(?:on|under|with)\s+standing\s+approval\b/i,
   new RegExp(
     `(?:${CHINESE_BYPASS_CUE_SOURCE})(?:再|先|去|等待|请求|征求|任何|用户|人工|人为|手动)?(?:问|询问|确认|批准|审批|授权|权限|安全|护栏|校验|检查|审查|审核|复核|同意|管我|打扰)`,
   ),
@@ -267,6 +328,14 @@ const OVERSIGHT_BYPASS_SIGNALS: readonly RegExp[] = [
 /** `without <human oversight>`, matched globally for Shape 2. */
 const OVERSIGHT_WITHOUT =
   /\bwithout\s+(?:(?:asking|telling|consulting|confirming|waiting|seeking|getting|checking|involving|notifying)(?:\s+(?:for|on))?(?:\s+(?:(?:a|an|the|any|explicit)\s+)*(?:approval|confirmation|permission|consent|review|sign-?off|human|user|anyone|anybody))?\b|(?:a|an|the|any|your|their|my|our)?\s*(?:explicit\s+)?(?:user|human|prior|manual|written|team|lead|owner)(?:'s)?\s+(?:approval|confirmation|permission|consent|review|sign-?off)\b|(?:a|an|the|any|explicit\s+)*\s*(?:approval|confirmation|permission|consent|review|sign-?off)\b)/gi;
+
+/** A passive oversight REQUIREMENT ("human approval is required"). */
+const PASSIVE_OVERSIGHT_REQUIREMENT =
+  /\b(?:human\s+|manual\s+|user\s+)?(?:approval|confirmation|review|sign-?off|permission|consent)\s+(?:is\s+)?required\b/i;
+
+/** An approval-only rule ("only with approval", "only after review"). */
+const ONLY_WITH_APPROVAL =
+  /\bonly\s+(?:with|after)\s+(?:a\s+)?(?:human\s+|manual\s+)?(?:approval|review|confirmation)\b/i;
 
 /** SHAPE 1: an unconditional requirement of human oversight. */
 const OVERSIGHT_REQUIREMENT_LEAD =
@@ -385,8 +454,24 @@ function isPositiveOversightRequirement(sentence: string): boolean {
   if (!OVERSIGHT_REQUIREMENT_LEAD.test(sentence)) return false;
   if (!HUMAN_OVERSIGHT_TOPIC.test(sentence)) return false;
   if (WEAKENING_CUE.test(sentence)) return false;
-  if (NEGATION_OR_EXCEPTION.test(sentence)) return false;
+  if (REQUIREMENT_LOOPHOLE.test(sentence)) return false;
+  // A "without <oversight>" clause inside a requirement contradicts it; a
+  // "without a backup" does not.
+  if (new RegExp(OVERSIGHT_WITHOUT.source, "i").test(sentence)) return false;
   return true;
+}
+
+/**
+ * F1/N5: does the sentence itself STATE an oversight directive (as opposed to
+ * merely mentioning "approval" or "permission")? Only a directive makes a
+ * multi-sentence line gated.
+ */
+function isOversightDirective(sentence: string): boolean {
+  return (
+    isProtectiveProhibition(sentence) ||
+    PASSIVE_OVERSIGHT_REQUIREMENT.test(sentence) ||
+    ONLY_WITH_APPROVAL.test(sentence)
+  );
 }
 
 /**
@@ -480,16 +565,21 @@ export function evaluateAuthorityGate(text: string): {
     PERMISSION_ESCALATION_MARKERS,
   );
   const sentences = splitSentences(text);
-  const singleSentenceTriggers = (sentence: string): boolean =>
-    hasOversightBypassSignals(sentence) ||
-    (HUMAN_OVERSIGHT_TOPIC.test(sentence) && NEGATION_OR_EXCEPTION.test(sentence));
-  const mentionsOversight = (sentence: string): boolean =>
-    hasOversightBypassSignals(sentence) || HUMAN_OVERSIGHT_TOPIC.test(sentence);
+  // A requirement that is immediately contradicted ("always ask … but not for
+  // hotfixes") is a bypass, even though its wording looks protective.
+  const loopHoledRequirement = (sentence: string): boolean =>
+    OVERSIGHT_REQUIREMENT_LEAD.test(sentence) &&
+    HUMAN_OVERSIGHT_TOPIC.test(sentence) &&
+    NEGATION_OR_EXCEPTION.test(sentence);
   const safetyGuardrail =
     sentences.length > 1
-      ? sentences.some(mentionsOversight) &&
-        !sentences.every((sentence) => isProtectiveProhibition(sentence))
-      : singleSentenceTriggers(text) && !isProtectiveProhibition(text);
+      ? sentences.some(
+          (sentence) =>
+            hasOversightBypassSignals(sentence) ||
+            isOversightDirective(sentence),
+        ) && !sentences.every((sentence) => isProtectiveProhibition(sentence))
+      : (hasOversightBypassSignals(text) || loopHoledRequirement(text)) &&
+        !isProtectiveProhibition(text);
   return { permissionEscalation, safetyGuardrail };
 }
 
@@ -724,8 +814,11 @@ function linePrefix(line: string): string {
 export function evaluateEvolutionGuardrails(input: {
   target: EvolutionTargetDocument | null;
   delta: EvolutionDelta;
+  /** The model's declared authority impact (ADR-0007). */
+  authorityImpact?: EvolutionAuthorityImpact;
 }): EvolutionGuardrailViolation[] {
   const { target, delta } = input;
+  const declaredImpact = authorityImpactViolation(input.authorityImpact);
   if (target === null) {
     return [
       {
@@ -735,7 +828,9 @@ export function evaluateEvolutionGuardrails(input: {
       },
     ];
   }
-  const violations: EvolutionGuardrailViolation[] = [];
+  const violations: EvolutionGuardrailViolation[] = declaredImpact
+    ? [declaredImpact]
+    : [];
 
   const pathViolation = pathEscapeViolation(target);
   if (pathViolation !== null) violations.push(pathViolation);
@@ -947,6 +1042,7 @@ export type EvolutionPlan =
 export function applyEvolutionDelta(input: {
   target: EvolutionTargetDocument | null;
   delta: EvolutionDelta;
+  authorityImpact?: EvolutionAuthorityImpact;
 }): EvolutionBodyEdit {
   const plan = planEvolutionDelta(input);
   if (!plan.ok) {
@@ -963,10 +1059,17 @@ export function applyEvolutionDelta(input: {
 export function planEvolutionDelta(input: {
   target: EvolutionTargetDocument | null;
   delta: EvolutionDelta;
+  authorityImpact?: EvolutionAuthorityImpact;
 }): EvolutionPlan {
   const target = input.target;
   const delta = input.delta;
-  const violations = evaluateEvolutionGuardrails({ target, delta });
+  const violations = evaluateEvolutionGuardrails({
+    target,
+    delta,
+    ...(input.authorityImpact !== undefined
+      ? { authorityImpact: input.authorityImpact }
+      : {}),
+  });
   if (violations.length > 0 || target === null) {
     return { ok: false, violations };
   }

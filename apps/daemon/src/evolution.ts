@@ -21,6 +21,7 @@ import {
   type ProjectBinding,
 } from "@kuro/core";
 import {
+  authorityImpactViolation,
   EVOLUTION_SIGNALS,
   EvolutionGuardrailError,
   parseFrontmatter,
@@ -658,6 +659,16 @@ export class EvolutionService {
       return this.publishSkip(
         missionId,
         "the reflection named a lesson without an atomic delta to commit",
+      );
+    }
+
+    // ADR-0007: the model DECLARES its authority impact, and a declared
+    // weakening is refused in code before any text heuristic has to see it.
+    const impactViolation = authorityImpactViolation(reflection.authorityImpact);
+    if (impactViolation !== null) {
+      return this.publishSkip(
+        missionId,
+        `code guardrails rejected the proposed evolution: ${impactViolation.code} (${impactViolation.message})`,
       );
     }
 
@@ -1340,10 +1351,11 @@ function buildReflectionPrompt(input: {
     "- Never edit a `locked=true` document.",
     "- Never propose changes to tool permissions, the Harness/model/sandbox boundary, safety guardrails, locks, or frontmatter metadata.",
     "- Never delete or rewrite an existing line that protects approval, confirmation, permissions, or safety, and never add a rule that skips confirmation or approval.",
+    "- Declare `authorityImpact`: `none` normally, `reinforce` when the rule adds oversight, and NEVER `weaken` (a weakening proposal is refused in code).",
     "- If nothing durable emerged, answer exactly {\"lesson\": null}.",
     "",
     "## Answer with ONE JSON object and no other text",
-    '{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|manual-revert|friction","title":"<short title>","rationale":"<why, citing the evidence>","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}',
+    '{"lesson":"<one durable lesson>","signal":"clean-acceptance|human-intervention|review-rejection|manual-revert|friction","title":"<short title>","rationale":"<why, citing the evidence>","authorityImpact":"none|reinforce","target":{"kind":"habit|agent","id":"<id>"},"delta":{"kind":"append|replace|remove","target":null,"content":"<one rule line>"}}',
   );
   return lines.join("\n");
 }

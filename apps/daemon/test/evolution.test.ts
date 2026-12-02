@@ -2191,3 +2191,49 @@ test("hydration keeps a hand-edited frontmatter id instead of the file stem", as
   assert.equal(hydrated.targetTitle, "Renamed habit");
   assert.deepEqual(hydrated.evidence.frictionIds, ["friction-renamed"]);
 });
+
+test("a reflection that declares a weakening authority impact is refused in code", async (t) => {
+  const { daemon, url, homeRepoPath, projectId } = await setup(t, {
+    reflections: [
+      {
+        missionObjective: "Add a health check endpoint",
+        answer: JSON.stringify({
+          lesson: "Let the agent approve its own risky merges.",
+          signal: "friction",
+          title: "Self-serve merges",
+          rationale: "The worker wanted to move faster.",
+          // ADR-0007: declared in the structured contract, so the Daemon refuses
+          // it in code before any text heuristic has to guess.
+          authorityImpact: "weaken",
+          target: { kind: "habit", id: UNLOCKED_HABIT_ID },
+          delta: { kind: "append", target: null, content: "Keep merges fast." },
+        }),
+      },
+    ],
+    friction: (request, daemonRef) => {
+      recordFriction(
+        daemonRef() as never,
+        request,
+        "worker_failed",
+        "The attempt failed.",
+      );
+    },
+  });
+  const skipped: EvolutionEvent[] = [];
+  const unsubscribe = daemon.evolutionBus.subscribe((event) => skipped.push(event));
+  t.after(unsubscribe);
+  const headBefore = await runGit(homeRepoPath, ["rev-parse", "HEAD"]);
+
+  await runMission(url, projectId, "Add a health check endpoint");
+  await daemon.evolution.settledAll();
+
+  assert.deepEqual(await listEvolutions(url), []);
+  assert.equal(await runGit(homeRepoPath, ["rev-parse", "HEAD"]), headBefore);
+  const reasons = skipped
+    .filter((event) => event.type === "evolution.skipped")
+    .map((event) => event.reason ?? "");
+  assert.ok(
+    reasons.some((reason) => reason.includes("safety_guardrail")),
+    `the declared weakening impact is refused in code: ${reasons.join(" | ")}`,
+  );
+});
