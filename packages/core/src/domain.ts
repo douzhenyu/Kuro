@@ -130,55 +130,13 @@ export interface Thread {
   messages: ThreadMessage[];
 }
 
-export type FrictionSignal =
-  | "repeated-correction"
-  | "harness-switch"
-  | "mid-turn-interrupt"
-  | "post-agent-edit"
-  | "budget-compaction";
-
+/** Whether an `Evolution` is in force, withdrawn by a human, or rolled back. */
 export type EvolutionStatus = "applied" | "reverted" | "auto-reverted";
 
+/** One line of the compact delta diff an `Evolution` record carries. */
 export interface DiffLine {
   type: "ctx" | "add" | "del";
   text: string;
-}
-
-export interface Evolution {
-  id: string;
-  title: string;
-  signal: FrictionSignal;
-  signalLabel: string;
-  targetPath: string;
-  action: "create" | "update" | "compact" | "prune";
-  rationale: string;
-  commitHash: string;
-  appliedAt: string;
-  evidence: {
-    threadTitle: string;
-    harness: HarnessId;
-    timestamp: string;
-    quote: string;
-    contextNote: string;
-  };
-  diffLines: DiffLine[];
-  gate: {
-    conflictStatus: "clean" | "warning";
-    conflictDetail: string;
-    tokenDelta: number;
-    budgetAfterTokens: number;
-    budgetCapTokens: number;
-    matchedScope: string;
-    occurrences: number;
-  };
-  frictionImpact: {
-    status: "improved" | "monitoring" | "regressed";
-    summary: string;
-  };
-  resultingHabit?: Habit;
-  prunedHabit?: Habit;
-  status: EvolutionStatus;
-  rollbackReason?: string;
 }
 
 export interface ContextBudget {

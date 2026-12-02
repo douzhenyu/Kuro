@@ -44,6 +44,7 @@ function snapshot(
     scope: "worker_run",
     turnId: null,
     workerRunId: "run-one",
+    agentId: "coder",
     homeCommit: "a".repeat(40),
     includedRuleIds: [],
     excludedRuleIds: [],

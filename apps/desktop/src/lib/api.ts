@@ -1,5 +1,9 @@
 import { createParser } from "eventsource-parser";
-import { isTerminalMissionEventType, missionEventSchema } from "@kuro/core";
+import {
+  evolutionEventSchema,
+  isTerminalMissionEventType,
+  missionEventSchema,
+} from "@kuro/core";
 import type {
   AgentDefinition,
   AgentInput,
@@ -8,6 +12,9 @@ import type {
   ContextSnapshotRecord,
   DuplicateAgentInput,
   EditMissionPlanInput,
+  EvolutionEvent,
+  EvolutionInspection,
+  EvolutionRecord,
   HabitDocument,
   HarnessDescriptor,
   HomeReposSnapshot,
@@ -106,6 +113,12 @@ export interface SkillListResponse {
   externalSkillCount: number;
 }
 
+export interface EvolutionEventStreamHandlers {
+  onEvent: (event: EvolutionEvent) => void;
+  onError?: (error: unknown) => void;
+  onClose?: () => void;
+}
+
 export interface MissionEventStreamHandlers {
   /** Replays events after this sequence; 0 asks for the whole Mission. */
   after?: number;
@@ -142,6 +155,12 @@ export interface KuroApiClient {
     locked: boolean,
     expectedRevision?: string,
   ): Promise<HabitDocument>;
+  /** Locks or unlocks a reusable Agent document against autonomous edits. */
+  setAgentLocked(
+    agentId: string,
+    locked: boolean,
+    expectedRevision?: string,
+  ): Promise<AgentDefinition>;
   listAgents(): Promise<AgentDefinition[]>;
   createAgent(input: AgentInput): Promise<AgentDefinition>;
   updateAgent(agentId: string, input: UpdateAgentInput): Promise<AgentDefinition>;
@@ -166,6 +185,17 @@ export interface KuroApiClient {
     projectId: string,
     input: UpdateProjectBindingInput,
   ): Promise<ProjectBinding>;
+
+  // -------------------------------------------------------------------------
+  // Evolution Timeline (autonomous RSI)
+  // -------------------------------------------------------------------------
+  listEvolutions(missionId?: string): Promise<EvolutionRecord[]>;
+  /** One commit plus its evidence, Context Snapshot attribution, and Git patch. */
+  getEvolution(evolutionId: string): Promise<EvolutionInspection>;
+  /** One-click `git revert` of an Evolution commit. */
+  revertEvolution(evolutionId: string, reason?: string): Promise<EvolutionRecord>;
+  /** Live applied/reverted/skipped events, for the quiet micro-notice. */
+  streamEvolutionEvents(handlers: EvolutionEventStreamHandlers): () => void;
 
   // -------------------------------------------------------------------------
   // Projects and Missions (the live Workbench)
@@ -424,6 +454,19 @@ export function createKuroApiClient(
       );
       return body.habit;
     },
+    async setAgentLocked(agentId, locked, expectedRevision) {
+      const body = await request<{ agent: AgentDefinition }>(
+        `/api/agents/${encodeURIComponent(agentId)}/lock`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            locked,
+            ...(expectedRevision ? { expectedRevision } : {}),
+          }),
+        },
+      );
+      return body.agent;
+    },
     async listAgents() {
       const body = await request<{ agents: AgentDefinition[] }>("/api/agents");
       return body.agents;
@@ -510,6 +553,48 @@ export function createKuroApiClient(
         `/api/projects/${encodeURIComponent(projectId)}`,
         { method: "PATCH", body: JSON.stringify(input) },
       );
+    },
+
+    // -----------------------------------------------------------------------
+    // Evolution Timeline
+    // -----------------------------------------------------------------------
+    async listEvolutions(missionId) {
+      const query =
+        missionId === undefined
+          ? ""
+          : `?missionId=${encodeURIComponent(missionId)}`;
+      const body = await request<{ evolutions: EvolutionRecord[] }>(
+        `/api/evolutions${query}`,
+      );
+      return body.evolutions;
+    },
+    async getEvolution(evolutionId) {
+      const body = await request<{ inspection: EvolutionInspection }>(
+        `/api/evolutions/${encodeURIComponent(evolutionId)}`,
+      );
+      return body.inspection;
+    },
+    async revertEvolution(evolutionId, reason) {
+      const body = await request<{ evolution: EvolutionRecord }>(
+        `/api/evolutions/${encodeURIComponent(evolutionId)}/revert`,
+        {
+          method: "POST",
+          body: JSON.stringify(reason === undefined ? {} : { reason }),
+        },
+        { control: true },
+      );
+      return body.evolution;
+    },
+    streamEvolutionEvents(handlers) {
+      return streamSse({
+        url: `${baseUrl}/api/evolutions/events`,
+        fetchImpl,
+        eventName: "evolution-event",
+        parse: parseEvolutionEventFrame,
+        onEvent: handlers.onEvent,
+        ...(handlers.onError ? { onError: handlers.onError } : {}),
+        onClose: () => handlers.onClose?.(),
+      });
     },
 
     // -----------------------------------------------------------------------
@@ -790,6 +875,78 @@ export function createKuroApiClient(
       );
     },
   };
+}
+
+/**
+ * One reusable SSE reader for the Daemon's live streams (ADR-0010: framing is
+ * delegated to `eventsource-parser`). Returns a disposer that aborts the
+ * connection.
+ */
+function streamSse<T>(options: {
+  url: string;
+  fetchImpl: typeof fetch;
+  eventName: string;
+  parse: (data: string) => T | null;
+  onEvent: (value: T) => void;
+  onError?: (error: unknown) => void;
+  onClose?: () => void;
+}): () => void {
+  const controller = new AbortController();
+  let closed = false;
+  void (async () => {
+    try {
+      const response = await options.fetchImpl(options.url, {
+        headers: { accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+      if (!response.ok || response.body === null) {
+        throw new KuroApiError(
+          response.status,
+          "stream_failed",
+          `Event stream failed with ${response.status}`,
+        );
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const parser = createParser({
+        onEvent: (message) => {
+          if (message.event !== options.eventName || message.data.length === 0) {
+            return;
+          }
+          const parsed = options.parse(message.data);
+          if (parsed !== null) options.onEvent(parsed);
+        },
+      });
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        parser.feed(decoder.decode(value, { stream: true }));
+      }
+      parser.feed(decoder.decode());
+      if (!closed) options.onClose?.();
+    } catch (error) {
+      if (!closed) {
+        if (controller.signal.aborted) options.onClose?.();
+        else options.onError?.(error);
+      }
+    }
+  })();
+  return () => {
+    closed = true;
+    controller.abort();
+  };
+}
+
+/** Parses one `evolution-event` frame, ignoring a frame the Daemon never wrote. */
+function parseEvolutionEventFrame(data: string): EvolutionEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  const result = evolutionEventSchema.safeParse(parsed);
+  return result.success ? result.data : null;
 }
 
 /** Parses one `mission-event` frame, ignoring a frame the Daemon never wrote. */

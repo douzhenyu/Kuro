@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
-import { devNull } from "node:os";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { canonicalPath } from "./paths.ts";
@@ -83,6 +83,12 @@ export interface GitOptions {
    * that as "no matches" instead of treating it as a Git error.
    */
   allowedExitCodes?: readonly number[];
+  /**
+   * Extra environment for this ONE invocation, merged AFTER sanitization. Used
+   * to run Git against an isolated index file (`GIT_INDEX_FILE`) so a mutation
+   * can never touch the user's real staged state.
+   */
+  env?: NodeJS.ProcessEnv;
 }
 
 export async function git(
@@ -94,7 +100,7 @@ export async function git(
     const { stdout } = await execFileAsync("git", [...args], {
       cwd,
       maxBuffer: 10 * 1024 * 1024,
-      env: gitEnvironment(),
+      env: { ...gitEnvironment(), ...(options.env ?? {}) },
       signal: options.signal,
       killSignal: "SIGKILL",
     });
@@ -507,6 +513,313 @@ export async function gitCommitStaged(
   const head = await gitHead(cwd, options);
   if (!head) throw new Error(`git commit did not produce a HEAD in ${cwd}`);
   return head;
+}
+
+/**
+ * Reverts one commit in the Home Repo with a REAL revert commit, without ever
+ * touching the user's staged state.
+ *
+ * `git revert --no-commit` writes the reverse diff into the index AND the
+ * working tree, so running it against the real index would (a) sweep unrelated
+ * pre-staged Home Repo edits into the revert commit and (b) destroy them when a
+ * conflict forces `--abort`. The whole operation therefore runs against a
+ * throwaway index file copied from `HEAD`:
+ *
+ * - the revert and the commit only ever see the reverted paths, so a user's
+ *   staged edit to any other document is never committed and never discarded;
+ * - a conflict aborts against the throwaway index, restoring the touched path
+ *   to `HEAD` and leaving the real index byte-identical;
+ * - afterwards ONLY the reverted paths' real-index entries are re-pointed at
+ *   the new `HEAD` (`git reset <tree> -- <path>` is index-only), so the worktree
+ *   reports one clean revert instead of a phantom staged change.
+ */
+export async function gitRevert(input: {
+  cwd: string;
+  /** The commit to revert. */
+  commit: string;
+  /** The exact paths that commit may touch (one Evolution document). */
+  paths: readonly string[];
+  message: string;
+}): Promise<string> {
+  if (input.paths.length === 0) {
+    throw new Error("git revert requires at least one path to revert");
+  }
+  const directory = await mkdtemp(path.join(tmpdir(), "kuro-revert-"));
+  const env = { GIT_INDEX_FILE: path.join(directory, "index") };
+  try {
+    await git(input.cwd, ["read-tree", "HEAD"], { env });
+    // Everything the revert reverse-applies, so a failure can restore exactly
+    // that and nothing else.
+    let appliedPaths: string[] = [];
+    try {
+      await git(
+        input.cwd,
+        [
+          ...COMMIT_IDENTITY,
+          "-c",
+          DISABLED_HOOKS_PATH,
+          "revert",
+          "--no-commit",
+          "--no-edit",
+          input.commit,
+        ],
+        { env },
+      );
+      appliedPaths = (await git(input.cwd, ["diff", "--cached", "--name-only"], { env }))
+        .split("\n")
+        .map((path) => path.trim())
+        .filter((path) => path.length > 0);
+      // A revert may only ever commit what the reverted commit really changed:
+      // `commit --only` takes a path's WORKING-TREE content, so a caller that
+      // named a different document could otherwise sweep it into the revert.
+      const foreign = appliedPaths.filter((path) => !input.paths.includes(path));
+      if (foreign.length > 0) {
+        throw new Error(
+          `git revert ${input.commit} changed ${foreign.join(", ")}, outside the declared paths ${input.paths.join(", ")}`,
+        );
+      }
+      if (appliedPaths.length === 0) {
+        throw new Error(`git revert ${input.commit} changed nothing`);
+      }
+      // Commit ONLY the paths the revert actually applied, so a future
+      // multi-path caller can never sweep an un-reverted path into the commit.
+      await git(
+        input.cwd,
+        [
+          ...COMMIT_IDENTITY,
+          "-c",
+          DISABLED_HOOKS_PATH,
+          LITERAL_PATHSPECS,
+          "commit",
+          "--no-verify",
+          "--only",
+          "-m",
+          input.message,
+          "--",
+          ...appliedPaths,
+        ],
+        { env },
+      );
+    } catch (error) {
+      // Whether the revert conflicted or the commit step failed, undo the
+      // reverse-applied worktree change. The throwaway index means this can only
+      // touch the paths the revert applied, and the user's real index (plus
+      // every unrelated document) stays exactly as they left it.
+      await git(input.cwd, ["revert", "--abort"], { env }).catch(() => {
+        // No sequencer state: the commit step failed after a clean revert.
+      });
+      // Restore ONLY what the revert actually applied. A caller-declared path
+      // the commit never touched keeps the user's working-tree bytes intact.
+      if (appliedPaths.length > 0) {
+        await git(
+          input.cwd,
+          [
+            "-c",
+            DISABLED_HOOKS_PATH,
+            LITERAL_PATHSPECS,
+            "checkout",
+            "HEAD",
+            "--",
+            ...appliedPaths,
+          ],
+          { env },
+        ).catch(() => {
+          // The original failure is the one worth reporting.
+        });
+      }
+      throw error;
+    }
+    const head = await gitHead(input.cwd);
+    if (!head) {
+      throw new Error(`git revert did not produce a HEAD in ${input.cwd}`);
+    }
+    await git(
+      input.cwd,
+      [
+        "-c",
+        DISABLED_HOOKS_PATH,
+        LITERAL_PATHSPECS,
+        "reset",
+        "-q",
+        "HEAD",
+        "--",
+        ...appliedPaths,
+      ],
+      { trim: false },
+    );
+    return head;
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => {
+      // A leftover temp directory outside the repository is harmless.
+    });
+  }
+}
+
+/** One Home Repo commit that carries an Evolution's own Git trailers. */
+export interface GitEvolutionCommit {
+  commitHash: string;
+  /** The `Kuro-Evolution-Id` trailer value (the Evolution's SQLite id). */
+  evolutionId: string;
+  missionId: string | null;
+  projectId: string | null;
+  /** The `Kuro-Evolution-Signal` trailer (a core `EvolutionSignal`). */
+  signal: string | null;
+  /** The exact ISO instant the Evolution was applied (author date is seconds). */
+  appliedAt: string | null;
+  /** The exact ISO instant a revert happened. */
+  revertedAt: string | null;
+  title: string | null;
+  /** Set when this commit is itself a REVERT of another Evolution commit. */
+  revertOf: string | null;
+  /** The `Kuro-Evolution-Reason` trailer of a revert commit. */
+  reason: string | null;
+  frictionIds: string[];
+  contextSnapshotIds: string[];
+  parents: string[];
+  /** The author date, ISO-8601, so hydration keeps the real applied time. */
+  committedAt: string | null;
+  subject: string;
+}
+
+/**
+ * One commit-trailer VALUE: a single line with no ASCII control character. The
+ * hydration framing uses U+001E/U+001F, so a value must never be able to carry
+ * one — nor a newline, which would split the trailer into two lines.
+ */
+export function commitTrailerValue(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Record and field separators: no printable character can shift a field. */
+const EVOLUTION_RECORD_SEPARATOR = "\u001e";
+const EVOLUTION_FIELD_SEPARATOR = "\u001f";
+
+/** One `Kuro-Evolution-*` trailer line of a commit message. */
+const EVOLUTION_TRAILER_LINE = /^Kuro-Evolution-([A-Za-z][A-Za-z-]*):[ \t]*(.*)$/;
+
+/** The trailer map of one commit message, parsed line by line. */
+function evolutionTrailers(body: string): Record<string, string> {
+  const trailers: Record<string, string> = {};
+  for (const line of body.split("\n")) {
+    const match = EVOLUTION_TRAILER_LINE.exec(line.trimEnd());
+    if (match === null) continue;
+    trailers[match[1]!] = match[2]!.trim();
+  }
+  return trailers;
+}
+
+/** The values of a comma-separated id trailer. */
+function trailerIds(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+/**
+ * Recent commits whose message carries a `Kuro-Evolution-Id` trailer, newest
+ * first. ONE bounded `git log` call: records are separated by `%x1e`, the fixed
+ * fields by `%x1f`, and the rest is the RAW commit body (`%B`), whose trailers
+ * are parsed line by line. No printable character — `|`, `:`, `,`, a quote — in
+ * any title or reason can therefore shift a field or corrupt hydration.
+ *
+ * Paths are read separately (`gitCommitPaths`) and only for a commit that is
+ * actually about to be hydrated, so a long history costs one `git log`.
+ *
+ * Used at boot to HYDRATE SQLite from the Home Repo (ADR-0003, ADR-0009): the
+ * Home Repo is the portable source of truth, so a fresh runtime store must be
+ * rebuilt from it rather than rewriting history to match an empty database.
+ */
+export async function gitEvolutionCommits(
+  cwd: string,
+  limit = 500,
+): Promise<GitEvolutionCommit[]> {
+  if ((await gitHead(cwd)) === null) return [];
+  const output = await git(cwd, [
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "log",
+    `-n${limit}`,
+    "--grep=Kuro-Evolution-Id:",
+    `--format=${EVOLUTION_RECORD_SEPARATOR}%H${EVOLUTION_FIELD_SEPARATOR}%P${EVOLUTION_FIELD_SEPARATOR}%aI${EVOLUTION_FIELD_SEPARATOR}%B`,
+  ], { trim: false });
+  const commits: GitEvolutionCommit[] = [];
+  for (const record of output.split(EVOLUTION_RECORD_SEPARATOR)) {
+    if (record.trim().length === 0) continue;
+    const [commitHash, parents, committedAt, ...bodyParts] = record
+      .replace(/^\n+/, "")
+      .split(EVOLUTION_FIELD_SEPARATOR);
+    if (commitHash === undefined || commitHash.trim().length === 0) continue;
+    const body = bodyParts.join(EVOLUTION_FIELD_SEPARATOR);
+    const trailers = evolutionTrailers(body);
+    if (trailers.Id === undefined) continue;
+    const subject =
+      body
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? "";
+    commits.push({
+      commitHash: commitHash.trim(),
+      evolutionId: trailers.Id.trim(),
+      missionId: trailers.Mission?.trim() || null,
+      projectId: trailers.Project?.trim() || null,
+      signal: trailers.Signal?.trim() || null,
+      appliedAt: trailers["Applied-At"]?.trim() || null,
+      revertedAt: trailers["Reverted-At"]?.trim() || null,
+      title: trailers.Title?.trim() || null,
+      revertOf: trailers["Revert-Of"]?.trim() || null,
+      reason: trailers.Reason?.trim() || null,
+      frictionIds: trailerIds(trailers.Friction),
+      contextSnapshotIds: trailerIds(trailers.Snapshots),
+      parents: (parents ?? "")
+        .trim()
+        .split(" ")
+        .filter((parent) => parent.length > 0),
+      committedAt: (committedAt ?? "").trim() || null,
+      subject,
+    });
+  }
+  return commits;
+}
+
+/** Every path one commit touched, in Git's own order. */
+export async function gitCommitPaths(
+  cwd: string,
+  commitHash: string,
+): Promise<string[]> {
+  const output = await git(cwd, [
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "show",
+    "--name-only",
+    "--format=",
+    commitHash,
+  ]);
+  return output
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+/** The exact unified diff of one commit, with no commit header noise. */
+export async function gitShowCommitPatch(
+  cwd: string,
+  commit: string,
+): Promise<string> {
+  return git(cwd, [
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "show",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--format=",
+    "--patch",
+    commit,
+  ], { trim: false });
 }
 
 export async function gitPathsChanged(

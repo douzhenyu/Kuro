@@ -247,6 +247,7 @@ export class MissionContextService {
         scope: input.scope,
         turnId: input.turnId,
         workerRunId: input.workerRunId,
+        agentId: input.agent.id,
         homeCommit,
         includedRuleIds: compiled.includedRuleIds,
         excludedRuleIds: compiled.excludedRuleIds,
