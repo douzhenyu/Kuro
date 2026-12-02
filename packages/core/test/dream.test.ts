@@ -410,5 +410,60 @@ test("CommonMark sections protect 1-3 space ATX, Setext, and fenced examples", (
 
 test("inline code whitespace is preserved and glob syntax never collides", () => {
   assert.notEqual(normalizeDreamRule("Use `foo  bar`."), normalizeDreamRule("Use `foo bar`."));
+  assert.notEqual(normalizeDreamRule("Use ``A  B``."), normalizeDreamRule("Use ``A B``."));
+  assert.notEqual(normalizeDreamRule("Use ```A  B```."), normalizeDreamRule("Use ```A B```."));
   assert.notEqual(normalizeDreamRule("Use *.ts globs."), normalizeDreamRule("Use .ts files."));
+});
+
+test("CommonMark AST handles multi-line Setext, thematic breaks, HTML, and nested fences", () => {
+  const setext = analyzeMarkdownDocument(
+    ["Safety", "policy", "---", "- Keep PRs small."].join("\n"),
+  );
+  const setextRule = setext.find((line) => line.text === "- Keep PRs small.");
+  assert.equal(setextRule?.protectedBySection, true);
+  assert.ok(setextRule?.headingStack.includes("Safety policy"));
+
+  const thematic = analyzeMarkdownDocument(
+    ["## Safety", "- Never merge without approval.", "---", "- Keep PRs small."].join("\n"),
+  );
+  assert.equal(
+    thematic.find((line) => line.text === "- Keep PRs small.")?.protectedBySection,
+    true,
+  );
+  assert.equal(
+    thematic.find((line) => line.text === "---")?.isHeading,
+    false,
+  );
+
+  const html = analyzeMarkdownDocument(
+    ["## Safety", "<!-- ## Other -->", "- Keep PRs small."].join("\n"),
+  );
+  assert.equal(
+    html.find((line) => line.text.includes("<!-- ## Other -->"))?.isHeading,
+    false,
+  );
+  assert.equal(
+    html.find((line) => line.text === "- Keep PRs small.")?.protectedBySection,
+    true,
+  );
+
+  const nested = analyzeMarkdownDocument(
+    [
+      "## Safety",
+      "````md",
+      "```md",
+      "## Example",
+      "```",
+      "````",
+      "- Keep PRs small.",
+    ].join("\n"),
+  );
+  assert.equal(
+    nested.find((line) => line.text === "## Example")?.inFence,
+    true,
+  );
+  assert.equal(
+    nested.find((line) => line.text === "- Keep PRs small.")?.protectedBySection,
+    true,
+  );
 });

@@ -205,15 +205,23 @@ const REDACTION_RULES: readonly RedactionRule[] = [
     // shell forms (`"k": "…"`, `k: '…'`, `k = "…"`, `KEY="…"`) and consumes
     // escaped quotes inside the value in one pass.
     pattern:
-      /(?<![A-Za-z0-9])["']?((?:password|passwd|pwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|apikey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credential|credentials|key))["']?(\s*[:=]\s*)(["'])(?:\\.|(?!\3)[\s\S])*?\3/gi,
+      /(?<![A-Za-z0-9])["']?((?:password|passwd|pwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|apikey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credential|credentials|key))["']?(\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:''|\\.|[^'\\])*')/gi,
     replacement: "$1$2[REDACTED:secret]",
+  },
+  {
+    kind: "authorization-header",
+    // Authorization schemes beyond Bearer: Basic/Digest/Token/ApiKey/OAuth/
+    // AWS4-HMAC-SHA256/… must never reach a preview or import.
+    pattern:
+      /\b((?:proxy-)?authorization)\s*[:=]\s*(?!(?:\[REDACTED))((?:basic|digest|bearer|token|apikey|api-key|oauth|aws4-hmac-sha256|negotiate|ntlm)\s+[^\r\n]+)/gi,
+    replacement: "$1: [REDACTED:credentials]",
   },
   {
     kind: "secret-assignment",
     // Unquoted/query/env form. The minimum length is 1 because explicit secret
     // keys with short values (`password=abc12`, `token=abcd`) are still secrets.
     pattern:
-      /(?<![A-Za-z0-9])["']?((?:password|passwd|pwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|apikey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credential|credentials|key))["']?(\s*[:=]\s*)(?!\[REDACTED)(?!(?:null|true|false)\b)("[^"\n]*"|'[^'\n]*'|[^\s,;，。&]{1,})/gi,
+      /(?<![A-Za-z0-9])["']?((?:password|passwd|pwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|apikey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credential|credentials|key))["']?(\s*[:=]\s*)(?!\[REDACTED)(?!(?:null|true|false|none|undefined|\*+)(?:$|[\s,;，。&]))("[^"\n]*"|'[^'\n]*'|[^\s,;，。&]{1,})/gi,
     replacement: "$1$2[REDACTED:secret]",
   },
   {
@@ -226,6 +234,14 @@ const REDACTION_RULES: readonly RedactionRule[] = [
     kind: "home-path",
     pattern: /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^/\s\\]+/g,
     replacement: "[REDACTED:home-path]",
+  },
+  {
+    kind: "absolute-path",
+    // Other absolute host paths (opt/var/srv/etc/tmp/private/…), never relative
+    // paths or URLs (the negative lookbehind rejects `://opt/…`).
+    pattern:
+      /(?<![\w:/])(?:\/(?:opt|var|srv|etc|tmp|private|usr|root|mnt|media)\/[^\s"'()\[\],;]+|[A-Za-z]:\\[^\s"'()\[\],;]+)/g,
+    replacement: "[REDACTED:absolute-path]",
   },
 ];
 

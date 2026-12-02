@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { estimateTokens } from "./compiler.ts";
 import { parseFrontmatter } from "./frontmatter.ts";
 import type { DiffLine, EvolutionStatus } from "./domain.ts";
@@ -734,10 +735,6 @@ export function snapshotCarriesTarget(
   return snapshot.agentId === target.targetId;
 }
 
-const MARKDOWN_HEADING = /^[ ]{0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/;
-const SETEXT_H1 = /^[ ]{0,3}=+[ \t]*$/;
-const SETEXT_H2 = /^[ ]{0,3}-+[ \t]*$/;
-
 /** One line's full CommonMark-aware protection and structure analysis. */
 export interface MarkdownLineAnalysis {
   lineIndex: number;
@@ -755,83 +752,100 @@ export interface MarkdownLineAnalysis {
   isStructural: boolean;
 }
 
-interface FenceState {
-  char: "`" | "~";
-  length: number;
+interface MarkdownNode {
+  type: string;
+  depth?: number;
+  value?: string;
+  position?: { start: { line: number }; end: { line: number } };
+  children?: MarkdownNode[];
+}
+
+interface HeadingEvent {
+  startLine: number;
+  endLine: number;
+  level: number;
+  title: string;
+}
+
+function markdownNodeText(node: MarkdownNode): string {
+  const text =
+    typeof node.value === "string"
+      ? node.value
+      : (node.children ?? []).map(markdownNodeText).join(" ");
+  return text.replace(/\s+/g, " ").trim();
 }
 
 /**
- * ONE shared CommonMark-aware line analyzer. It understands fenced code blocks
- * (0–3 leading spaces, matching fence char and closing length), ATX headings
- * with 0–3 leading spaces, Setext H1/H2 headings, and the FULL heading
- * hierarchy. Dream, Evolution line removal, and HomeRepo all consume it.
+ * ONE shared CommonMark AST analyzer (ADR-0010) powered by
+ * `mdast-util-from-markdown`. It understands fenced/indented code, ATX and
+ * multi-line Setext headings, thematic breaks, HTML comments, and the full
+ * heading hierarchy, so Dream, Evolution removal, and HomeRepo all agree.
  */
 export function analyzeMarkdownDocument(body: string): MarkdownLineAnalysis[] {
   const lines = bodyLines(body);
-  const fenceState: { inFence: boolean; marker: boolean }[] = [];
-  let fence: FenceState | null = null;
-  const headingAt = new Map<number, { level: number; title: string }>();
-  const setextUnderline = new Set<number>();
+  const tree = fromMarkdown(body) as unknown as MarkdownNode;
+  const structuralLines = new Set<number>();
+  const codeLines = new Set<number>();
+  const headingLines = new Set<number>();
+  const headings: HeadingEvent[] = [];
 
-  for (const [index, rawLine] of lines.entries()) {
-    const line = rawLine.replace(/\r$/, "");
-    if (fence !== null) {
-      const close = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      const closes =
-        close !== null &&
-        close[1]![0] === fence.char &&
-        close[1]!.length >= fence.length;
-      fenceState.push({ inFence: true, marker: closes });
-      if (closes) fence = null;
-      continue;
+  const collect = (node: MarkdownNode): void => {
+    const start = node.position?.start.line;
+    const end = node.position?.end.line;
+    if (start !== undefined && end !== undefined) {
+      if (node.type === "code") {
+        for (let line = start; line <= end; line += 1) {
+          codeLines.add(line);
+          structuralLines.add(line);
+        }
+      } else if (node.type === "html" || node.type === "thematicBreak") {
+        for (let line = start; line <= end; line += 1) {
+          structuralLines.add(line);
+        }
+      } else if (node.type === "heading") {
+        for (let line = start; line <= end; line += 1) {
+          headingLines.add(line);
+          structuralLines.add(line);
+        }
+        headings.push({
+          startLine: start,
+          endLine: end,
+          level: node.depth ?? 1,
+          title: markdownNodeText(node),
+        });
+      }
     }
-    const open = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (open !== null) {
-      fence = { char: open[1]![0] as "`" | "~", length: open[1]!.length };
-      fenceState.push({ inFence: true, marker: true });
-      continue;
-    }
-    fenceState.push({ inFence: false, marker: false });
-    const atx = MARKDOWN_HEADING.exec(line);
-    if (atx !== null) {
-      headingAt.set(index, {
-        level: atx[1]!.length,
-        title: (atx[2] ?? "").trim(),
-      });
-      continue;
-    }
-    const previousRaw = index > 0 ? lines[index - 1]! : "";
-    const previous = previousRaw.trim();
-    const previousIsUsable =
-      previous.length > 0 &&
-      !MARKDOWN_HEADING.test(previousRaw) &&
-      !fenceState[index - 1]!.inFence &&
-      !fenceState[index - 1]!.marker;
-    if (previousIsUsable && SETEXT_H1.test(line)) {
-      headingAt.set(index - 1, { level: 1, title: previous });
-      setextUnderline.add(index);
-    } else if (previousIsUsable && SETEXT_H2.test(line)) {
-      headingAt.set(index - 1, { level: 2, title: previous });
-      setextUnderline.add(index);
-    }
-  }
+    for (const child of node.children ?? []) collect(child);
+  };
+  collect(tree);
+  headings.sort((left, right) => left.startLine - right.startLine);
 
   const stack: { level: number; title: string }[] = [];
+  let nextHeading = 0;
   const analysis: MarkdownLineAnalysis[] = [];
   for (const [index, rawLine] of lines.entries()) {
-    const line = rawLine.replace(/\r$/, "");
-    const heading = headingAt.get(index);
-    if (heading !== undefined) {
+    const lineNumber = index + 1;
+    while (
+      nextHeading < headings.length &&
+      headings[nextHeading]!.startLine === lineNumber
+    ) {
+      const heading = headings[nextHeading]!;
       while (stack.length > 0 && stack[stack.length - 1]!.level >= heading.level) {
         stack.pop();
       }
-      stack.push(heading);
+      stack.push({ level: heading.level, title: heading.title });
+      nextHeading += 1;
     }
-    const state = fenceState[index]!;
-    const isSetextUnderline = setextUnderline.has(index);
-    const isStructural =
-      state.inFence || state.marker || heading !== undefined || isSetextUnderline;
-    if (state.inFence && !state.marker) {
+    const line = rawLine.replace(/\r$/, "");
+    const inFence = codeLines.has(lineNumber);
+    const isHeading = headingLines.has(lineNumber);
+    const isSetextUnderline =
+      isHeading && /^[ ]{0,3}(=+|-+)[ \t]*$/.test(line);
+    const protectedBySection = stack.some((entry) =>
+      isProtectiveSectionHeading(entry.title),
+    );
+    const structural = structuralLines.has(lineNumber);
+    if (inFence) {
       analysis.push({
         lineIndex: index,
         text: line,
@@ -844,21 +858,18 @@ export function analyzeMarkdownDocument(body: string): MarkdownLineAnalysis[] {
         protectedByRule: false,
         protectedByAuthority: false,
         isProtected: false,
-        isStructural,
+        isStructural: true,
       });
       continue;
     }
-    const protectedBySection = stack.some((entry) =>
-      isProtectiveSectionHeading(entry.title),
-    );
-    const protectedByRule = isUserProtectiveRuleLine(line);
-    const gate = evaluateAuthorityGate(line);
+    const protectedByRule = !structural && isUserProtectiveRuleLine(line);
+    const gate = structural ? { permissionEscalation: false, safetyGuardrail: false } : evaluateAuthorityGate(line);
     analysis.push({
       lineIndex: index,
       text: line,
-      inFence: state.inFence,
-      isFenceMarker: state.marker,
-      isHeading: heading !== undefined,
+      inFence: false,
+      isFenceMarker: false,
+      isHeading,
       isSetextUnderline,
       headingStack: stack.map((entry) => entry.title),
       protectedBySection,
@@ -869,7 +880,7 @@ export function analyzeMarkdownDocument(body: string): MarkdownLineAnalysis[] {
         protectedByRule ||
         gate.permissionEscalation ||
         gate.safetyGuardrail,
-      isStructural,
+      isStructural: structural,
     });
   }
   return analysis;

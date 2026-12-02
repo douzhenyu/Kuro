@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   analyzeDreamPlan,
+  analyzeMarkdownDocument,
   EvolutionGuardrailError,
   isActiveMissionState,
   type ContextSnapshotMetadata,
@@ -17,7 +18,12 @@ import {
   type MissionRecord,
 } from "@kuro/core";
 import type { EvolutionEventBus } from "./eventBus.ts";
-import { gitPlainReverts, gitShowFile, resolvePlainRevertState } from "./git.ts";
+import {
+  gitEvolutionCommits,
+  gitPlainReverts,
+  gitShowFile,
+  resolvePlainRevertState,
+} from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
 import type { RuntimeStore } from "./store.ts";
 
@@ -239,9 +245,16 @@ export class DreamService {
       // planning so a user's undo is reflected immediately, not after a restart.
       const plainReverts = await gitPlainReverts(this.homeRepo.path);
       if (plainReverts.length > 0) {
+        const kuroReverts = (await gitEvolutionCommits(this.homeRepo.path))
+          .filter((commit) => commit.revertOf !== null)
+          .map((commit) => ({
+            commitHash: commit.commitHash,
+            revertsCommit: commit.revertOf!,
+          }));
         const state = resolvePlainRevertState(
           plainReverts,
           evolutions.map((evolution) => evolution.commitHash),
+          kuroReverts,
         );
         let reconciled = false;
         for (const evolution of evolutions) {
@@ -279,7 +292,9 @@ export class DreamService {
       );
       const relativePaths: Record<string, string> = {};
       for (const habit of habits) {
-        relativePaths[habit.id] = `habits/${habit.scope}/${habit.id}.md`;
+        // Use the document's REAL discovered path, never a guessed scope/id.
+        relativePaths[habit.id] =
+          habit.relativePath ?? `habits/${habit.scope}/${habit.id}.md`;
       }
       const versionCache = new Map<string, Promise<string | null>>();
       const usage = await buildUsageByHabit({
@@ -616,20 +631,14 @@ function describeDreamAction(action: DreamAction): string {
   }
 }
 
-/** Rule-like lines of a Habit body, excluding headings/fences/blank lines. */
+/** Rule-like lines of a Habit body, using the shared CommonMark analyzer. */
 function ruleLinesOf(body: string): Set<string> {
-  const lines = new Set<string>();
-  let inFence = false;
-  for (const rawLine of body.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (/^(```|~~~)/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence || line.length === 0 || /^#{1,6}\s+/.test(line)) continue;
-    lines.add(line);
-  }
-  return lines;
+  return new Set(
+    analyzeMarkdownDocument(body)
+      .filter((entry) => !entry.isStructural)
+      .map((entry) => entry.text.trim())
+      .filter((line) => line.length > 0),
+  );
 }
 
 const FAILURE_FRICTION_KINDS: ReadonlySet<string> = new Set([

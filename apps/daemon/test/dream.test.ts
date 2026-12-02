@@ -9,6 +9,7 @@ import { buildUsageByHabit, type DreamRunResult } from "../src/dream.ts";
 import {
   getJson,
   gitCommit,
+  makeGitRepository,
   makeTempDir,
   postJson,
   removeDir,
@@ -17,7 +18,12 @@ import {
 
 async function setup(
   t: TestContext,
-): Promise<{ daemon: KuroDaemon; url: string; homeRepoPath: string }> {
+): Promise<{
+  daemon: KuroDaemon;
+  url: string;
+  homeRepoPath: string;
+  root: string;
+}> {
   const root = await makeTempDir("dream");
   t.after(() => removeDir(root));
   const homeRepoPath = path.join(root, "kuro-home");
@@ -34,7 +40,7 @@ async function setup(
   });
   t.after(() => daemon.stop());
   const { url } = await daemon.start();
-  return { daemon, url, homeRepoPath };
+  return { daemon, url, homeRepoPath, root };
 }
 
 async function writeHabit(
@@ -56,6 +62,35 @@ async function writeHabit(
         scope: "global",
         priority: "normal",
         locked,
+        archived: false,
+        tags: ["test"],
+      },
+      body,
+    ),
+    "utf8",
+  );
+  await runGit(homeRepoPath, ["add", relativePath]);
+  await gitCommit(homeRepoPath, `test: add habit ${id}`);
+  return relativePath;
+}
+
+async function writeHabitAt(
+  homeRepoPath: string,
+  relativePath: string,
+  id: string,
+  body: string,
+): Promise<string> {
+  const target = path.join(homeRepoPath, relativePath);
+  await mkdir(path.dirname(target), { recursive: true });
+  await writeFile(
+    target,
+    serializeDocument(
+      {
+        id,
+        title: id,
+        scope: "global",
+        priority: "normal",
+        locked: false,
         archived: false,
         tags: ["test"],
       },
@@ -923,7 +958,7 @@ test("auto-rollback of a whole-document archive restores the Habit", async (t) =
     missionId: "mission-archive-regression",
     workerRunId: null,
     kind: "human_intervention",
-    message: "That was wrong — bring back the legacy deploy rule, I still need it.",
+    message: "That was wrong — restore the legacy deploy shell script, I still need it.",
   });
   const reverted = await daemon.evolution.detectRegressions();
   assert.equal(reverted.length, 1);
@@ -1188,7 +1223,7 @@ test("archive auto-rollback requires a descendant snapshot and strong relevance"
     missionId: "mission-unrelated",
     workerRunId: null,
     kind: "human_intervention",
-    message: "That was wrong — fix the UI copy.",
+    message: "That was wrong — the obsolete CSS copy is off.",
   });
   assert.equal((await daemon.evolution.detectRegressions()).length, 0);
 
@@ -1371,4 +1406,254 @@ test("per-rule version membership and friction timestamps are enforced", async (
   assert.equal(unchanged.evidence.frictionCount, 0);
   assert.equal(unchanged.evidence.frictionIds.length, 0);
   void daemon;
+});
+
+test("Dream uses the real Habit path and CommonMark fences for version evidence", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  const relativePath = "habits/custom/deep/nested-habit.md";
+  const body = [
+    "- Keep PRs small.",
+    "````md",
+    "```md",
+    "- Keep PRs small.",
+    "```",
+    "````",
+    "- Always use custom tooling.",
+  ].join("\n");
+  await writeHabitAt(homeRepoPath, relativePath, "nested-habit", body);
+  const habit = (await daemon.homeRepo.listHabits()).find(
+    (entry) => entry.id === "nested-habit",
+  );
+  assert.equal(habit?.relativePath, relativePath);
+
+  const head = await daemon.homeRepo.headCommit();
+  const usage = await buildUsageByHabit({
+    habits: [{ id: "nested-habit", body }],
+    snapshots: [
+      {
+        id: "snapshot-nested",
+        missionId: "mission-nested",
+        scope: "worker_run",
+        turnId: null,
+        workerRunId: null,
+        agentId: "agent-nested",
+        homeCommit: head,
+        includedRuleIds: ["nested-habit"],
+        excludedRuleIds: [],
+        skillVersions: {},
+        tokenEstimate: 10,
+        contentHash: "hash",
+        staticPrefixHash: "prefix",
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    missions: [],
+    friction: [],
+    evolutions: [],
+    acceptances: new Map(),
+    habitRelativePaths: { "nested-habit": habit!.relativePath! },
+    fileAtCommit: async () => body,
+  });
+  const custom = usage.find((entry) =>
+    entry.ruleText.includes("Always use custom tooling"),
+  );
+  assert.ok(custom !== undefined);
+  assert.deepEqual(custom.evidence.contextSnapshotIds, ["snapshot-nested"]);
+});
+
+test("partial-line rollback requires descendant snapshots and later-run friction", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  await writeHabit(
+    homeRepoPath,
+    "partial-alpha",
+    "Partial alpha",
+    "- Keep partial rules.\n- Use named exports.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "partial-beta",
+    "Partial beta",
+    "- Keep partial rules.\n- Prefer early returns.",
+  );
+  const beforeDream = await daemon.homeRepo.headCommit();
+  const dream = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const merge = dream.applied.find((evolution) => evolution.targetId === "partial-beta");
+  assert.ok(merge !== undefined);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  // Snapshot predates the Dream commit: ancestry fails.
+  completeMission(daemon, "mission-before-dream");
+  await daemon.store.createContextSnapshot({
+    id: "snapshot-before-dream",
+    missionId: "mission-before-dream",
+    scope: "worker_run",
+    turnId: null,
+    workerRunId: null,
+    agentId: "agent-before",
+    homeCommit: beforeDream,
+    includedRuleIds: ["partial-beta"],
+    excludedRuleIds: [],
+    skillVersions: {},
+    tokenEstimate: 10,
+    contentHash: "hash",
+    staticPrefixHash: "prefix",
+    prompt: "compiled",
+  });
+  daemon.store.addFriction({
+    id: "friction-before-dream",
+    missionId: "mission-before-dream",
+    workerRunId: null,
+    kind: "human_intervention",
+    message: "That was wrong — restore the partial rule now.",
+  });
+  assert.equal((await daemon.evolution.detectRegressions()).length, 0);
+
+  // Friction recorded before the snapshot exists is ignored.
+  completeMission(daemon, "mission-before-friction");
+  daemon.store.addFriction({
+    id: "friction-before-snapshot",
+    missionId: "mission-before-friction",
+    workerRunId: null,
+    kind: "human_intervention",
+    message: "That was wrong — restore the partial rule now.",
+  });
+  await addSnapshot(daemon, "mission-before-friction", "partial-beta");
+  assert.equal((await daemon.evolution.detectRegressions()).length, 0);
+
+  // Descendant snapshot + later same-run friction reverts.
+  completeMission(daemon, "mission-partial-genuine");
+  await addSnapshot(daemon, "mission-partial-genuine", "partial-beta");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  daemon.store.addFriction({
+    id: "friction-partial-genuine",
+    missionId: "mission-partial-genuine",
+    workerRunId: null,
+    kind: "human_intervention",
+    message: "That was wrong — restore the partial rule now.",
+  });
+  const reverted = await daemon.evolution.detectRegressions();
+  assert.equal(reverted.length, 1);
+  assert.equal(reverted[0]?.id, merge.id);
+});
+
+test("a Mission compiles against HEAD while a Dream write is paused mid-transaction", async (t) => {
+  const { daemon, homeRepoPath, root } = await setup(t);
+  await writeHabit(
+    homeRepoPath,
+    "concurrent-alpha",
+    "Concurrent alpha",
+    "- Keep commits small.\n- Use named exports.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "concurrent-beta",
+    "Concurrent beta",
+    "- Keep commits small.\n- Prefer early returns.",
+  );
+  const headBefore = await daemon.homeRepo.headCommit();
+  const businessRepo = await makeGitRepository(root);
+  const mission = daemon.store.createMission({
+    id: "mission-concurrent-context",
+    projectId: "project-concurrent-context",
+    objective: "Compile while Dream writes",
+    mode: "solo",
+    squadId: "squad-concurrent",
+    leaderAgentId: "solo-engineer",
+  });
+  const agent = await daemon.homeRepo.findAgent("solo-engineer");
+  assert.ok(agent !== null);
+
+  const repository = daemon.homeRepo as unknown as {
+    writeHomeRepoFile: (relativePath: string, content: string) => Promise<void>;
+  };
+  const originalWrite = repository.writeHomeRepoFile.bind(daemon.homeRepo);
+  const writeGate = {
+    release: (): void => undefined,
+    notify: (): void => undefined,
+  };
+  const entered = new Promise<void>((resolve) => {
+    writeGate.notify = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    writeGate.release = resolve;
+  });
+  repository.writeHomeRepoFile = async (relativePath, content) => {
+    await originalWrite(relativePath, content);
+    writeGate.notify();
+    await gate;
+  };
+  const dreamPromise = daemon.dream.run({ force: true, triggeredBy: "manual" });
+  await entered;
+
+  // HEAD is still the pre-Dream commit while the worktree already contains the
+  // mutated Habit. Mission context must read the committed tree, not wait.
+  const prepared = (await Promise.race([
+    daemon.context.prepare({
+      mission,
+      project: {
+        id: "project-concurrent-context",
+        name: "Concurrent",
+        path: businessRepo,
+      } as never,
+      agent,
+      objective: mission.objective,
+      scope: "leader_turn",
+      turnId: null,
+      workerRunId: null,
+      mode: "fresh",
+      handoff: null,
+    }),
+    new Promise((_resolve, reject) =>
+      setTimeout(() => reject(new Error("Mission context waited on Dream")), 2_000),
+    ),
+  ])) as Awaited<ReturnType<typeof daemon.context.prepare>>;
+  assert.equal(prepared.snapshot.homeCommit, headBefore);
+  assert.equal(
+    (prepared.snapshot.prompt.match(/- Keep commits small\./g) ?? []).length,
+    2,
+  );
+  writeGate.release();
+  await dreamPromise;
+});
+
+test("plain git revert of a Timeline Undo restores the original Evolution", async (t) => {
+  const { daemon, url, homeRepoPath } = await setup(t);
+  await writeHabit(
+    homeRepoPath,
+    "undo-beta",
+    "Undo beta",
+    "- Keep undo rules.\n- Prefer early returns.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "undo-alpha",
+    "Undo alpha",
+    "- Keep undo rules.\n- Use named exports.",
+  );
+  const dream = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const merge = dream.applied.find((evolution) => evolution.targetId === "undo-beta");
+  assert.ok(merge !== undefined);
+  const undone = await postJson<{ evolution: EvolutionRecord }>(
+    `${url}/api/evolutions/${merge.id}/revert`,
+    { reason: "timeline undo" },
+    authorize(daemon),
+  );
+  assert.equal(undone.status, 200);
+  await plainRevert(homeRepoPath, undone.body.evolution.revertCommit!);
+  const after = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  assert.equal(after.status, "completed");
+  assert.equal(daemon.store.getEvolution(merge.id)?.status, "applied");
+  await daemon.stop();
+  const hydrated = await createDaemon({
+    homeRepoPath,
+    stateDbPath: path.join(path.dirname(homeRepoPath), "hydrated", "state.db"),
+    port: 0,
+    idleDream: false,
+    dreamIntervalMs: 0,
+    adapters: [],
+  });
+  t.after(() => hydrated.stop());
+  await hydrated.start();
+  await hydrated.evolution.hydrateEvolutionHistory();
+  assert.equal(hydrated.store.getEvolution(merge.id)?.status, "applied");
 });

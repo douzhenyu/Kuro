@@ -871,6 +871,7 @@ export function commitHashesMatch(full: string, short: string): boolean {
 export function resolvePlainRevertState(
   reverts: readonly GitPlainRevert[],
   evolutionCommitHashes: readonly string[],
+  kuroReverts: readonly { commitHash: string; revertsCommit: string }[] = [],
 ): {
   /** Evolution commit hashes whose net state is reverted. */
   reverted: Set<string>;
@@ -895,6 +896,17 @@ export function resolvePlainRevertState(
     }
     return undefined;
   };
+  // Seed the net state with Kuro's own Undo commits (`Kuro-Evolution-Revert-Of`)
+  // so a later plain `git revert` of that Undo can toggle the original back on.
+  for (const undo of kuroReverts) {
+    const original =
+      findEvolution(undo.revertsCommit) ?? findRevertTarget(undo.revertsCommit);
+    if (original === undefined) continue;
+    reverted.add(original);
+    lastRevertByEvolution.set(original, undo.commitHash);
+    revertTargets.set(undo.commitHash, original);
+    touched.add(original);
+  }
   for (const revert of sorted) {
     const direct = findEvolution(revert.revertsCommit);
     const original = direct ?? findRevertTarget(revert.revertsCommit);
@@ -913,6 +925,23 @@ export function resolvePlainRevertState(
     revertTargets.set(revert.commitHash, original);
   }
   return { reverted, lastRevertByEvolution, touched };
+}
+
+/** Every path under `prefix` in one commit, NUL-separated so names stay exact. */
+export async function gitPathsAtCommit(
+  cwd: string,
+  commit: string,
+  prefix: string,
+): Promise<string[]> {
+  const output = await git(
+    cwd,
+    ["ls-tree", "-r", "--name-only", "-z", commit, "--", prefix],
+    { trim: false },
+  );
+  return output
+    .split("\u0000")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
 }
 
 /** True when `ancestor` is an ancestor of (or equal to) `descendant`. */

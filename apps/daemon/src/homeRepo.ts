@@ -59,11 +59,9 @@ import type {
   UpdateSquadInput,
 } from "@kuro/core";
 import {
-  analyzeDocumentProtection,
+  analyzeMarkdownDocument,
   evaluateAuthorityGate,
   EvolutionGuardrailError,
-  isRuleInProtectiveSection,
-  isUserProtectiveRuleLine,
   matchingRuleLines,
   MAX_EVOLUTION_RULE_LENGTH,
   normalizeRuleLineForMatch,
@@ -84,6 +82,7 @@ import {
   gitIndexFlags,
   gitInit,
   gitPathInHistory,
+  gitPathsAtCommit,
   gitPathsChanged,
   gitPathsNotInHead,
   gitRestoreIndexEntries,
@@ -1439,13 +1438,36 @@ export class HomeRepo {
     return gitHead(this.path);
   }
 
+
   /**
-   * Runs a multi-read snapshot through the SAME queue as Home Repo writes, so a
-   * Mission context can never observe an old HEAD with newly mutated Habit
-   * content (or vice versa).
+   * The exact committed Habit set at one `HEAD` commit, read directly from the
+   * Git tree. A Mission never waits on Home Repo write locks and can never see
+   * an old HEAD paired with newly mutated worktree content.
    */
-  async readConsistent<T>(operation: () => Promise<T>): Promise<T> {
-    return this.enqueueWrite(operation);
+  async committedHabitsSnapshot(): Promise<{
+    homeCommit: string | null;
+    habits: HabitDocument[];
+  }> {
+    const homeCommit = await gitHead(this.path);
+    if (homeCommit === null) return { homeCommit: null, habits: [] };
+    const paths = (await gitPathsAtCommit(this.path, homeCommit, "habits"))
+      .filter((relativePath) => relativePath.endsWith(".md"))
+      .sort();
+    const habits: HabitDocument[] = [];
+    for (const relativePath of paths) {
+      const raw = await gitShowFile(this.path, `${homeCommit}:${relativePath}`);
+      if (raw === null) continue;
+      const filePath = path.join(this.path, ...relativePath.split("/"));
+      const document = parseDocument(filePath, raw, habitFrontmatterSchema);
+      habits.push({
+        ...document.data,
+        body: document.body,
+        relativePath,
+        rawMarkdown: raw,
+        revision: contentRevision(raw),
+      });
+    }
+    return { homeCommit, habits };
   }
 
   async listHabits(): Promise<HabitDocument[]> {
@@ -1453,9 +1475,10 @@ export class HomeRepo {
       "habits",
       habitFrontmatterSchema,
     );
-    return documents.map(({ data, body, raw }) => ({
+    return documents.map(({ data, body, raw, relativePath }) => ({
       ...data,
       body,
+      relativePath,
       rawMarkdown: raw,
       revision: contentRevision(raw),
     }));
@@ -1858,8 +1881,10 @@ export class HomeRepo {
     // A whole-document archive must not retire a document that also carries a
     // user-protective heading or rule anywhere, even if the targeted rule
     // itself is benign.
-    const protection = analyzeDocumentProtection(target.body);
-    if (protection.protected) {
+    const hasProtection = analyzeMarkdownDocument(target.body).some(
+      (entry) => entry.isProtected,
+    );
+    if (hasProtection) {
       throw new EvolutionGuardrailError([
         {
           code: "safety_guardrail",
@@ -2457,7 +2482,12 @@ export class HomeRepo {
     target: EvolutionTargetDocument,
     ruleText: string,
   ): void {
-    const matched = matchingRuleLines(target.body, ruleText);
+    const wanted = normalizeRuleLineForMatch(ruleText);
+    const matched = analyzeMarkdownDocument(target.body).filter(
+      (entry) =>
+        !entry.isStructural &&
+        normalizeRuleLineForMatch(entry.text) === wanted,
+    );
     if (matched.length === 0) {
       throw new EvolutionGuardrailError([
         {
@@ -2466,37 +2496,14 @@ export class HomeRepo {
         },
       ]);
     }
-    if (isRuleInProtectiveSection(target.body, ruleText)) {
+    if (matched.some((entry) => entry.isProtected)) {
       throw new EvolutionGuardrailError([
         {
           code: "safety_guardrail",
           message:
-            "Dream may never delete or rewrite a rule inside a safety, permission, or execution-scope section",
+            "Dream may never delete, rewrite, or archive a user-protective rule or a rule in a safety/permission/scope section",
         },
       ]);
-    }
-    for (const line of matched) {
-      if (isUserProtectiveRuleLine(line)) {
-        throw new EvolutionGuardrailError([
-          {
-            code: "safety_guardrail",
-            message:
-              "Dream may never delete or rewrite a user-protective rule, even when it is unlocked",
-          },
-        ]);
-      }
-      const gate = evaluateAuthorityGate(line);
-      if (gate.permissionEscalation || gate.safetyGuardrail) {
-        throw new EvolutionGuardrailError([
-          {
-            code: gate.permissionEscalation
-              ? "permission_escalation"
-              : "safety_guardrail",
-            message:
-              "Dream may never withdraw a rule that protects the approval, permission, or safety boundary",
-          },
-        ]);
-      }
     }
   }
 

@@ -235,14 +235,65 @@ export function isDreamProtectedRule(text: string): boolean {
  * The comparison form of one rule line. Underscores and hyphens are KEPT: an
  * identifier such as `foo_bar` must never collide with `foobar`.
  */
+/**
+ * Splits text into literal and inline-code segments using CommonMark backtick
+ * runs: a run of N backticks closes only at the next exact run of N backticks.
+ */
+function inlineCodeSegments(
+  text: string,
+): { text: string; code: boolean }[] {
+  const segments: { text: string; code: boolean }[] = [];
+  let plainStart = 0;
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] !== "`") {
+      index += 1;
+      continue;
+    }
+    let length = 0;
+    while (text[index + length] === "`") length += 1;
+    let cursor = index + length;
+    let close = -1;
+    while (cursor < text.length) {
+      if (text[cursor] !== "`") {
+        cursor += 1;
+        continue;
+      }
+      let run = 0;
+      while (text[cursor + run] === "`") run += 1;
+      if (run === length) {
+        close = cursor;
+        break;
+      }
+      cursor += run;
+    }
+    if (close === -1) {
+      index += length;
+      continue;
+    }
+    if (index > plainStart) {
+      segments.push({ text: text.slice(plainStart, index), code: false });
+    }
+    segments.push({
+      text: text.slice(index, close + length),
+      code: true,
+    });
+    index = close + length;
+    plainStart = index;
+  }
+  if (plainStart < text.length) {
+    segments.push({ text: text.slice(plainStart), code: false });
+  }
+  return segments;
+}
+
 export function normalizeDreamRule(text: string): string {
-  // Collapse whitespace OUTSIDE inline code spans only: `` `foo  bar` `` must
-  // never become `` `foo bar` ``. Preserve `*`, `?`, `.`, `/`, `_`, `-`, `:`,
-  // `@`, backticks, and casing, so `*.ts` ≠ `.ts` and camelCase ≠ camelcase.
-  const collapsed = text
-    .split(/(`[^`]*`)/g)
-    .map((part, index) =>
-      index % 2 === 1 ? part : part.replace(/\s+/g, " "),
+  // Collapse whitespace OUTSIDE inline code spans only. A run of N backticks
+  // closes only at an exact N-backtick run, so ``A  B`` and ``A B`` stay
+  // distinct. Preserve glob/path syntax and casing.
+  const collapsed = inlineCodeSegments(text)
+    .map((segment) =>
+      segment.code ? segment.text : segment.text.replace(/\s+/g, " "),
     )
     .join("");
   return collapsed
@@ -377,7 +428,7 @@ function rulesOf(
       bodyLines.push({
         text: line,
         normalized,
-        isProtected: entry.isProtected || isDreamProtectedRule(line),
+        isProtected: entry.isProtected,
       });
     }
     for (const { text, normalized, isProtected } of bodyLines) {

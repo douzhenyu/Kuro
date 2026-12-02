@@ -63,6 +63,8 @@ export type HabitFrontmatter = z.infer<typeof habitFrontmatterSchema>;
 export interface HabitDocument extends HabitFrontmatter {
   /** Markdown body: the guardrail text compiled into context by scope. */
   body: string;
+  /** The Home-Repo-relative path the document was actually discovered at. */
+  relativePath?: string;
   /** Exact on-disk Markdown, for source previews in the UI. */
   rawMarkdown?: string;
   /**

@@ -57,6 +57,34 @@ test("JSON secrets with escaped quotes are fully redacted in one pass", () => {
   assert.equal(second.text, text);
 });
 
+test("YAML apostrophe escapes, false-prefixed values, and auth schemes are redacted", () => {
+  for (const [input, leaked] of [
+    ["password: 'my''secret''tail'", "secret''tail"],
+    ["password=false-secret123", "secret123"],
+    ["Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"],
+    ["Proxy-Authorization: Digest username=abc", "username=abc"],
+  ] as const) {
+    const { text } = redactSensitiveText(input);
+    assert.equal(text.includes(leaked), false, input);
+  }
+  // Exact placeholder values are exempt, not mere prefixes.
+  assert.equal(redactSensitiveText("password=false").text, "password=false");
+  assert.equal(redactSensitiveText("password=null").text, "password=null");
+  assert.equal(validateImportRule("Always use password: 'my''secret''tail'.").ok, false);
+  assert.equal(validateImportRule("Always use Authorization: Basic dXNlcjpwYXNz.").ok, false);
+});
+
+test("arbitrary absolute host paths are redacted but URLs and relative paths are not", () => {
+  for (const path of ["/opt/app/secret", "/var/log/x", "C:\\temp\\secret"]) {
+    assert.equal(redactSensitiveText(path).text.includes("secret"), false, path);
+  }
+  assert.equal(
+    redactSensitiveText("https://opt.example/path").text,
+    "https://opt.example/path",
+  );
+  assert.equal(redactSensitiveText("opt/relative/path").text, "opt/relative/path");
+});
+
 test("an unterminated private-key block is redacted rather than leaked", () => {
   const { text } = redactSensitiveText(
     "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n",

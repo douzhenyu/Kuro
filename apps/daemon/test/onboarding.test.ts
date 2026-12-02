@@ -71,7 +71,7 @@ async function writeClaudeFixture(fixture: Fixture): Promise<void> {
         message: {
           role: "user",
           content:
-            'Always use password=abc12 and secret: "my\\"x\\"y" for local testing.',
+            'Always use password=abc12 and secret: "my\\"x\\"y" for local testing. Authorization: Basic dXNlcjpwYXNz',
         },
         timestamp: "2025-01-01T00:04:00.000Z",
       }),
@@ -284,6 +284,7 @@ test("a scan returns redacted candidates, a server preview id, and no raw secret
     'key\"with\"quotes',
     "abc12",
     'my\"x\"y',
+    "dXNlcjpwYXNz",
   ]) {
     assert.equal(serialized.includes(forbidden), false, `leaked ${forbidden}`);
   }
@@ -459,6 +460,30 @@ test("scan refuses traversal and a symlinked transcript file", async (t) => {
   );
   assert.equal(afterSwap.status, 403);
   assert.equal(afterSwap.body.error.code, "history_transcript_not_allowed");
+});
+
+test("a verified root replaced by a different real directory is refused", async (t) => {
+  const { daemon, url, fixture } = await setup(t);
+  const catalog = await discover(url, "claude", true, authorize(daemon));
+  const transcript = catalog.transcripts[0]!;
+  await rm(fixture.claudeRoot, { recursive: true, force: true });
+  await mkdir(path.join(fixture.claudeRoot, "repo-alpha"), { recursive: true });
+  await writeFile(
+    path.join(fixture.claudeRoot, "repo-alpha", "session-1.jsonl"),
+    JSON.stringify({
+      type: "user",
+      message: { role: "user", content: "Always leak password=abc12" },
+    }),
+    "utf8",
+  );
+  const response = await postJson<{ error: { code: string } }>(
+    `${url}/api/onboarding/history/scan`,
+    { source: "claude", consent: true, transcriptIds: [transcript.id] },
+    authorize(daemon),
+  );
+  assert.equal(response.status, 404);
+  assert.equal(response.body.error.code, "history_root_unavailable");
+  assert.equal(JSON.stringify(response.body).includes("abc12"), false);
 });
 
 test("a verified root swapped to a symlink mid-request is refused", async (t) => {

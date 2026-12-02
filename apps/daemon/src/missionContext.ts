@@ -139,18 +139,14 @@ export class MissionContextService {
   async prepare(
     input: PrepareMissionContextInput,
   ): Promise<PreparedMissionContext> {
-    const [{ homeCommit, habitDocuments }, workspaceState] = await Promise.all([
-      // HEAD and Habits are read under the Home Repo write queue; a Dream commit
-      // cannot land between them and produce an inconsistent compiled context.
-      this.homeRepo.readConsistent(async () => {
-        const [commit, habits] = await Promise.all([
-          this.homeRepo.headCommit(),
-          this.homeRepo.listHabits(),
-        ]);
-        return { homeCommit: commit, habitDocuments: habits };
-      }),
-      gitWorkspaceState(input.workspacePath ?? input.project.path),
-    ]);
+    const [{ homeCommit, habits: habitDocuments }, workspaceState] =
+      await Promise.all([
+        // Read HEAD + Habits directly from the same immutable Git commit. This
+        // never waits on the Home Repo write queue, yet homeCommit and the
+        // compiled Habit rules are always 1:1 consistent.
+        this.homeRepo.committedHabitsSnapshot(),
+        gitWorkspaceState(input.workspacePath ?? input.project.path),
+      ]);
     // An Agent with no attached Skills never needs the merged Home Repo +
     // external Skill pool, so discovery (which reads every external root) is not
     // run at all. A broken external root therefore cannot fail such a Mission.

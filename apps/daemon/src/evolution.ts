@@ -295,6 +295,12 @@ export class EvolutionService {
       const state = resolvePlainRevertState(
         plainReverts,
         rows.map((evolution) => evolution.commitHash),
+        commits
+          .filter((commit) => commit.revertOf !== null)
+          .map((commit) => ({
+            commitHash: commit.commitHash,
+            revertsCommit: commit.revertOf!,
+          })),
       );
       for (const row of rows) {
         if (state.reverted.has(row.commitHash)) {
@@ -1130,9 +1136,34 @@ export class EvolutionService {
                 (snapshot) => snapshot.workerRunId === record.workerRunId,
               );
         if (scope.length === 0) continue;
-        if (!scope.some((snapshot) => snapshotCarriesTarget(snapshot, evolution))) {
-          continue;
+        let attributed = false;
+        for (const snapshot of scope) {
+          if (
+            snapshot.homeCommit === null ||
+            record.createdAt < snapshot.createdAt ||
+            !snapshotCarriesTarget(snapshot, evolution)
+          ) {
+            continue;
+          }
+          if (evolution.origin === "dream") {
+            const key = `${evolution.commitHash}\u001f${snapshot.homeCommit}`;
+            let descends = this.ancestorCache.get(key);
+            if (descends === undefined) {
+              descends =
+                snapshot.homeCommit === evolution.commitHash ||
+                (await gitIsAncestor(
+                  this.homeRepo.path,
+                  evolution.commitHash,
+                  snapshot.homeCommit,
+                ));
+              this.ancestorCache.set(key, descends);
+            }
+            if (!descends) continue;
+          }
+          attributed = true;
+          break;
         }
+        if (!attributed) continue;
         return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
       }
     }
@@ -1164,15 +1195,26 @@ export class EvolutionService {
       "habits",
       "should",
       "must",
+      "obsolete",
+      "deprecated",
+      "legacy",
+      "unused",
+      "archived",
+      "removed",
+      "avoid",
+      "prefer",
+      "old",
     ]);
+    const sourceText = `${evolution.targetTitle} ${evolution.delta.target ?? ""}`;
     const tokens = [
       ...new Set(
-        `${evolution.targetTitle} ${evolution.delta.target ?? ""}`
-          .toLowerCase()
-          .match(/[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}/g) ?? [],
+        sourceText.toLowerCase().match(/[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}/g) ?? [],
       ),
     ].filter((token) => !generic.has(token));
-    if (tokens.length === 0) return null;
+    const identifiers = [...sourceText.matchAll(/`([^`]+)`/g)]
+      .map((match) => match[1]!.trim())
+      .filter((identifier) => identifier.length > 0);
+    if (tokens.length === 0 && identifiers.length === 0) return null;
     const missions = this.store
       .listMissions()
       .filter(
@@ -1216,11 +1258,13 @@ export class EvolutionService {
         for (const record of friction) {
           const message = record.message.toLowerCase();
           const matches = tokens.filter((token) => message.includes(token));
-          // Require multi-token subject overlap or one distinctive long token;
-          // a single generic word (`rule`, `update`, `copy`) is not enough.
+          // Require two distinct non-stopword subject tokens, or an exact
+          // backticked technical identifier. One generic word is never enough.
           const strong =
             matches.length >= 2 ||
-            matches.some((token) => token.length >= 6);
+            identifiers.some((identifier) =>
+              record.message.includes(identifier),
+            );
           if (!strong) continue;
           return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
         }

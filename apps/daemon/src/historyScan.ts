@@ -198,10 +198,22 @@ export class HistoryScanService {
     // Root validation runs on EVERY catalog/scan, even a cached one: a root
     // swapped for a symlink after discovery must not stay trusted.
     const verified = await assertDirectoryRoot(this.roots[source], source);
+    const cached = this.catalogCache.get(source);
+    if (cached !== undefined) {
+      const bound = this.verifiedRoots.get(source);
+      // Never silently re-bind a cached catalog to a different directory.
+      if (
+        bound === undefined ||
+        bound.dev !== verified.dev ||
+        bound.ino !== verified.ino ||
+        bound.canonicalPath !== verified.canonicalPath
+      ) {
+        throw new HistoryRootUnavailableError(source);
+      }
+      return cached;
+    }
     this.verifiedRoots.set(source, verified);
     const root = verified.canonicalPath;
-    const cached = this.catalogCache.get(source);
-    if (cached !== undefined) return cached;
     const transcripts: HistoryTranscriptRef[] = [];
     const pathById = new Map<string, string>();
     await this.walk(root, root, source, transcripts, pathById, 0);
@@ -412,7 +424,15 @@ export class HistoryScanService {
           });
           continue;
         }
-        throw error;
+        if (error instanceof EvolutionGuardrailError) throw error;
+        // Never let a raw path from InvalidDocumentError/Git/FS escape HTTP.
+        const detail = redactSensitiveText(
+          error instanceof Error ? error.message : String(error),
+        ).text;
+        throw new HistoryImportRejectedError(
+          validation.rule,
+          `the Home Repo write failed; nothing was imported (${detail})`,
+        );
       }
 
       let record: EvolutionRecord;
@@ -558,11 +578,25 @@ export class HistoryScanService {
         throw new HistoryTranscriptNotAllowedError(transcript.id);
       }
       const finalStat = await lstat(realTarget).catch(() => null);
+      const postConfigured = await lstat(this.roots[transcript.source]).catch(
+        () => null,
+      );
+      const postCanonical = await lstat(verified.canonicalPath).catch(
+        () => null,
+      );
       if (
         finalStat === null ||
         !finalStat.isFile() ||
         finalStat.dev !== fdStat.dev ||
-        finalStat.ino !== fdStat.ino
+        finalStat.ino !== fdStat.ino ||
+        postConfigured === null ||
+        postCanonical === null ||
+        postConfigured.isSymbolicLink() ||
+        postCanonical.isSymbolicLink() ||
+        postConfigured.dev !== verified.dev ||
+        postConfigured.ino !== verified.ino ||
+        postCanonical.dev !== verified.dev ||
+        postCanonical.ino !== verified.ino
       ) {
         throw new HistoryTranscriptNotAllowedError(transcript.id);
       }
