@@ -648,6 +648,8 @@ export function createKuroApiClient(
     async getHistoryCatalog(source, consent) {
       const body = await request<{ catalog: HistorySourceCatalog }>(
         `/api/onboarding/history?source=${encodeURIComponent(source)}&consent=${consent ? "true" : "false"}`,
+        {},
+        { control: true },
       );
       return body.catalog;
     },
@@ -655,6 +657,7 @@ export function createKuroApiClient(
       const body = await request<{ scan: HistoryScanResult }>(
         "/api/onboarding/history/scan",
         { method: "POST", body: JSON.stringify(input) },
+        { control: true },
       );
       return body.scan;
     },

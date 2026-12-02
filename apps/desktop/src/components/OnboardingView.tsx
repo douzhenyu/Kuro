@@ -54,6 +54,9 @@ export function OnboardingView({ api }: OnboardingViewProps) {
   const [importError, setImportError] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<HistoryImportResult | null>(null);
   const [controlTokenRequired, setControlTokenRequired] = useState(false);
+  const [pendingAction, setPendingAction] = useState<
+    "catalog" | "scan" | "import" | null
+  >(null);
   const [controlToken, setControlToken] = useState("");
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   // Consent and request sequencing: a late catalog/scan response must NEVER
@@ -86,7 +89,15 @@ export function OnboardingView({ api }: OnboardingViewProps) {
     } catch (cause) {
       if (!optInRef.current || request !== catalogRequestRef.current) return;
       setCatalog(null);
-      setCatalogError(describeOnboardingError(cause));
+      if (cause instanceof KuroApiError && cause.code === "unauthorized") {
+        setPendingAction("catalog");
+        setControlTokenRequired(true);
+        setCatalogError(
+          "发现本地记录属于受控操作：请先解锁 Daemon 的 control token。",
+        );
+      } else {
+        setCatalogError(describeOnboardingError(cause));
+      }
     } finally {
       if (request === catalogRequestRef.current) setCatalogLoading(false);
     }
@@ -114,7 +125,15 @@ export function OnboardingView({ api }: OnboardingViewProps) {
       );
     } catch (cause) {
       if (!optInRef.current || request !== scanRequestRef.current) return;
-      setScanError(describeOnboardingError(cause));
+      if (cause instanceof KuroApiError && cause.code === "unauthorized") {
+        setPendingAction("scan");
+        setControlTokenRequired(true);
+        setScanError(
+          "扫描本地历史属于受控操作：请先解锁 Daemon 的 control token。",
+        );
+      } else {
+        setScanError(describeOnboardingError(cause));
+      }
     } finally {
       if (request === scanRequestRef.current) setScanLoading(false);
     }
@@ -132,17 +151,16 @@ export function OnboardingView({ api }: OnboardingViewProps) {
       const result = await api.importHistoryCandidates({
         scanId: scan.scanId,
         consent: true,
-        candidates: chosen.slice(0, MAX_IMPORT_CANDIDATES).map((candidate) => ({
-          id: candidate.id,
-          rule: candidate.rule,
-          title: candidate.title,
-        })),
+        candidates: chosen
+          .slice(0, MAX_IMPORT_CANDIDATES)
+          .map((candidate) => ({ id: candidate.id })),
       });
       if (!optInRef.current) return;
       setImportResult(result);
       setControlTokenRequired(false);
     } catch (cause) {
       if (cause instanceof KuroApiError && cause.code === "unauthorized") {
+        setPendingAction("import");
         setControlTokenRequired(true);
         setImportError(
           "导入会写入 Home Repo，属于人类控制操作：请先解锁 Daemon 的 control token。",
@@ -159,8 +177,13 @@ export function OnboardingView({ api }: OnboardingViewProps) {
     if (controlToken.trim().length === 0) return;
     api.setControlToken(controlToken.trim());
     setControlToken("");
-    await runImport();
-  }, [api, controlToken, runImport]);
+    const action = pendingAction;
+    setPendingAction(null);
+    setControlTokenRequired(false);
+    if (action === "catalog") await discover();
+    else if (action === "scan") await runScan();
+    else if (action === "import") await runImport();
+  }, [api, controlToken, discover, pendingAction, runImport, runScan]);
 
   const revokeConsent = useCallback(() => {
     optInRef.current = false;
@@ -171,6 +194,11 @@ export function OnboardingView({ api }: OnboardingViewProps) {
     resetScan();
     setScanError(null);
     setCatalogError(null);
+    setCatalogLoading(false);
+    setScanLoading(false);
+    setImporting(false);
+    setPendingAction(null);
+    setControlTokenRequired(false);
     setScanNotice("已撤销同意：任何仍在进行中的发现/扫描响应都会被忽略。");
   }, [resetScan]);
 
@@ -254,6 +282,26 @@ export function OnboardingView({ api }: OnboardingViewProps) {
           </div>
         </section>
 
+            {controlTokenRequired && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[#E6E6E3] bg-[#FAFAF9] p-3">
+                <KeyRound className="h-4 w-4 text-[#6E6E73]" />
+                <input
+                  type="password"
+                  value={controlToken}
+                  onChange={(event) => setControlToken(event.target.value)}
+                  placeholder="粘贴 control token 以写入 Home Repo"
+                  className="min-w-0 flex-1 rounded-md border border-[#E4E4E0] bg-white px-2 py-1 text-[12px]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void unlockAndRetry()}
+                  className="rounded-lg border border-[#E6E6E3] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F3]"
+                >
+                  解锁并重试
+                </button>
+              </div>
+            )}
+
         <section className="rounded-xl border border-[#E8E8E5] bg-white p-5 shadow-2xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -275,6 +323,11 @@ export function OnboardingView({ api }: OnboardingViewProps) {
                     setCatalog(null);
                     setSelectedTranscriptIds([]);
                     resetScan();
+                    setCatalogLoading(false);
+                    setScanLoading(false);
+                    setImporting(false);
+                    setPendingAction(null);
+                    setControlTokenRequired(false);
                     setScanNotice(null);
                   }}
                   className={cn(
@@ -522,26 +575,6 @@ export function OnboardingView({ api }: OnboardingViewProps) {
                 每一条都会成为一个独立、可 git revert 的 Habit 提交。
               </span>
             </div>
-
-            {controlTokenRequired && (
-              <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[#E6E6E3] bg-[#FAFAF9] p-3">
-                <KeyRound className="h-4 w-4 text-[#6E6E73]" />
-                <input
-                  type="password"
-                  value={controlToken}
-                  onChange={(event) => setControlToken(event.target.value)}
-                  placeholder="粘贴 control token 以写入 Home Repo"
-                  className="min-w-0 flex-1 rounded-md border border-[#E4E4E0] bg-white px-2 py-1 text-[12px]"
-                />
-                <button
-                  type="button"
-                  onClick={() => void unlockAndRetry()}
-                  className="rounded-lg border border-[#E6E6E3] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#1D1D1F] hover:bg-[#F5F5F3]"
-                >
-                  解锁并重试
-                </button>
-              </div>
-            )}
 
             {importError !== null && (
               <p className="mt-2 flex items-center gap-1.5 text-[12px] text-[#B91C1C]">

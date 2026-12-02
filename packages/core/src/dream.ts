@@ -1,6 +1,11 @@
 import type { HabitDocument } from "./workspace.ts";
 import type { EvolutionRecord } from "./evolution.ts";
-import { evaluateAuthorityGate, isUserProtectiveRuleLine } from "./evolution.ts";
+import {
+  analyzeDocumentProtection,
+  evaluateAuthorityGate,
+  isUserProtectiveRuleLine,
+  normalizeRuleLineForMatch,
+} from "./evolution.ts";
 
 /**
  * Idle `Dream` consolidation (CONTEXT.md, ADR-0005, ADR-0013): a slow-cadence
@@ -113,8 +118,8 @@ export interface DreamRule {
   evidence: DreamRuleEvidence;
   /** True when the line is a user-protective rule (never a target). */
   protected: boolean;
-  /** Non-empty rule lines in the Habit body (used for whole-document archive). */
-  documentRuleCount: number;
+  /** Every non-empty body line, including notes, headings, and code fences. */
+  documentLineCount: number;
 }
 
 /** One deterministic consolidation action the Daemon may commit atomically. */
@@ -232,11 +237,11 @@ export function normalizeDreamRule(text: string): string {
   return text
     .trim()
     .replace(LIST_MARKER, "")
-    .replace(/[`*]/g, "")
+    // Preserve `*`, `?`, `.`, `/`, `_`, `-`, `:`, `@`, backticks, and casing:
+    // `*.ts` and `.ts` are different rules, and `camelCase` is not `camelcase`.
     .replace(/\s+/g, " ")
     .replace(/[.;,，。；：:]+$/u, "")
-    .trim()
-    .toLowerCase();
+    .trim();
 }
 
 /** True when the rule was ONLY ever filtered out by runtime budget pressure. */
@@ -346,6 +351,14 @@ function rulesOf(
     const relativePath =
       relativePaths[habit.id] ??
       `habits/${habit.scope}/${habit.id}.md`;
+    const protection = analyzeDocumentProtection(habit.body);
+    const protectedLineTexts = new Set(
+      protection.protectedLines.map((line) => line.trim()),
+    );
+    const documentLineCount = habit.body
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0).length;
     const bodyLines: { text: string; normalized: string }[] = [];
     let inFence = false;
     for (const rawLine of habit.body.split(/\r?\n/)) {
@@ -371,8 +384,9 @@ function rulesOf(
         text,
         normalized,
         evidence: usage.get(habit.id) ?? EMPTY_EVIDENCE,
-        protected: isDreamProtectedRule(text),
-        documentRuleCount: bodyLines.length,
+        protected:
+          protectedLineTexts.has(text) || isDreamProtectedRule(text),
+        documentLineCount,
       });
     }
   }
@@ -383,7 +397,7 @@ function rulesOf(
 function groupWithinHabit(rules: readonly DreamRule[]): Map<string, DreamRule[]> {
   const groups = new Map<string, DreamRule[]>();
   for (const rule of rules) {
-    const key = `${rule.habitId}\u001f${rule.normalized}`;
+    const key = `${rule.habitId}\u001f${normalizeRuleLineForMatch(rule.text)}`;
     const group = groups.get(key) ?? [];
     group.push(rule);
     groups.set(key, group);
@@ -532,7 +546,7 @@ export function analyzeDreamPlan(input: DreamAnalysisInput): DreamPlan {
         occurrence: null,
         // Archive a whole document ONLY when it truly carries one rule. A
         // document with other (even protected) rules must lose just this line.
-        wholeDocument: loser.documentRuleCount === 1,
+        wholeDocument: loser.documentLineCount === 1,
         survivor: {
           habitId: survivor.habitId,
           habitTitle: survivor.habitTitle,
@@ -587,7 +601,7 @@ export function analyzeDreamPlan(input: DreamAnalysisInput): DreamPlan {
         priority: loser.priority,
         targetText: loser.text,
         occurrence: null,
-        wholeDocument: loser.documentRuleCount === 1,
+        wholeDocument: loser.documentLineCount === 1,
         survivor: {
           habitId: survivor.habitId,
           habitTitle: survivor.habitTitle,
@@ -622,7 +636,7 @@ export function analyzeDreamPlan(input: DreamAnalysisInput): DreamPlan {
       priority: rule.priority,
       targetText: rule.text,
       occurrence: null,
-      wholeDocument: rule.documentRuleCount === 1,
+      wholeDocument: rule.documentLineCount === 1,
       survivor: null,
       rationale:
         "The rule carries an explicit deprecation marker, so it is genuinely obsolete; its full text stays in the reversible Dream commit and Evolution record.",

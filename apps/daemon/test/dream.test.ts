@@ -5,7 +5,7 @@ import test, { type TestContext } from "node:test";
 import type { EvolutionRecord } from "@kuro/core";
 import { createDaemon, type KuroDaemon } from "../src/daemon.ts";
 import { serializeDocument } from "../src/documents.ts";
-import type { DreamRunResult } from "../src/dream.ts";
+import { buildUsageByHabit, type DreamRunResult } from "../src/dream.ts";
 import {
   getJson,
   gitCommit,
@@ -56,6 +56,7 @@ async function writeHabit(
         scope: "global",
         priority: "normal",
         locked,
+        archived: false,
         tags: ["test"],
       },
       body,
@@ -717,4 +718,281 @@ test("Dream reads Context Snapshot metadata without loading compiled prompt text
   assert.ok(record !== undefined);
   assert.equal("prompt" in record, false);
   assert.deepEqual(record.includedRuleIds, ["alpha"]);
+});
+
+function plainRevert(homeRepoPath: string, commitHash: string): Promise<string> {
+  return runGit(homeRepoPath, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "-c",
+    "commit.gpgsign=false",
+    "revert",
+    "--no-edit",
+    commitHash,
+  ]);
+}
+
+test("auto-rollback refuses to mutate a Habit locked after the Dream commit", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  const betaPath = await writeHabit(
+    homeRepoPath,
+    "beta-locked",
+    "Beta locked",
+    "- Keep commits small.\n- Prefer early returns.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "alpha-locked",
+    "Alpha locked",
+    "- Keep commits small.\n- Use named exports.",
+  );
+  const dream = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const merge = dream.applied.find((evolution) => evolution.targetId === "beta-locked");
+  assert.ok(merge !== undefined);
+  await daemon.homeRepo.setHabitLocked("beta-locked", true);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  completeMission(daemon, "mission-locked-regression");
+  await addSnapshot(daemon, "mission-locked-regression", "beta-locked");
+  daemon.store.addFriction({
+    id: "friction-locked-regression",
+    missionId: "mission-locked-regression",
+    workerRunId: null,
+    kind: "human_intervention",
+    message: "Don't remove that rule — it was right.",
+  });
+
+  const reverted = await daemon.evolution.detectRegressions();
+  assert.equal(reverted.length, 0);
+  assert.equal(daemon.store.getEvolution(merge.id)?.status, "applied");
+  const content = await readFile(path.join(homeRepoPath, betaPath), "utf8");
+  assert.equal(content.includes("Keep commits small"), false);
+});
+
+test("Dream resolves a contradiction inside the SAME Habit", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  const relativePath = await writeHabit(
+    homeRepoPath,
+    "same-habit-conflict",
+    "Same habit conflict",
+    [
+      "- Always use npm for dependency installs.",
+      "- Never use npm for dependency installs.",
+      "- Keep PRs small.",
+    ].join("\n"),
+  );
+  const result = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const conflict = result.applied.find(
+    (evolution) => evolution.action === "resolve-conflict",
+  );
+  assert.ok(conflict !== undefined);
+  assert.equal(conflict.targetId, "same-habit-conflict");
+  const content = await readFile(path.join(homeRepoPath, relativePath), "utf8");
+  assert.equal(content.includes("Never use npm"), false);
+  assert.ok(content.includes("Always use npm"));
+  assert.ok(content.includes("Keep PRs small"));
+});
+
+test("whole-document archive refuses short notes, code blocks, and concurrent edits", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  // A short non-bullet note counts as substantive content.
+  await writeHabit(
+    homeRepoPath,
+    "short-note",
+    "Short note",
+    "- [obsolete] Legacy deploy.\nnote",
+  );
+  await assert.rejects(
+    () =>
+      daemon.homeRepo.archiveHabit({
+        evolutionId: "dream-archive-short-note",
+        habitId: "short-note",
+        action: "archive",
+        title: "Archive short note",
+        appliedAt: new Date().toISOString(),
+        ruleText: "- [obsolete] Legacy deploy.",
+        frictionIds: [],
+        contextSnapshotIds: [],
+      }),
+    /only the planned rule|whole-document archive/,
+  );
+  // A fenced code block is also substantive content.
+  await writeHabit(
+    homeRepoPath,
+    "code-note",
+    "Code note",
+    "- [obsolete] Legacy deploy.\n```\nkeep me\n```",
+  );
+  await assert.rejects(
+    () =>
+      daemon.homeRepo.archiveHabit({
+        evolutionId: "dream-archive-code-note",
+        habitId: "code-note",
+        action: "archive",
+        title: "Archive code note",
+        appliedAt: new Date().toISOString(),
+        ruleText: "- [obsolete] Legacy deploy.",
+        frictionIds: [],
+        contextSnapshotIds: [],
+      }),
+    /only the planned rule|whole-document archive/,
+  );
+});
+
+test("a plain git revert is hydrated and suppresses re-application", async (t) => {
+  const root = await makeTempDir("dream-plain-revert");
+  t.after(() => removeDir(root));
+  const homeRepoPath = path.join(root, "kuro-home");
+  const first = await createDaemon({
+    homeRepoPath,
+    stateDbPath: path.join(root, "one", "state.db"),
+    port: 0,
+    idleDream: true,
+    dreamIntervalMs: 0,
+    adapters: [],
+  });
+  await first.start();
+  const betaPath = await writeHabit(
+    homeRepoPath,
+    "plain-beta",
+    "Plain beta",
+    "- Keep commits small.\n- Prefer early returns.",
+  );
+  await writeHabit(
+    homeRepoPath,
+    "plain-alpha",
+    "Plain alpha",
+    "- Keep commits small.\n- Use named exports.",
+  );
+  const dream = await first.dream.run({ force: true, triggeredBy: "manual" });
+  const merge = dream.applied.find((evolution) => evolution.targetId === "plain-beta");
+  assert.ok(merge !== undefined);
+  await plainRevert(homeRepoPath, merge.commitHash);
+  // A live pass reconciles the plain revert before planning.
+  const after = await first.dream.run({ force: true, triggeredBy: "manual" });
+  assert.equal(after.applied.some((evolution) => evolution.targetId === "plain-beta"), false);
+  assert.equal(first.store.getEvolution(merge.id)?.status, "reverted");
+  const restored = await readFile(path.join(homeRepoPath, betaPath), "utf8");
+  assert.ok(restored.includes("Keep commits small"));
+  await first.stop();
+
+  const second = await createDaemon({
+    homeRepoPath,
+    stateDbPath: path.join(root, "two", "state.db"),
+    port: 0,
+    idleDream: false,
+    dreamIntervalMs: 0,
+    adapters: [],
+  });
+  t.after(() => second.stop());
+  await second.start();
+  await second.evolution.hydrateEvolutionHistory();
+  assert.equal(second.store.getEvolution(merge.id)?.status, "reverted");
+  const secondPass = await second.dream.run({ force: true, triggeredBy: "manual" });
+  assert.equal(secondPass.applied.some((evolution) => evolution.targetId === "plain-beta"), false);
+});
+
+test("auto-rollback of a whole-document archive restores the Habit", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  await writeHabit(
+    homeRepoPath,
+    "legacy-deploy",
+    "Legacy deploy",
+    "- [obsolete] Deploy with the legacy shell script.",
+  );
+  const dream = await daemon.dream.run({ force: true, triggeredBy: "manual" });
+  const archive = dream.applied.find((evolution) => evolution.action === "archive");
+  assert.ok(archive !== undefined);
+  assert.equal(archive.archived, true);
+  assert.deepEqual(archive.diffLines, [
+    { type: "del", text: "archived: false" },
+    { type: "add", text: "archived: true" },
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  completeMission(daemon, "mission-archive-regression");
+  await addSnapshot(daemon, "mission-archive-regression", "verify-before-done");
+  daemon.store.addFriction({
+    id: "friction-archive-regression",
+    missionId: "mission-archive-regression",
+    workerRunId: null,
+    kind: "human_intervention",
+    message: "That was wrong — bring back the legacy deploy rule, I still need it.",
+  });
+  const reverted = await daemon.evolution.detectRegressions();
+  assert.equal(reverted.length, 1);
+  assert.equal(reverted[0]?.id, archive.id);
+  const restored = (await daemon.homeRepo.listHabits()).find(
+    (habit) => habit.id === "legacy-deploy",
+  );
+  assert.equal(restored?.archived, false);
+});
+
+test("outcomes ignore a version that lacked the rule and another run's friction", async (t) => {
+  const { daemon, homeRepoPath } = await setup(t);
+  const habit = (await daemon.homeRepo.listHabits())[0]!;
+  const snapshotBase = {
+    missionId: "mission-scope",
+    scope: "worker_run" as const,
+    turnId: null,
+    agentId: "agent-scope",
+    homeCommit: await daemon.homeRepo.headCommit(),
+    excludedRuleIds: [],
+    skillVersions: {},
+    tokenEstimate: 10,
+    contentHash: "hash",
+    staticPrefixHash: "prefix",
+  };
+  const usage = await buildUsageByHabit({
+    habits: [{ id: habit.id, body: habit.body }],
+    snapshots: [
+      {
+        ...snapshotBase,
+        id: "snapshot-run-b",
+        workerRunId: "run-b",
+        includedRuleIds: [habit.id],
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    missions: [
+      {
+        id: "mission-scope",
+        projectId: "p",
+        objective: "scope",
+        state: "completed",
+        mode: "solo",
+        squadId: "s",
+        leaderAgentId: "a",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        completedAt: new Date().toISOString(),
+        failureReason: null,
+      },
+    ],
+    friction: [
+      {
+        id: "friction-run-a",
+        missionId: "mission-scope",
+        workerRunId: "run-a",
+        kind: "human_intervention",
+        message: "Wrong rule.",
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    evolutions: [],
+    acceptances: new Map([["mission-scope", null]]),
+    habitRelativePaths: {
+      [habit.id]: `habits/${habit.scope}/${habit.id}.md`,
+    },
+    fileAtCommit: async () => "An entirely different old rule.",
+  });
+  const evidence = usage.find((entry) => entry.habitId === habit.id)?.evidence;
+  assert.ok(evidence !== undefined);
+  // Version mismatch excludes the snapshot; even if it did not, the friction
+  // belongs to another Worker Run and must never be attributed.
+  assert.equal(evidence.frictionCount, 0);
+  assert.equal(evidence.frictionIds.includes("friction-run-a"), false);
+  assert.equal(evidence.cleanOutcomeCount, 0);
 });

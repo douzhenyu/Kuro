@@ -17,6 +17,7 @@ import {
   type MissionRecord,
 } from "@kuro/core";
 import type { EvolutionEventBus } from "./eventBus.ts";
+import { commitHashesMatch, gitPlainReverts, gitShowFile } from "./git.ts";
 import { EvolutionTargetNotFoundError, type HomeRepo } from "./homeRepo.ts";
 import type { RuntimeStore } from "./store.ts";
 
@@ -29,6 +30,19 @@ export type {
 
 /** The default slow cadence: one idle pass every 30 minutes. */
 export const DEFAULT_DREAM_INTERVAL_MS = 30 * 60 * 1000;
+
+/** Thrown inside the Home Repo write lock when a Mission became active. */
+class DreamDeferredError extends Error {
+  constructor() {
+    super("a Mission became active before the Dream commit");
+    this.name = "DreamDeferredError";
+  }
+}
+
+/** Yield between commits so Mission handling is never starved by one pass. */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 export interface DreamServiceOptions {
   store: RuntimeStore;
@@ -216,31 +230,71 @@ export class DreamService {
     const startedAt = this.now().toISOString();
     try {
       const habits = await this.homeRepo.listHabits();
-      const snapshots = this.store.listAllContextSnapshotMetadata();
+      const snapshots = this.store.listAllContextSnapshotMetadata(5_000);
       const missions = this.store.listMissions();
-      const friction = this.store.listAllFriction();
-      const evolutions = this.store.listEvolutions();
+      const friction = this.store.listAllFriction(5_000);
+      let evolutions = this.store.listEvolutions();
+      // Plain `git revert` commits carry no Kuro trailers. Reconcile them before
+      // planning so a user's undo is reflected immediately, not after a restart.
+      const plainReverts = await gitPlainReverts(this.homeRepo.path);
+      if (plainReverts.length > 0) {
+        let reconciled = false;
+        for (const evolution of evolutions) {
+          if (evolution.origin !== "dream" || evolution.status !== "applied") {
+            continue;
+          }
+          const revert = plainReverts.find((entry) =>
+            commitHashesMatch(evolution.commitHash, entry.revertsCommit),
+          );
+          if (revert === undefined) continue;
+          try {
+            this.store.markEvolutionReverted(evolution.id, {
+              status: "reverted",
+              revertCommit: revert.commitHash,
+              rollbackReason:
+                "reverted in the Home Repo with plain git revert",
+            });
+            reconciled = true;
+          } catch {
+            // Already reconciled by another path.
+          }
+        }
+        if (reconciled) evolutions = this.store.listEvolutions();
+      }
       const acceptances = new Map<string, MissionAcceptanceRecord | null>(
         missions.map((mission) => [
           mission.id,
           this.store.getMissionAcceptance(mission.id),
         ]),
       );
-      const usage = buildUsageByHabit({
+      const relativePaths: Record<string, string> = {};
+      for (const habit of habits) {
+        relativePaths[habit.id] = `habits/${habit.scope}/${habit.id}.md`;
+      }
+      const versionCache = new Map<string, Promise<string | null>>();
+      const usage = await buildUsageByHabit({
         habits,
         snapshots,
         missions,
         friction,
         evolutions,
         acceptances,
+        habitRelativePaths: relativePaths,
+        fileAtCommit: (commit, relativePath) => {
+          const key = `${commit}\u001f${relativePath}`;
+          const cached = versionCache.get(key);
+          if (cached !== undefined) return cached;
+          const read = gitShowFile(
+            this.homeRepo.path,
+            `${commit}:${relativePath}`,
+          ).catch(() => null);
+          versionCache.set(key, read);
+          return read;
+        },
       });
       const usageById = new Map(
         usage.map((entry) => [entry.habitId, entry.evidence] as const),
       );
-      const relativePaths: Record<string, string> = {};
-      for (const habit of habits) {
-        relativePaths[habit.id] = `habits/${habit.scope}/${habit.id}.md`;
-      }
       const revertedActions = evolutions
         .filter(
           (evolution) =>
@@ -267,18 +321,24 @@ export class DreamService {
       const applied: EvolutionRecord[] = [];
       const failures: { key: string; reason: string }[] = [];
       let deferredMidPass = false;
+      const assertIdle = (): void => {
+        if (!options.force && this.activeMissionCount() > 0) {
+          throw new DreamDeferredError();
+        }
+      };
       for (const action of plan.actions) {
         if (this.shuttingDown) break;
-        // Re-check immediately before the commit. A Mission that started while
-        // Dream was analysing stops the rest of an IDLE pass safely.
-        if (!options.force && this.activeMissionCount() > 0) {
-          deferredMidPass = true;
-          break;
-        }
+        assertIdle();
+        // Give Mission handling a turn between planning and each commit.
+        await yieldToEventLoop();
         try {
-          const record = await this.applyDreamAction(action);
+          const record = await this.applyDreamAction(action, assertIdle);
           applied.push(record);
         } catch (error) {
+          if (error instanceof DreamDeferredError) {
+            deferredMidPass = true;
+            break;
+          }
           failures.push({
             key: action.key,
             reason:
@@ -346,7 +406,10 @@ export class DreamService {
   }
 
   /** Applies ONE Dream action as an atomic, reversible Evolution commit. */
-  private async applyDreamAction(action: DreamAction): Promise<EvolutionRecord> {
+  private async applyDreamAction(
+    action: DreamAction,
+    preCommitGuard: () => void,
+  ): Promise<EvolutionRecord> {
     const id = this.idFactory();
     const appliedAt = this.now().toISOString();
     const title = dreamCommitTitle(action);
@@ -370,6 +433,7 @@ export class DreamService {
           keptRule,
           frictionIds: evidence.frictionIds,
           contextSnapshotIds: evidence.contextSnapshotIds,
+          preCommitGuard,
         })
       : await this.homeRepo.applyEvolution({
           evolutionId: id,
@@ -392,6 +456,7 @@ export class DreamService {
           frictionIds: evidence.frictionIds,
           contextSnapshotIds: evidence.contextSnapshotIds,
           keptRule,
+          preCommitGuard,
         });
 
     const targetTitle =
@@ -413,6 +478,7 @@ export class DreamService {
         targetPath: relativePath,
         origin: "dream",
         action: action.kind,
+        archived: action.wholeDocument,
         title,
         signal: "idle-dream",
         rationale: action.rationale,
@@ -426,7 +492,9 @@ export class DreamService {
         commitHash,
         evidence: {
           missionObjective: "Idle Dream consolidation pass",
-          outcome: describeDreamAction(action),
+          outcome: action.wholeDocument
+            ? `${describeDreamAction(action)} (whole Habit document archived)`
+            : describeDreamAction(action),
           signal: "idle-dream",
           harnessId: null,
           frictionIds: evidence.frictionIds,
@@ -442,7 +510,7 @@ export class DreamService {
         },
         diffLines: "diffLines" in applied
           ? applied.diffLines
-          : [{ type: "del", text: action.targetText }],
+          : [{ type: "add", text: "archived: true" }],
         tokenDelta: "tokenDelta" in applied ? applied.tokenDelta : 0,
         appliedAt,
       });
@@ -536,6 +604,22 @@ function describeDreamAction(action: DreamAction): string {
   }
 }
 
+/** Rule-like lines of a Habit body, excluding headings/fences/blank lines. */
+function ruleLinesOf(body: string): Set<string> {
+  const lines = new Set<string>();
+  let inFence = false;
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (/^(```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || line.length === 0 || /^#{1,6}\s+/.test(line)) continue;
+    lines.add(line);
+  }
+  return lines;
+}
+
 const FAILURE_FRICTION_KINDS: ReadonlySet<string> = new Set([
   "worker_failed",
   "worker_cancelled",
@@ -557,23 +641,79 @@ const FAILURE_FRICTION_KINDS: ReadonlySet<string> = new Set([
  * an outcome from an older rule text is not attributed to the current rule.
  * Budget exclusion is counted for visibility only and is NEVER part of ranking.
  */
-export function buildUsageByHabit(input: {
-  habits: readonly { id: string }[];
+export async function buildUsageByHabit(input: {
+  habits: readonly { id: string; body: string }[];
   snapshots: readonly ContextSnapshotMetadata[];
   missions: readonly MissionRecord[];
   friction: readonly FrictionRecord[];
   evolutions: readonly EvolutionRecord[];
   acceptances: ReadonlyMap<string, MissionAcceptanceRecord | null>;
-}): { habitId: string; evidence: DreamRuleEvidence }[] {
+  habitRelativePaths: Readonly<Record<string, string>>;
+  /** Reads one Home Repo file at a specific commit (cached by the caller). */
+  fileAtCommit?: (commit: string, relativePath: string) => Promise<string | null>;
+}): Promise<{ habitId: string; evidence: DreamRuleEvidence }[]> {
   const missionById = new Map(
     input.missions.map((mission) => [mission.id, mission] as const),
   );
-  const frictionByMission = new Map<string, FrictionRecord[]>();
-  for (const record of input.friction) {
-    const group = frictionByMission.get(record.missionId) ?? [];
-    group.push(record);
-    frictionByMission.set(record.missionId, group);
+  const habitIds = new Set(input.habits.map((habit) => habit.id));
+  const currentLines = new Map(
+    input.habits.map((habit) => [
+      habit.id,
+      ruleLinesOf(habit.body),
+    ]),
+  );
+
+  // ONE pass over snapshots fills per-Habit counters and candidate attribution.
+  const states = new Map<
+    string,
+    {
+      includedCount: number;
+      excludedByBudgetCount: number;
+      lastIncludedAt: string | null;
+      contextSnapshotIds: string[];
+      candidates: ContextSnapshotMetadata[];
+    }
+  >();
+  for (const habitId of habitIds) {
+    states.set(habitId, {
+      includedCount: 0,
+      excludedByBudgetCount: 0,
+      lastIncludedAt: null,
+      contextSnapshotIds: [],
+      candidates: [],
+    });
   }
+  for (const snapshot of input.snapshots) {
+    for (const ruleId of snapshot.includedRuleIds) {
+      const state = states.get(ruleId);
+      if (state === undefined) continue;
+      state.includedCount += 1;
+      state.candidates.push(snapshot);
+      if (state.contextSnapshotIds.length < 20) {
+        state.contextSnapshotIds.push(snapshot.id);
+      }
+      if (
+        state.lastIncludedAt === null ||
+        snapshot.createdAt > state.lastIncludedAt
+      ) {
+        state.lastIncludedAt = snapshot.createdAt;
+      }
+    }
+    for (const ruleId of snapshot.excludedRuleIds) {
+      const state = states.get(ruleId);
+      if (state !== undefined) state.excludedByBudgetCount += 1;
+    }
+  }
+
+  // ONE pass over friction, keyed by the exact run that produced it.
+  const frictionByMissionRun = new Map<string, FrictionRecord[]>();
+  for (const record of input.friction) {
+    const key = `${record.missionId}\u001f${record.workerRunId ?? ""}`;
+    const group = frictionByMissionRun.get(key) ?? [];
+    group.push(record);
+    frictionByMissionRun.set(key, group);
+  }
+
   const lastRuleChangeAt = new Map<string, string>();
   const revertedByHabit = new Map<string, number>();
   for (const evolution of input.evolutions) {
@@ -590,46 +730,65 @@ export function buildUsageByHabit(input: {
     }
   }
 
-  return input.habits.map((habit) => {
-    const habitId = habit.id;
+  const versionCache = new Map<string, Set<string> | null>();
+  const versionLines = async (
+    habitId: string,
+    commit: string,
+  ): Promise<Set<string> | null> => {
+    const relativePath = input.habitRelativePaths[habitId];
+    if (relativePath === undefined || input.fileAtCommit === undefined) {
+      return null;
+    }
+    const key = `${commit}\u001f${relativePath}`;
+    const cached = versionCache.get(key);
+    if (cached !== undefined) return cached;
+    const body = await input.fileAtCommit(commit, relativePath);
+    const lines =
+      body === null
+        ? null
+        : ruleLinesOf(body);
+    versionCache.set(key, lines);
+    return lines;
+  };
+
+  const results: { habitId: string; evidence: DreamRuleEvidence }[] = [];
+  for (const [habitId, state] of states) {
     const changedAt = lastRuleChangeAt.get(habitId) ?? "";
-    let includedCount = 0;
-    let excludedByBudgetCount = 0;
-    let lastIncludedAt: string | null = null;
-    const contextSnapshotIds: string[] = [];
     const attributableMissions = new Set<string>();
-    for (const snapshot of input.snapshots) {
-      const included = snapshot.includedRuleIds.includes(habitId);
-      if (!included) {
-        if (snapshot.excludedRuleIds.includes(habitId)) {
-          excludedByBudgetCount += 1;
-        }
-        continue;
-      }
-      includedCount += 1;
-      if (lastIncludedAt === null || snapshot.createdAt > lastIncludedAt) {
-        lastIncludedAt = snapshot.createdAt;
-      }
-      if (contextSnapshotIds.length < 20) contextSnapshotIds.push(snapshot.id);
-      // Outcome correlation: only a versioned snapshot taken after the rule's
-      // last change can say anything about the current rule text.
+    const matchedFriction = new Map<string, FrictionRecord>();
+    for (const snapshot of state.candidates) {
       if (snapshot.homeCommit === null) continue;
       if (changedAt !== "" && snapshot.createdAt <= changedAt) continue;
+      if (input.fileAtCommit !== undefined) {
+        const lines = await versionLines(habitId, snapshot.homeCommit);
+        // The compiled version must have contained at least one of the current
+        // rule lines; an older, unrelated Habit body is not this rule's outcome.
+        const current = currentLines.get(habitId) ?? new Set<string>();
+        if (
+          lines === null ||
+          ![...current].some((line) => lines.has(line))
+        ) {
+          continue;
+        }
+      }
       attributableMissions.add(snapshot.missionId);
+      const runFriction =
+        frictionByMissionRun.get(
+          `${snapshot.missionId}\u001f${snapshot.workerRunId ?? ""}`,
+        ) ?? [];
+      for (const record of runFriction) {
+        matchedFriction.set(record.id, record);
+      }
     }
 
     let cleanOutcomeCount = 0;
-    let frictionCount = 0;
     let failureCount = 0;
-    const frictionIds: string[] = [];
     for (const missionId of attributableMissions) {
       const mission = missionById.get(missionId);
       if (mission === undefined) continue;
-      const records = frictionByMission.get(missionId) ?? [];
-      frictionCount += records.length;
-      for (const record of records) {
-        if (frictionIds.length < 20) frictionIds.push(record.id);
-      }
+      const records = [...matchedFriction.values()].filter(
+        (record) => record.missionId === missionId,
+      );
       const failed =
         mission.state === "failed" ||
         mission.state === "interrupted" ||
@@ -641,19 +800,20 @@ export function buildUsageByHabit(input: {
       if (accepted && !failed && records.length === 0) cleanOutcomeCount += 1;
     }
 
-    return {
+    results.push({
       habitId,
       evidence: {
-        includedCount,
-        excludedByBudgetCount,
+        includedCount: state.includedCount,
+        excludedByBudgetCount: state.excludedByBudgetCount,
         cleanOutcomeCount,
-        frictionCount,
+        frictionCount: matchedFriction.size,
         failureCount,
         revertedCount: revertedByHabit.get(habitId) ?? 0,
-        lastIncludedAt,
-        frictionIds,
-        contextSnapshotIds,
+        lastIncludedAt: state.lastIncludedAt,
+        frictionIds: [...matchedFriction.keys()].slice(0, 20),
+        contextSnapshotIds: state.contextSnapshotIds,
       },
-    };
-  });
+    });
+  }
+  return results;
 }

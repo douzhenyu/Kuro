@@ -46,6 +46,17 @@ test("redaction removes every recognised secret and PII shape", () => {
   assert.ok(kinds.includes("home-path"));
 });
 
+test("JSON secrets with escaped quotes are fully redacted in one pass", () => {
+  const input = '{"password": "my\\"secret\\"pass!", "apiKey": "key\\"with\\"quotes"}';
+  const { text, redactions } = redactSensitiveText(input);
+  assert.equal(text.includes('my\\"secret'), false);
+  assert.equal(text.includes('key\\"with'), false);
+  assert.equal(text.includes('secret\\"pass'), false);
+  assert.ok(redactions.some((entry) => entry.kind === "json-secret"));
+  const second = redactSensitiveText(text);
+  assert.equal(second.text, text);
+});
+
 test("an unterminated private-key block is redacted rather than leaked", () => {
   const { text } = redactSensitiveText(
     "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n",

@@ -24,3 +24,7 @@ To prevent context collapse, prompt bloat, or runaway self-modification without 
 - `Evolution` records represent applied (or reverted / auto-reverted) atomic Git commits linked to concrete `Friction` evidence and `Context Snapshot`s.
 - Every `Habit` and Agent rule supports a `locked` flag protecting ironclad user constraints from autonomous edits or `Dream` consolidation.
 - The GUI remains calm by default: no pending-approval red badges, collapsed inspection drawers, and an auditable `Evolution Timeline` for one-click revert or lock.
+
+## Addendum (ADR-0013)
+
+ADR-0013 refines the **slow cadence** `Dream` mechanism to deterministic control-plane consolidation under ADR-0001. It adds no new authority and relaxes no guardrail listed above: Dream still performs only atomic, reversible single-document edits, never touches locked or user-protective rules, never treats runtime Context Budget exclusion as obsolescence, and remains fully reversible from the Evolution Timeline.

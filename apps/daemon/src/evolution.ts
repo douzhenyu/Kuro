@@ -36,9 +36,11 @@ import {
 } from "@kuro/core";
 import type { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
 import {
+  commitHashesMatch,
   commitTrailerValue,
   gitCommitPaths,
   gitEvolutionCommits,
+  gitPlainReverts,
   gitShowCommitPatch,
   gitShowFile,
   type GitEvolutionCommit,
@@ -266,6 +268,34 @@ export class EvolutionService {
         });
       }
     }
+    // A user may have run plain `git revert` without Kuro trailers. Its body
+    // names the reverted commit, so the Timeline row is marked reverted here
+    // (including after a fresh SQLite rebuild) instead of silently staying
+    // "applied" and being re-applied by the next Dream pass.
+    if (!this.shuttingDown) {
+      const plainReverts = await gitPlainReverts(this.homeRepo.path);
+      for (const revert of plainReverts) {
+        const target = this.store
+          .listEvolutions()
+          .find((evolution) =>
+            commitHashesMatch(evolution.commitHash, revert.revertsCommit),
+          );
+        if (target === undefined || target.status !== "applied") continue;
+        try {
+          this.store.markEvolutionReverted(target.id, {
+            status: "reverted",
+            revertCommit: revert.commitHash,
+            rollbackReason: "reverted in the Home Repo with plain git revert",
+            ...(isoInstant(revert.committedAt) !== null
+              ? { revertedAt: isoInstant(revert.committedAt)! }
+              : {}),
+          });
+          summary.reverted.push(target.id);
+        } catch {
+          // A row that moved on between the read and the update stays as is.
+        }
+      }
+    }
     return summary;
   }
 
@@ -339,6 +369,7 @@ export class EvolutionService {
       targetPath: relativePath,
       origin,
       action,
+      archived: commit.archived,
       title,
       signal: evolutionSignalFromTrailer(commit),
       rationale: `Recovered from Home Repo commit ${commit.commitHash.slice(0, 7)}: the runtime store had no record of this evolution.`,
@@ -348,7 +379,9 @@ export class EvolutionService {
       evidence: {
         missionObjective:
           mission?.objective ?? "Recovered from the Home Repo commit",
-        outcome: "hydrated at boot from the portable Home Repo history",
+        outcome: commit.archived
+          ? "hydrated whole-document archive from the portable Home Repo history"
+          : "hydrated at boot from the portable Home Repo history",
         signal: evolutionSignalFromTrailer(commit),
         harnessId: null,
         frictionIds: commit.frictionIds,
@@ -599,6 +632,7 @@ export class EvolutionService {
       commitHash: evolution.commitHash,
       relativePath: evolution.targetPath,
       message: revertCommitMessage(evolution, options.reason, revertedAt),
+      ...(options.auto === true ? { auto: true } : {}),
     });
     const record = this.store.markEvolutionReverted(evolutionId, {
       status: options.auto === true ? "auto-reverted" : "reverted",
@@ -1025,6 +1059,12 @@ export class EvolutionService {
    *   merely "some rule was in the Mission".
    */
   private findRegressionEvidence(evolution: EvolutionRecord): string | null {
+    // A whole-document archive removes the Habit from future compiled contexts,
+    // so the normal "snapshot still carried the rule" check can never match.
+    // Attribute a corrective later interjection by its subject instead.
+    if (evolution.origin === "dream" && evolution.archived) {
+      return this.findArchivedDreamRegression(evolution);
+    }
     // Reflection evidence is Project-scoped; Dream is global knowledge, so its
     // regression evidence may come from any Project that later carried the
     // consolidated Habit in a compiled Context Snapshot.
@@ -1069,6 +1109,51 @@ export class EvolutionService {
         if (!scope.some((snapshot) => snapshotCarriesTarget(snapshot, evolution))) {
           continue;
         }
+        return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
+      }
+    }
+    return null;
+  }
+  /**
+   * A later Mission's corrective Friction after a whole-Habit archive. The rule
+   * is absent from that Mission's compiled Context Snapshot by design, so the
+   * evidence is a post-commit snapshot plus a corrective message that names the
+   * archived Habit/rule rather than an unrelated failure.
+   */
+  private findArchivedDreamRegression(
+    evolution: EvolutionRecord,
+  ): string | null {
+    const tokens = `${evolution.targetTitle} ${evolution.delta.target ?? ""}`
+      .toLowerCase()
+      .match(/[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}/g) ?? [];
+    const missions = this.store
+      .listMissions()
+      .filter(
+        (mission) =>
+          mission.id !== evolution.missionId &&
+          mission.createdAt > evolution.appliedAt,
+      );
+    for (const mission of missions) {
+      const snapshots = this.store
+        .listContextSnapshots(mission.id)
+        .filter(
+          (snapshot) =>
+            snapshot.homeCommit !== null &&
+            snapshot.createdAt > evolution.appliedAt,
+        );
+      if (snapshots.length === 0) continue;
+      const friction = this.store
+        .listFriction(mission.id)
+        .filter(
+          (record) =>
+            REGRESSION_FRICTION_KINDS.includes(record.kind) &&
+            record.createdAt > evolution.appliedAt &&
+            (record.kind !== "human_intervention" ||
+              isCorrectiveOverride(record.message)),
+        );
+      for (const record of friction) {
+        const message = record.message.toLowerCase();
+        if (!tokens.some((token) => message.includes(token))) continue;
         return `Mission ${mission.id} ("${mission.objective}") recorded ${record.kind}: ${record.message}`;
       }
     }

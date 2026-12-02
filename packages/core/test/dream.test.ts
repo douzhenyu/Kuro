@@ -205,6 +205,33 @@ test("archive requires an explicit deprecation marker", () => {
   assert.equal(plan.actions[0]?.wholeDocument, false);
 });
 
+test("a nested heading under a Safety section protects every rule beneath it", () => {
+  const plan = analyzeDreamPlan({
+    habits: [
+      habit(
+        "nested",
+        [
+          "## Safety",
+          "### Details",
+          "- Never merge without explicit user approval.",
+          "- Keep PRs small.",
+        ].join("\n"),
+      ),
+      habit(
+        "nested-copy",
+        [
+          "## Safety",
+          "### Details",
+          "- Never merge without explicit user approval.",
+          "- Keep Issues small.",
+        ].join("\n"),
+      ),
+    ],
+  });
+  assert.equal(plan.actions.length, 0);
+  assert.ok(plan.skipped.some((skip) => skip.reason.includes("protects approval")));
+});
+
 test("a document with a protected sibling rule is never archived wholesale", () => {
   const plan = analyzeDreamPlan({
     habits: [
@@ -285,4 +312,60 @@ test("Dream planning is deterministic and bounded", () => {
   assert.deepEqual(first.actions.map((action) => action.key), second.actions.map((action) => action.key));
   assert.equal(first.actions.length, 1);
   assert.ok(first.skipped.some((skip) => skip.reason.includes("reviewability cap")));
+});
+
+test("technical syntax and casing are never collapsed", () => {
+  assert.notEqual(normalizeDreamRule("Use *.ts globs."), normalizeDreamRule("Use .ts files."));
+  assert.notEqual(normalizeDreamRule("Call useEffect once."), normalizeDreamRule("Call useeffect once."));
+  assert.notEqual(normalizeDreamRule("Use foo-bar."), normalizeDreamRule("Use foo_bar."));
+  const plan = analyzeDreamPlan({
+    habits: [
+      habit("glob-a", "- Use *.ts globs for tests."),
+      habit("glob-b", "- Use .ts files for tests."),
+      habit("case-a", "- Call useEffect once."),
+      habit("case-b", "- Call useeffect once."),
+    ],
+  });
+  assert.equal(plan.actions.length, 0);
+});
+
+test("a nested heading under a Safety section still protects its rules", () => {
+  const plan = analyzeDreamPlan({
+    habits: [
+      habit(
+        "safety",
+        [
+          "## Safety",
+          "### Details",
+          "- Never merge without explicit user approval.",
+          "- Keep PRs small.",
+        ].join("\n"),
+      ),
+      habit(
+        "other",
+        [
+          "## Safety",
+          "### Details",
+          "- Never merge without explicit user approval.",
+          "- Keep Issues small.",
+        ].join("\n"),
+      ),
+    ],
+  });
+  assert.equal(plan.actions.length, 0);
+  assert.ok(plan.skipped.some((skip) => skip.reason.includes("protects approval")));
+});
+
+test("short notes and code blocks block whole-document archiving", () => {
+  const plan = analyzeDreamPlan({
+    habits: [
+      habit("short", "- [obsolete] Legacy deploy.\nnote"),
+      habit("code", "- [obsolete] Retire the old shell deploy.\n```\nkeep me\n```"),
+    ],
+  });
+  const archives = plan.actions.filter((action) => action.kind === "archive");
+  assert.equal(archives.length, 2);
+  for (const archive of archives) {
+    assert.equal(archive.wholeDocument, false);
+  }
 });

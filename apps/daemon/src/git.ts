@@ -807,6 +807,62 @@ export async function gitEvolutionCommits(
   return commits;
 }
 
+export interface GitPlainRevert {
+  commitHash: string;
+  /** The commit the standard `This reverts commit <sha>.` body names. */
+  revertsCommit: string;
+  committedAt: string | null;
+  subject: string;
+}
+
+/**
+ * Standard `git revert` commits Kuro did not author. They carry no
+ * `Kuro-Evolution-*` trailers, but their body names the reverted SHA. Kuro uses
+ * this to keep the Timeline/hydration honest after a user runs plain Git.
+ */
+export async function gitPlainReverts(
+  cwd: string,
+  limit = 200,
+): Promise<GitPlainRevert[]> {
+  if ((await gitHead(cwd)) === null) return [];
+  const output = await git(cwd, [
+    "-c",
+    DISABLED_HOOKS_PATH,
+    "log",
+    `-n${limit}`,
+    "--grep=This reverts commit ",
+    `--format=${EVOLUTION_RECORD_SEPARATOR}%H${EVOLUTION_FIELD_SEPARATOR}%aI${EVOLUTION_FIELD_SEPARATOR}%B`,
+  ], { trim: false });
+  const reverts: GitPlainRevert[] = [];
+  for (const record of output.split(EVOLUTION_RECORD_SEPARATOR)) {
+    if (record.trim().length === 0) continue;
+    const [commitHash, committedAt, ...bodyParts] = record
+      .replace(/^\n+/, "")
+      .split(EVOLUTION_FIELD_SEPARATOR);
+    if (commitHash === undefined || commitHash.trim().length === 0) continue;
+    const body = bodyParts.join(EVOLUTION_FIELD_SEPARATOR);
+    const match = /This reverts commit ([0-9a-f]{7,40})/i.exec(body);
+    if (match === null) continue;
+    const subject =
+      body
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.length > 0) ?? "";
+    reverts.push({
+      commitHash: commitHash.trim(),
+      revertsCommit: match[1]!,
+      committedAt: (committedAt ?? "").trim() || null,
+      subject,
+    });
+  }
+  return reverts;
+}
+
+/** True when a full commit hash equals or starts with a recorded short hash. */
+export function commitHashesMatch(full: string, short: string): boolean {
+  return full === short || full.startsWith(short) || short.startsWith(full);
+}
+
 /** Every path one commit touched, in Git's own order. */
 export async function gitCommitPaths(
   cwd: string,

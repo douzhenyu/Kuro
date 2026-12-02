@@ -1261,6 +1261,8 @@ export function createHttpApp(deps: HttpDependencies): Hono {
   // METADATA ONLY. Discovery never reads a transcript, and it only runs because
   // the user opened the onboarding view and asked for this source.
   app.get("/api/onboarding/history", async (c) => {
+    const unauthorized = requireControl(c);
+    if (unauthorized !== null) return unauthorized;
     const parsedSource = historySourceSchema.safeParse(c.req.query("source"));
     if (!parsedSource.success) {
       return jsonError(
@@ -1279,6 +1281,8 @@ export function createHttpApp(deps: HttpDependencies): Hono {
 
   // Reads and redacts ONLY the transcripts named in the body.
   app.post("/api/onboarding/history/scan", async (c) => {
+    const unauthorized = requireControl(c);
+    if (unauthorized !== null) return unauthorized;
     const parsed = await readJson(c, historyScanInputSchema);
     if (!parsed.ok) return parsed.response;
     return c.json({ scan: await deps.onboarding.scan(parsed.data) });

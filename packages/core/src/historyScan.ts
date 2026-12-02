@@ -54,8 +54,8 @@ export interface HistoryProjectRef {
 /** One source's discovered metadata, without reading a transcript's bytes. */
 export interface HistorySourceCatalog {
   source: HistorySource;
-  /** Where Kuro looked. A display path only; never included in a finding. */
-  root: string;
+  /** An opaque logical label such as `~/.claude`; never a host path. */
+  rootLabel: string;
   available: boolean;
   projects: HistoryProjectRef[];
   transcripts: HistoryTranscriptRef[];
@@ -126,14 +126,14 @@ export type HistoryScanInput = z.infer<typeof historyScanInputSchema>;
 
 /**
  * The import body only names PREVIEWED candidate ids and a server `scanId`.
- * Attribution, transcript ids, and the original redacted text come from the
- * Daemon's own scan record; the optional rule/title are user edits that are
- * still bound to that real candidate and re-redacted plus guardrail-checked.
+ * Attribution, transcript ids, title, rule text, and redaction metadata come
+ * exclusively from the Daemon's own preview record; the client can never supply
+ * replacement text.
  */
 export const historyImportCandidateSchema = z.object({
+  // Selection identity ONLY. Rule/title/attribution always come from the
+  // server-side preview; arbitrary replacement text is never accepted.
   id: z.string().trim().min(1).max(160),
-  rule: z.string().trim().min(1).max(500).optional(),
-  title: z.string().trim().min(1).max(160).optional(),
 });
 
 export type HistoryImportCandidate = z.infer<
@@ -200,20 +200,20 @@ const REDACTION_RULES: readonly RedactionRule[] = [
     replacement: "$1[REDACTED:credentials]@",
   },
   {
-    kind: "secret-assignment",
-    // Covers JSON (`"apiKey": "…"`), YAML/TOML (`secret = '…'`), env
-    // (`DB_PASSWORD=…`), query (`?token=…`), and camelCase/snake_case keys.
-    pattern:
-      /(?<![A-Za-z0-9])["']?((?:password|passwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credentials?))["']?(\s*[:=]\s*)(?!\[REDACTED)("[^"\n]*"|'[^'\n]*'|[^\s,;，。&]{6,})/gi,
-    replacement: "$1$2[REDACTED:secret]",
-  },
-  {
     kind: "json-secret",
     // A JSON object value may contain spaces; match the quoted value so the
     // assignment rule above cannot leave the inside of the string visible.
     pattern:
       /(["'](?:password|passwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credentials?)["']\s*:\s*)(["'])(?:\\.|(?!\2)[\s\S])*?\2/gi,
     replacement: "$1[REDACTED:secret]",
+  },
+  {
+    kind: "secret-assignment",
+    // Covers JSON (`"apiKey": "…"`), YAML/TOML (`secret = '…'`), env
+    // (`DB_PASSWORD=…`), query (`?token=…`), and camelCase/snake_case keys.
+    pattern:
+      /(?<![A-Za-z0-9])["']?((?:password|passwd|passphrase|secret|client[_-]?secret|clientSecret|api[_-]?key|apiKey|access[_-]?key|accessKey|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|private[_-]?key|privateKey|session[_-]?token|sessionToken|authorization|token|credentials?))["']?(\s*[:=]\s*)(?!\[REDACTED)("[^"\n]*"|'[^'\n]*'|[^\s,;，。&]{6,})/gi,
+    replacement: "$1$2[REDACTED:secret]",
   },
   {
     kind: "email",

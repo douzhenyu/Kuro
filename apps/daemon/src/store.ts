@@ -188,6 +188,7 @@ interface EvolutionRow {
   target_path: string;
   origin: string | null;
   action: string;
+  archived: number | null;
   title: string;
   signal: string;
   rationale: string;
@@ -582,6 +583,7 @@ export interface CreateEvolutionInput {
   /** The cadence that produced the Evolution (default: post-Mission reflection). */
   origin?: EvolutionOrigin;
   action?: EvolutionAction;
+  archived?: boolean;
   title: string;
   signal: EvolutionSignal;
   rationale: string;
@@ -865,6 +867,7 @@ CREATE TABLE IF NOT EXISTS evolutions (
   target_path TEXT NOT NULL,
   origin TEXT NOT NULL DEFAULT 'reflection',
   action TEXT NOT NULL,
+  archived INTEGER NOT NULL DEFAULT 0,
   title TEXT NOT NULL,
   signal TEXT NOT NULL,
   rationale TEXT NOT NULL,
@@ -996,6 +999,7 @@ const COLUMN_MIGRATIONS: readonly {
   { table: "context_snapshots", column: "agent_id", definition: "TEXT" },
   { table: "evolutions", column: "origin", definition: "TEXT NOT NULL DEFAULT 'reflection'" },
   { table: "evolutions", column: "action", definition: "TEXT NOT NULL DEFAULT 'update'" },
+  { table: "evolutions", column: "archived", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "mission_acceptances", column: "pull_request_title", definition: "TEXT" },
   { table: "mission_acceptances", column: "pull_request_body", definition: "TEXT" },
 ];
@@ -1763,11 +1767,11 @@ export class RuntimeStore {
       .prepare(
         `INSERT INTO evolutions
           (id, mission_id, project_id, target_kind, target_id, target_title,
-           target_path, origin, action, title, signal, rationale, delta,
-           base_commit, commit_hash, status, revert_commit, rollback_reason,
-           evidence, diff_lines, token_delta, created_at, applied_at,
-           reverted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           target_path, origin, action, archived, title, signal, rationale,
+           delta, base_commit, commit_hash, status, revert_commit,
+           rollback_reason, evidence, diff_lines, token_delta, created_at,
+           applied_at, reverted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -1779,6 +1783,7 @@ export class RuntimeStore {
         input.targetPath,
         input.origin ?? "reflection",
         input.action ?? "update",
+        input.archived === true ? 1 : 0,
         input.title,
         input.signal,
         input.rationale,
@@ -1979,10 +1984,12 @@ export class RuntimeStore {
   }
 
   /** Every recorded Friction, oldest first: Dream's slow-cadence outcome input. */
-  listAllFriction(): FrictionRecord[] {
+  listAllFriction(limit = 5_000): FrictionRecord[] {
     const rows = this.db
-      .prepare("SELECT * FROM friction_events ORDER BY created_at, rowid")
-      .all() as unknown as FrictionRow[];
+      .prepare(
+        "SELECT * FROM friction_events ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      )
+      .all(Math.max(1, limit)) as unknown as FrictionRow[];
     return rows.map(toFriction);
   }
 
@@ -2375,7 +2382,7 @@ export class RuntimeStore {
    * Idle `Dream` must not load megabytes of compiled prompt text on the main
    * thread; it only needs attribution ids, budget flags, and timestamps.
    */
-  listAllContextSnapshotMetadata(): ContextSnapshotMetadata[] {
+  listAllContextSnapshotMetadata(limit = 5_000): ContextSnapshotMetadata[] {
     const rows = this.db
       .prepare(
         `SELECT id, mission_id, scope, turn_id, worker_run_id, agent_id,
@@ -2383,9 +2390,10 @@ export class RuntimeStore {
                 skill_versions, token_estimate, content_hash,
                 static_prefix_hash, created_at
            FROM context_snapshots
-          ORDER BY created_at, rowid`,
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT ?`,
       )
-      .all() as unknown as ContextSnapshotRow[];
+      .all(Math.max(1, limit)) as unknown as ContextSnapshotRow[];
     return rows.map((row) => {
       const { prompt: _prompt, ...metadata } = toSnapshot(row);
       return metadata;
@@ -2835,6 +2843,7 @@ function toEvolution(row: EvolutionRow): EvolutionRecord {
     targetPath: row.target_path,
     origin: (row.origin ?? "reflection") as EvolutionOrigin,
     action: (row.action ?? "update") as EvolutionAction,
+    archived: row.archived === 1,
     title: row.title,
     signal: row.signal as EvolutionSignal,
     rationale: row.rationale,

@@ -331,4 +331,48 @@ test("revoking onboarding consent discards an in-flight scan response", async (t
     view.container.textContent?.includes("已撤销同意") === true,
     "the revocation notice is shown",
   );
+
+  // Re-enabling consent must not leave the view stuck in a loading state.
+  await click(byTestId(view.container, "onboarding-optin-checkbox"));
+  await waitFor(
+    () =>
+      (byTestId(view.container, "onboarding-discover") as HTMLButtonElement)
+        .disabled === false,
+    "the discover action to become usable after re-enabling consent",
+  );
+  await click(byTestId(view.container, "onboarding-discover"));
+  await waitFor(
+    () => byTestId(view.container, "onboarding-transcripts") !== null,
+    "a fresh catalog after re-enabling consent",
+  );
+});
+
+test("discovery requires the human control token and unlocks in context", async (t) => {
+  const { daemon, url } = await setup(t);
+  const api = createKuroApiClient({ baseUrl: url });
+  const view = await mount(createElement(OnboardingView, { api }));
+  t.after(() => view.unmount());
+
+  await click(byTestId(view.container, "onboarding-optin-checkbox"));
+  await click(byTestId(view.container, "onboarding-discover"));
+  await waitFor(
+    () => view.container.querySelector('input[type="password"]') !== null,
+    "the in-context control-token prompt",
+  );
+  const input = view.container.querySelector(
+    'input[type="password"]',
+  ) as HTMLInputElement;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    setter?.call(input, daemon.controlToken);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await click(buttonContainingText(view.container, "解锁并重试"));
+  await waitFor(
+    () => byTestId(view.container, "onboarding-transcripts") !== null,
+    "the catalog after unlocking control",
+  );
 });

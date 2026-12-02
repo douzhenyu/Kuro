@@ -58,6 +58,15 @@ async function writeClaudeFixture(fixture: Fixture): Promise<void> {
         timestamp: "2025-01-01T00:02:00.000Z",
       }),
       JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content:
+            'Always use this JSON config {"password": "my\\"secret\\"pass!", "apiKey": "key\\"with\\"quotes"} for the service.',
+        },
+        timestamp: "2025-01-01T00:03:00.000Z",
+      }),
+      JSON.stringify({
         type: "assistant",
         message: { role: "assistant", content: "Always use yarning instead." },
       }),
@@ -147,9 +156,11 @@ async function discover(
   url: string,
   source: "claude" | "codex",
   consent = true,
+  headers: Record<string, string> = {},
 ): Promise<HistorySourceCatalog> {
   const response = await getJson<{ catalog: HistorySourceCatalog }>(
     `${url}/api/onboarding/history?source=${source}&consent=${consent ? "true" : "false"}`,
+    headers,
   );
   assert.equal(response.status, 200);
   return response.body.catalog;
@@ -158,9 +169,14 @@ async function discover(
 async function scan(
   url: string,
   source: "claude" | "codex",
-  options: { transcriptIds?: string[]; consent?: boolean } = {},
+  options: {
+    transcriptIds?: string[];
+    consent?: boolean;
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<HistoryScanResult> {
-  const catalog = await discover(url, source);
+  const headers = options.headers ?? {};
+  const catalog = await discover(url, source, true, headers);
   const response = await postJson<{ scan: HistoryScanResult }>(
     `${url}/api/onboarding/history/scan`,
     {
@@ -172,6 +188,7 @@ async function scan(
           .filter((transcript) => transcript.source === source)
           .map((transcript) => transcript.id),
     },
+    headers,
   );
   assert.equal(response.status, 200);
   return response.body.scan;
@@ -196,9 +213,10 @@ async function importCandidates(
 }
 
 test("discovery and scan require explicit consent", async (t) => {
-  const { url } = await setup(t);
+  const { daemon, url } = await setup(t);
   const noConsent = await getJson<{ error: { code: string } }>(
     `${url}/api/onboarding/history?source=claude`,
+    authorize(daemon),
   );
   assert.equal(noConsent.status, 403);
   assert.equal(noConsent.body.error.code, "history_consent_required");
@@ -206,9 +224,21 @@ test("discovery and scan require explicit consent", async (t) => {
   const scanWithoutConsent = await postJson<{ error: { code: string } }>(
     `${url}/api/onboarding/history/scan`,
     { source: "claude", transcriptIds: ["anything"] },
+    authorize(daemon),
   );
   assert.equal(scanWithoutConsent.status, 400);
   assert.equal(scanWithoutConsent.body.error.code, "validation_error");
+
+  // Consent alone is not authority: both routes require the human control token.
+  const unauthCatalog = await getJson<{ error: { code: string } }>(
+    `${url}/api/onboarding/history?source=claude&consent=true`,
+  );
+  assert.equal(unauthCatalog.status, 401);
+  const unauthScan = await postJson<{ error: { code: string } }>(
+    `${url}/api/onboarding/history/scan`,
+    { source: "claude", consent: true, transcriptIds: ["anything"] },
+  );
+  assert.equal(unauthScan.status, 401);
 });
 
 test("onboarding never scans at startup; discovery is metadata-only and opaque", async (t) => {
@@ -219,9 +249,11 @@ test("onboarding never scans at startup; discovery is metadata-only and opaque",
   }
   assert.equal(daemon.store.listEvolutions().length, 0);
 
-  const catalog = await discover(url, "claude");
+  const catalog = await discover(url, "claude", true, authorize(daemon));
   assert.equal(catalog.projects[0]?.label, "repo-alpha");
+  assert.equal(catalog.rootLabel, "Configured Claude root");
   assert.equal(catalog.transcripts.length, 1);
+  assert.equal(JSON.stringify(catalog).includes("/claude/projects"), false);
   const transcript = catalog.transcripts[0]!;
   // Opaque ids: no raw filesystem path crosses the API boundary.
   assert.match(transcript.id, /^transcript-[0-9a-f]{8}$/);
@@ -230,13 +262,21 @@ test("onboarding never scans at startup; discovery is metadata-only and opaque",
 });
 
 test("a scan returns redacted candidates, a server preview id, and no raw secret", async (t) => {
-  const { url } = await setup(t);
-  const result = await scan(url, "claude");
+  const { daemon, url } = await setup(t);
+  const result = await scan(url, "claude", { headers: authorize(daemon) });
   assert.match(result.scanId, /^[0-9a-f-]{36}$/);
   const serialized = JSON.stringify(result);
-  for (const forbidden of [SECRET, "hunter2 with spaces", "hunter2", JSON_SECRET]) {
+  for (const forbidden of [
+    SECRET,
+    "hunter2 with spaces",
+    "hunter2",
+    JSON_SECRET,
+    'my\"secret\"pass!',
+    'key\"with\"quotes',
+  ]) {
     assert.equal(serialized.includes(forbidden), false, `leaked ${forbidden}`);
   }
+  assert.equal(serialized.includes("[REDACTED:secret]"), true);
   assert.ok(serialized.includes("[REDACTED:api-key]"));
   const rules = result.candidates.map((candidate) => candidate.rule);
   assert.ok(rules.some((rule) => rule.includes("pnpm")));
@@ -253,7 +293,7 @@ test("a scan returns redacted candidates, a server preview id, and no raw secret
 
 test("import is bound to a server preview and seeds atomic Habits", async (t) => {
   const { daemon, url, homeRepoPath } = await setup(t);
-  const result = await scan(url, "codex");
+  const result = await scan(url, "codex", { headers: authorize(daemon) });
   const candidate = result.candidates[0]!;
   const events: unknown[] = [];
   const unsubscribe = daemon.evolutionBus.subscribe((event) => events.push(event));
@@ -297,7 +337,7 @@ test("import is bound to a server preview and seeds atomic Habits", async (t) =>
 
 test("import refuses forged previews, forged candidates, and tampered secrets", async (t) => {
   const { daemon, url } = await setup(t);
-  const result = await scan(url, "claude");
+  const result = await scan(url, "claude", { headers: authorize(daemon) });
   const candidate = result.candidates[0]!;
 
   const forgedScan = await importCandidates(daemon, url, "not-a-preview", [
@@ -311,14 +351,18 @@ test("import refuses forged previews, forged candidates, and tampered secrets", 
   ]);
   assert.equal(forgedCandidate.status, 400);
 
-  const tampered = await importCandidates(daemon, url, result.scanId, [
-    { id: candidate.id, rule: `Always use ${SECRET} for the internal API.` },
+  // Extra client text is never accepted: only the previewed candidate is used.
+  const replacement = await importCandidates(daemon, url, result.scanId, [
+    {
+      id: candidate.id,
+      rule: `Always use ${SECRET} for the internal API.`,
+      title: "Injected title",
+    } as { id: string },
   ]);
-  assert.equal(tampered.status, 200);
-  assert.equal(tampered.body.habits.length, 0);
-  assert.equal(tampered.body.rejected.length, 1);
-  assert.equal(JSON.stringify(tampered.body.rejected).includes(SECRET), false);
-  assert.match(tampered.body.rejected[0]?.reason ?? "", /sensitive/);
+  assert.equal(replacement.status, 200);
+  assert.equal(replacement.body.habits.length, 1);
+  assert.equal(replacement.body.habits[0]?.title, candidate.title);
+  assert.equal(replacement.body.habits[0]?.body, candidate.rule);
   assert.equal(
     (await daemon.homeRepo.listHabits()).some((habit) =>
       habit.body.includes(SECRET),
@@ -327,32 +371,66 @@ test("import refuses forged previews, forged candidates, and tampered secrets", 
   );
 });
 
-test("a user edit stays bound to a real previewed candidate", async (t) => {
+test("import persists only the previewed redacted text and metadata", async (t) => {
   const { daemon, url } = await setup(t);
-  const result = await scan(url, "claude");
-  const candidate = result.candidates[0]!;
+  const result = await scan(url, "claude", { headers: authorize(daemon) });
+  const candidate = result.candidates.find((entry) =>
+    entry.rule.includes("[REDACTED:secret]"),
+  )!;
   const imported = await importCandidates(daemon, url, result.scanId, [
-    {
-      id: candidate.id,
-      rule: "Always use pnpm workspaces for this monorepo.",
-      title: "Use pnpm workspaces",
-    },
+    { id: candidate.id },
   ]);
   assert.equal(imported.status, 200);
-  assert.equal(imported.body.habits[0]?.title, "Use pnpm workspaces");
-  assert.ok(imported.body.habits[0]?.body.includes("pnpm workspaces"));
-  assert.equal(imported.body.evolutions[0]?.evidence.historyTranscript, candidate.transcriptId);
+  assert.equal(imported.body.habits[0]?.title, candidate.title);
+  assert.equal(imported.body.habits[0]?.body, candidate.rule);
+  assert.equal(
+    imported.body.evolutions[0]?.evidence.historyTranscript,
+    candidate.transcriptId,
+  );
+  assert.equal(JSON.stringify(imported.body).includes(SECRET), false);
+});
+
+test("a root-level .jsonl file directly inside the allowed root is scannable", async (t) => {
+  const { daemon, url, fixture } = await setup(t);
+  const rootLevel = path.join(fixture.claudeRoot, "root-session.jsonl");
+  await writeFile(
+    rootLevel,
+    JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: "Always use the repository root lockfile.",
+      },
+    }),
+    "utf8",
+  );
+  const catalog = await discover(url, "claude", true, authorize(daemon));
+  assert.equal(catalog.transcripts.length, 2);
+  const rootTranscript = catalog.transcripts.find((entry) =>
+    entry.label.includes("root-session"),
+  );
+  assert.ok(rootTranscript !== undefined);
+  const result = await scan(url, "claude", {
+    headers: authorize(daemon),
+    transcriptIds: [rootTranscript.id],
+  });
+  assert.ok(
+    result.candidates.some((candidate) =>
+      candidate.rule.includes("repository root lockfile"),
+    ),
+  );
 });
 
 test("scan refuses traversal and a symlinked transcript file", async (t) => {
-  const { url, fixture } = await setup(t);
+  const { daemon, url, fixture } = await setup(t);
   const traversal = await postJson<{ error: { code: string } }>(
     `${url}/api/onboarding/history/scan`,
     { source: "claude", consent: true, transcriptIds: ["../../etc/passwd"] },
+    authorize(daemon),
   );
   assert.equal(traversal.status, 403);
 
-  const catalog = await discover(url, "claude");
+  const catalog = await discover(url, "claude", true, authorize(daemon));
   const transcript = catalog.transcripts[0]!;
   const transcriptPath = path.join(
     fixture.claudeRoot,
@@ -366,6 +444,7 @@ test("scan refuses traversal and a symlinked transcript file", async (t) => {
   const afterSwap = await postJson<{ error: { code: string } }>(
     `${url}/api/onboarding/history/scan`,
     { source: "claude", consent: true, transcriptIds: [transcript.id] },
+    authorize(daemon),
   );
   assert.equal(afterSwap.status, 403);
   assert.equal(afterSwap.body.error.code, "history_transcript_not_allowed");
@@ -391,6 +470,7 @@ test("a symlinked history root is refused", async (t) => {
   const { url } = await daemon.start();
   const response = await getJson<{ error: { code: string } }>(
     `${url}/api/onboarding/history?source=claude&consent=true`,
+    authorize(daemon),
   );
   assert.equal(response.status, 404);
   assert.equal(response.body.error.code, "history_root_unavailable");
@@ -418,7 +498,7 @@ test("a fresh runtime store hydrates redaction and transcript attribution", asyn
     historyCodexRoot: fixture.codexRoot,
   });
   const firstUrl = (await first.start()).url;
-  const result = await scan(firstUrl, "claude");
+  const result = await scan(firstUrl, "claude", { headers: authorize(first) });
   const jsonCandidate = result.candidates.find((candidate) =>
     candidate.rule.toLowerCase().includes("json config"),
   );

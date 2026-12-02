@@ -29,7 +29,7 @@ import {
 } from "@kuro/core";
 import type { EvolutionEventBus } from "./eventBus.ts";
 import { HabitExistsError, type HomeRepo } from "./homeRepo.ts";
-import { canonicalPath, isPathInside } from "./paths.ts";
+import { isPathInside } from "./paths.ts";
 import type { RuntimeStore } from "./store.ts";
 
 /** Re-exported so the Daemon, the Desktop, and the tests share one contract. */
@@ -204,8 +204,13 @@ export class HistoryScanService {
     const projects = projectRefsFrom(limited);
     const catalog: HistorySourceCatalog = {
       source,
-      // A display path only: never a finding or a Git/SQLite value.
-      root: redactSensitiveText(root).text,
+      // Never leak a custom host path: the API only exposes a logical label.
+      rootLabel:
+        this.roots[source] === path.join(homedir(), ".claude", "projects")
+          ? "~/.claude"
+          : this.roots[source] === path.join(homedir(), ".codex", "sessions")
+            ? "~/.codex"
+            : `Configured ${source === "claude" ? "Claude" : "Codex"} root`,
       available: true,
       projects,
       transcripts: limited,
@@ -334,8 +339,8 @@ export class HistoryScanService {
           "this candidate was not part of the previewed scan",
         );
       }
-      const rawRule = selection.rule ?? previewed.rule;
-      const rawTitle = selection.title ?? previewed.title;
+      const rawRule = previewed.rule;
+      const rawTitle = previewed.title;
       const validation = validateImportRule(rawRule);
       if (!validation.ok) {
         rejected.push({
@@ -490,26 +495,41 @@ export class HistoryScanService {
     if (relativePath === undefined) {
       throw new HistoryTranscriptNotAllowedError(transcript.id);
     }
-    const target = path.resolve(root, ...relativePath.split("/"));
-    const canonicalRoot = canonicalPath(root);
-    // The parent must still resolve inside the allowed root; O_NOFOLLOW then
-    // refuses a final-component symlink swapped in after discovery.
-    const parentReal = await realpath(path.dirname(target)).catch(() => null);
-    if (parentReal === null || !isPathInside(parentReal, canonicalRoot)) {
-      throw new HistoryTranscriptNotAllowedError(transcript.id);
-    }
+    const rootReal = await realpath(root);
+    const target = path.resolve(rootReal, ...relativePath.split("/"));
+    // 1. Pre-open: every ancestor from the root to the file must be a real
+    // directory, and a root-level file directly inside the root is allowed.
+    await assertNoSymlinkAncestors(rootReal, target, transcript.id);
     let handle;
     try {
-      handle = await open(
-        target,
-        constants.O_RDONLY | constants.O_NOFOLLOW,
-      );
+      handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
     } catch {
       throw new HistoryTranscriptNotAllowedError(transcript.id);
     }
     try {
-      const info = await handle.stat();
-      if (!info.isFile() || info.size > this.maxTranscriptBytes) {
+      // 2. Verify the OPENED descriptor, not a separately resolved path.
+      const fdStat = await handle.stat();
+      if (!fdStat.isFile() || fdStat.size > this.maxTranscriptBytes) {
+        throw new HistoryTranscriptNotAllowedError(transcript.id);
+      }
+      // 3. Re-validate after opening. A parent swapped between the first check
+      // and `open` is caught here, and (dev, ino) proves the descriptor is the
+      // exact confined file rather than a look-alike.
+      await assertNoSymlinkAncestors(rootReal, target, transcript.id);
+      const realTarget = await realpath(target).catch(() => null);
+      if (
+        realTarget === null ||
+        (realTarget !== rootReal && !isPathInside(realTarget, rootReal))
+      ) {
+        throw new HistoryTranscriptNotAllowedError(transcript.id);
+      }
+      const finalStat = await lstat(realTarget).catch(() => null);
+      if (
+        finalStat === null ||
+        !finalStat.isFile() ||
+        finalStat.dev !== fdStat.dev ||
+        finalStat.ino !== fdStat.ino
+      ) {
         throw new HistoryTranscriptNotAllowedError(transcript.id);
       }
       return await handle.readFile("utf8");
@@ -589,6 +609,40 @@ export class HistoryScanService {
         modifiedAt: info.mtime.toISOString(),
       });
       if (found.length >= this.maxTranscripts) return;
+    }
+  }
+}
+
+/**
+ * Rejects any symlink component between a canonical root and a target. The
+ * final component of the root itself is validated separately before this runs.
+ */
+async function assertNoSymlinkAncestors(
+  rootReal: string,
+  target: string,
+  transcriptId: string,
+): Promise<void> {
+  const relative = path.relative(rootReal, target);
+  if (
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    throw new HistoryTranscriptNotAllowedError(transcriptId);
+  }
+  const segments = relative.split(path.sep);
+  let current = rootReal;
+  for (const segment of segments.slice(0, -1)) {
+    current = path.join(current, segment);
+    let info;
+    try {
+      info = await lstat(current);
+    } catch {
+      throw new HistoryTranscriptNotAllowedError(transcriptId);
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new HistoryTranscriptNotAllowedError(transcriptId);
     }
   }
 }

@@ -59,11 +59,14 @@ import type {
   UpdateSquadInput,
 } from "@kuro/core";
 import {
+  analyzeDocumentProtection,
   evaluateAuthorityGate,
   EvolutionGuardrailError,
+  isRuleInProtectiveSection,
   isUserProtectiveRuleLine,
   matchingRuleLines,
   MAX_EVOLUTION_RULE_LENGTH,
+  normalizeRuleLineForMatch,
   planEvolutionDelta,
   redactSensitiveText,
 } from "@kuro/core";
@@ -448,6 +451,9 @@ function evolutionCommitMessage(
     `Kuro-Evolution-Action: ${commitTrailerValue(input.action ?? "update")}`,
     `Kuro-Evolution-Applied-At: ${commitTrailerValue(input.appliedAt)}`,
   ];
+  if (input.archived === true) {
+    lines.push("Kuro-Evolution-Archived: true");
+  }
   if (input.ruleText !== null && input.ruleText !== undefined) {
     lines.push(`Kuro-Evolution-Rule: ${commitTrailerValue(input.ruleText)}`);
   }
@@ -863,6 +869,8 @@ export interface ApplyEvolutionInput {
   origin?: EvolutionOrigin;
   /** Which atomic action this commit performed (default: `update`). */
   action?: EvolutionAction;
+  /** True when the commit archived a whole Habit document. */
+  archived?: boolean;
   /**
    * The exact rule line a Dream/onboarding commit targets. Written as a trailer
    * so a boot can rebuild the Timeline row from the commit alone.
@@ -885,6 +893,8 @@ export interface ApplyEvolutionInput {
     targetId: string;
     text: string;
   } | null;
+  /** Idle Dream admission check, run INSIDE the Home Repo write lock. */
+  preCommitGuard?: () => void | Promise<void>;
 }
 
 export interface ApplyEvolutionResult {
@@ -903,6 +913,8 @@ export interface RevertEvolutionInput {
   commitHash: string;
   relativePath: string;
   message: string;
+  /** True only for the automatic regression guardrail, never a human Undo. */
+  auto?: boolean;
 }
 
 export interface RevertEvolutionResult {
@@ -926,6 +938,8 @@ export interface ArchiveHabitInput {
   } | null;
   frictionIds: readonly string[];
   contextSnapshotIds: readonly string[];
+  /** Idle Dream admission check, run INSIDE the Home Repo write lock. */
+  preCommitGuard?: () => void | Promise<void>;
 }
 
 export interface ArchiveHabitResult {
@@ -933,6 +947,8 @@ export interface ArchiveHabitResult {
   commitHash: string;
   relativePath: string;
   habit: HabitDocument;
+  /** The actual frontmatter diff (some documents already declare `archived`). */
+  diffLines: DiffLine[];
 }
 
 /** One onboarding-seeded Habit: a NEW document created from a redacted finding. */
@@ -1831,20 +1847,52 @@ export class HomeRepo {
     await this.assertPathClean(target.relativePath);
     this.assertDreamLinesSafe(target, input.ruleText);
     // A whole-document archive must not retire a document that also carries a
-    // user-protective rule, even if the targeted rule itself is benign.
-    for (const line of target.body.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (trimmed.length === 0 || /^#{1,6}\s+/.test(trimmed)) continue;
-      this.assertDreamLinesSafe(target, trimmed);
+    // user-protective heading or rule anywhere, even if the targeted rule
+    // itself is benign.
+    const protection = analyzeDocumentProtection(target.body);
+    if (protection.protected) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "safety_guardrail",
+          message:
+            "Dream may never archive a Habit document that contains a safety, permission, or execution-scope guardrail",
+        },
+      ]);
+    }
+    // A whole-document archive is legal ONLY when the body still has exactly
+    // the one planned substantive line: no short note, heading, fenced code, or
+    // concurrent edit may be swept into the archive.
+    const substantive = target.body
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (
+      substantive.length !== 1 ||
+      normalizeRuleLineForMatch(substantive[0]!) !==
+        normalizeRuleLineForMatch(input.ruleText)
+    ) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "full_file_rewrite",
+          message:
+            "The Habit body no longer contains only the planned rule; Dream refuses a whole-document archive",
+        },
+      ]);
     }
     if (input.keptRule !== null && input.keptRule !== undefined) {
-      await this.assertKeptRuleStillExists(input.keptRule, target);
+      await this.assertKeptRuleStillExists(
+        input.keptRule,
+        target,
+        input.action,
+        input.ruleText,
+      );
     }
     const filePath = path.join(this.path, ...target.relativePath.split("/"));
     const content = withFrontmatterValues(filePath, target.raw, {
       archived: true,
     });
     assertAssembledDocument(filePath, content, habitFrontmatterSchema);
+    await input.preCommitGuard?.();
     const baseCommit = await gitHead(this.path);
     await this.transact(
       [{ kind: "write", relativePath: target.relativePath, content }],
@@ -1863,10 +1911,24 @@ export class HomeRepo {
     const document = documents.find(
       (entry) => entry.relativePath === target.relativePath,
     );
+    const parsed = parseFrontmatter(target.raw);
+    const frontmatterText =
+      parsed.status === "frontmatter" ? parsed.block.frontmatterText : "";
+    const existingArchived = /\barchived\s*:\s*(true|false)/i.exec(
+      frontmatterText,
+    );
+    const diffLines: DiffLine[] =
+      existingArchived?.[1]?.toLowerCase() === "false"
+        ? [
+            { type: "del", text: "archived: false" },
+            { type: "add", text: "archived: true" },
+          ]
+        : [{ type: "add", text: "archived: true" }];
     return {
       baseCommit: baseCommit ?? commitHash,
       commitHash,
       relativePath: target.relativePath,
+      diffLines,
       habit: {
         ...(document?.data ?? {
           id: target.id,
@@ -2020,6 +2082,14 @@ export class HomeRepo {
   ): Promise<RevertEvolutionResult> {
     return this.enqueueWrite(async () => {
       await this.assertPathClean(input.relativePath);
+      // Auto-rollback must never mutate a Habit the user locked after the
+      // autonomous commit. A manual Timeline Undo remains the user's call.
+      if (input.auto === true) {
+        await this.assertAutoRevertAllowed(
+          input.relativePath,
+          input.commitHash,
+        );
+      }
       const baseCommit = await gitHead(this.path);
       try {
         const commitHash = await gitRevert({
@@ -2329,7 +2399,12 @@ export class HomeRepo {
         this.assertDreamLinesSafe(target, input.delta.target ?? "");
       }
       if (input.keptRule !== null && input.keptRule !== undefined) {
-        await this.assertKeptRuleStillExists(input.keptRule, target);
+        await this.assertKeptRuleStillExists(
+          input.keptRule,
+          target,
+          input.action,
+          input.delta.target ?? "",
+        );
       }
     }
 
@@ -2341,6 +2416,7 @@ export class HomeRepo {
       assertAssembledDocument(filePath, content, agentFrontmatterSchema);
     }
 
+    await input.preCommitGuard?.();
     const baseCommit = await gitHead(this.path);
     await this.transact(
       [{ kind: "write", relativePath: target.relativePath, content }],
@@ -2373,7 +2449,23 @@ export class HomeRepo {
     ruleText: string,
   ): void {
     const matched = matchingRuleLines(target.body, ruleText);
-    if (matched.length === 0) return;
+    if (matched.length === 0) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "delta_target_missing",
+          message: `The expected rule line is no longer present in ${target.relativePath}; Dream refuses to act`,
+        },
+      ]);
+    }
+    if (isRuleInProtectiveSection(target.body, ruleText)) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "safety_guardrail",
+          message:
+            "Dream may never delete or rewrite a rule inside a safety, permission, or execution-scope section",
+        },
+      ]);
+    }
     for (const line of matched) {
       if (isUserProtectiveRuleLine(line)) {
         throw new EvolutionGuardrailError([
@@ -2403,6 +2495,8 @@ export class HomeRepo {
   private async assertKeptRuleStillExists(
     keptRule: { targetKind: "habit"; targetId: string; text: string },
     losingTarget: EvolutionTargetDocument,
+    action: EvolutionAction | undefined,
+    removedText: string,
   ): Promise<void> {
     const kept = await this.readEvolutionTarget(
       keptRule.targetKind,
@@ -2425,7 +2519,23 @@ export class HomeRepo {
       ]);
     }
     const occurrences = matchingRuleLines(kept.body, keptRule.text).length;
-    const minimum = kept.relativePath === losingTarget.relativePath ? 2 : 1;
+    const sameDocument = kept.relativePath === losingTarget.relativePath;
+    const sameRule =
+      normalizeRuleLineForMatch(keptRule.text) ===
+      normalizeRuleLineForMatch(removedText);
+    if (sameDocument && action === "resolve-conflict" && sameRule) {
+      throw new EvolutionGuardrailError([
+        {
+          code: "delta_target_missing",
+          message:
+            "A same-document conflict resolution must keep a DIFFERENT rule from the one it removes",
+        },
+      ]);
+    }
+    // Only a same-document merge of two identical lines needs a second copy;
+    // a same-document conflict resolution keeps a distinct line that merely has
+    // to exist once.
+    const minimum = sameDocument && sameRule ? 2 : 1;
     if (occurrences < minimum) {
       throw new EvolutionGuardrailError([
         {
@@ -2436,6 +2546,31 @@ export class HomeRepo {
     }
     // The partner must be committed/clean as well, not merely present on disk.
     await this.assertPathClean(kept.relativePath);
+  }
+
+  /** Refuses an automatic revert of a Habit the user has since locked. */
+  private async assertAutoRevertAllowed(
+    relativePath: string,
+    commitHash: string,
+  ): Promise<void> {
+    if (!relativePath.startsWith("habits/") || !relativePath.endsWith(".md")) {
+      return;
+    }
+    const filePath = path.join(this.path, ...relativePath.split("/"));
+    let raw: string;
+    try {
+      raw = await readFile(filePath, "utf8");
+    } catch {
+      // A missing target cannot be auto-reverted safely; let git report it.
+      return;
+    }
+    const document = parseDocument(filePath, raw, habitFrontmatterSchema);
+    if (document.data.locked) {
+      throw new EvolutionRevertConflictError(
+        commitHash,
+        `"${document.data.title}" is locked by the user; automatic regression rollback is refused`,
+      );
+    }
   }
 
   private async setAgentLockedUnlocked(
