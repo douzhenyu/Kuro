@@ -121,3 +121,33 @@ _Avoid_: Cron cleanup, blind pruning
 **Local History Scan**:
 An explicitly opt-in, fully local read of user-selected external-harness transcripts that redacts sensitive content and previews candidate Habits before any of them are seeded into the Home Repo.
 _Avoid_: Auto-import, transcript upload, startup scan
+
+### Brain v2 Control Plane
+
+**Main Agent**:
+The preset platform intake agent defined at `agents/main.md` that clarifies intent and proposes a Solo or Squad launch.
+_Avoid_: Router, chatbot, default prompt
+
+**Launch Proposal**:
+The editable workspace plus Solo/Squad startup card (mode, members, runtimes, skills, permissions) that the human approves before any workspace is created.
+_Avoid_: Dispatch Plan, auto-start spec
+
+**Squad Blueprint**:
+A saved reusable Squad definition under `squads/` that intake recommends when a future Mission needs a similar team.
+_Avoid_: Team template, saved config
+
+**Rule**:
+A concise global or project guardrail stored under `rules/` (or `projects/<dir>/rules/`) that is always inlined into the external context, bounded by a deterministic byte and line hard cap.
+_Avoid_: Habit, prompt snippet, long-form policy
+
+**Note**:
+An on-demand project knowledge document under `projects/<dir>/notes/` that is surfaced only as a one-line catalog entry until a Harness fetches it.
+_Avoid_: Project Note, inlined context, wiki page
+
+**Control Surface**:
+The Daemon-owned local authenticated HTTP API that exposes the short control-plane calls through both MCP and the `kuro-ctl` CLI.
+_Avoid_: Commander protocol, RPC bus, plugin API
+
+**Silent Evolution**:
+The zero-queue background loop in which a strictly read-only Harness proposes structured patches and the Daemon validates them deterministically and commits them atomically.
+_Avoid_: Dream, approval inbox, manual memory review
