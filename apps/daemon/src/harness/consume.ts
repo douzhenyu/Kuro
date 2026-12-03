@@ -3,8 +3,6 @@ import type {
   HarnessRunRequest,
   MissionEventType,
 } from "@kuro/core";
-import type { RuntimeStore } from "../store.ts";
-
 /** Placeholder stored when a Harness settles without emitting assistant text. */
 export const EMPTY_HARNESS_OUTPUT = "(the Harness produced no output)";
 
@@ -20,7 +18,6 @@ export interface HarnessStreamOutcome {
 export interface ConsumeHarnessStreamOptions {
   adapter: HarnessAdapter;
   request: HarnessRunRequest;
-  store: RuntimeStore;
   signal?: AbortSignal;
   /** Extra fields attached to every emitted harness.* Mission event payload. */
   eventScope: Record<string, unknown>;
@@ -31,11 +28,6 @@ export interface ConsumeHarnessStreamOptions {
   ) => void;
   /** Optional hook invoked immediately when a `completed` event arrives. */
   onCompleted?: (summary: string | undefined) => void;
-  /**
-   * Whether a `session_started` handle may be cached for native resume. Only a
-   * Leader turn may own that handle: a Worker Run must never overwrite it.
-   */
-  persistSession?: boolean;
 }
 
 /**
@@ -49,12 +41,10 @@ export async function consumeHarnessStream(
   const {
     adapter,
     request,
-    store,
     signal,
     eventScope,
     record,
     onCompleted,
-    persistSession = true,
   } = options;
   let output = "";
   let summary: string | undefined;
@@ -90,15 +80,7 @@ export async function consumeHarnessStream(
           break;
         case "session_started":
           // Only cache native handles for Harnesses that actually support resume.
-          if (adapter.descriptor.capabilities.sessionResume) {
-            sessionId = event.sessionId;
-            if (!persistSession) break;
-            store.upsertHarnessSession({
-              missionId: request.missionId,
-              harnessId: request.harnessId,
-              sessionId: event.sessionId,
-            });
-          }
+          if (adapter.descriptor.capabilities.sessionResume) sessionId = event.sessionId;
           break;
         case "failed":
           failure = event.reason;

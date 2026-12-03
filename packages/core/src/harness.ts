@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { HandoffReason, MissionResumeMode } from "./continuity.ts";
 import type { HarnessId } from "./domain.ts";
 import type {
   HarnessInterjection,
@@ -83,7 +82,18 @@ export const harnessDescriptorSchema = z.object({
 });
 
 /** How a turn's continuity reaches its Harness (ADR-0008). */
-export type HarnessContinuityMode = MissionResumeMode;
+export const HARNESS_CONTINUITY_MODES = ["fresh", "native_resume", "handoff"] as const;
+
+export type HarnessContinuityMode = (typeof HARNESS_CONTINUITY_MODES)[number];
+
+/** Why a turn preferred a fresh session over a native resume. */
+export const HARNESS_HANDOFF_REASONS = [
+  "harness_switch",
+  "resume_failure",
+  "resume_unavailable",
+] as const;
+
+export type HandoffReason = (typeof HARNESS_HANDOFF_REASONS)[number];
 
 export interface HarnessContinuity {
   mode: HarnessContinuityMode;
@@ -320,6 +330,12 @@ export interface HarnessRunRequest {
   worktreePreference?: AgentWorktreePreference;
   /** Mission-scoped Commander MCP endpoints a Leader Session may call. */
   mcpServers?: readonly HarnessMcpServer[];
+  /**
+   * Daemon-injected control-plane environment (`KURO_API_URL`,
+   * `KURO_SESSION_TOKEN`, `KURO_MISSION_ID`, `KURO_RUN_ID`, `PATH`). A Harness
+   * that has a shell but no MCP reaches the same control plane through it.
+   */
+  controlEnv?: Readonly<Record<string, string>>;
   /**
    * The Daemon-owned authorization gate (ADR-0007). An adapter asks before an
    * action that is not routine inside its isolated worktree; the Daemon pauses

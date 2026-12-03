@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { EvolutionRecord } from "./evolution.ts";
+import type { EvolutionRecord } from "./domain.ts";
 import type { HabitDocument } from "./workspace.ts";
 
 /**

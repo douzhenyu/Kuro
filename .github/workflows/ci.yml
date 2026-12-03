@@ -27,7 +27,7 @@ env:
 
 jobs:
   workspace:
-    name: Typecheck, tests, build, benchmark
+    name: Typecheck, tests, build
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -53,17 +53,6 @@ jobs:
 
       - name: Production build
         run: pnpm build
-
-      - name: Comparative benchmark (deterministic mode)
-        run: pnpm benchmark
-
-      - name: Upload benchmark evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: benchmark-report
-          path: benchmark-results/
-          if-no-files-found: warn
 
   tauri:
     name: Tauri v2 shell (cargo check, cargo test, fmt)

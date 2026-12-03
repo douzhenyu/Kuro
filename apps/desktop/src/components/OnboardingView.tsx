@@ -79,7 +79,7 @@ export function OnboardingView({ api }: OnboardingViewProps) {
     setCatalogError(null);
     resetScan();
     try {
-      const next = await api.getHistoryCatalog(source, true);
+      const next = await api.listOnboardingSources(source, true);
       if (!optInRef.current || request !== catalogRequestRef.current) return;
       setCatalog(next);
       setSelectedTranscriptIds([]);
@@ -110,7 +110,7 @@ export function OnboardingView({ api }: OnboardingViewProps) {
     setScanError(null);
     resetScan();
     try {
-      const result = await api.scanHistory({
+      const result = await api.scanOnboarding({
         source,
         consent: true,
         transcriptIds: selectedTranscriptIds.slice(0, MAX_SCAN_TRANSCRIPTS),
@@ -148,7 +148,7 @@ export function OnboardingView({ api }: OnboardingViewProps) {
     setImporting(true);
     setImportError(null);
     try {
-      const result = await api.importHistoryCandidates({
+      const result = await api.importOnboarding({
         scanId: scan.scanId,
         consent: true,
         candidates: chosen

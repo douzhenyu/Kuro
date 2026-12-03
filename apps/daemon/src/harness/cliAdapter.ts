@@ -116,6 +116,7 @@ export class CliHarnessAdapter implements HarnessAdapter {
         ...(this.deniedReadPaths.length > 0
           ? { deniedReadPaths: this.deniedReadPaths }
           : {}),
+        ...(request.controlEnv !== undefined ? { controlEnv: request.controlEnv } : {}),
         ...(request.permissionGate?.promptServer
           ? {
               permissionPrompt: {

@@ -4,7 +4,6 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
-  evaluateAuthorityGate,
   EvolutionGuardrailError,
   extractHistoryCandidates,
   historyCandidateId,
@@ -14,10 +13,10 @@ import {
   parseHistoryTranscript,
   redactSensitiveText,
   validateImportRule,
+  writesReservedConfig,
   type EvolutionRecord,
   type HabitDocument,
   type HistoryCandidate,
-  type HistoryImportCandidate,
   type HistoryImportInput,
   type HistoryImportResult,
   type HistoryProjectRef,
@@ -28,9 +27,10 @@ import {
   type HistoryTranscriptRef,
 } from "@kuro/core";
 import type { EvolutionEventBus } from "./eventBus.ts";
-import { HabitExistsError, type HomeRepo } from "./homeRepo.ts";
+import type { EvolutionStoreV2 } from "./evolution/store.ts";
+import { HomeDocumentExistsError } from "./home/errors.ts";
+import { contentRevision, type HomeStoreV2 } from "./home/store.ts";
 import { isPathInside } from "./paths.ts";
-import type { RuntimeStore } from "./store.ts";
 
 /** Re-exported so the Daemon, the Desktop, and the tests share one contract. */
 export type {
@@ -102,8 +102,8 @@ export class HistoryImportRejectedError extends Error {
 }
 
 export interface HistoryScanServiceOptions {
-  store: RuntimeStore;
-  homeRepo: HomeRepo;
+  evolutionStore: EvolutionStoreV2;
+  homeStore: HomeStoreV2;
   bus: EvolutionEventBus;
   claudeRoot?: string;
   codexRoot?: string;
@@ -157,8 +157,8 @@ function opaqueId(prefix: string, value: string): string {
  * trusts ONLY that preview record, never client-fabricated attribution.
  */
 export class HistoryScanService {
-  private readonly store: RuntimeStore;
-  private readonly homeRepo: HomeRepo;
+  private readonly evolutionStore: EvolutionStoreV2;
+  private readonly homeStore: HomeStoreV2;
   private readonly bus: EvolutionEventBus;
   private readonly roots: Record<HistorySource, string>;
   private readonly enabled: boolean;
@@ -174,8 +174,8 @@ export class HistoryScanService {
   private readonly previews = new Map<string, ScanPreview>();
 
   constructor(options: HistoryScanServiceOptions) {
-    this.store = options.store;
-    this.homeRepo = options.homeRepo;
+    this.evolutionStore = options.evolutionStore;
+    this.homeStore = options.homeStore;
     this.bus = options.bus;
     this.roots = {
       claude: options.claudeRoot ?? path.join(homedir(), ".claude", "projects"),
@@ -382,53 +382,37 @@ export class HistoryScanService {
           ...quoteRedaction.redactions.map((entry) => entry.kind),
         ]),
       ].sort();
-      const gate = evaluateAuthorityGate(`${titleValidation.text}\n${validation.rule}`);
-      if (gate.permissionEscalation || gate.safetyGuardrail) {
+      if (writesReservedConfig(`${titleValidation.text}\n${validation.rule}`)) {
         throw new EvolutionGuardrailError([
           {
-            code: gate.permissionEscalation
-              ? "permission_escalation"
-              : "safety_guardrail",
-            message:
-              "a local history candidate may never change permissions or weaken human oversight",
+            code: "reserved_frontmatter",
+            message: "a local history candidate may never write frontmatter or a runtime configuration key",
           },
         ]);
       }
 
       const evolutionId = this.idFactory();
       const appliedAt = this.now().toISOString();
-      const habitId = historyCandidateId(validation.rule);
+      const ruleId = historyCandidateId(validation.rule);
       let seeded;
       try {
-        seeded = await this.homeRepo.seedHabit({
-          evolutionId,
-          habitId,
+        seeded = await this.homeStore.seedRule({
+          id: ruleId,
           title: titleValidation.text.slice(0, 120),
           rule: validation.rule,
-          scope: "global",
-          priority: "normal",
-          locked: false,
-          tags: ["onboarding", preview.source],
           source: preview.source,
-          projectId: previewed.projectId,
           transcriptId: previewed.transcriptId,
           candidateId: previewed.id,
           redactions,
-          appliedAt,
         });
       } catch (error) {
-        if (error instanceof HabitExistsError) {
-          rejected.push({
-            rule: validation.rule,
-            reason: "a Habit with this exact preference already exists",
-          });
+        if (error instanceof HomeDocumentExistsError) {
+          rejected.push({ rule: validation.rule, reason: "a rule with this exact preference already exists" });
           continue;
         }
         if (error instanceof EvolutionGuardrailError) throw error;
-        // Never let a raw path from InvalidDocumentError/Git/FS escape HTTP.
-        const detail = redactSensitiveText(
-          error instanceof Error ? error.message : String(error),
-        ).text;
+        // Never let a raw path from Git/FS escape HTTP.
+        const detail = redactSensitiveText(error instanceof Error ? error.message : String(error)).text;
         throw new HistoryImportRejectedError(
           validation.rule,
           `the Home Repo write failed; nothing was imported (${detail})`,
@@ -437,69 +421,38 @@ export class HistoryScanService {
 
       let record: EvolutionRecord;
       try {
-        record = this.store.createEvolution({
+        record = this.evolutionStore.create({
           id: evolutionId,
           missionId: "onboarding",
           projectId: "global",
-          targetKind: "habit",
-          targetId: seeded.habit.id,
-          targetTitle: seeded.habit.title,
           targetPath: seeded.relativePath,
-          origin: "onboarding",
-          action: "seed",
-          title: `Seed Habit: ${seeded.habit.title}`,
+          title: `Seed rule: ${titleValidation.text.slice(0, 120)}`,
           signal: "onboarding-import",
-          rationale: `The user explicitly selected this finding from local ${preview.source} history during opt-in onboarding.`,
           delta: { kind: "append", target: null, content: validation.rule },
-          baseCommit: seeded.baseCommit,
           commitHash: seeded.commitHash,
-          evidence: {
-            missionObjective: "Onboarding import from local history",
-            outcome: `seeded one Habit from ${preview.source} history; redactions: ${redactions.join(", ") || "none"}`,
-            signal: "onboarding-import",
-            harnessId: null,
-            frictionIds: [],
-            contextSnapshotIds: [],
-            homeCommit: seeded.baseCommit,
-            includedRuleIds: [seeded.habit.id],
-            lesson: validation.rule,
-            quote: quoteRedaction.text,
-            redactions,
-            historySource: preview.source,
-            historyProject: previewed.projectId,
-            historyTranscript: previewed.transcriptId,
-          },
-          diffLines: [{ type: "add", text: validation.rule }],
-          tokenDelta: 0,
           appliedAt,
         });
       } catch (error) {
-        const detail = redactSensitiveText(
-          error instanceof Error ? error.message : String(error),
-        ).text;
-        const rolledBack = await this.homeRepo
-          .revertEvolution({
-            commitHash: seeded.commitHash,
-            relativePath: seeded.relativePath,
-            message: [
-              `revert(evolution): withdraw unrecorded onboarding seed ${evolutionId}`,
-              "",
-              `Kuro-Evolution-Id: ${evolutionId}`,
-              `Kuro-Evolution-Revert-Of: ${seeded.commitHash}`,
-              `Kuro-Evolution-Reason: ${detail}`,
-            ].join("\n"),
-          })
-          .then(
-            () => true,
-            () => false,
-          );
+        const detail = redactSensitiveText(error instanceof Error ? error.message : String(error)).text;
+        const rolledBack = await this.homeStore.revertCommit(seeded.commitHash).then(() => true, () => false);
         throw new Error(
           rolledBack
             ? `the onboarding seed ${seeded.commitHash} could not be recorded (${detail}) and was rolled back`
             : `the onboarding seed ${seeded.commitHash} could NOT be recorded (${detail}) and could NOT be rolled back — inspect the Home Repo`,
         );
       }
-      habits.push(seeded.habit);
+      habits.push({
+        id: seeded.rule.id,
+        title: seeded.rule.title,
+        scope: "global",
+        priority: "normal",
+        locked: false,
+        archived: false,
+        tags: ["onboarding", preview.source],
+        body: seeded.rule.body,
+        rawMarkdown: seeded.rawMarkdown,
+        revision: contentRevision(seeded.rawMarkdown),
+      });
       evolutions.push(record);
       this.bus.publish({
         type: "evolution.applied",
@@ -521,7 +474,6 @@ export class HistoryScanService {
     if (verified === undefined) {
       throw new HistoryTranscriptNotAllowedError(transcript.id);
     }
-    const root = verified.canonicalPath;
     const relativePath = this.transcriptPaths.get(transcript.source)?.get(
       transcript.id,
     );

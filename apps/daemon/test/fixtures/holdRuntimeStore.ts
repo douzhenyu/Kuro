@@ -2,9 +2,8 @@ import { writeFileSync } from "node:fs";
 import { RuntimeStore } from "../../src/store.ts";
 
 /**
- * Child-process fixture: owns the runtime store and leaves a Mission, Task, and
- * Worker Run in-flight until the parent SIGKILLs it. Used by the crash-recovery
- * suite to prove SQLite's kernel-level lock is released on abrupt termination.
+ * Child-process fixture: owns the runtime store until the parent SIGKILLs it.
+ * Proves SQLite's kernel-level ownership lock is released on abrupt exit.
  */
 const [stateDbPath, readyMarkerPath] = process.argv.slice(2);
 if (!stateDbPath || !readyMarkerPath) {
@@ -12,44 +11,13 @@ if (!stateDbPath || !readyMarkerPath) {
 }
 
 const store = new RuntimeStore({ path: stateDbPath });
+store.rawDb().exec("CREATE TABLE IF NOT EXISTS fixture (id INTEGER PRIMARY KEY, note TEXT NOT NULL)");
+store.rawDb().prepare("INSERT INTO fixture (note) VALUES (?)").run("held by a live Daemon");
 
-const mission = store.createMission({
-  id: "mission-child",
-  projectId: "project-child",
-  objective: "Work held open by a Daemon that is SIGKILLed",
-  mode: "solo",
-  squadId: "squad-child",
-  leaderAgentId: "solo-engineer",
-});
-store.appendEvent({
-  missionId: mission.id,
-  type: "mission.created",
-  payload: { projectId: mission.projectId },
-});
-store.updateMissionState(mission.id, "planning");
-store.updateMissionState(mission.id, "executing");
-const task = store.createTask({
-  id: "task-child",
-  missionId: mission.id,
-  objective: mission.objective,
-});
-store.updateTaskState(task.id, "running");
-store.createWorkerRun({
-  id: "worker-run-child",
-  missionId: mission.id,
-  taskId: task.id,
-  agentId: "solo-engineer",
-  harnessId: "claude",
-});
-
-writeFileSync(
-  readyMarkerPath,
-  JSON.stringify({ missionId: mission.id, pid: process.pid }),
-  "utf8",
-);
+writeFileSync(readyMarkerPath, JSON.stringify({ pid: process.pid }), "utf8");
 
 // Hold the process — and a live reference to the store, so its kernel-level
 // ownership lock cannot be finalized — open until SIGKILL.
 setInterval(() => {
-  store.getMission(mission.id);
+  store.rawDb().prepare("SELECT COUNT(*) AS total FROM fixture").get();
 }, 1_000);

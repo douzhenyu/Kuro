@@ -24,9 +24,6 @@ export default defineConfig({
         // oversized application bundle.
         manualChunks: {
           react: ["react", "react-dom"],
-          diff: ["react-diff-view"],
-          markdown: ["react-markdown", "remark-gfm"],
-          motion: ["framer-motion"],
           icons: ["lucide-react"],
           core: ["@kuro/core"],
         },

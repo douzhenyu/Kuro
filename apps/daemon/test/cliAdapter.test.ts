@@ -11,6 +11,7 @@ import type {
   HarnessRunRequest,
   HarnessStreamEvent,
 } from "@kuro/core";
+import { CONTROL_TOOL_NAMES } from "@kuro/core";
 import { CliHarnessAdapter } from "../src/harness/cliAdapter.ts";
 import { descriptorFor, specFor } from "../src/harness/specs.ts";
 
@@ -1146,13 +1147,13 @@ test("no Harness is ever spawned with an open stdin pipe", async () => {
   }
 });
 
-test("a Claude Leader Session receives an authenticated Commander --mcp-config and pre-approved tools", async () => {
+test("a Claude Leader Session receives an authenticated control-plane --mcp-config and pre-approved tools", async () => {
   const fake = fakeSpawn({
     stdout: lines({ type: "result", subtype: "success", is_error: false, result: "delegated" }),
   });
   const server = {
-    name: "kuro-commander",
-    url: "http://127.0.0.1:4317/mcp/missions/mission-1",
+    name: "kuro-control",
+    url: "http://127.0.0.1:4317/mcp/v2/control/mission-1",
     headers: { Authorization: "Bearer abc123" },
   };
   const events = await collect(adapterFor("claude", fake.spawnImpl), {
@@ -1169,13 +1170,13 @@ test("a Claude Leader Session receives an authenticated Commander --mcp-config a
   assert.ok(!call.args.includes("--safe-mode"));
   assert.ok(
     !call.args.includes("--disallowedTools"),
-    "the blanket MCP deny would block the Commander itself",
+    "the blanket MCP deny would block the control plane itself",
   );
   const configIndex = call.args.indexOf("--mcp-config");
   assert.ok(configIndex > 0);
   assert.deepEqual(JSON.parse(call.args[configIndex + 1] ?? "{}"), {
     mcpServers: {
-      "kuro-commander": {
+      "kuro-control": {
         type: "http",
         url: server.url,
         headers: { Authorization: "Bearer abc123" },
@@ -1186,18 +1187,7 @@ test("a Claude Leader Session receives an authenticated Commander --mcp-config a
   assert.ok(allowedIndex > 0);
   assert.deepEqual(
     (call.args[allowedIndex + 1] ?? "").split(","),
-    [
-      "mcp__kuro-commander__squad_list",
-      "mcp__kuro-commander__plan_submit",
-      "mcp__kuro-commander__worker_dispatch",
-      "mcp__kuro-commander__worker_status",
-      "mcp__kuro-commander__worker_cancel",
-      "mcp__kuro-commander__worker_message",
-      "mcp__kuro-commander__artifact_inspect",
-      "mcp__kuro-commander__mission_verify",
-      "mcp__kuro-commander__mission_integrate",
-      "mcp__kuro-commander__mission_complete",
-    ],
+    CONTROL_TOOL_NAMES.map((tool) => `mcp__kuro-control__${tool}`),
   );
 });
 

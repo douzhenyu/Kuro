@@ -1,10 +1,9 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  COMMANDER_MCP_SERVER_NAME,
-  COMMANDER_TOOL_NAMES,
+  CONTROL_MCP_SERVER_NAME,
+  CONTROL_TOOL_NAMES,
   PERMISSION_PROMPT_MCP_SERVER_NAME,
-  PERMISSION_PROMPT_TOOL_NAME,
   assertAgentArgsSafe,
   type AgentPermissionMode,
   type AgentWorktreePreference,
@@ -52,7 +51,7 @@ export const HARNESS_SPECS: readonly HarnessSpec[] = [
     protocol: "CLI",
     // `claude --resume <sessionId>` keeps one provider session warm across
     // follow-up turns; the Daemon still owns the canonical transcript.
-    // `--mcp-config` lets a Squad Leader Session reach the Daemon's Commander.
+    // `--mcp-config` lets a wired turn reach the Daemon's control plane.
     capabilities: {
       ...READ_ONLY_CAPABILITIES,
       sessionResume: true,
@@ -114,6 +113,8 @@ export interface CliInvocationInput {
   mcpServers?: readonly HarnessMcpServer[];
   /** A scoped MCP endpoint an interactive CLI can call for a permission prompt. */
   permissionPrompt?: { server: HarnessMcpServer; toolName: string };
+  /** Daemon-injected control-plane environment, merged last. */
+  controlEnv?: Readonly<Record<string, string>>;
   /**
    * Daemon-owned paths a Harness process must never READ: the published control
    * token and the runtime state directory around it. They are denied at the OS
@@ -224,13 +225,9 @@ export const CLAUDE_WRITABLE_SANDBOX = {
   },
 } as const;
 
-/**
- * Every Commander tool a Squad Leader Session may call. They are passed as
- * `--allowedTools` so the Leader can discover and invoke the Commander without
- * an interactive approval prompt.
- */
-export const CLAUDE_COMMANDER_TOOLS = COMMANDER_TOOL_NAMES.map(
-  (tool) => `mcp__${COMMANDER_MCP_SERVER_NAME}__${tool}`,
+/** The five Brain v2.1 short-call tools, pre-approved for a wired Claude turn. */
+export const CLAUDE_CONTROL_TOOLS = CONTROL_TOOL_NAMES.map(
+  (tool) => `mcp__${CONTROL_MCP_SERVER_NAME}__${tool}`,
 ).join(",");
 
 /**
@@ -240,8 +237,8 @@ export const CLAUDE_COMMANDER_TOOLS = COMMANDER_TOOL_NAMES.map(
  */
 export const CLAUDE_DISALLOWED_TOOLS = "mcp__*";
 
-/** JSON `--mcp-config` payload exposing exactly the Commander endpoint. */
-export function commanderMcpConfig(
+/** JSON `--mcp-config` payload exposing exactly the given MCP servers. */
+export function harnessMcpConfig(
   servers: readonly HarnessMcpServer[] | undefined,
 ): string | null {
   if (!servers || servers.length === 0) return null;
@@ -402,7 +399,7 @@ export function openCodeConfigContent(
  * runs cannot mutate anything, while `workspace-write` runs may only write
  * inside the disposable worktree the Daemon provisioned for them.
  */
-export function cliInvocationFor(
+function baseInvocationFor(
   id: HarnessId,
   input: CliInvocationInput,
   env: NodeJS.ProcessEnv = process.env,
@@ -423,12 +420,12 @@ export function cliInvocationFor(
         ...(input.mcpServers ?? []),
         ...(promptTool ? [promptTool.server] : []),
       ];
-      const mcpConfig = commanderMcpConfig(servers);
-      const hasCommander = (input.mcpServers ?? []).some(
-        (server) => server.name === COMMANDER_MCP_SERVER_NAME,
+      const mcpConfig = harnessMcpConfig(servers);
+      const hasControl = (input.mcpServers ?? []).some(
+        (server) => server.name === CONTROL_MCP_SERVER_NAME,
       );
       const allowedTools = [
-        ...(hasCommander ? [CLAUDE_COMMANDER_TOOLS] : []),
+        ...(hasControl ? [CLAUDE_CONTROL_TOOLS] : []),
         ...(promptTool
           ? [
               `mcp__${PERMISSION_PROMPT_MCP_SERVER_NAME}__${promptTool.toolName}`,
@@ -593,6 +590,24 @@ export function cliInvocationFor(
         env: {},
       };
   }
+}
+
+/**
+ * The final invocation: a Harness-specific base plus the Daemon-injected
+ * control-plane environment (`KURO_API_URL`, session token, Mission/Run ids,
+ * and a `PATH` that exposes `kuro-ctl`). Control variables are added LAST so a
+ * Harness-specific default can never shadow them.
+ */
+export function cliInvocationFor(
+  id: HarnessId,
+  input: CliInvocationInput,
+  env: NodeJS.ProcessEnv = process.env,
+): CliInvocation {
+  const base = baseInvocationFor(id, input, env);
+  return {
+    args: base.args,
+    env: { ...base.env, ...(input.controlEnv ?? {}) },
+  };
 }
 
 export function descriptorFor(

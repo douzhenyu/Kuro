@@ -50,9 +50,9 @@ export const habitFrontmatterSchema = z.object({
   priority: habitPrioritySchema.default("normal"),
   locked: z.boolean().default(false),
   /**
-   * A consolidated Habit that Dream retired from active compilation. The body
-   * stays intact (and `git revert` restores `archived: false`), so a single-line
-   * Habit can be archived without violating the non-empty-body invariant.
+   * A Habit retired from active compilation. The body stays intact (and
+   * `git revert` restores `archived: false`), so a single-line Habit can be
+   * archived without violating the non-empty-body invariant.
    */
   archived: z.boolean().default(false),
   tags: z.array(z.string().min(1)).default([]),
@@ -137,47 +137,6 @@ export const agentFrontmatterSchema = agentFrontmatterShape
 
 export type AgentFrontmatter = z.infer<typeof agentFrontmatterSchema>;
 
-/** A reusable Agent persona stored under `agents/` in the Home Repo. */
-export interface AgentDefinition extends AgentFrontmatter {
-  /** Markdown body: the Agent's role instructions. */
-  instructions: string;
-  /** Exact on-disk Markdown, for source previews in the UI. */
-  rawMarkdown?: string;
-  /** Deterministic content revision (sha256 of the raw file bytes). */
-  revision: string;
-}
-
-export const squadFrontmatterSchema = z
-  .object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    leader: z.string().min(1),
-    members: z.array(z.string().min(1)).default([]),
-    description: z.string().default(""),
-    /**
-     * True only for a zero-member Solo Squad Kuro generated for a Project.
-     * A hand-authored or user-edited Squad never carries it, so a rebind cannot
-     * mistake the user's reusable Squad for a disposable generated one merely
-     * because of its file name.
-     */
-    generated: z.boolean().optional(),
-  })
-  .refine((squad) => !squad.members.includes(squad.leader), {
-    message: "A Squad Leader cannot also be a subordinate member",
-    path: ["members"],
-  });
-
-export type SquadFrontmatter = z.infer<typeof squadFrontmatterSchema>;
-
-/** A reusable Squad composition stored under `squads/`. */
-export interface SquadDefinition extends SquadFrontmatter {
-  body: string;
-  /** Exact on-disk Markdown, for source previews in the UI. */
-  rawMarkdown?: string;
-  /** Deterministic content revision (sha256 of the raw file bytes). */
-  revision: string;
-}
-
 export const projectModeSchema = z.enum(["solo", "squad"]);
 
 /**
@@ -214,76 +173,4 @@ export interface ProjectBinding extends ProjectFrontmatter {
   body: string;
   /** Exact on-disk Markdown, for source previews in the UI. */
   rawMarkdown?: string;
-}
-
-/** Solo is not a code path: it is a Squad with zero subordinate members. */
-export function isSoloSquad(squad: Pick<SquadDefinition, "members">): boolean {
-  return squad.members.length === 0;
-}
-
-/**
- * A discovered Skill. Home Repo Skills shadow an external Skill with the same
- * name; `overriddenExternalPaths` records exactly which read-only files were
- * shadowed so precedence is auditable (ADR-0003).
- */
-export const skillOriginSchema = z.enum(["home-repo", "external-readonly"]);
-
-export type SkillOrigin = z.infer<typeof skillOriginSchema>;
-
-export const skillDocumentSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  description: z.string().default(""),
-  origin: skillOriginSchema,
-  /** Absolute path of the discovered `SKILL.md` or `<name>.md` file. */
-  filePath: z.string().min(1),
-  /** Path relative to the skills root it was discovered in. */
-  relativePath: z.string().min(1),
-  /** The skills root directory (`<Home Repo>/skills` or an external dir). */
-  sourceRoot: z.string().min(1),
-  body: z.string(),
-  rawMarkdown: z.string(),
-  /** True when this Home Repo Skill shadows an external Skill of the same name. */
-  overridesExternal: z.boolean().default(false),
-  /** External files shadowed by this Home Repo Skill. */
-  overriddenExternalPaths: z.array(z.string()).default([]),
-});
-
-export type SkillDocument = z.infer<typeof skillDocumentSchema>;
-
-/** A Markdown note stored beside a Project binding (`projects/<id>/...md`). */
-export const projectNoteDocumentSchema = z.object({
-  id: z.string().min(1),
-  projectId: z.string().min(1),
-  title: z.string().min(1),
-  filePath: z.string().min(1),
-  relativePath: z.string().min(1),
-  body: z.string(),
-  rawMarkdown: z.string(),
-  updatedAt: z.string().nullable().default(null),
-  /** Whether this note's frontmatter pins it against autonomous changes. */
-  locked: z.boolean().default(false),
-  /** Deterministic content revision (sha256 of the raw file bytes). */
-  revision: z.string().min(1),
-});
-
-export type ProjectNoteDocument = z.infer<typeof projectNoteDocumentSchema>;
-
-/** A Project binding together with the notes kept inside its Home Repo folder. */
-export interface ProjectSnapshot extends ProjectBinding {
-  notes: ProjectNoteDocument[];
-}
-
-export interface HomeReposSnapshot {
-  homeRepoPath: string;
-  headCommit: string | null;
-  /** Configured read-only Skill roots, in precedence order after the Home Repo. */
-  externalSkillsDirs: string[];
-  /** External Skills discovered before Home Repo overrides are applied. */
-  externalSkillCount: number;
-  habits: HabitDocument[];
-  skills: SkillDocument[];
-  agents: AgentDefinition[];
-  squads: SquadDefinition[];
-  projects: ProjectSnapshot[];
 }

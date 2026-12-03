@@ -1,133 +1,93 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { IntakeSessionV2Record, MissionV2Record } from "@kuro/core";
 import { Sidebar, type ActivePage } from "./components/Sidebar";
-import { EvolutionTimelineView } from "./components/EvolutionTimelineView";
-import { MicroNoticePill } from "./components/MicroNotice";
-import { HomeRepoView } from "./components/HomeRepoView";
+import { HomeView } from "./components/HomeView";
 import { OnboardingView } from "./components/OnboardingView";
-import { SquadStudioView } from "./components/SquadStudioView";
-import { useEvolution } from "./components/useEvolution";
 import { ShellErrorBanner } from "./components/ShellErrorBanner";
-import { ControlTokenPrompt } from "./workbench/ControlTokenPrompt";
 import { createKuroApiClient, type KuroApiClient } from "./lib/api";
-import { WorkbenchView } from "./workbench/WorkbenchView";
-import { useWorkbench } from "./workbench/useWorkbench";
+import { IntakeView } from "./workbench/IntakeView";
+import { MissionView } from "./workbench/MissionView";
+import { ControlTokenPrompt } from "./workbench/ControlTokenPrompt";
 
 /**
- * The app shell. Everything here is live against the local Daemon: the
- * Workbench, the Home Repo, and the Evolution Timeline all read persisted state.
- * Mission state lives in `useWorkbench` and autonomous-evolution state in
- * `useEvolution`, so this file only routes between pages and lays out the frame.
+ * The Brain v2.1 app shell: one incubator, one quiet Mission conversation, the
+ * Home knowledge base, and opt-in history onboarding. Missions are the only
+ * foreground work item; evolution stays silent in the background.
  */
 export function App({
   api: injectedApi,
   shellError = null,
 }: { api?: KuroApiClient; shellError?: string | null } = {}) {
-  // A test mounts the shell against a live ephemeral Daemon; the app itself
-  // always creates the real HTTP client.
   const api = useMemo(() => injectedApi ?? createKuroApiClient(), [injectedApi]);
-  const workbench = useWorkbench(api);
-  const { state: workbenchState, actions: workbenchActions } = workbench;
+  const [page, setPage] = useState<ActivePage>("intake");
+  const [intakes, setIntakes] = useState<IntakeSessionV2Record[]>([]);
+  const [missions, setMissions] = useState<Array<MissionV2Record & { goal: string }>>([]);
+  const [selectedIntakeId, setSelectedIntakeId] = useState<string | null>(null);
+  const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [homePath, setHomePath] = useState<string | null>(null);
+  const [tokenPrompt, setTokenPrompt] = useState(false);
+  const [revision, setRevision] = useState(0);
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [activePage, setActivePage] = useState<ActivePage>("workbench");
+  const refresh = useCallback(async (): Promise<void> => {
+    try {
+      const [snapshot, intakeList, missionList] = await Promise.all([
+        api.getHomeSnapshot(), api.listIntakes(), api.listMissions(),
+      ]);
+      setHomePath(snapshot.homeRepoPath); setIntakes(intakeList); setMissions(missionList); setConnected(true);
+    } catch { setConnected(false); }
+  }, [api]);
+  useEffect(() => { void refresh(); }, [refresh, revision]);
 
-  // A stable callback keeps the live evolution subscription from re-opening on
-  // every render of the shell.
-  const openEvolutionTimeline = useCallback(() => {
-    setActivePage("evolutions");
-  }, []);
-  const evolution = useEvolution(api, { onOpenTimeline: openEvolutionTimeline });
-  const { state: evolutionState, actions: evolutionActions } = evolution;
-
-  const openMission = (missionId: string, projectId: string) => {
-    setActivePage("workbench");
-    void (async () => {
-      if (workbenchState.selectedProjectId !== projectId) {
-        await workbenchActions.selectProject(projectId);
-      }
-      await workbenchActions.selectMission(missionId);
-    })();
-  };
-
-  const appliedEvolutionsCount = evolutionState.evolutions.filter(
-    (record) => record.status === "applied",
-  ).length;
+  const openIntake = (intakeId: string) => { setSelectedIntakeId(intakeId); setPage("intake"); };
+  const openMission = (missionId: string) => { setSelectedMissionId(missionId); setPage("mission"); };
+  const newIdea = () => { setSelectedIntakeId(null); setPage("intake"); };
+  const changed = () => setRevision((value) => value + 1);
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-white text-[#1D1D1F]">
-      {/* A native shell that could not start its Daemon reports it here, not as
-          a silent fallback to the default URL. */}
       {shellError !== null && <ShellErrorBanner message={shellError} />}
       <Sidebar
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((value) => !value)}
-        activePage={activePage}
-        onSelectPage={(page) => {
-          setActivePage(page);
-          if (page === "evolutions") evolutionActions.clearRecentEvolution();
-        }}
-        projects={workbenchState.assets.projects}
-        missions={workbenchState.assets.missions}
-        selectedProjectId={workbenchState.selectedProjectId}
-        selectedMissionId={workbenchState.selectedMissionId}
-        onSelectProject={(projectId) => {
-          setActivePage("workbench");
-          void workbenchActions.selectProject(projectId);
-        }}
+        page={page}
+        onSelectPage={setPage}
+        intakes={intakes}
+        missions={missions}
+        selectedIntakeId={selectedIntakeId}
+        selectedMissionId={selectedMissionId}
+        onNewIdea={newIdea}
+        onSelectIntake={openIntake}
         onSelectMission={openMission}
-        onNewProject={() => {
-          setActivePage("workbench");
-          workbenchActions.openNewProject();
-        }}
-        appliedEvolutionsCount={appliedEvolutionsCount}
-        hasRecentEvolution={evolutionState.hasRecentEvolution}
-        habitsCount={evolutionState.habits.length}
-        connected={workbenchState.assets.connected}
-        homeRepoPath={workbenchState.assets.homeRepoPath}
+        connected={connected}
+        homePath={homePath}
+        canUnlockControl={!api.hasControlToken}
+        onUnlockControl={() => setTokenPrompt(true)}
       />
 
-      {activePage === "workbench" && (
-        <WorkbenchView controller={workbench} api={api} />
-      )}
+      <main className="min-w-0 flex-1 overflow-hidden">
+        {page === "intake" && (
+          <IntakeView
+            key={selectedIntakeId ?? "new"}
+            api={api}
+            intakeId={selectedIntakeId}
+            onCreated={(intake) => { openIntake(intake.id); changed(); }}
+            onLaunched={(missionId) => { openMission(missionId); changed(); }}
+          />
+        )}
+        {page === "mission" && selectedMissionId !== null && (
+          <MissionView key={selectedMissionId} api={api} missionId={selectedMissionId} onChanged={changed} onUnlockControl={() => setTokenPrompt(true)} />
+        )}
+        {page === "mission" && selectedMissionId === null && (
+          <div className="flex h-full items-center justify-center text-[12px] text-[#9A9AA0]">从左侧选择一个 Mission，或孵化一个新想法。</div>
+        )}
+        {page === "home" && <HomeView api={api} />}
+        {page === "onboarding" && <OnboardingView api={api} />}
+      </main>
 
-      {activePage === "evolutions" && (
-        <EvolutionTimelineView
-          api={api}
-          evolutions={evolutionState.evolutions}
-          habits={evolutionState.habits}
-          agents={evolutionState.agents}
-          loading={evolutionState.loading}
-          error={evolutionState.error}
-          focusedEvolutionId={evolutionState.focusedEvolutionId}
-          pendingEvolutionId={evolutionState.pendingEvolutionId}
-          onRefresh={() => void evolutionActions.refresh()}
-          onRevert={(record) => void evolutionActions.revert(record)}
-          onToggleLock={(record) => void evolutionActions.toggleTargetLock(record)}
-          dream={evolutionState.dream}
-          dreamRunning={evolutionState.dreamRunning}
-          onRunDream={() => void evolutionActions.runDream()}
-        />
-      )}
-
-      {activePage === "squad-studio" && <SquadStudioView api={api} />}
-
-      {activePage === "home-repo" && <HomeRepoView api={api} />}
-
-      {activePage === "onboarding" && <OnboardingView api={api} />}
-
-      <MicroNoticePill
-        notice={evolutionState.notice}
-        onDismiss={evolutionActions.dismissNotice}
-      />
-
-      {/* A one-click rollback is a human control action (ADR-0012). On a fresh
-          session the unlock appears HERE, at the point of action, and retries
-          the same revert once the token is set. */}
-      {evolutionState.controlTokenRequired && (
+      {tokenPrompt && (
         <ControlTokenPrompt
-          pending={evolutionState.controlTokenSubmitting}
-          onSubmit={(token) => evolutionActions.unlockControlToken(token)}
-          onClose={evolutionActions.dismissControlTokenPrompt}
+          pending={false}
+          onSubmit={async (token) => { api.setControlToken(token); setTokenPrompt(false); changed(); }}
+          onClose={() => setTokenPrompt(false)}
         />
       )}
     </div>

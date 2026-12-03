@@ -83,15 +83,18 @@ test("the shell connection becomes the client's base URL and in-memory token", a
         url: String(input),
         headers: (init?.headers as Record<string, string> | undefined) ?? {},
       });
-      return new Response(JSON.stringify({ projects: [] }), {
+      return new Response(JSON.stringify({
+        homeRepoPath: "/home", headCommit: null, rules: [], notesByProject: {},
+        skills: [], agents: [], squads: [], projects: [],
+      }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
     }) as unknown as typeof fetch,
   });
-  await recordingClient.listProjects();
+  await recordingClient.getHomeSnapshot();
   assert.equal(requests[0]?.headers.authorization, undefined);
-  assert.equal(requests[0]?.url, `${CONNECTION.url}/api/projects`);
+  assert.equal(requests[0]?.url, `${CONNECTION.url}/api/home`);
 });
 
 test("a failing or malformed shell never breaks the app or misroutes the token", async () => {

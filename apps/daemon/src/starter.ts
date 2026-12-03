@@ -40,6 +40,8 @@ export function isKuroHomeMarker(content: string): boolean {
   return kuroHomeMarkerSchema.safeParse(parsed).success;
 }
 
+/** The platform's intake agent: clarifies ideas and proposes launches only. */
+export const MAIN_AGENT_ID = "main";
 /** The Squad Leader: plans, delegates, and never writes the repository itself. */
 export const DEFAULT_AGENT_ID = "solo-engineer";
 /** The writable subordinate that executes delegated Tasks in a worktree. */
@@ -119,6 +121,25 @@ function agentFiles(
   availableHarnesses: readonly HarnessId[] | undefined,
 ): Record<string, string> {
   return {
+    [`agents/${MAIN_AGENT_ID}.md`]: serializeDocument(
+      {
+        id: MAIN_AGENT_ID,
+        name: "Main Agent",
+        role: "Idea intake: clarifies the goal and proposes a Solo or Squad launch",
+        harness: chooseLeaderHarness(availableHarnesses),
+        // The Main Agent reads, searches, and proposes; it can never launch.
+        permissionMode: "read-only",
+        skills: [],
+        locked: false,
+      },
+      `You are the platform's intake agent. You talk with the human about ONE idea.
+
+- Ask only the questions that change the shape of the work; infer the rest.
+- Judge the difficulty: a simple task is a Solo launch, a complex one is a Squad.
+- Look for a reusable blueprint under \`squads/\` before inventing a new team.
+- When the shape is clear, call \`propose_launch\` with the editable startup card.
+- Never claim to have created a workspace, branch, or Mission: the human confirms first.`,
+    ),
     [`agents/${DEFAULT_AGENT_ID}.md`]: serializeDocument(
       {
         id: DEFAULT_AGENT_ID,
