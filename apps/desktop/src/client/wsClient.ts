@@ -38,11 +38,22 @@ export interface KuroWsClient {
   updateToken(token: string | null): void;
   readonly lastSeq: number;
   readonly status: RealtimeConnectionStatus;
+  /**
+   * Increments every time a NEW socket finishes its handshake (B#11).
+   *
+   * A reconnect — including the one `updateToken` performs during live token
+   * rotation — replaces the socket the PTYs were opened on, so consumers key
+   * their terminal generation off this number instead of guessing from
+   * `disconnected -> connected` transitions alone.
+   */
+  readonly connectionId: number;
   onEvent(listener: (frame: RealtimeEventFrame) => void): () => void;
   onReplayGap(listener: (frame: ReplayGapFrame) => void): () => void;
   onStatusChange(
     listener: (status: RealtimeConnectionStatus) => void,
   ): () => void;
+  /** Fires once per successfully opened socket, with its new `connectionId`. */
+  onConnected(listener: (connectionId: number) => void): () => void;
   onTerminalFrame(listener: (frame: TerminalFrame) => void): () => void;
 
   openTerminal(terminalId: string, threadId: string, cols: number, rows: number): void;
@@ -131,6 +142,8 @@ export function createKuroWsClient(
   let socket: WebSocketLike | null = null;
   let lastSeq = 0;
   let status: RealtimeConnectionStatus = "disconnected";
+  /** Counts sockets that reached `open`; 0 means "no connection yet" (B#11). */
+  let connectionId = 0;
   let attempts = 0;
   let closedByUser = true;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -139,6 +152,7 @@ export function createKuroWsClient(
   const eventListeners = new Set<(frame: RealtimeEventFrame) => void>();
   const gapListeners = new Set<(frame: ReplayGapFrame) => void>();
   const statusListeners = new Set<(status: RealtimeConnectionStatus) => void>();
+  const connectedListeners = new Set<(connectionId: number) => void>();
   const terminalListeners = new Set<(frame: TerminalFrame) => void>();
 
   const setStatus = (next: RealtimeConnectionStatus): void => {
@@ -249,7 +263,10 @@ export function createKuroWsClient(
     next.onopen = () => {
       if (socket !== next) return;
       attempts = 0;
+      // A new socket means every PTY opened on the previous one is gone.
+      connectionId += 1;
       setStatus("connected");
+      for (const listener of connectedListeners) listener(connectionId);
       stopPing();
       pingTimer = setInterval(() => {
         send({ type: "ping", ts: Date.now() });
@@ -315,6 +332,9 @@ export function createKuroWsClient(
     get status() {
       return status;
     },
+    get connectionId() {
+      return connectionId;
+    },
     onEvent(listener) {
       eventListeners.add(listener);
       return () => eventListeners.delete(listener);
@@ -326,6 +346,10 @@ export function createKuroWsClient(
     onStatusChange(listener) {
       statusListeners.add(listener);
       return () => statusListeners.delete(listener);
+    },
+    onConnected(listener) {
+      connectedListeners.add(listener);
+      return () => connectedListeners.delete(listener);
     },
     onTerminalFrame(listener) {
       terminalListeners.add(listener);

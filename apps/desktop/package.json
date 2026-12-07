@@ -11,7 +11,7 @@
     "stage:daemon": "node scripts/stage-daemon.mjs",
     "package:dir": "pnpm build && npx --yes electron-builder --config electron-builder.yml --dir",
     "build": "pnpm typecheck && vite build && pnpm build:electron && pnpm stage:daemon",
-    "electron:dev": "pnpm build:electron && KURO_RENDERER_URL=http://localhost:1420 electron .",
+    "electron:dev": "pnpm build:electron && KURO_RENDERER_URL=http://localhost:1420 node scripts/run-electron.mjs",
     "preview": "vite preview",
     "test": "node --import ./test/tsxLoader.ts --test test/*.test.ts"
   },

@@ -144,6 +144,154 @@ test("a thread detail snapshot carries its thread, items, checkpoints, and permi
   assert.equal(state.details["thr_1"]?.thread.title, "Thread one");
 });
 
+test("a detail reload during streaming keeps the longer live text", () => {
+  const live = hydrateThreadDetail(
+    hydrated(),
+    detail({
+      items: [item({ payload: { text: "Hello wor", streaming: true, harnessId: "claude", model: null } })],
+    }),
+  );
+  // The reload was issued before the last delta landed, so its snapshot is short.
+  const reloaded = hydrateThreadDetail(
+    live,
+    detail({
+      items: [item({ payload: { text: "Hello", streaming: true, harnessId: "claude", model: null } })],
+    }),
+  );
+  const payload = reloaded.details["thr_1"]?.items[0]?.payload as {
+    text: string;
+    streaming: boolean;
+  };
+  assert.equal(payload.text, "Hello wor");
+  assert.equal(payload.streaming, true);
+  // The live state itself is untouched.
+  assert.equal(
+    (live.details["thr_1"]?.items[0]?.payload as { text: string }).text,
+    "Hello wor",
+  );
+});
+
+test("an empty streaming snapshot never wipes live deltas", () => {
+  const live = applyRealtimeEvent(
+    hydrateThreadDetail(
+      hydrated(),
+      detail({
+        items: [item({ payload: { text: "", streaming: true, harnessId: "claude", model: null } })],
+      }),
+    ),
+    event("timeline.item_delta", { itemId: "item_1", seq: 1, delta: "streamed" }, { seq: 3 }),
+  );
+  const reloaded = hydrateThreadDetail(
+    live,
+    detail({
+      items: [item({ payload: { text: "", streaming: true, harnessId: "claude", model: null } })],
+    }),
+  );
+  assert.equal((reloaded.details["thr_1"]?.items[0]?.payload as { text: string }).text, "streamed");
+});
+
+test("a finished or longer snapshot always wins over live text", () => {
+  const live = hydrateThreadDetail(
+    hydrated(),
+    detail({
+      items: [item({ payload: { text: "partial", streaming: true, harnessId: "claude", model: null } })],
+    }),
+  );
+
+  const finished = hydrateThreadDetail(
+    live,
+    detail({
+      items: [item({ payload: { text: "final answer", streaming: false, harnessId: "claude", model: null } })],
+    }),
+  );
+  assert.equal(
+    (finished.details["thr_1"]?.items[0]?.payload as { text: string }).text,
+    "final answer",
+  );
+
+  const longer = hydrateThreadDetail(
+    live,
+    detail({
+      items: [item({ payload: { text: "partial plus more", streaming: true, harnessId: "claude", model: null } })],
+    }),
+  );
+  assert.equal(
+    (longer.details["thr_1"]?.items[0]?.payload as { text: string }).text,
+    "partial plus more",
+  );
+});
+
+test("a late streaming snapshot never reverts a completed longer live answer", () => {
+  const finalized = hydrateThreadDetail(
+    hydrated(),
+    detail({
+      items: [
+        item({
+          payload: {
+            text: "Full completed answer from WebSocket finalization.",
+            streaming: false,
+            harnessId: "claude",
+            model: null,
+          },
+        }),
+      ],
+    }),
+  );
+
+  // A detail reload started earlier returns a truncated, still-streaming snapshot.
+  const stale = hydrateThreadDetail(
+    finalized,
+    detail({
+      items: [
+        item({
+          payload: {
+            text: "Full comp",
+            streaming: true,
+            harnessId: "claude",
+            model: null,
+          },
+        }),
+      ],
+    }),
+  );
+  const payload = stale.details["thr_1"]?.items[0]?.payload as {
+    text: string;
+    streaming: boolean;
+  };
+  assert.equal(payload.text, "Full completed answer from WebSocket finalization.");
+  assert.equal(payload.streaming, false);
+});
+
+test("a snapshot that drops a thread also drops its detail and diff revision", () => {
+  const kept = thread({ id: "thr_keep" });
+  const doomed = thread({ id: "thr_gone" });
+  let state = hydrateProjectsAndThreads(
+    createInitialWorkbenchState(),
+    [PROJECT],
+    [kept, doomed],
+  );
+  state = hydrateThreadDetail(state, detail({ thread: kept }));
+  state = hydrateThreadDetail(state, detail({ thread: doomed }));
+  state = applyRealtimeEvent(
+    state,
+    event("workspace.diff_changed", { threadId: "thr_gone" }, { threadId: "thr_gone" }),
+  );
+  assert.deepEqual(Object.keys(state.details).sort(), ["thr_gone", "thr_keep"]);
+  assert.equal(state.diffRevisionByThread["thr_gone"], 1);
+
+  const pruned = hydrateProjectsAndThreads(state, [PROJECT], [kept]);
+  assert.deepEqual(Object.keys(pruned.details), ["thr_keep"]);
+  assert.deepEqual(pruned.diffRevisionByThread, {});
+  assert.deepEqual(pruned.threadOrder, ["thr_keep"]);
+});
+
+test("hydration keeps the very same collections when nothing was dropped", () => {
+  const state = hydrated();
+  const hydratedAgain = hydrateProjectsAndThreads(state, [PROJECT], [thread()]);
+  assert.equal(hydratedAgain.details, state.details);
+  assert.equal(hydratedAgain.diffRevisionByThread, state.diffRevisionByThread);
+});
+
 test("thread.created and thread.updated upsert the thread record", () => {
   const created = thread({ id: "thr_2", updatedAt: "2026-03-01T00:00:00.000Z" });
   const withNew = applyRealtimeEvent(

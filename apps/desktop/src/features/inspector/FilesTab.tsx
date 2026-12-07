@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ThreadRecord,
   WorkspaceFileContent,
@@ -9,6 +9,7 @@ import { ArrowLeft, FileText, Folder, FolderOpen, Search } from "lucide-react";
 import type { KuroApiClient } from "../../client/api";
 import type { KuroHostBridge } from "../../client/hostBridge";
 import { cn } from "../../lib/cn";
+import { createLatestRequestGuard } from "../../lib/latestRequest";
 import { FileContentView } from "./FileContentView";
 
 /**
@@ -49,44 +50,72 @@ export function FilesTab({
   const [file, setFile] = useState<WorkspaceFileContent | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
+  // B#10: every request is guarded so any answer whose id is no longer the
+  // newest (or whose Thread is no longer open) is dropped.
+  const threadIdRef = useRef(thread.id);
+  threadIdRef.current = thread.id;
+  const treeGuardRef = useRef(
+    createLatestRequestGuard(() => threadIdRef.current),
+  );
+  const fileGuardRef = useRef(
+    createLatestRequestGuard(() => threadIdRef.current),
+  );
 
   useEffect(() => {
-    let cancelled = false;
+    const threadId = thread.id;
+    const isCurrent = treeGuardRef.current.begin(threadId);
+    // A refresh keeps the current tree visible; only a Thread switch blanks it.
     setTreeError(null);
     void (async () => {
       try {
-        const next = await api.listThreadFiles(thread.id);
-        if (!cancelled) setTree(next);
+        const next = await api.listThreadFiles(threadId);
+        if (!isCurrent()) return;
+        setTree(next);
       } catch (caught) {
-        if (!cancelled) {
-          setTreeError(caught instanceof Error ? caught.message : String(caught));
-        }
+        if (!isCurrent()) return;
+        setTreeError(caught instanceof Error ? caught.message : String(caught));
       }
     })();
-    return () => {
-      cancelled = true;
-    };
   }, [api, thread.id, revision, refreshToken]);
 
   // The selected file belongs to the previous checkout once the Thread changes.
   useEffect(() => {
+    // Any in-flight read for the previous Thread is now stale by definition.
+    fileGuardRef.current.invalidate();
+    setTree(null);
+    setTreeError(null);
     setSelected(null);
     setFile(null);
     setFileError(null);
+    setFileLoading(false);
   }, [thread.id]);
 
   const ensureFile = async (entry: WorkspaceFileEntry) => {
+    const threadId = thread.id;
+    const isCurrent = fileGuardRef.current.begin(threadId);
     setSelected(entry);
     setFile(null);
     setFileError(null);
     setFileLoading(true);
     try {
-      setFile(await api.readThreadFile(thread.id, entry.path));
+      const next = await api.readThreadFile(threadId, entry.path);
+      if (!isCurrent()) return;
+      setFile(next);
     } catch (caught) {
+      if (!isCurrent()) return;
       setFileError(caught instanceof Error ? caught.message : String(caught));
     } finally {
-      setFileLoading(false);
+      if (isCurrent()) setFileLoading(false);
     }
+  };
+
+  const backToList = () => {
+    // Discards any read still in flight for the file being left behind.
+    fileGuardRef.current.invalidate();
+    setSelected(null);
+    setFile(null);
+    setFileError(null);
+    setFileLoading(false);
   };
 
   const entries = useMemo(() => {
@@ -106,11 +135,7 @@ export function FilesTab({
         {selected !== null && (
           <button
             type="button"
-            onClick={() => {
-              setSelected(null);
-              setFile(null);
-              setFileError(null);
-            }}
+            onClick={backToList}
             title="Back to file list"
             aria-label="Back to file list"
             className="flex items-center gap-1 rounded px-1 py-0.5 text-[10.5px] text-[#6F6F76] hover:bg-[#EFEFF2] hover:text-[#1D1D1F]"

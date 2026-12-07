@@ -34,6 +34,10 @@ export interface TimelineItemCardProps {
   ): void | Promise<void>;
   onRestoreCheckpoint(checkpointId: string): void | Promise<void>;
   onCancelSubtask?(subtaskId: string): void | Promise<void>;
+  /** True only for an active, non-running worktree Thread. */
+  canRestoreCheckpoint: boolean;
+  /** Why restore is unavailable, shown as the disabled button's tooltip. */
+  restoreBlockedReason: string | null;
 }
 
 function AssistantTextCard({ payload }: { payload: AssistantTextPayload }) {
@@ -92,6 +96,8 @@ export function TimelineItemCard(props: TimelineItemCardProps) {
       return (
         <CheckpointCard
           payload={item.payload as CheckpointTimelinePayload}
+          canRestore={props.canRestoreCheckpoint}
+          restoreBlockedReason={props.restoreBlockedReason}
           onRestoreCheckpoint={props.onRestoreCheckpoint}
         />
       );

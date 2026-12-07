@@ -106,7 +106,13 @@ function upsertThread(
 
 /* --------------------------------------------------------------- hydration */
 
-/** Replaces the project registry and the thread list after an HTTP snapshot. */
+/**
+ * Replaces the project registry and the thread list after an HTTP snapshot.
+ *
+ * A snapshot is authoritative: a Thread that is no longer in the list is gone,
+ * so its cached detail and diff revision are dropped instead of lingering as a
+ * ghost the Sidebar can never reach again (B#2).
+ */
 export function hydrateProjectsAndThreads(
   state: WorkbenchState,
   projects: ProjectRecord[],
@@ -114,12 +120,78 @@ export function hydrateProjectsAndThreads(
 ): WorkbenchState {
   const byId: Record<string, ThreadRecord> = {};
   for (const thread of threads) byId[thread.id] = thread;
+  const prune = <T>(entries: Record<string, T>): Record<string, T> => {
+    const kept: Record<string, T> = {};
+    let dropped = false;
+    for (const [id, value] of Object.entries(entries)) {
+      if (byId[id] !== undefined) kept[id] = value;
+      else dropped = true;
+    }
+    return dropped ? kept : entries;
+  };
   return {
     ...state,
     projects,
     threads: byId,
     threadOrder: sortThreads(threads).map((thread) => thread.id),
+    details: prune(state.details),
+    diffRevisionByThread: prune(state.diffRevisionByThread),
   };
+}
+
+interface StreamingPayload {
+  text?: unknown;
+  streaming?: unknown;
+}
+
+/**
+ * Merges one snapshot item into the live item it may be racing.
+ *
+ * A detail reload that was issued before a WebSocket delta (or finalization)
+ * landed answers with a SHORTER, still-streaming `assistant_text` than this
+ * client already holds. A finalized snapshot (`streaming !== true`) is always
+ * authoritative; while the snapshot is still streaming, a longer live item wins
+ * and keeps its own `streaming` flag (so a late streaming snapshot can never
+ * revert a completed answer back to a spinning truncated prefix).
+ */
+function mergeStreamingItem(
+  live: TimelineItemRecord,
+  snapshot: TimelineItemRecord,
+): TimelineItemRecord {
+  if (live.kind !== "assistant_text" || snapshot.kind !== "assistant_text") {
+    return snapshot;
+  }
+  const livePayload = live.payload as StreamingPayload;
+  const snapshotPayload = snapshot.payload as StreamingPayload;
+  if (snapshotPayload.streaming !== true) {
+    return snapshot;
+  }
+  const liveText = typeof livePayload.text === "string" ? livePayload.text : "";
+  const snapshotText =
+    typeof snapshotPayload.text === "string" ? snapshotPayload.text : "";
+  if (liveText.length <= snapshotText.length) return snapshot;
+  return {
+    ...snapshot,
+    payload: {
+      ...snapshot.payload,
+      text: liveText,
+      streaming: livePayload.streaming === true,
+    } as TimelineItemPayload,
+    updatedAt:
+      live.updatedAt > snapshot.updatedAt ? live.updatedAt : snapshot.updatedAt,
+  };
+}
+
+function preserveStreamingItems(
+  live: readonly TimelineItemRecord[],
+  snapshot: readonly TimelineItemRecord[],
+): TimelineItemRecord[] {
+  const liveById = new Map<string, TimelineItemRecord>();
+  for (const item of live) liveById.set(item.id, item);
+  return snapshot.map((item) => {
+    const current = liveById.get(item.id);
+    return current === undefined ? item : mergeStreamingItem(current, item);
+  });
 }
 
 /** Folds one `GET /api/threads/:id` answer into the state. */
@@ -128,9 +200,17 @@ export function hydrateThreadDetail(
   detail: ThreadDetail,
 ): WorkbenchState {
   const withThread = upsertThread(state, detail.thread);
+  const live = state.details[detail.thread.id];
+  const merged: ThreadDetail =
+    live === undefined
+      ? detail
+      : {
+          ...detail,
+          items: preserveStreamingItems(live.items, detail.items),
+        };
   return {
     ...withThread,
-    details: { ...withThread.details, [detail.thread.id]: detail },
+    details: { ...withThread.details, [detail.thread.id]: merged },
   };
 }
 
@@ -149,7 +229,14 @@ function withDetail(
   };
 }
 
-function bumpDiffRevision(state: WorkbenchState, threadId: string): WorkbenchState {
+/**
+ * Bumps one Thread's diff revision, so the Inspector refetches. Exported for the
+ * session's `replay_gap` recovery, which must refresh the open diff too (B#1).
+ */
+export function bumpDiffRevision(
+  state: WorkbenchState,
+  threadId: string,
+): WorkbenchState {
   return {
     ...state,
     diffRevisionByThread: {

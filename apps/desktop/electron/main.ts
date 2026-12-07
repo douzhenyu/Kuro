@@ -13,9 +13,61 @@ import { DaemonSupervisor } from "./supervisor";
  */
 
 const shellDir = path.dirname(fileURLToPath(import.meta.url));
+const indexHtml = path.join(shellDir, "..", "dist", "index.html");
 const supervisor = new DaemonSupervisor();
 let mainWindow: BrowserWindow | null = null;
 let quitRequested = false;
+
+/**
+ * The one renderer URL a development shell may load: an `http:` page on a
+ * LITERAL loopback host. It is ignored in a packaged app and refused for any
+ * other scheme or host, so `KURO_RENDERER_URL` can never point the renderer (and
+ * the control token it receives over IPC) at a remote page.
+ */
+function trustedRendererUrl(raw: string | undefined): string | null {
+  if (app.isPackaged) return null;
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:") return null;
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    hostname !== "localhost" &&
+    hostname !== "127.0.0.1" &&
+    hostname !== "[::1]"
+  ) {
+    return null;
+  }
+  return parsed.toString();
+}
+
+/** True only for the trusted dev renderer origin or the bundled `index.html`. */
+function isTrustedNavigation(targetUrl: string, rendererUrl: string | null): boolean {
+  let target: URL;
+  try {
+    target = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  if (rendererUrl !== null) {
+    try {
+      return target.origin === new URL(rendererUrl).origin;
+    } catch {
+      return false;
+    }
+  }
+  if (target.protocol !== "file:") return false;
+  try {
+    return path.resolve(fileURLToPath(target)) === path.resolve(indexHtml);
+  } catch {
+    return false;
+  }
+}
 
 function createWindow(): BrowserWindow {
   const window = new BrowserWindow({
@@ -34,17 +86,34 @@ function createWindow(): BrowserWindow {
     },
   });
 
+  const rendererUrl = trustedRendererUrl(process.env.KURO_RENDERER_URL);
+
   // External links leave the app; the Workbench itself never navigates away.
+  // Only web schemes reach the OS: a `file:`, `javascript:`, or custom-scheme
+  // handler must never be launched by a page.
   window.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(url);
+    } catch {
+      parsed = null;
+    }
+    if (parsed !== null && (parsed.protocol === "https:" || parsed.protocol === "http:")) {
+      void shell.openExternal(parsed.toString());
+    }
     return { action: "deny" };
   });
 
-  const rendererUrl = process.env.KURO_RENDERER_URL;
-  if (rendererUrl !== undefined && rendererUrl.trim().length > 0) {
-    void window.loadURL(rendererUrl.trim());
+  // A compromised or redirected renderer cannot navigate the main frame away
+  // from the trusted dev origin (or the bundled app).
+  window.webContents.on("will-navigate", (event, targetUrl) => {
+    if (!isTrustedNavigation(targetUrl, rendererUrl)) event.preventDefault();
+  });
+
+  if (rendererUrl !== null) {
+    void window.loadURL(rendererUrl);
   } else {
-    void window.loadFile(path.join(shellDir, "..", "dist", "index.html"));
+    void window.loadFile(indexHtml);
   }
 
   window.on("closed", () => {
@@ -66,7 +135,7 @@ if (!gotLock) {
   app.on("second-instance", focusMainWindow);
 
   app.whenReady().then(async () => {
-    registerIpcHandlers(supervisor);
+    registerIpcHandlers(supervisor, () => mainWindow);
     try {
       await supervisor.start();
     } catch (error) {

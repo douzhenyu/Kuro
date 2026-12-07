@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   DeliveryStrategy,
   ThreadDetail,
@@ -9,9 +9,12 @@ import { FolderOpen, RefreshCw, X } from "lucide-react";
 import type { KuroApiClient } from "../../client/api";
 import type { KuroHostBridge } from "../../client/hostBridge";
 import { cn } from "../../lib/cn";
+import { createLatestRequestGuard } from "../../lib/latestRequest";
+import { checkpointRestoreRule } from "../thread/composer/rules";
 import { ChangesTab } from "./ChangesTab";
 import { CheckpointsTab } from "./CheckpointsTab";
 import { FilesTab } from "./FilesTab";
+import { InspectorTabs, type InspectorTab } from "./InspectorTabs";
 import { SubtasksTab } from "./SubtasksTab";
 import { countActiveSubtasks } from "./subtaskGroups";
 
@@ -24,7 +27,7 @@ import { countActiveSubtasks } from "./subtaskGroups";
  * turns into a revision bump. This panel refetches on that bump, so the
  * Inspector stays live without streaming large patches.
  */
-export type InspectorTab = "changes" | "files" | "subtasks" | "checkpoints";
+export type { InspectorTab } from "./InspectorTabs";
 
 export interface InspectorPanelProps {
   api: KuroApiClient;
@@ -40,7 +43,8 @@ export interface InspectorPanelProps {
   onChanged(): void;
 }
 
-const TABS: InspectorTab[] = ["changes", "files", "subtasks", "checkpoints"];
+const describeError = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 
 export function InspectorPanel(props: InspectorPanelProps) {
   const { thread, detail, bridge } = props;
@@ -49,27 +53,48 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
+  // B#10: a late `getThreadDiff` for Thread A must never paint Thread B.
+  const threadIdRef = useRef(thread.id);
+  threadIdRef.current = thread.id;
+  const diffGuardRef = useRef(
+    createLatestRequestGuard(() => threadIdRef.current),
+  );
 
   const loadDiff = useCallback(async () => {
+    const threadId = thread.id;
+    const isCurrent = diffGuardRef.current.begin(threadId);
     try {
-      setDiff(await props.api.getThreadDiff(thread.id));
+      const next = await props.api.getThreadDiff(threadId);
+      if (!isCurrent()) return;
+      setDiff(next);
       setError(null);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      if (!isCurrent()) return;
+      setError(describeError(caught));
     }
   }, [props.api, thread.id]);
+
+  // A Thread switch invalidates everything this panel is showing immediately,
+  // instead of leaving Thread A's diff on screen until B answers.
+  useEffect(() => {
+    diffGuardRef.current.invalidate();
+    setDiff(null);
+    setError(null);
+  }, [thread.id]);
 
   useEffect(() => {
     void loadDiff();
   }, [loadDiff, props.revision, refreshToken]);
 
+  /** Runs one write for the Thread the diff was loaded for, guarded on return. */
   const run = async (action: () => Promise<void>) => {
+    const threadId = thread.id;
     setBusy(true);
     setError(null);
     try {
       await action();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      if (threadIdRef.current === threadId) setError(describeError(caught));
     } finally {
       setBusy(false);
     }
@@ -77,14 +102,17 @@ export function InspectorPanel(props: InspectorPanelProps) {
 
   const revert = (filePath: string) =>
     run(async () => {
-      setDiff(await props.api.revertThreadFile(thread.id, filePath));
+      const threadId = thread.id;
+      const next = await props.api.revertThreadFile(threadId, filePath);
+      if (threadIdRef.current === threadId) setDiff(next);
       props.onChanged();
     });
 
   const restore = (checkpointId: string) =>
     run(async () => {
-      const restored = await props.api.restoreCheckpoint(thread.id, checkpointId);
-      setDiff(restored.diff);
+      const threadId = thread.id;
+      const restored = await props.api.restoreCheckpoint(threadId, checkpointId);
+      if (threadIdRef.current === threadId) setDiff(restored.diff);
       props.onChanged();
     });
 
@@ -104,16 +132,14 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const fileCount = diff?.files.length ?? 0;
   const checkoutPath = thread.worktreePath ?? null;
   const activeSubtasks = countActiveSubtasks(detail.subtasks);
+  const restoreRule = checkpointRestoreRule(thread, activeSubtasks);
+  const canRestoreCheckpoint = restoreRule.allowed;
+  const restoreBlockedReason = restoreRule.reason;
 
-  const badge = (value: InspectorTab): string => {
-    if (value === "changes" && fileCount > 0) return ` (${fileCount})`;
-    if (value === "subtasks" && detail.subtasks.length > 0) {
-      return ` (${detail.subtasks.length})`;
-    }
-    if (value === "checkpoints" && detail.checkpoints.length > 0) {
-      return ` (${detail.checkpoints.length})`;
-    }
-    return "";
+  const counts = {
+    changes: fileCount,
+    subtasks: detail.subtasks.length,
+    checkpoints: detail.checkpoints.length,
   };
 
   return (
@@ -122,29 +148,12 @@ export function InspectorPanel(props: InspectorPanelProps) {
       style={{ width: props.width ?? 382 }}
     >
       <div className="flex items-center gap-1 border-b border-[#E7E7EA] px-3 py-2">
-        {TABS.map((value) => (
-          <button
-            key={value}
-            type="button"
-            onClick={() => setTab(value)}
-            aria-pressed={tab === value}
-            className={cn(
-              "rounded-md px-2 py-1 text-[11.5px] capitalize",
-              tab === value
-                ? "bg-[#EDEDF1] font-medium text-[#1D1D1F]"
-                : "text-[#6F6F76] hover:bg-[#F2F2F4]",
-            )}
-          >
-            {value}
-            {badge(value)}
-            {value === "subtasks" && activeSubtasks > 0 && (
-              <span
-                title={`${activeSubtasks} sub-task(s) still running`}
-                className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-[#5A5AC0] align-middle"
-              />
-            )}
-          </button>
-        ))}
+        <InspectorTabs
+          tab={tab}
+          onSelect={setTab}
+          counts={counts}
+          activeSubtasks={activeSubtasks}
+        />
         {checkoutPath !== null && bridge.kind === "electron" && (
           <button
             type="button"
@@ -214,6 +223,8 @@ export function InspectorPanel(props: InspectorPanelProps) {
           <CheckpointsTab
             checkpoints={detail.checkpoints}
             busy={busy}
+            canRestore={canRestoreCheckpoint}
+            restoreBlockedReason={restoreBlockedReason}
             onRestore={(checkpointId) => void restore(checkpointId)}
           />
         )}

@@ -19,6 +19,9 @@ export const SIDEBAR_RANGE = { min: 200, max: 420, fallback: 252 } as const;
 export const INSPECTOR_RANGE = { min: 300, max: 760, fallback: 382 } as const;
 export const TERMINAL_RANGE = { min: 160, max: 560, fallback: 280 } as const;
 
+/** The center pane's floor: at a 1,024 px window it never goes below this. */
+export const MIN_CENTER_WIDTH = 360;
+
 export const PANE_STORAGE_KEYS = {
   sidebarWidth: "kuro.sidebarWidth",
   inspectorWidth: "kuro.inspectorWidth",
@@ -91,7 +94,67 @@ const RANGE_BY_PANE: Record<PaneKey, { min: number; max: number }> = {
   terminalHeight: TERMINAL_RANGE,
 };
 
-export function usePaneSizes(): PaneSizes {
+/**
+ * Shrinks the side panes so the center pane always keeps `minCenter` pixels
+ * (B#P2-6).
+ *
+ * The Inspector gives ground first (it is the secondary pane), then the Sidebar,
+ * and only past both floors does the center pane yield — at a 1,024 px window a
+ * maximized 420 + 760 pair becomes 200 + 300 and the center pane still owns
+ * 360 px. A pure function, so `node --test` covers the arithmetic.
+ */
+export function clampSidePanesForViewport(
+  sidebarWidth: number,
+  inspectorWidth: number,
+  viewportWidth: number,
+  inspectorOpen: boolean,
+  minCenter: number = MIN_CENTER_WIDTH,
+): { sidebarWidth: number; inspectorWidth: number } {
+  const available = Math.max(0, Math.round(viewportWidth) - minCenter);
+  const sidebar = clampSize(sidebarWidth, SIDEBAR_RANGE.min, SIDEBAR_RANGE.max);
+  const inspector = inspectorOpen
+    ? clampSize(inspectorWidth, INSPECTOR_RANGE.min, INSPECTOR_RANGE.max)
+    : 0;
+  if (sidebar + inspector <= available) {
+    return { sidebarWidth: sidebar, inspectorWidth: inspector };
+  }
+
+  // The Inspector keeps its floor before the Sidebar is touched at all.
+  const inspectorFloor = inspectorOpen
+    ? Math.min(INSPECTOR_RANGE.min, available)
+    : 0;
+  const trimmedInspector = Math.max(
+    inspectorFloor,
+    Math.min(inspector, available - Math.min(sidebar, SIDEBAR_RANGE.min)),
+  );
+  const nextInspector = Math.max(0, Math.min(trimmedInspector, available));
+  const sidebarFloor = Math.min(
+    SIDEBAR_RANGE.min,
+    Math.max(0, available - nextInspector),
+  );
+  const nextSidebar = Math.max(
+    sidebarFloor,
+    Math.min(sidebar, available - nextInspector),
+  );
+  return {
+    sidebarWidth: Math.max(0, nextSidebar),
+    inspectorWidth: nextInspector,
+  };
+}
+
+function currentViewportWidth(): number {
+  const scope = globalThis as { innerWidth?: number };
+  const width = scope.innerWidth;
+  return typeof width === "number" && Number.isFinite(width) && width > 0 ? width : 1440;
+}
+
+export interface UsePaneSizesOptions {
+  /** An open Inspector competes with the center pane for the viewport. */
+  inspectorOpen?: boolean;
+}
+
+export function usePaneSizes(options: UsePaneSizesOptions = {}): PaneSizes {
+  const inspectorOpen = options.inspectorOpen ?? true;
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     readStoredSize(
       PANE_STORAGE_KEYS.sidebarWidth,
@@ -116,6 +179,29 @@ export function usePaneSizes(): PaneSizes {
       TERMINAL_RANGE.max,
     ),
   );
+  const [viewportWidth, setViewportWidth] = useState(currentViewportWidth);
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(currentViewportWidth());
+    window.addEventListener("resize", onResize);
+    // A window that starts small must already respect the center pane's floor.
+    onResize();
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // B#P2-6: a narrow window trims the side panes instead of the Timeline.
+  useEffect(() => {
+    const clamped = clampSidePanesForViewport(
+      sidebarWidth,
+      inspectorWidth,
+      viewportWidth,
+      inspectorOpen,
+    );
+    if (clamped.sidebarWidth !== sidebarWidth) setSidebarWidth(clamped.sidebarWidth);
+    if (inspectorOpen && clamped.inspectorWidth !== inspectorWidth) {
+      setInspectorWidth(clamped.inspectorWidth);
+    }
+  }, [viewportWidth, inspectorOpen, sidebarWidth, inspectorWidth]);
 
   useEffect(() => {
     writeStoredSize(PANE_STORAGE_KEYS.sidebarWidth, sidebarWidth);

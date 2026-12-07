@@ -43,11 +43,47 @@ interface LinkMatch {
   end: number;
 }
 
-function matchLink(text: string, start: number): LinkMatch | null {
-  const closeBracket = text.indexOf("]", start + 1);
+/**
+ * Memoised `next occurrence` lookups (B#P2-8).
+ *
+ * The naive parser called `indexOf` per delimiter, so 200k unmatched `[` meant
+ * 200k scans of the whole string — quadratic, and a frozen Timeline while text
+ * streams. Two facts make this linear: the searches only ever move forward, and
+ * a hit (or a miss) is valid for every smaller start past it. So one cache slot
+ * per needle answers every repeat instead of rescanning.
+ *
+ * A miss (`found === -1`) is valid from `from` onward; a hit is valid for any
+ * start in `[from, found]` because nothing can sit between them.
+ */
+export function createNextIndex(
+  text: string,
+): (needle: string, start: number) => number {
+  const caches: Record<string, { from: number; found: number }> = Object.create(
+    null,
+  ) as Record<string, { from: number; found: number }>;
+  return (needle: string, start: number): number => {
+    const cached = caches[needle];
+    if (cached !== undefined && start >= cached.from) {
+      if (cached.found < 0) return -1;
+      if (start <= cached.found) return cached.found;
+    }
+    const found = text.indexOf(needle, start);
+    caches[needle] = { from: start, found };
+    return found;
+  };
+}
+
+type NextIndex = ReturnType<typeof createNextIndex>;
+
+function matchLink(
+  text: string,
+  start: number,
+  next: NextIndex,
+): LinkMatch | null {
+  const closeBracket = next("]", start + 1);
   if (closeBracket < 0) return null;
   if (text[closeBracket + 1] !== "(") return null;
-  const closeParen = text.indexOf(")", closeBracket + 2);
+  const closeParen = next(")", closeBracket + 2);
   if (closeParen < 0) return null;
   const label = text.slice(start + 1, closeBracket);
   const href = text.slice(closeBracket + 2, closeParen).trim();
@@ -64,19 +100,23 @@ function isInlineMarker(char: string | undefined): boolean {
  * Splits one line (or paragraph) into bold / italic / inline-code / link runs.
  *
  * Inline code is matched first and never re-scanned, so `` `**a**` `` stays
- * literal — the same rule every CommonMark implementation follows.
+ * literal — the same rule every CommonMark implementation follows. Plain text is
+ * buffered as slices and joined once, so a long message never pays for repeated
+ * string concatenation.
  */
 export function parseInlineMarkdown(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];
+  const pending: string[] = [];
+  const next = createNextIndex(text);
+
+  const flushText = (): void => {
+    if (pending.length === 0) return;
+    tokens.push({ kind: "text", text: pending.join("") });
+    pending.length = 0;
+  };
 
   const pushText = (value: string): void => {
-    if (value.length === 0) return;
-    const last = tokens.at(-1);
-    if (last !== undefined && last.kind === "text") {
-      tokens[tokens.length - 1] = { kind: "text", text: last.text + value };
-      return;
-    }
-    tokens.push({ kind: "text", text: value });
+    if (value.length > 0) pending.push(value);
   };
 
   let index = 0;
@@ -84,8 +124,9 @@ export function parseInlineMarkdown(text: string): InlineToken[] {
     const char = text[index];
 
     if (char === "`") {
-      const close = text.indexOf("`", index + 1);
+      const close = next("`", index + 1);
       if (close > index + 1) {
+        flushText();
         tokens.push({ kind: "code", text: text.slice(index + 1, close) });
         index = close + 1;
         continue;
@@ -94,15 +135,17 @@ export function parseInlineMarkdown(text: string): InlineToken[] {
 
     if (char === "*") {
       if (text.startsWith("**", index)) {
-        const close = text.indexOf("**", index + 2);
+        const close = next("**", index + 2);
         if (close > index + 2) {
+          flushText();
           tokens.push({ kind: "bold", text: text.slice(index + 2, close) });
           index = close + 2;
           continue;
         }
       } else {
-        const close = text.indexOf("*", index + 1);
+        const close = next("*", index + 1);
         if (close > index + 1) {
+          flushText();
           tokens.push({ kind: "italic", text: text.slice(index + 1, close) });
           index = close + 1;
           continue;
@@ -111,8 +154,9 @@ export function parseInlineMarkdown(text: string): InlineToken[] {
     }
 
     if (char === "[") {
-      const link = matchLink(text, index);
+      const link = matchLink(text, index, next);
       if (link !== null) {
+        flushText();
         if (SAFE_HREF.test(link.href)) {
           tokens.push({ kind: "link", label: link.label, href: link.href });
         } else {
@@ -124,12 +168,13 @@ export function parseInlineMarkdown(text: string): InlineToken[] {
       }
     }
 
-    let next = index + 1;
-    while (next < text.length && !isInlineMarker(text[next])) next += 1;
-    pushText(text.slice(index, next));
-    index = next;
+    let end = index + 1;
+    while (end < text.length && !isInlineMarker(text[end])) end += 1;
+    pushText(text.slice(index, end));
+    index = end;
   }
 
+  flushText();
   return tokens;
 }
 

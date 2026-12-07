@@ -106,11 +106,21 @@ test("every REST read hits the Daemon's exact path and unwraps its envelope", as
       "GET /api/permissions",
     ],
   );
-  // Reads never carry human authority.
+  // A locked client (no token) carries no authority on any request.
   assert.ok(calls.every((call) => call.headers["authorization"] === undefined));
 
   await api.listThreads("prj_1");
   assert.equal(calls.at(-1)?.url, "http://127.0.0.1:4444/api/threads?projectId=prj_1");
+
+  // An unlocked client authorizes its reads too, because every `/api/*` route
+  // (including `GET /api/projects`) is behind the control token.
+  const locked = createKuroApiClient({
+    baseUrl: "http://127.0.0.1:4444",
+    controlToken: "human-token",
+    fetchImpl: impl,
+  });
+  await locked.listProjects();
+  assert.equal(calls.at(-1)?.headers["authorization"], "Bearer human-token");
 });
 
 test("every REST write uses the exact method, path, and JSON body", async () => {
@@ -208,15 +218,11 @@ test("every REST write uses the exact method, path, and JSON body", async () => 
     },
   ]);
 
-  // Only the high-risk delivery carries `Authorization: Bearer <token>`.
-  const authed = calls.filter(
-    (call) => call.headers["authorization"] !== undefined,
+  // An unlocked client attaches human authority to EVERY request: the Daemon
+  // authenticates the whole `/api/*` surface, not just delivery.
+  assert.ok(
+    calls.every((call) => call.headers["authorization"] === "Bearer human-token"),
   );
-  assert.deepEqual(
-    authed.map((call) => call.url.replace("http://127.0.0.1:4444", "")),
-    ["/api/threads/thr_1/accept"],
-  );
-  assert.equal(authed[0]?.headers["authorization"], "Bearer human-token");
 });
 
 test("cancelSubtask posts to the one sub-task cancel route and unwraps the record", async () => {
@@ -254,7 +260,7 @@ test("cancelSubtask posts to the one sub-task cancel route and unwraps the recor
       },
     ],
   );
-  // Cancelling one sub-task is not a human-authority (delivery) action.
+  // A locked client (no token) carries no authority, even for a cancel.
   assert.equal(calls[0]?.headers["authorization"], undefined);
 });
 

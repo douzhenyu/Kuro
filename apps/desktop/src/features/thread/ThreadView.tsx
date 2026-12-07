@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import type { Dispatch, SetStateAction } from "react";
 import type {
   DeliveryStrategy,
   HarnessDescriptor,
@@ -9,6 +10,8 @@ import { GitBranch, Loader2, PanelRight, SquareTerminal } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { countActiveSubtasks } from "../inspector/subtaskGroups";
 import { Composer, type ComposerSendInput } from "./Composer";
+import type { ComposerDrafts } from "./composer/drafts";
+import { checkpointRestoreRule } from "./composer/rules";
 import { TimelineItemCard } from "./TimelineItemCard";
 
 /**
@@ -27,7 +30,10 @@ export interface ThreadViewProps {
   terminalOpen: boolean;
   onToggleInspector(): void;
   onToggleTerminal(): void;
-  onSend(input: ComposerSendInput): Promise<void>;
+  composerDrafts: ComposerDrafts;
+  onComposerDraftsChange: Dispatch<SetStateAction<ComposerDrafts>>;
+  /** `true` only when the Daemon accepted the message (B#8). */
+  onSend(input: ComposerSendInput): Promise<boolean>;
   onInterrupt(): Promise<void>;
   onAccept(strategy: DeliveryStrategy): Promise<void>;
   onDecidePermission(
@@ -49,19 +55,41 @@ const STATE_STYLE: Record<ThreadRecord["state"], string> = {
 export function ThreadView(props: ThreadViewProps) {
   const { thread, detail } = props;
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  /** The human is at (or near) the bottom, so streaming may follow the tail. */
+  const stickToBottomRef = useRef(true);
   const lastItem = detail.items.at(-1);
   const scrollKey = `${detail.items.length}:${lastItem?.id ?? ""}:${String(
     (lastItem?.payload as { text?: string } | undefined)?.text?.length ?? 0,
   )}`;
 
+  // A different Thread is a fresh reading position: always start at the tail.
   useEffect(() => {
+    stickToBottomRef.current = true;
     const scroller = scrollerRef.current;
     if (scroller === null) return;
     scroller.scrollTop = scroller.scrollHeight;
-  }, [scrollKey, thread.id]);
+  }, [thread.id]);
+
+  // B#P2-4: streaming only follows the tail while the human has not scrolled up.
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (scroller === null || !stickToBottomRef.current) return;
+    scroller.scrollTop = scroller.scrollHeight;
+  }, [scrollKey]);
+
+  const trackScroll = () => {
+    const scroller = scrollerRef.current;
+    if (scroller === null) return;
+    const distance =
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    stickToBottomRef.current = distance < 64;
+  };
 
   const tokens = thread.inputTokens + thread.outputTokens;
   const activeSubtasks = countActiveSubtasks(detail.subtasks);
+  const restoreRule = checkpointRestoreRule(thread, activeSubtasks);
+  const canRestoreCheckpoint = restoreRule.allowed;
+  const restoreBlockedReason = restoreRule.reason;
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-white">
@@ -132,7 +160,11 @@ export function ThreadView(props: ThreadViewProps) {
         </div>
       </header>
 
-      <div ref={scrollerRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+      <div
+        ref={scrollerRef}
+        onScroll={trackScroll}
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
+      >
         {detail.items.length === 0 && (
           <div className="mx-auto mt-10 max-w-md rounded-xl border border-dashed border-[#E1E1E5] px-4 py-6 text-center">
             <p className="text-[12.5px] font-medium">开始这个 Thread</p>
@@ -153,6 +185,8 @@ export function ThreadView(props: ThreadViewProps) {
               item={item}
               onDecidePermission={props.onDecidePermission}
               onRestoreCheckpoint={props.onRestoreCheckpoint}
+              canRestoreCheckpoint={canRestoreCheckpoint}
+              restoreBlockedReason={restoreBlockedReason}
               onCancelSubtask={props.onCancelSubtask}
             />
           ))}
@@ -168,6 +202,8 @@ export function ThreadView(props: ThreadViewProps) {
         thread={thread}
         harnesses={props.harnesses}
         hasHistory={detail.items.length > 0}
+        drafts={props.composerDrafts}
+        onDraftsChange={props.onComposerDraftsChange}
         onSend={props.onSend}
         onInterrupt={props.onInterrupt}
         onAccept={props.onAccept}

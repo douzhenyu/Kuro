@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { shortcutIsBlocked } from "../../lib/ime";
 
 /**
  * The Workbench's global keyboard map.
@@ -34,6 +35,10 @@ export function useWorkbenchShortcuts(options: WorkbenchShortcutsOptions): void 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const current = latest.current;
+      // B#9: an open IME candidate window (or an inner surface that already
+      // handled this key) owns the keystroke — Escape must not kill a Turn
+      // while someone is just confirming a Chinese/Japanese candidate.
+      if (shortcutIsBlocked(event)) return;
       const mod = event.metaKey || event.ctrlKey;
 
       if (!mod) {

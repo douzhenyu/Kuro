@@ -3,6 +3,7 @@ import {
   HARNESS_IDS,
   type AgentPermissionMode,
   type HarnessId,
+  type ThreadRecord,
 } from "@kuro/core";
 
 /**
@@ -27,6 +28,21 @@ export function permissionModeFor(
   current: AgentPermissionMode,
 ): AgentPermissionMode {
   return harnessIsWritable(harnessId) ? current : "read-only";
+}
+
+/**
+ * The permission mode a Harness can actually run under, where `null` means "the
+ * Project default" — a value the caller cannot resolve in the dialog itself, so
+ * it keeps whatever the human chose.
+ *
+ * The New-Thread form uses this to disable `workspace-write` the moment a
+ * read-only Harness (e.g. `pi`) is selected (B#P2-3).
+ */
+export function permissionModeForHarness(
+  harnessId: HarnessId | null,
+  current: AgentPermissionMode,
+): AgentPermissionMode {
+  return harnessId === null ? current : permissionModeFor(harnessId, current);
 }
 
 /** Why the `workspace-write` toggle is disabled, in the operator's words. */
@@ -60,4 +76,32 @@ export function awaitingReply(
   waitingReason: string | null,
 ): boolean {
   return state === "waiting" && waitingReason === "input";
+}
+
+/**
+ * Whether the UI may offer Checkpoint Restore for `thread`.
+ *
+ * Restore only ever targets an active Thread worktree, never the primary
+ * checkout. The Daemon also refuses restores while an active Turn or delegated
+ * subtask batch holds the checkout (`turnRunner.ts`), so passing `activeSubtasks`
+ * keeps the button aligned with the backend rule.
+ */
+export function checkpointRestoreRule(
+  thread: Pick<ThreadRecord, "workspaceMode" | "worktreePath" | "state">,
+  activeSubtasks = 0,
+): { allowed: boolean; reason: string | null } {
+  if (thread.state === "running" || activeSubtasks > 0) {
+    return {
+      allowed: false,
+      reason: "Cannot restore a checkpoint while this Thread or its subtasks are running.",
+    };
+  }
+  if (thread.workspaceMode !== "worktree" || thread.worktreePath === null) {
+    return {
+      allowed: false,
+      reason:
+        "This Thread's worktree is no longer active (it was delivered), so its checkpoints cannot be restored.",
+    };
+  }
+  return { allowed: true, reason: null };
 }

@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ProjectRecord, ThreadRecord } from "@kuro/core";
 import { ChevronRight, FolderGit2, Plus, Settings, Trash2 } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { isImeComposing } from "../../lib/ime";
 
 const STATE_DOT: Record<ThreadRecord["state"], string> = {
   idle: "bg-[#C9C9CE]",
@@ -146,8 +147,19 @@ export function AddProjectForm({
         value={projectPath}
         onChange={(event) => setProjectPath(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") submit();
-          if (event.key === "Escape") onCancel();
+          if (event.key !== "Enter" && event.key !== "Escape") return;
+          // An IME candidate window owns Enter/Escape while it is open (B#9).
+          if (isImeComposing(event)) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            submit();
+            return;
+          }
+          // B#P2-9: Escape here closes the form only. It must never reach the
+          // global shortcut that interrupts a running Turn.
+          event.preventDefault();
+          event.stopPropagation();
+          onCancel();
         }}
         placeholder="/absolute/path/to/repo"
         aria-label="Project repository path"

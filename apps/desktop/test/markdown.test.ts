@@ -169,3 +169,34 @@ test("empty input yields no blocks", () => {
   assert.deepEqual(parseMarkdownBlocks(""), []);
   assert.deepEqual(parseMarkdownBlocks("\n\n  \n"), []);
 });
+
+/** Runs `parseInlineMarkdown` twice (JIT warmup) and returns the second time. */
+function parseMs(text: string): number {
+  parseInlineMarkdown(text);
+  const started = process.hrtime.bigint();
+  parseInlineMarkdown(text);
+  return Number(process.hrtime.bigint() - started) / 1e6;
+}
+
+test("an unmatched delimiter is never rescanned: 200k characters parse linearly", () => {
+  // Before the memoised `next index`, every unmatched `[` rescanned the rest of
+  // the string. At 200k characters a quadratic parser needs tens of seconds, so
+  // this bound is a 10x-plus margin over the linear ~10 ms and still fails hard
+  // for a regression.
+  const unmatched = "[".repeat(200_000);
+  const tokens = parseInlineMarkdown(unmatched);
+  assert.equal(tokens.length, 1);
+  assert.equal(tokens[0]?.kind, "text");
+  assert.equal((tokens[0] as { text: string }).text.length, 200_000);
+  assert.ok(parseMs(unmatched) < 400, "200k unmatched [ must stay linear");
+
+  // A single closing bracket far away is the other half of the same trap: every
+  // `[` finds it, rejects it, and would otherwise scan again.
+  const longTail = "[".repeat(100_000) + "]";
+  assert.equal(parseInlineMarkdown(longTail).length, 1);
+  assert.ok(parseMs(longTail) < 400, "100k [ plus one ] must stay linear");
+
+  // Unmatched `*` and backticks are the same shape of problem.
+  assert.ok(parseMs("*".repeat(100_000)) < 400, "100k unmatched * must stay linear");
+  assert.ok(parseMs("`".repeat(100_000)) < 400, "100k unmatched ` must stay linear");
+});

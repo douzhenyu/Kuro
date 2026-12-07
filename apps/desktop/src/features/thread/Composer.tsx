@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { Dispatch, SetStateAction } from "react";
 import type {
   AgentPermissionMode,
   DeliveryStrategy,
@@ -7,21 +8,27 @@ import type {
   MessageDeliveryMode,
   ThreadRecord,
 } from "@kuro/core";
-import { Loader2, Send, Square } from "lucide-react";
-import { cn } from "../../lib/cn";
+import { isImeComposing } from "../../lib/ime";
+import { ComposerControls } from "./composer/ComposerControls";
 import {
   AcceptanceNotice,
   HandoffNotice,
   WaitingNotice,
 } from "./composer/ComposerNotices";
 import {
+  clearSubmittedDraft,
+  deliveryModeFor,
+  draftFor,
+  setDraftMessage,
+  setDraftMode,
+  type ComposerDrafts,
+} from "./composer/drafts";
+import {
   DEFAULT_PLACEHOLDER,
   REPLY_PLACEHOLDER,
   awaitingReply,
   handoffNotice,
-  harnessIsWritable,
   permissionModeFor,
-  readOnlyOnlyReason,
 } from "./composer/rules";
 
 /**
@@ -36,6 +43,14 @@ import {
  * for `workspace-write`, a Harness switch on a Thread with history warns that
  * the send hands off context, and a Thread waiting on `ask_human` turns the
  * input into an answer box.
+ *
+ * Drafts are per Thread (`composer/drafts.ts`): switching from A to B presents
+ * B's own text and delivery mode, an in-flight send is tracked per Thread, and
+ * only an accepted send whose text is still the submitted one is cleared — new
+ * typing during the round-trip always survives (B#7). The draft map itself is
+ * OWNED BY THE WORKBENCH (`App`), because a Thread with no hydrated detail
+ * unmounts this component for a moment; keeping the drafts here would silently
+ * drop them on the way through.
  */
 export interface ComposerSendInput {
   message: string;
@@ -50,22 +65,24 @@ export interface ComposerProps {
   harnesses: HarnessDescriptor[];
   /** `detail.items.length > 0`: a switch from here is a context hand-off. */
   hasHistory: boolean;
-  onSend(input: ComposerSendInput): Promise<void>;
+  /** Per-Thread drafts, owned above this component so a switch keeps them. */
+  drafts: ComposerDrafts;
+  onDraftsChange: Dispatch<SetStateAction<ComposerDrafts>>;
+  /** `true` only when the Daemon accepted the message (B#8). */
+  onSend(input: ComposerSendInput): Promise<boolean>;
   onInterrupt(): Promise<void>;
   onAccept(strategy: DeliveryStrategy): Promise<void>;
 }
 
 export function Composer(props: ComposerProps) {
-  const { thread } = props;
+  const { thread, drafts, onDraftsChange: setDrafts } = props;
   const running = thread.state === "running";
-  const [message, setMessage] = useState("");
-  const [mode, setMode] = useState<MessageDeliveryMode>("queue");
+  const [sending, setSending] = useState<ReadonlySet<string>>(() => new Set());
   const [harnessId, setHarnessId] = useState<HarnessId>(thread.harnessId);
   const [model, setModel] = useState(thread.model ?? "");
   const [permissionMode, setPermissionMode] = useState<AgentPermissionMode>(
     thread.permissionMode,
   );
-  const [busy, setBusy] = useState(false);
 
   // A Thread switch must present that Thread's own configuration.
   useEffect(() => {
@@ -74,27 +91,43 @@ export function Composer(props: ComposerProps) {
     setPermissionMode(permissionModeFor(thread.harnessId, thread.permissionMode));
   }, [thread.id, thread.harnessId, thread.model, thread.permissionMode]);
 
+  const draft = draftFor(drafts, thread.id);
+  const message = draft.message;
+  const mode = deliveryModeFor(thread, draft.mode);
+  const busy = sending.has(thread.id);
   const selectedHarness = props.harnesses.find((entry) => entry.id === harnessId);
   const harnessReady = selectedHarness === undefined || selectedHarness.installed;
-  const writable = harnessIsWritable(harnessId);
   const handoff = handoffNotice(thread.harnessId, harnessId, props.hasHistory);
   const replying = awaitingReply(thread.state, thread.waitingReason);
 
+  const markSending = (threadId: string, value: boolean) =>
+    setSending((current) => {
+      const next = new Set(current);
+      if (value) next.add(threadId);
+      else next.delete(threadId);
+      return next;
+    });
+
   const submit = async () => {
     const text = message.trim();
+    const threadId = thread.id;
     if (text.length === 0 || busy || !harnessReady) return;
-    setBusy(true);
+    // The exact text this send owns: anything typed afterwards is kept.
+    const submitted = message;
+    markSending(threadId, true);
     try {
-      await props.onSend({
+      const accepted = await props.onSend({
         message: text,
         mode,
         harnessId,
         model: model.trim().length > 0 ? model.trim() : null,
         permissionMode: permissionModeFor(harnessId, permissionMode),
       });
-      setMessage("");
+      if (accepted) {
+        setDrafts((current) => clearSubmittedDraft(current, threadId, submitted));
+      }
     } finally {
-      setBusy(false);
+      markSending(threadId, false);
     }
   };
 
@@ -108,9 +141,15 @@ export function Composer(props: ComposerProps) {
       <div className="rounded-xl border border-[#E1E1E5] bg-white focus-within:border-[#1D1D1F]">
         <textarea
           value={message}
-          onChange={(event) => setMessage(event.target.value)}
+          onChange={(event) =>
+            setDrafts((current) =>
+              setDraftMessage(current, thread.id, event.target.value),
+            )
+          }
           onKeyDown={(event) => {
             if (event.key !== "Enter" || event.shiftKey) return;
+            // Confirming a Chinese/Japanese candidate must never send (B#9).
+            if (isImeComposing(event)) return;
             event.preventDefault();
             void submit();
           }}
@@ -124,105 +163,27 @@ export function Composer(props: ComposerProps) {
             <HandoffNotice notice={handoff} />
           </div>
         )}
-        <div className="flex flex-wrap items-center gap-1.5 border-t border-[#F0F0F2] px-2 py-1.5">
-          <select
-            value={harnessId}
-            onChange={(event) => {
-              const next = event.target.value as HarnessId;
-              setHarnessId(next);
-              setPermissionMode((current) => permissionModeFor(next, current));
-            }}
-            aria-label="Harness"
-            className="rounded-md border border-transparent bg-[#F5F5F7] px-1.5 py-1 text-[11px] outline-none hover:border-[#E1E1E5]"
-          >
-            {props.harnesses.length === 0 && (
-              <option value={harnessId}>{harnessId}</option>
-            )}
-            {props.harnesses.map((descriptor) => (
-              <option key={descriptor.id} value={descriptor.id}>
-                {descriptor.name}
-                {descriptor.installed ? "" : " (unavailable)"}
-              </option>
-            ))}
-          </select>
-          <input
-            value={model}
-            onChange={(event) => setModel(event.target.value)}
-            placeholder="model (optional)"
-            aria-label="Model"
-            className="w-32 rounded-md border border-transparent bg-[#F5F5F7] px-1.5 py-1 font-mono text-[11px] outline-none hover:border-[#E1E1E5]"
-          />
-          <div className="flex overflow-hidden rounded-md border border-[#E7E7EA]">
-            {(["workspace-write", "read-only"] as AgentPermissionMode[]).map(
-              (value) => {
-                const blocked = value === "workspace-write" && !writable;
-                return (
-                  <button
-                    key={value}
-                    type="button"
-                    disabled={blocked}
-                    title={
-                      blocked
-                        ? readOnlyOnlyReason(selectedHarness?.name ?? harnessId)
-                        : undefined
-                    }
-                    onClick={() => setPermissionMode(value)}
-                    className={cn(
-                      "px-1.5 py-1 text-[10.5px]",
-                      permissionMode === value
-                        ? "bg-[#1D1D1F] text-white"
-                        : "bg-white text-[#6F6F76] hover:bg-[#F5F5F7]",
-                      blocked && "cursor-not-allowed text-[#C4C4CA] hover:bg-white",
-                    )}
-                  >
-                    {value}
-                  </button>
-                );
-              },
-            )}
-          </div>
-
-          <div className="ml-auto flex items-center gap-1.5">
-            {running && (
-              <>
-                <div className="flex overflow-hidden rounded-md border border-[#E7E7EA]">
-                  {(["queue", "interrupt"] as MessageDeliveryMode[]).map((value) => (
-                    <button
-                      key={value}
-                      type="button"
-                      onClick={() => setMode(value)}
-                      className={cn(
-                        "px-1.5 py-1 text-[10.5px]",
-                        mode === value
-                          ? "bg-[#1D1D1F] text-white"
-                          : "bg-white text-[#6F6F76] hover:bg-[#F5F5F7]",
-                      )}
-                    >
-                      {value === "queue" ? "Queue" : "Interrupt & send"}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void props.onInterrupt()}
-                  title="Stop (Esc)"
-                  className="flex items-center gap-1 rounded-md border border-[#E7E7EA] px-2 py-1 text-[11px] text-[#B91C1C] hover:bg-[#FFF1F1]"
-                >
-                  <Square size={10} /> Stop
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={() => void submit()}
-              disabled={busy || message.trim().length === 0 || !harnessReady}
-              className="flex items-center gap-1 rounded-md bg-[#1D1D1F] px-2.5 py-1 text-[11px] text-white hover:bg-black disabled:opacity-40"
-            >
-              {busy ? <Loader2 size={11} className="animate-spin" /> : <Send size={11} />}
-              Send
-            </button>
-          </div>
-        </div>
+        <ComposerControls
+          harnessId={harnessId}
+          harnesses={props.harnesses}
+          onHarnessChange={(next) => {
+            setHarnessId(next);
+            setPermissionMode((current) => permissionModeFor(next, current));
+          }}
+          model={model}
+          onModelChange={setModel}
+          permissionMode={permissionMode}
+          onPermissionModeChange={setPermissionMode}
+          running={running}
+          mode={mode}
+          onModeChange={(next) =>
+            setDrafts((current) => setDraftMode(current, thread.id, next))
+          }
+          onInterrupt={() => void props.onInterrupt()}
+          onSubmit={() => void submit()}
+          busy={busy}
+          canSubmit={message.trim().length > 0 && harnessReady}
+        />
       </div>
       {!harnessReady && (
         <p className="mt-1 text-[10.5px] text-[#B45309]">

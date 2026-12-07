@@ -30,7 +30,8 @@ import type {
  * `/api/threads/:id/subtasks/:subtaskId/cancel`,
  * `/api/threads/:id/checkpoints/:checkpointId/restore`, `/api/permissions`, and
  * `/health`. The human control token lives in this closure only — never in
- * storage, a URL, or a log — and is attached only where the Daemon demands it.
+ * storage, a URL, or a log — and EVERY request carries it whenever the client is
+ * unlocked, because the Daemon authenticates the whole `/api/*` surface.
  */
 
 export const DEFAULT_DAEMON_URL = "http://127.0.0.1:4317";
@@ -162,13 +163,11 @@ export function createKuroApiClient(
 
   const request = async <T>(
     path: string,
-    init: { method?: string; body?: unknown; control?: boolean } = {},
+    init: { method?: string; body?: unknown } = {},
   ): Promise<T> => {
     const headers: Record<string, string> = { accept: "application/json" };
     if (init.body !== undefined) headers["content-type"] = "application/json";
-    if (init.control === true && token !== null) {
-      headers["authorization"] = `Bearer ${token}`;
-    }
+    if (token !== null) headers["authorization"] = `Bearer ${token}`;
     const response = await fetchImpl(`${baseUrl}${path}`, {
       method: init.method ?? "GET",
       headers,
@@ -285,7 +284,7 @@ export function createKuroApiClient(
     async acceptThread(threadId, input) {
       const body = await request<{ thread: ThreadRecord }>(
         `${threadPath(threadId)}/accept`,
-        { method: "POST", body: input, control: true },
+        { method: "POST", body: input },
       );
       return body.thread;
     },

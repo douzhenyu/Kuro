@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,10 +11,12 @@ import { fileURLToPath } from "node:url";
  * (ADR-0002, ADR-0014, ADR-0016, `control-plane.md` §8.1).
  *
  * The shell never touches SQLite, Git, or a Harness: it only spawns
- * `apps/daemon`, waits for the Daemon's own JSON ready handshake
- * (`kernel/supervision.ts`), and reads the human control token from the `0600`
- * file the Daemon published. The token lives in memory only — it is never
- * logged, persisted, or placed in a URL.
+ * `apps/daemon` and waits for the Daemon's own JSON ready handshake
+ * (`kernel/supervision.ts`). The shell MINTS the human control token and hands
+ * it to the child through `KURO_CONTROL_TOKEN` with `KURO_EPHEMERAL_TOKEN=1`, so
+ * the Daemon never writes a `control.token` file to disk in Electron mode. The
+ * token lives in memory only — it is never logged, persisted, or placed in a
+ * URL.
  */
 
 /** What the renderer needs to talk to the supervised Daemon. */
@@ -39,7 +42,8 @@ interface ReadyHandshake {
   pid: number;
   url: string;
   stateDbPath: string;
-  controlTokenPath: string;
+  /** `null` when the token is ephemeral (the shell already owns it). */
+  controlTokenPath: string | null;
 }
 
 export interface DaemonSupervisorOptions {
@@ -140,13 +144,15 @@ function parseHandshake(text: string): ReadyHandshake | null {
   const stateDbPath =
     typeof record.stateDbPath === "string" ? record.stateDbPath.trim() : "";
   const controlTokenPath =
-    typeof record.controlTokenPath === "string"
-      ? record.controlTokenPath.trim()
-      : "";
+    record.controlTokenPath === null || record.controlTokenPath === undefined
+      ? null
+      : typeof record.controlTokenPath === "string"
+        ? record.controlTokenPath.trim()
+        : "";
   if (
     !isLiteralLoopbackHttpUrl(url) ||
     stateDbPath.length === 0 ||
-    controlTokenPath.length === 0 ||
+    controlTokenPath === "" ||
     typeof record.pid !== "number" ||
     !Number.isInteger(record.pid)
   ) {
@@ -225,6 +231,8 @@ export class DaemonSupervisor {
     const readyFile = path.join(readyDir, "daemon-ready.json");
     const execPath = this.options.execPath ?? process.execPath;
     const parentPid = this.options.parentPid ?? process.pid;
+    // The shell owns the token: the Daemon must never write it beside state.db.
+    const controlToken = randomBytes(32).toString("hex");
 
     try {
       const child = spawn(
@@ -244,6 +252,8 @@ export class DaemonSupervisor {
             // Run with the Electron binary as a plain Node process.
             ELECTRON_RUN_AS_NODE: "1",
             KURO_PORT: "0",
+            KURO_CONTROL_TOKEN: controlToken,
+            KURO_EPHEMERAL_TOKEN: "1",
           },
         },
       );
@@ -251,10 +261,6 @@ export class DaemonSupervisor {
       this.attachDiagnostics(child);
 
       const handshake = await this.awaitHandshake(child, readyFile);
-      const controlToken = (await readFile(handshake.controlTokenPath, "utf8")).trim();
-      if (controlToken.length === 0) {
-        throw new Error("the Daemon published an empty control token file");
-      }
       const connection: DaemonConnection = {
         url: handshake.url,
         controlToken,

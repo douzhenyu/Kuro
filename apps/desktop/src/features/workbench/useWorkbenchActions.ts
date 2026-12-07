@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import type {
   CreateThreadInput,
   DeliveryStrategy,
@@ -22,9 +22,15 @@ export interface WorkbenchActions {
   addProject(chosenPath: string | null): Promise<void>;
   updateProject(projectId: string, input: UpdateProjectInput): Promise<void>;
   deleteProject(projectId: string): Promise<void>;
-  createThread(input: CreateThreadInput): Promise<void>;
+  /** `true` once the Daemon created the Thread (the dialog closes only then). */
+  createThread(input: CreateThreadInput): Promise<boolean>;
   deleteThread(threadId: string): Promise<void>;
-  send(input: ComposerSendInput): Promise<void>;
+  /**
+   * `true` only when the Daemon accepted the message: a failed config update or
+   * `sendMessage` reports `false`, a failed detail refresh after acceptance does
+   * not (B#8).
+   */
+  send(input: ComposerSendInput): Promise<boolean>;
   interrupt(): Promise<void>;
   cancelSubtask(subtaskId: string): Promise<void>;
   accept(strategy: DeliveryStrategy): Promise<void>;
@@ -53,10 +59,15 @@ export function useWorkbenchActions(
     loadSnapshot,
     loadPermissions,
     selectThread,
-    clearSelection,
+    clearSelectionIf,
     setLoadError,
     setState,
   } = session;
+
+  // Always the LATEST store, so a DELETE that resolves later reasons about the
+  // world as it is now, not as it was when the request started (B#P2-2).
+  const stateRef = useRef(session.state);
+  stateRef.current = session.state;
 
   const addProject = useCallback(
     async (chosenPath: string | null) => {
@@ -81,7 +92,7 @@ export function useWorkbenchActions(
   );
 
   const createThread = useCallback(
-    async (input: CreateThreadInput) => {
+    async (input: CreateThreadInput): Promise<boolean> => {
       try {
         const thread = await api.createThread(input);
         setState((current) =>
@@ -91,8 +102,10 @@ export function useWorkbenchActions(
           ]),
         );
         selectThread(thread.id);
+        return true;
       } catch (error) {
         setLoadError(describe(error));
+        return false;
       }
     },
     [api, selectThread, setLoadError, setState],
@@ -121,78 +134,81 @@ export function useWorkbenchActions(
 
   const deleteProject = useCallback(
     async (projectId: string) => {
+      // Captured at click time: the Threads this Project owned. The predicate
+      // below then runs against the selection as it is when the DELETE resolves,
+      // so deleting Project A can never clear a newer Thread B (B#P2-2).
+      const doomed = new Set(
+        Object.values(stateRef.current.threads)
+          .filter((thread) => thread.projectId === projectId)
+          .map((thread) => thread.id),
+      );
       try {
         await api.deleteProject(projectId);
-        const remaining = Object.values(session.state.threads).filter(
-          (thread) => thread.projectId === projectId,
-        );
-        if (
-          selectedThreadId !== null &&
-          remaining.some((thread) => thread.id === selectedThreadId)
-        ) {
-          clearSelection();
-        }
-        setState((current) =>
-          hydrateProjectsAndThreads(
+        clearSelectionIf((current) => current !== null && doomed.has(current));
+        setState((current) => {
+          const remaining = Object.values(current.threads).filter(
+            (thread) => thread.projectId !== projectId,
+          );
+          return hydrateProjectsAndThreads(
             current,
             current.projects.filter((project) => project.id !== projectId),
-            Object.values(current.threads).filter(
-              (thread) => thread.projectId !== projectId,
-            ),
-          ),
-        );
+            remaining,
+          );
+        });
         await loadSnapshot();
       } catch (error) {
         setLoadError(describe(error));
       }
     },
-    [
-      api,
-      clearSelection,
-      loadSnapshot,
-      selectedThreadId,
-      session.state.threads,
-      setLoadError,
-      setState,
-    ],
+    [api, clearSelectionIf, loadSnapshot, setLoadError, setState],
   );
 
   const deleteThread = useCallback(
     async (threadId: string) => {
       try {
         await api.deleteThread(threadId);
-        if (selectedThreadId === threadId) clearSelection();
+        clearSelectionIf((current) => current === threadId);
         await loadSnapshot();
       } catch (error) {
         setLoadError(describe(error));
       }
     },
-    [api, clearSelection, loadSnapshot, selectedThreadId, setLoadError],
+    [api, clearSelectionIf, loadSnapshot, setLoadError],
   );
 
   const send = useCallback(
-    async (input: ComposerSendInput) => {
-      if (selectedThread === null) return;
+    async (input: ComposerSendInput): Promise<boolean> => {
+      if (selectedThread === null) return false;
+      const threadId = selectedThread.id;
       try {
         const changed =
           input.harnessId !== selectedThread.harnessId ||
           input.model !== selectedThread.model ||
           input.permissionMode !== selectedThread.permissionMode;
         if (changed) {
-          await api.updateThreadConfig(selectedThread.id, {
+          await api.updateThreadConfig(threadId, {
             harnessId: input.harnessId,
             model: input.model,
             permissionMode: input.permissionMode,
           });
         }
-        await api.sendMessage(selectedThread.id, {
+        await api.sendMessage(threadId, {
           message: input.message,
           mode: input.mode,
         });
-        await loadDetail(selectedThread.id);
+      } catch (error) {
+        setLoadError(describe(error));
+        return false;
+      }
+
+      // The message is accepted from here on. A failed refresh is a display
+      // problem, never a reason to tell the human the send did not happen.
+      try {
+        await loadDetail(threadId);
       } catch (error) {
         setLoadError(describe(error));
       }
+      return true;
     },
     [api, loadDetail, selectedThread, setLoadError],
   );

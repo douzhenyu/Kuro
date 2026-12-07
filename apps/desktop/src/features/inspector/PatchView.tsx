@@ -61,21 +61,27 @@ function CopyPathButton({ filePath }: { filePath: string }) {
     [],
   );
 
+  const copy = async () => {
+    const clipboard = navigator.clipboard;
+    if (clipboard === undefined) return;
+    try {
+      // The badge may only claim success once the write really resolved.
+      await clipboard.writeText(filePath);
+    } catch {
+      // No clipboard outside a secure context; the path stays readable.
+      return;
+    }
+    setCopied(true);
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1_500);
+  };
+
   return (
     <button
       type="button"
       title="Copy file path"
       aria-label="Copy file path"
-      onClick={() => {
-        try {
-          void navigator.clipboard?.writeText(filePath);
-          setCopied(true);
-          if (timer.current !== null) clearTimeout(timer.current);
-          timer.current = setTimeout(() => setCopied(false), 1_500);
-        } catch {
-          // No clipboard outside a secure context; the path stays readable.
-        }
-      }}
+      onClick={() => void copy()}
       className={cn(
         "flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]",
         copied
@@ -86,6 +92,18 @@ function CopyPathButton({ filePath }: { filePath: string }) {
       {copied ? <Check size={10} /> : <Copy size={10} />}
       {copied ? "Copied" : "Path"}
     </button>
+  );
+}
+
+function NoNewline({ title }: { title: string }) {
+  return (
+    <span
+      title={title}
+      aria-label={title}
+      className="ml-1 shrink-0 select-none rounded bg-[#FFF1DC] px-1 text-[9px] text-[#8A5A12]"
+    >
+      no newline
+    </span>
   );
 }
 
@@ -104,13 +122,22 @@ function UnifiedHunk({ hunk }: { hunk: DiffHunk }) {
             {MARKER[row.kind]}
           </span>
           <span className="pr-2">{row.text.length === 0 ? " " : row.text}</span>
+          {(row.oldNoNewline === true || row.newNoNewline === true) && (
+            <NoNewline title="No newline at end of file" />
+          )}
         </div>
       ))}
     </div>
   );
 }
 
-function SplitCell({ row }: { row: DiffRow | null }) {
+function SplitCell({
+  row,
+  noNewline = false,
+}: {
+  row: DiffRow | null;
+  noNewline?: boolean;
+}) {
   if (row === null) {
     return (
       <div className="flex min-w-0 flex-1 bg-[#F7F7F9]">
@@ -122,7 +149,7 @@ function SplitCell({ row }: { row: DiffRow | null }) {
   return (
     <div
       className={cn(
-        "flex min-w-0 flex-1 whitespace-pre",
+        "flex min-w-0 flex-1 whitespace-pre-wrap break-all",
         ROW_BG[row.kind],
         ROW_TEXT[row.kind],
       )}
@@ -131,9 +158,14 @@ function SplitCell({ row }: { row: DiffRow | null }) {
       <span className="w-3 shrink-0 select-none text-[#B0B0B6]">
         {MARKER[row.kind]}
       </span>
-      <span className="min-w-0 flex-1 overflow-hidden text-ellipsis pr-2">
+      {/* Split mode wraps instead of truncating, so a long changed line is never
+          hidden behind an ellipsis (B#P2-7). */}
+      <span className="min-w-0 flex-1 pr-2">
         {row.text.length === 0 ? " " : row.text}
       </span>
+      {noNewline && (
+        <NoNewline title="No newline at end of file on this side" />
+      )}
     </div>
   );
 }
@@ -145,9 +177,9 @@ function SplitHunk({ hunk }: { hunk: DiffHunk }) {
       <div className="whitespace-pre px-2 py-0.5 text-[#5A4FCF]">{hunk.header}</div>
       {rows.map((row, index) => (
         <div key={index} className="flex">
-          <SplitCell row={row.left} />
+          <SplitCell row={row.left} noNewline={row.left?.oldNoNewline === true} />
           <span className="w-px shrink-0 bg-[#E7E7EA]" />
-          <SplitCell row={row.right} />
+          <SplitCell row={row.right} noNewline={row.right?.newNoNewline === true} />
         </div>
       ))}
     </div>

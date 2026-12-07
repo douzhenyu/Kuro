@@ -3,6 +3,7 @@ import type { ProjectRecord, ThreadRecord } from "@kuro/core";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Search } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { isImeComposing } from "../../lib/ime";
 import { CommandIcon } from "./CommandIcon";
 import { filterCommands, type CommandItem } from "./commandFilter";
 import { buildPaletteEntries, type PaletteHandlers } from "./commandItems";
@@ -79,6 +80,8 @@ export function CommandPalette(props: CommandPaletteProps) {
   };
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    // Typing pinyin/kana must never move or accept a suggestion (B#9).
+    if (isImeComposing(event)) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setActiveIndex((current) => Math.min(results.length - 1, current + 1));

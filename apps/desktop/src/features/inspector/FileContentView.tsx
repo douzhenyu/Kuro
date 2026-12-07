@@ -40,15 +40,19 @@ export function FileContentView({
     [],
   );
 
-  const copy = () => {
+  const copy = async () => {
+    const clipboard = navigator.clipboard;
+    if (clipboard === undefined) return;
     try {
-      void navigator.clipboard?.writeText(file.content);
-      setCopied(true);
-      if (timer.current !== null) clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), 1_500);
+      // B#P3-1: the label flips only once the write really resolved.
+      await clipboard.writeText(file.content);
     } catch {
       // No clipboard outside a secure context; the text stays selectable.
+      return;
     }
+    setCopied(true);
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1_500);
   };
 
   const lines = file.binary ? [] : file.content.split("\n");
@@ -60,7 +64,7 @@ export function FileContentView({
         <span className="ml-auto" />
         <button
           type="button"
-          onClick={copy}
+          onClick={() => void copy()}
           disabled={file.binary}
           title="Copy file contents"
           aria-label="Copy file contents"

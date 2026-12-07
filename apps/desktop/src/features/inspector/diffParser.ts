@@ -17,6 +17,14 @@ export interface DiffRow {
   newLine: number | null;
   /** The line's content without its `+`/`-`/space prefix. */
   text: string;
+  /**
+   * The pre-image's last line has no trailing newline, as `git diff` says with a
+   * `\ No newline at end of file` marker after the row (B#P2-7). Only present
+   * when true, so a plain row stays byte-identical to what it was before.
+   */
+  oldNoNewline?: boolean;
+  /** The post-image's last line has no trailing newline. */
+  newNoNewline?: boolean;
 }
 
 export interface DiffHunk {
@@ -50,8 +58,10 @@ function toInt(value: string | undefined, fallback: number): number {
  *
  * Everything before the first `@@` header is discarded, which is exactly what
  * `diff --git` / `index` / `---` / `+++` noise is. A `\ No newline at end of
- * file` marker carries no content, so it is dropped. A patch with no hunks — a
- * binary file, a mode change, or an empty patch — yields `[]`.
+ * file` marker attaches to the row above it (`oldNoNewline` for a `-` row,
+ * `newNoNewline` for a `+` row, both for a context row) instead of being
+ * dropped, so the UI can say which side lost its trailing newline. A patch with
+ * no hunks — a binary file, a mode change, or an empty patch — yields `[]`.
  *
  * The header's declared old/new counts are the authoritative hunk boundary, so
  * a removed line whose content starts with `--` is never mistaken for a `---`
@@ -65,6 +75,16 @@ export function parseUnifiedPatch(patch: string): DiffHunk[] {
   let newLine = 0;
   let oldLeft = 0;
   let newLeft = 0;
+
+  const markNoNewline = (row: DiffRow | undefined): void => {
+    if (row === undefined) return;
+    if (row.kind === "del") row.oldNoNewline = true;
+    else if (row.kind === "add") row.newNoNewline = true;
+    else {
+      row.oldNoNewline = true;
+      row.newNoNewline = true;
+    }
+  };
 
   for (const line of patch.split("\n")) {
     const header = HUNK_HEADER.exec(line);
@@ -84,7 +104,10 @@ export function parseUnifiedPatch(patch: string): DiffHunk[] {
     }
 
     if (current === null) continue;
-    if (line === NO_NEWLINE) continue;
+    if (line === NO_NEWLINE) {
+      markNoNewline(current.rows.at(-1));
+      continue;
+    }
     if (oldLeft <= 0 && newLeft <= 0) {
       current = null;
       continue;

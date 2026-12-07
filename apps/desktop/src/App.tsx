@@ -13,6 +13,7 @@ import { NewThreadDialog } from "./features/sidebar/NewThreadDialog";
 import { ProjectSettingsDialog } from "./features/sidebar/ProjectSettingsDialog";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { ThreadView } from "./features/thread/ThreadView";
+import type { ComposerDrafts } from "./features/thread/composer/drafts";
 import { WorkbenchEmptyState } from "./features/thread/WorkbenchEmptyState";
 import { useWorkbenchActions } from "./features/workbench/useWorkbenchActions";
 import { useWorkbenchSession } from "./features/workbench/useWorkbenchSession";
@@ -54,9 +55,14 @@ export function App({
 
   const session = useWorkbenchSession(api, ws);
   const actions = useWorkbenchActions(session, api, ws, bridge);
-  const panes = usePaneSizes();
 
+  // Owned HERE, above `ThreadView`: a Thread whose detail is still loading
+  // unmounts the Composer, and drafts must survive that (B#7).
+  const [composerDrafts, setComposerDrafts] = useState<ComposerDrafts>({});
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  // The Inspector competes with the Timeline for width, so the pane store needs
+  // to know whether it is open to keep the center pane usable (B#P2-6).
+  const panes = usePaneSizes({ inspectorOpen });
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -138,6 +144,12 @@ export function App({
             onRetry={() => void session.loadSnapshot()}
           />
         )}
+        {session.detailError !== null && (
+          <LoadErrorBanner
+            message={session.detailError}
+            onRetry={() => void session.retryDetail()}
+          />
+        )}
 
         {selectedThread !== null && selectedDetail !== null ? (
           <ThreadView
@@ -148,6 +160,8 @@ export function App({
             terminalOpen={terminalOpen}
             onToggleInspector={() => setInspectorOpen((value) => !value)}
             onToggleTerminal={() => setTerminalOpen((value) => !value)}
+            composerDrafts={composerDrafts}
+            onComposerDraftsChange={setComposerDrafts}
             onSend={actions.send}
             onInterrupt={actions.interrupt}
             onAccept={actions.accept}
@@ -170,7 +184,9 @@ export function App({
               ws={ws}
               status={session.status}
               height={panes.terminalHeight}
-              onResize={panes.setTerminalHeight}
+              // A drag is reported as an incremental delta, so the pane store's
+              // functional update accumulates every pointer move (B#P2-5).
+              onResizeBy={(delta) => panes.nudge("terminalHeight", delta)}
               onClose={() => setTerminalOpen(false)}
             />
           </Suspense>
@@ -185,6 +201,7 @@ export function App({
             onDrag={(delta) => panes.nudge("inspectorWidth", -delta)}
           />
           <InspectorPanel
+            key={selectedThread.id}
             api={api}
             bridge={bridge}
             thread={selectedThread}
@@ -220,7 +237,7 @@ export function App({
         onOpenChange={(open) => {
           if (!open) setNewThreadProjectId(null);
         }}
-        onSubmit={(input) => void actions.createThread(input)}
+        onCreate={actions.createThread}
       />
 
       <ProjectSettingsDialog

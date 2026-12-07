@@ -8,6 +8,11 @@ import { cn } from "../../lib/cn";
  * simply adds the delta to its own clamped size — no coordinate bookkeeping and
  * no layout thrash during the drag. `axis: "x"` is a vertical bar that resizes a
  * width; `axis: "y"` is a horizontal bar that resizes a height.
+ *
+ * The pointer listeners are bound once per drag, so the callback is read from a
+ * ref: a handler re-created by a parent render (a new closure over a fresh
+ * height) must take effect immediately instead of being frozen at pointerdown
+ * (B#P2-5).
  */
 export interface ResizeHandleProps {
   axis: "x" | "y";
@@ -20,6 +25,9 @@ export interface ResizeHandleProps {
 export function ResizeHandle({ axis, onDrag, label, className }: ResizeHandleProps) {
   const [dragging, setDragging] = useState(false);
   const last = useRef(0);
+  // Always the newest handler, even mid-drag.
+  const onDragRef = useRef(onDrag);
+  onDragRef.current = onDrag;
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     // Prevent the drag from selecting text across the whole window.
@@ -31,7 +39,7 @@ export function ResizeHandle({ axis, onDrag, label, className }: ResizeHandlePro
       const current = axis === "x" ? moveEvent.clientX : moveEvent.clientY;
       const delta = current - last.current;
       last.current = current;
-      if (delta !== 0) onDrag(delta);
+      if (delta !== 0) onDragRef.current(delta);
     };
     const up = () => {
       setDragging(false);

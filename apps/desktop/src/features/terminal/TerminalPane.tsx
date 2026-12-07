@@ -10,6 +10,11 @@ import type { KuroWsClient, RealtimeConnectionStatus } from "../../client/wsClie
  * already authenticated it, so opening a PTY needs no second handshake. Each tab
  * owns its own `Terminal` + `FitAddon`; switching tabs only toggles visibility,
  * so scrollback and a long-running command survive a tab switch untouched.
+ *
+ * Two rules keep the PTY honest (B#11): `terminal.open` is only ever sent while
+ * the socket is `connected`, and it is sent at most once per connection — a
+ * replaced socket gets a fresh pane from the drawer's generation bump instead of
+ * a second open on a dead connection.
  */
 export interface TerminalPaneProps {
   terminalId: string;
@@ -18,7 +23,9 @@ export interface TerminalPaneProps {
   status: RealtimeConnectionStatus;
   /** A hidden pane still exists; it just is not measured or focused. */
   active: boolean;
-  onShell(shell: string | null): void;
+  /** The PTY answered `terminal.opened`; the tab is finally usable. */
+  onReady(shell: string | null): void;
+  /** `exitCode` is `null` when the shell died without reporting one. */
   onExit(exitCode: number | null): void;
 }
 
@@ -43,18 +50,21 @@ export function TerminalPane({
   ws,
   status,
   active,
-  onShell,
+  onReady,
   onExit,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fitRef = useRef<((sendResize: boolean) => void) | null>(null);
+  const terminalRef = useRef<Terminal | null>(null);
+  /** The PTY was opened at least once, so it must be closed on unmount. */
+  const openedRef = useRef(false);
 
   // Live values are read through refs so a status or callback change never
   // tears the PTY down (that is exactly what the Restart button is for).
   const statusRef = useRef(status);
   statusRef.current = status;
-  const shellRef = useRef(onShell);
-  shellRef.current = onShell;
+  const readyRef = useRef(onReady);
+  readyRef.current = onReady;
   const exitRef = useRef(onExit);
   exitRef.current = onExit;
 
@@ -75,8 +85,7 @@ export function TerminalPane({
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(container);
-    shellRef.current(null);
-    exitRef.current(null);
+    terminalRef.current = terminal;
 
     const size = () => ({
       cols: Math.max(1, terminal.cols),
@@ -105,7 +114,7 @@ export function TerminalPane({
     const offTerminal = ws.onTerminalFrame((frame) => {
       if (frame.terminalId !== terminalId) return;
       if (frame.type === "terminal.output") terminal.write(frame.data);
-      if (frame.type === "terminal.opened") shellRef.current(frame.shell);
+      if (frame.type === "terminal.opened") readyRef.current(frame.shell);
       if (frame.type === "terminal.exited") exitRef.current(frame.exitCode);
     });
 
@@ -119,21 +128,37 @@ export function TerminalPane({
     });
     observer.observe(container);
 
-    if (statusRef.current === "connected") {
-      const { cols, rows } = size();
-      ws.openTerminal(terminalId, threadId, cols, rows);
-    }
-
     return () => {
       observer.disconnect();
       if (frame !== 0) cancelAnimationFrame(frame);
       offTerminal();
       dataDisposable.dispose();
       fitRef.current = null;
-      if (statusRef.current === "connected") ws.closeTerminal(terminalId);
+      terminalRef.current = null;
+      const wasOpen = openedRef.current;
+      openedRef.current = false;
+      if (wasOpen && statusRef.current === "connected") ws.closeTerminal(terminalId);
       terminal.dispose();
     };
   }, [ws, threadId, terminalId]);
+
+  // `terminal.open` is only legal on a live socket, and only once per socket.
+  const openedOnConnection = useRef<number | null>(null);
+  useEffect(() => {
+    if (status !== "connected") return;
+    const connectionId = ws.connectionId;
+    if (openedOnConnection.current === connectionId) return;
+    const terminal = terminalRef.current;
+    if (terminal === null) return;
+    openedOnConnection.current = connectionId;
+    openedRef.current = true;
+    ws.openTerminal(
+      terminalId,
+      threadId,
+      Math.max(1, terminal.cols),
+      Math.max(1, terminal.rows),
+    );
+  }, [status, ws, terminalId, threadId]);
 
   // Becoming visible again means the pane finally has a size to fit into.
   useEffect(() => {

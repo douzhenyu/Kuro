@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { cn } from "../../lib/cn";
 import {
@@ -100,15 +100,19 @@ function CodeBlock({
     [],
   );
 
-  const copy = () => {
+  const copy = async () => {
+    const clipboard = navigator.clipboard;
+    if (clipboard === undefined) return;
     try {
-      void navigator.clipboard?.writeText(code);
-      setCopied(true);
-      if (timer.current !== null) clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), 1_500);
+      // Only a resolved write means the snippet is really on the clipboard.
+      await clipboard.writeText(code);
     } catch {
-      // A non-secure context has no clipboard; the snippet stays selectable.
+      // A non-secure context or a denied permission: the text stays selectable.
+      return;
     }
+    setCopied(true);
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1_500);
   };
 
   return (
@@ -119,7 +123,7 @@ function CodeBlock({
         </span>
         <button
           type="button"
-          onClick={copy}
+          onClick={() => void copy()}
           aria-label="Copy code"
           title="Copy code"
           className={cn(
@@ -187,11 +191,19 @@ function Block({ block, cursor = false }: { block: MarkdownBlock; cursor?: boole
   }
 }
 
-export function MarkdownText({ text, cursor = false, className }: MarkdownTextProps) {
+export const MarkdownText = memo(function MarkdownText({
+  text,
+  cursor = false,
+  className,
+}: MarkdownTextProps) {
+  // B#P2-8: a sibling re-render must never reparse unchanged timeline text.
+  const blocks = useMemo(
+    () => (text.length === 0 ? [] : parseMarkdownBlocks(text)),
+    [text],
+  );
   if (text.length === 0) {
     return cursor === true ? <p className="text-[12.5px]">{CURSOR}</p> : null;
   }
-  const blocks = parseMarkdownBlocks(text);
   return (
     <div className={cn("space-y-1.5", className)}>
       {blocks.map((block, index) => (
@@ -203,4 +215,4 @@ export function MarkdownText({ text, cursor = false, className }: MarkdownTextPr
       ))}
     </div>
   );
-}
+});

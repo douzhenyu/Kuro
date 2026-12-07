@@ -50,14 +50,46 @@ test("file headers are skipped and each hunk starts at its own line numbers", ()
   assert.deepEqual(second.rows, [
     { kind: "ctx", oldLine: 10, newLine: 10, text: "ctx" },
     { kind: "add", oldLine: null, newLine: 11, text: "added" },
-    { kind: "ctx", oldLine: 11, newLine: 12, text: "end" },
+    // The marker at the end of the patch belongs to this last line, on both
+    // sides: the file simply has no trailing newline.
+    {
+      kind: "ctx",
+      oldLine: 11,
+      newLine: 12,
+      text: "end",
+      oldNoNewline: true,
+      newNoNewline: true,
+    },
   ]);
 });
 
-test('"\\ No newline at end of file" is dropped rather than read as a row', () => {
+test('"\\ No newline at end of file" is a flag, never a row of its own', () => {
   const hunks = parseUnifiedPatch(PATCH);
   const texts = hunks.flatMap((hunk) => hunk.rows.map((row) => row.text));
   assert.ok(!texts.some((text) => text.includes("No newline")));
+});
+
+test("a no-newline marker is preserved on the side it follows", () => {
+  const patch = [
+    "@@ -1,2 +1,2 @@",
+    "-old tail",
+    "\\ No newline at end of file",
+    "+new tail",
+    "\\ No newline at end of file",
+  ].join("\n");
+  const [hunk] = parseUnifiedPatch(patch);
+  assert.ok(hunk !== undefined);
+  assert.deepEqual(hunk.rows, [
+    { kind: "del", oldLine: 1, newLine: null, text: "old tail", oldNoNewline: true },
+    { kind: "add", oldLine: null, newLine: 1, text: "new tail", newNoNewline: true },
+  ]);
+
+  // The flags travel with the rows into the Split pairing, one side each.
+  const [row] = toSplitRows(hunk);
+  assert.equal(row?.left?.oldNoNewline, true);
+  assert.equal(row?.left?.newNoNewline, undefined);
+  assert.equal(row?.right?.newNoNewline, true);
+  assert.equal(row?.right?.oldNoNewline, undefined);
 });
 
 test("a removed line whose content starts with -- is not a file header", () => {
