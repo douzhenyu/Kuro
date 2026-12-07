@@ -90,7 +90,7 @@ Project (1) ──< Thread (N) ──< Turn (N) ──< TimelineItem (N)
 | `assistant_text` | Agent 流式/最终回复文本 | `text`, `streaming`, `harnessId`, `model` |
 | `tool_call` | 读文件、改文件、搜索、执行命令 | `tool`, `label`, `status ("running" \| "done" \| "error")`, `detail?` |
 | `permission` | 行内权限审批请求及决策结果 | `requestId`, `actionKind`, `action`, `reason`, `state ("pending" \| "allowed" \| "denied" \| "expired")` |
-| `subtask` | 线程内 `delegate` 派生的子 Agent 卡片 | `subtaskId`, `agentLabel`, `harnessId`, `objective`, `state`, `summary?`, `commit?` |
+| `subtask` | 线程内 `delegate` 派生的子 Agent 卡片 | `subtaskId`, `agentLabel`, `harnessId`, `objective`, `state`, `summary?`, `commit?`, `error?`, `batchId?`, `writeScope?`, `artifacts?`, `decisions?`, `verification?` |
 | `checkpoint` | Turn 结束后的可回退代码快照标记 | `checkpointId`, `turnId`, `baseCommit`, `headCommit`, `filesChanged` |
 | `system_note` | 打断提示、Harness 切换 Handoff、错误说明 | `level ("info" \| "warn" \| "error")`, `message` |
 
@@ -141,8 +141,8 @@ apps/daemon/src/
 │   ├── runAgent.ts              # 唯一执行原语：签发 Scoped Token、注入 KURO_* 与 MCP、拉起 Harness
 │   ├── turnRunner.ts            # 单线程状态机：串行化 Turn、Interrupt、排队追问、Resume/Handoff、自动 Checkpoint
 │   ├── permissionGate.ts        # 运行时权限闸门：自动放行规则 + SQLite 持久化 + Promise 挂起等待决策
-│   ├── delegator.ts             # 线程内 delegate 委派：幂等键、并发池、shared/sub-worktree 隔离与串行合并
-│   └── contextBuilder.ts        # 轻量上下文拼装（项目 AGENTS.md + Thread 摘要 + 最近 N 轮 + Handoff 包）
+│   ├── delegator.ts             # 线程内 delegate 委派：幂等键、并发池、sub-worktree 并行执行后串行合并、按 batch / 单 subtask 取消
+│   └── contextBuilder.ts        # 轻量上下文拼装（项目 AGENTS.md + Handoff 摘要：更早轮次/子任务结论/变更文件 + 最近 N 轮）
 │
 ├── transport/                   # ⑤ 薄协议投影层（不含业务状态）
 │   ├── http/
@@ -214,7 +214,8 @@ transport ──▶ runtime ──▶ workspace ──▶ kernel ──▶ @kuro
   - `GET /api/threads?projectId=...` / `POST /api/threads` / `GET /api/threads/:id`（返回 Thread + TimelineItems + PendingPermissions + Checkpoints）/ `DELETE /api/threads/:id`
   - `PATCH /api/threads/:id/config`（随时切换 Harness / 模型 / 权限模式）
   - `POST /api/threads/:id/messages`（发送消息；若正在运行则按 `mode: "queue" | "interrupt"` 处理）
-  - `POST /api/threads/:id/interrupt`（立即优雅中断当前 Turn）
+  - `POST /api/threads/:id/interrupt`（立即优雅中断当前 Turn 与 delegated 子任务；被中断的 batch 不再唤醒 follow-up Turn）
+  - `POST /api/threads/:id/subtasks/:subtaskId/cancel`（只取消一条 `delegate` 子任务，幂等，已进入终态则原样返回）
   - `POST /api/threads/:id/accept`（Worktree 交付：`merge` / `keep_branch` / `pr_handoff`，需 Control Token）
 - **代码工作区（Diff / Checkpoint）**：
   - `GET /api/threads/:id/diff`（变更文件列表 + 逐文件 Unified Diff + ahead/behind）

@@ -568,6 +568,50 @@ export class ThreadStore {
       .filter((turn) => turn.content.trim().length > 0);
   }
 
+  /**
+   * The turns strictly OLDER than the `recentLimit` tail, oldest first.
+   *
+   * `recentContextTurns` carries the newest turns verbatim; everything before
+   * that window is compacted into the handoff summary instead of being re-sent,
+   * so the two reads must not overlap. The SQL window (`OFFSET recentLimit`)
+   * makes that separation exact and cheap: no row outside the window is even
+   * materialized beyond the `maxOlder` cap.
+   */
+  olderContextTurns(
+    threadId: string,
+    recentLimit: number,
+    beforeSeq?: number,
+    maxOlder = 12,
+  ): ContextTurn[] {
+    const offset = Math.max(0, Math.trunc(recentLimit));
+    const bounded = Math.max(0, Math.trunc(maxOlder));
+    if (bounded === 0) return [];
+    const rows =
+      beforeSeq === undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM timeline_items
+                WHERE thread_id = ? AND kind IN ('user_message', 'assistant_text')
+                ORDER BY seq DESC LIMIT ? OFFSET ?`,
+            )
+            .all(threadId, bounded, offset) as unknown as TimelineRow[])
+        : (this.db
+            .prepare(
+              `SELECT * FROM timeline_items
+                WHERE thread_id = ? AND kind IN ('user_message', 'assistant_text') AND seq < ?
+                ORDER BY seq DESC LIMIT ? OFFSET ?`,
+            )
+            .all(threadId, beforeSeq, bounded, offset) as unknown as TimelineRow[]);
+    return rows
+      .map(toItem)
+      .reverse()
+      .map((item) => ({
+        role: item.kind === "user_message" ? ("user" as const) : ("assistant" as const),
+        content: textOf(item.payload),
+      }))
+      .filter((turn) => turn.content.trim().length > 0);
+  }
+
   private requireItem(id: string): TimelineItemRecord {
     const item = this.getItem(id);
     if (item === null) {

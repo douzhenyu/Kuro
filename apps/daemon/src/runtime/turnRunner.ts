@@ -7,8 +7,10 @@ import {
   type CheckpointRecord,
   type ControlToolName,
   type CreateThreadInput,
+  type HandoffSubtaskBrief,
   type HarnessStreamEvent,
   type PermissionRequestView,
+  type SubtaskRecord,
   type ThreadDetail,
   type ThreadRecord,
   type ThreadState,
@@ -200,7 +202,9 @@ export class TurnRunner {
   /**
    * Reconfigures one Thread. A Harness switch clears the native session handle
    * (so the next Turn cannot resume a session the new Harness never had) and
-   * leaves a `system_note` explaining the handoff.
+   * leaves a `system_note` explaining the handoff — but only when there IS
+   * something to hand off: a Thread that never ran a Turn has no context to
+   * carry, and a note claiming otherwise would be noise in its timeline.
    */
   updateThreadConfig(
     threadId: string,
@@ -229,7 +233,7 @@ export class TurnRunner {
       ...(switched ? { nativeSessionId: null } : {}),
     });
 
-    if (switched) {
+    if (switched && this.deps.threads.listTurns(threadId).length > 0) {
       const note = this.deps.threads.appendItem({
         threadId,
         turnId: null,
@@ -290,8 +294,37 @@ export class TurnRunner {
 
   interruptThread(threadId: string): ThreadRecord {
     this.deps.threads.requireThread(threadId);
+    const hadActiveTurn = this.activeTurns.has(threadId);
     this.abortActiveTurn(threadId);
+    // A `delegate` batch keeps the Thread `running` with no Turn of its own: it
+    // must be stopped here, and it must never wake the Thread afterwards.
+    const cancelled = this.deps.delegator.cancelForThread(threadId);
+
+    if (!hadActiveTurn && cancelled > 0) {
+      const current = this.deps.threads.requireThread(threadId);
+      if (current.state === "running") {
+        this.appendNote(threadId, null, "info", "Delegated subtasks interrupted");
+        const updated = this.deps.threads.updateThread(threadId, {
+          state: "idle",
+          waitingReason: null,
+          waitingPrompt: null,
+        });
+        this.deps.eventLog.append(threadId, "thread.updated", { thread: updated });
+        return updated;
+      }
+    }
     return this.deps.threads.requireThread(threadId);
+  }
+
+  /**
+   * Cancels ONE sub-task of this Thread (`POST .../subtasks/:id/cancel`).
+   *
+   * The Thread is verified first so a subtask id can never be addressed through
+   * a Thread it does not belong to.
+   */
+  cancelSubtask(threadId: string, subtaskId: string): SubtaskRecord {
+    this.deps.threads.requireThread(threadId);
+    return this.deps.delegator.cancelSubtask(threadId, subtaskId);
   }
 
   /** Delivers a worktree Thread's branch to the Project checkout. */
@@ -599,11 +632,30 @@ export class TurnRunner {
         RECENT_CONTEXT_TURNS,
         job.requestSeq,
       );
+      // Everything OLDER than the verbatim tail is compacted into the handoff
+      // summary instead of being re-sent, so a long Thread keeps its continuity
+      // without spending the whole prompt on history.
+      const olderTurns = this.deps.threads.olderContextTurns(
+        threadId,
+        RECENT_CONTEXT_TURNS,
+        job.requestSeq,
+      );
+      const subtasks = this.deps.threads
+        .listSubtasks(threadId)
+        .map(toHandoffSubtaskBrief);
+      const harnessSwitched =
+        previousHarnessId !== null && previousHarnessId !== thread.harnessId;
+      const changedFiles = harnessSwitched
+        ? await this.changedFilesFor(cwd, thread.baseCommit)
+        : [];
 
       const assembled = await assembleTurnContext({
         projectPath: project.path,
         thread,
         recentTurns,
+        olderTurns,
+        subtasks,
+        changedFiles,
         currentRequest: job.userPrompt,
         previousHarnessId,
       });
@@ -611,12 +663,23 @@ export class TurnRunner {
       result = await this.runTurn(thread, turn.id, cwd, assembled.built.prompt, controller.signal);
 
       if (result.resumeFailed && assembled.mode === "native_resume") {
+        // The Harness lost the session it was asked to resume. The human must
+        // see why the next prompt is a full handoff, not another bare request.
+        this.appendNote(
+          threadId,
+          turn.id,
+          "info",
+          `Native session resume failed on ${thread.harnessId}; handed off context to a fresh session`,
+        );
         this.deps.threads.updateThread(threadId, { nativeSessionId: null });
         const retryThread = this.deps.threads.requireThread(threadId);
         const retried = await assembleTurnContext({
           projectPath: project.path,
           thread: retryThread,
           recentTurns,
+          olderTurns,
+          subtasks,
+          changedFiles: await this.changedFilesFor(cwd, thread.baseCommit),
           currentRequest: job.userPrompt,
           previousHarnessId,
           forceHandoffReason:
@@ -866,6 +929,22 @@ export class TurnRunner {
     });
   }
 
+  /**
+   * The checkout-relative paths the Thread's workspace currently modifies.
+   *
+   * A handoff needs it because a new Harness session inherits the repository as
+   * it is NOW: a file edited by an earlier Turn (committed or not) is invisible
+   * to the transcript alone.
+   */
+  private async changedFilesFor(
+    cwd: string,
+    baseCommit: string | null,
+  ): Promise<string[]> {
+    return computeWorkspaceDiff({ cwd, baseCommit })
+      .then((diff) => diff.files.map((file) => file.path))
+      .catch(() => []);
+  }
+
   private async nextThreadState(
     thread: ThreadRecord,
     baseCommit: string | null,
@@ -929,6 +1008,19 @@ export class TurnRunner {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The compact view of one stored Subtask a handoff summary carries. */
+function toHandoffSubtaskBrief(subtask: SubtaskRecord): HandoffSubtaskBrief {
+  return {
+    agentLabel: subtask.agentLabel,
+    harnessId: subtask.harnessId,
+    state: subtask.state,
+    summary: subtask.outcome?.summary ?? null,
+    artifacts: subtask.outcome?.artifacts ?? [],
+    decisions: subtask.outcome?.decisions ?? [],
+    error: subtask.error,
+  };
 }
 
 /** Re-exported so callers can render a missing Thread without importing core. */

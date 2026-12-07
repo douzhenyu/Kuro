@@ -2,9 +2,11 @@ import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   HARNESS_CAPABILITY_MATRIX,
+  buildHandoffSummary,
   buildTurnContext,
   type BuiltTurnContext,
   type ContextTurn,
+  type HandoffSubtaskBrief,
   type HarnessId,
   type ThreadRecord,
 } from "@kuro/core";
@@ -64,6 +66,16 @@ export interface AssembleTurnContextInput {
   thread: ThreadRecord;
   /** The Thread's bounded turn tail, oldest first. */
   recentTurns: readonly ContextTurn[];
+  /**
+   * Canonical turns OLDER than `recentTurns`, oldest first. A handoff compacts
+   * them instead of re-sending them, so continuity survives a long Thread
+   * without spending the whole prompt on it.
+   */
+  olderTurns?: readonly ContextTurn[];
+  /** Subtasks this Thread already delegated, so a fresh session knows them. */
+  subtasks?: readonly HandoffSubtaskBrief[];
+  /** Checkout-relative paths the Thread's workspace currently modifies. */
+  changedFiles?: readonly string[];
   currentRequest: string;
   /** The Harness that executed the previous Turn, or `null` for a first Turn. */
   previousHarnessId: HarnessId | null;
@@ -114,11 +126,29 @@ export async function assembleTurnContext(
   }
 
   const projectInstructions = await readProjectInstructions(input.projectPath);
+
+  // A brand-new session cannot resume anything, so BOTH handoff and fresh carry
+  // the compacted continuity block. `native_resume` never does: the Harness
+  // session already holds every token, and re-sending it would defeat its cache.
+  const hasHandoffDetail =
+    (input.olderTurns?.length ?? 0) > 0 ||
+    (input.subtasks?.length ?? 0) > 0 ||
+    (input.changedFiles?.length ?? 0) > 0;
+  const threadSummary =
+    mode === "handoff" || (mode === "fresh" && hasHandoffDetail)
+      ? buildHandoffSummary({
+          olderTurns: input.olderTurns ?? [],
+          subtasks: input.subtasks ?? [],
+          changedFiles: input.changedFiles ?? [],
+        })
+      : null;
+
   const built = buildTurnContext({
     mode,
     currentRequest: input.currentRequest,
     recentTurns: input.recentTurns,
     projectInstructions,
+    ...(threadSummary !== null ? { threadSummary } : {}),
     ...(input.agentRole !== undefined ? { agentRole: input.agentRole } : {}),
     ...(input.agentInstructions !== undefined
       ? { agentInstructions: input.agentInstructions }

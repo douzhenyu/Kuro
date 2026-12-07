@@ -66,6 +66,15 @@ export function registerThreadRoutes(app: Hono, deps: TransportDeps): void {
     return c.json({ thread });
   });
 
+  // Cancels ONE `delegate` sub-task without touching the rest of its batch.
+  app.post("/api/threads/:threadId/subtasks/:subtaskId/cancel", (c) => {
+    const subtask = deps.turnRunner.cancelSubtask(
+      c.req.param("threadId"),
+      c.req.param("subtaskId"),
+    );
+    return c.json({ subtask });
+  });
+
   app.post("/api/threads/:threadId/accept", async (c) => {
     const unauthorized = requireControlToken(c, deps.controlToken);
     if (unauthorized !== null) return unauthorized;

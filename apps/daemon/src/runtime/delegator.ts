@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import {
   HARNESS_CAPABILITY_MATRIX,
+  DomainError,
   parseSubtaskOutcome,
   type AgentPermissionMode,
   type DelegateInput,
   type ProjectRecord,
+  type SubtaskOutcome,
   type SubtaskRecord,
+  type SubtaskState,
   type SubtaskTimelinePayload,
   type ThreadRecord,
   type TimelineItemRecord,
@@ -31,9 +34,13 @@ import { runAgent, type RunAgentDeps } from "./runAgent.ts";
  * Thread with a new Turn once every sub-task settled.
  *
  * Isolation: when at least two sub-tasks can write, each gets its own
- * sub-worktree derived from the Thread's base commit, and their branches are
- * merged back into the Thread branch SERIALLY (Git cannot merge two branches
- * into one checkout at once).
+ * sub-worktree derived from the Thread checkout's CURRENT head commit, and their
+ * branches are merged back into the Thread branch SERIALLY (Git cannot merge two
+ * branches into one checkout at once). Parallel workers therefore only ever
+ * touch their own checkout; the single-writer rule belongs to the merge step.
+ *
+ * Cancellation is per BATCH and per SUBTASK, never per Thread: interrupting a
+ * Thread must not poison the next `delegate` call on it.
  */
 
 /** The immediate answer to one `delegate` call. */
@@ -65,7 +72,38 @@ interface QueuedSubtask {
   itemId: string;
 }
 
+/** A disposable sub-checkout one worker owns until its change is merged back. */
+interface SubWorktreeHandle {
+  worktreePath: string;
+  branch: string;
+}
+
+/**
+ * What one parallel worker left behind.
+ *
+ * A non-`null` `subWorktree` means the worker finished its own work and committed
+ * it into its own checkout, and a merge into the Thread checkout is still OWED.
+ * That debt is settled by {@link Delegator.mergeSettled}, one merge at a time.
+ */
+interface WorkerSettlement {
+  entry: QueuedSubtask;
+  subtask: SubtaskRecord;
+  subWorktree: SubWorktreeHandle | null;
+  commit: string | null;
+  outcome: SubtaskOutcome | null;
+}
+
 const DEFAULT_CONCURRENCY = 4;
+
+const CANCELLED_BEFORE_START =
+  "The sub-task was cancelled before it started";
+const CANCELLED_WHILE_RUNNING = "The sub-task was cancelled while it was running";
+
+const TERMINAL_SUBTASK_STATES: ReadonlySet<SubtaskState> = new Set([
+  "done",
+  "failed",
+  "cancelled",
+]);
 
 export class Delegator {
   private readonly deps: DelegatorDeps;
@@ -74,7 +112,12 @@ export class Delegator {
   private readonly concurrency: number;
   private readonly inflight = new Set<Promise<void>>();
   private readonly controllers = new Map<string, AbortController>();
-  private readonly cancelledThreads = new Set<string>();
+  /** Batches currently in flight, per Thread, so a cancel is batch-scoped. */
+  private readonly activeBatchesByThread = new Map<string, Set<string>>();
+  private readonly cancelledBatches = new Set<string>();
+  private readonly cancelledSubtasks = new Set<string>();
+  /** Queued entries of live batches, so a cancel can settle a card directly. */
+  private readonly entries = new Map<string, QueuedSubtask>();
 
   constructor(deps: DelegatorDeps) {
     this.deps = deps;
@@ -129,20 +172,19 @@ export class Delegator {
       if (record === undefined) continue;
       const permissionMode = task.permissionMode ?? thread.permissionMode;
       const item = this.appendSubtaskItem(record, permissionMode);
-      queued.push({
+      const entry: QueuedSubtask = {
         record,
         permissionMode,
         writeScope: task.writeScope ?? [],
         runVerify: task.runVerify ?? false,
         itemId: item.id,
-      });
-      this.deps.eventLog.append(thread.id, "subtask.updated", {
-        subtaskId: record.id,
-        batchId,
-        state: record.state,
-        agentLabel: record.agentLabel,
-      });
+      };
+      queued.push(entry);
+      this.entries.set(record.id, entry);
+      this.emitSubtaskUpdated(record);
     }
+
+    this.registerBatch(thread.id, batchId);
 
     this.deps.threads.updateThread(thread.id, { state: "running" });
     this.emitThreadUpdated(thread.id);
@@ -161,13 +203,57 @@ export class Delegator {
     };
   }
 
-  /** Aborts every sub-task of one Thread (a deleted or interrupted Thread). */
-  cancelForThread(threadId: string): void {
-    this.cancelledThreads.add(threadId);
+  /**
+   * Cancels every ACTIVE batch of one Thread plus any sub-task still queued or
+   * running, and returns how many batches/sub-tasks it stopped.
+   *
+   * Nothing about the Thread is remembered afterwards: the next `delegate` call
+   * opens a fresh `batchId` and runs completely normally.
+   */
+  cancelForThread(threadId: string): number {
+    let cancelled = 0;
+    for (const batchId of this.activeBatchesByThread.get(threadId) ?? []) {
+      this.cancelledBatches.add(batchId);
+      cancelled += 1;
+    }
     for (const subtask of this.deps.threads.listSubtasks(threadId)) {
       if (subtask.state !== "queued" && subtask.state !== "running") continue;
+      this.cancelledSubtasks.add(subtask.id);
       this.controllers.get(subtask.id)?.abort();
+      cancelled += 1;
     }
+    return cancelled;
+  }
+
+  /**
+   * Cancels exactly ONE sub-task of one Thread and returns its settled record.
+   *
+   * A sub-task that already reached a terminal state is returned unchanged, so
+   * the call is idempotent. A queued or running one is settled as `cancelled`
+   * immediately — its DB row, its Timeline card, and its realtime event all say
+   * so at once — and its `AbortController` wakes a running `runAgent` so the
+   * worker reclaims its own sub-worktree.
+   */
+  cancelSubtask(threadId: string, subtaskId: string): SubtaskRecord {
+    const subtask = this.deps.threads.getSubtask(subtaskId);
+    if (subtask === null || subtask.threadId !== threadId) {
+      throw new DomainError(
+        404,
+        "subtask_not_found",
+        `Subtask not found: ${subtaskId}`,
+      );
+    }
+    if (TERMINAL_SUBTASK_STATES.has(subtask.state)) return subtask;
+
+    const reason =
+      subtask.state === "queued" ? CANCELLED_BEFORE_START : CANCELLED_WHILE_RUNNING;
+    this.cancelledSubtasks.add(subtask.id);
+    this.controllers.get(subtask.id)?.abort();
+    return this.finishSubtask(subtask, {
+      state: "cancelled",
+      outcome: null,
+      error: reason,
+    });
   }
 
   /** Awaits every batch currently running. */
@@ -183,35 +269,166 @@ export class Delegator {
     this.controllers.clear();
   }
 
+  /* --------------------------------------------------------------- Batches */
+
   private async runBatch(
     thread: ThreadRecord,
     project: ProjectRecord,
     batchId: string,
     queued: readonly QueuedSubtask[],
   ): Promise<void> {
+    try {
+      const threadPath = thread.worktreePath;
+      const writable = queued.filter((entry) => this.isWritable(entry)).length;
+      const useSubWorktrees = threadPath !== null && writable >= 2;
+      // Sub-worktrees MUST branch from what the Thread checkout holds right now,
+      // including edits the previous Turns left uncommitted, or a sub-agent
+      // would silently work on a stale tree.
+      const baseCommit = useSubWorktrees
+        ? await this.preDelegateBaseCommit(thread, project, batchId)
+        : (thread.baseCommit ?? (await gitHead(project.path).catch(() => null)));
+
+      let settled: SubtaskRecord[] = [];
+      if (useSubWorktrees) {
+        const settlements = await runWithConcurrency(
+          queued,
+          this.concurrency,
+          (entry) =>
+            this.runOne(thread, project, batchId, entry, {
+              useSubWorktrees: this.isWritable(entry),
+              ...(baseCommit !== null ? { baseCommit } : {}),
+            }),
+        );
+        settled = await this.mergeSettled(thread, settlements);
+      } else {
+        // One checkout, one writer: the Thread's own directory is serialized.
+        for (const entry of queued) {
+          const settlement = await this.runOne(thread, project, batchId, entry, {
+            useSubWorktrees: false,
+            ...(baseCommit !== null ? { baseCommit } : {}),
+          });
+          settled.push(settlement.subtask);
+        }
+      }
+
+      // A cancelled batch owes the Thread nothing: waking it would run a phantom
+      // follow-up Turn for work the human just interrupted.
+      if (this.cancelledBatches.has(batchId)) return;
+      if (
+        settled.length > 0 &&
+        settled.every((subtask) => subtask.state === "cancelled")
+      ) {
+        return;
+      }
+
+      const done = settled.filter((subtask) => subtask.state === "done").length;
+      this.deps.onBatchComplete?.(
+        thread.id,
+        summarizeBatch(batchId, settled, done),
+      );
+    } finally {
+      this.endBatch(thread.id, batchId, queued);
+    }
+  }
+
+  /**
+   * The commit writable sub-worktrees branch from: the Thread checkout's CURRENT
+   * head, after snapshotting anything earlier Turns left uncommitted.
+   */
+  private async preDelegateBaseCommit(
+    thread: ThreadRecord,
+    project: ProjectRecord,
+    batchId: string,
+  ): Promise<string | null> {
     const threadPath = thread.worktreePath;
-    const writable = queued.filter((entry) => this.isWritable(entry)).length;
-    const useSubWorktrees = threadPath !== null && writable >= 2;
-    const baseCommit = thread.baseCommit ?? (await gitHead(project.path));
+    if (threadPath !== null) {
+      await this.deps.worktrees
+        .checkpointCommit(threadPath, `chore(kuro): pre-delegate snapshot ${batchId}`)
+        .catch(() => null);
+    }
+    return (
+      (threadPath !== null ? await gitHead(threadPath).catch(() => null) : null) ??
+      thread.baseCommit ??
+      (await gitHead(project.path).catch(() => null))
+    );
+  }
 
-    const runOne = async (entry: QueuedSubtask): Promise<SubtaskRecord> =>
-      this.runOne(thread, project, batchId, entry, {
-        useSubWorktrees: useSubWorktrees && this.isWritable(entry),
-        ...(baseCommit !== null ? { baseCommit } : {}),
+  /**
+   * Merges every settled worker's sub-branch into the Thread checkout, ONE AT A
+   * TIME and in the batch's own deterministic order.
+   *
+   * The parallel phase never merges: two concurrent `git merge` runs against one
+   * checkout would both write its index and lose each other's work. A worker
+   * that failed or was cancelled already reclaimed its checkout, so only a
+   * successful settlement owns a worktree here.
+   */
+  private async mergeSettled(
+    thread: ThreadRecord,
+    settlements: readonly WorkerSettlement[],
+  ): Promise<SubtaskRecord[]> {
+    const finished: SubtaskRecord[] = [];
+    for (const settlement of settlements) {
+      finished.push(await this.mergeSettlement(thread, settlement));
+    }
+    return finished;
+  }
+
+  private async mergeSettlement(
+    thread: ThreadRecord,
+    settlement: WorkerSettlement,
+  ): Promise<SubtaskRecord> {
+    const handle = settlement.subWorktree;
+    const subtask = settlement.entry.record;
+    if (handle === null) return settlement.subtask;
+
+    const target = thread.worktreePath;
+    if (target === null) {
+      await this.reclaim(handle);
+      return this.finishSubtask(subtask, {
+        state: "failed",
+        outcome: null,
+        error: "The Thread has no checkout to merge this sub-task into",
       });
-
-    let settled: SubtaskRecord[] = [];
-    if (useSubWorktrees) {
-      settled = await runWithConcurrency(queued, this.concurrency, runOne);
-    } else {
-      // One checkout, one writer: the Thread's own directory is serialized.
-      for (const entry of queued) settled.push(await runOne(entry));
     }
 
-    const done = settled.filter((subtask) => subtask.state === "done").length;
-    const summary = summarizeBatch(batchId, settled, done);
-    this.deps.onBatchComplete?.(thread.id, summary);
+    try {
+      const current = this.deps.threads.getSubtask(subtask.id);
+      if (current !== null && current.state === "cancelled") {
+        await this.reclaim(handle);
+        return current;
+      }
+      const merged = await this.deps.worktrees.mergeSubWorktree({
+        threadWorktreePath: target,
+        subBranch: handle.branch,
+        subWorktreePath: handle.worktreePath,
+      });
+      if (!merged.merged) {
+        return this.finishSubtask(subtask, {
+          state: "failed",
+          outcome: null,
+          error: `Merge conflict in ${merged.conflictFiles.join(", ") || "the sub-checkout"}`,
+        });
+      }
+      const finished = this.finishSubtask(subtask, {
+        state: "done",
+        outcome: settlement.outcome,
+        error: null,
+      });
+      this.deps.eventLog.append(thread.id, "workspace.diff_changed", {
+        threadId: thread.id,
+      });
+      return finished;
+    } catch (error) {
+      await this.reclaim(handle);
+      return this.finishSubtask(subtask, {
+        state: "failed",
+        outcome: null,
+        error: describe(error),
+      });
+    }
   }
+
+  /* --------------------------------------------------------------- Workers */
 
   private async runOne(
     thread: ThreadRecord,
@@ -219,23 +436,36 @@ export class Delegator {
     batchId: string,
     entry: QueuedSubtask,
     options: { useSubWorktrees: boolean; baseCommit?: string },
-  ): Promise<SubtaskRecord> {
+  ): Promise<WorkerSettlement> {
     const subtask = entry.record;
-    if (
-      this.cancelledThreads.has(thread.id) ||
-      this.deps.threads.getSubtask(subtask.id)?.state === "cancelled"
-    ) {
-      return this.finishSubtask(subtask, entry, {
-        state: "cancelled",
-        outcome: null,
-        error: "The Thread was interrupted before this sub-task started",
-      });
+    const settle = (
+      patch: {
+        state: SubtaskState;
+        outcome: SubtaskOutcome | null;
+        error: string | null;
+      },
+    ): WorkerSettlement => ({
+      entry,
+      subtask: this.finishSubtask(subtask, patch),
+      subWorktree: null,
+      commit: null,
+      outcome: null,
+    });
+
+    if (this.isCancelled(subtask)) {
+      return settle({ state: "cancelled", outcome: null, error: CANCELLED_BEFORE_START });
     }
 
     this.markRunning(subtask, entry);
 
+    // A cancel that landed while this worker was being scheduled still wins: the
+    // human's interrupt must never be reverted by a `running` write.
+    if (this.isCancelled(subtask)) {
+      return settle({ state: "cancelled", outcome: null, error: CANCELLED_BEFORE_START });
+    }
+
     let cwd = thread.worktreePath ?? project.path;
-    let subWorktree: { worktreePath: string; branch: string } | null = null;
+    let subWorktree: SubWorktreeHandle | null = null;
     if (options.useSubWorktrees && options.baseCommit !== undefined) {
       try {
         const provisioned = await this.deps.worktrees.provisionSubWorktree({
@@ -248,9 +478,12 @@ export class Delegator {
             : {}),
         });
         cwd = provisioned.worktreePath;
-        subWorktree = { worktreePath: provisioned.worktreePath, branch: provisioned.branch };
+        subWorktree = {
+          worktreePath: provisioned.worktreePath,
+          branch: provisioned.branch,
+        };
       } catch (error) {
-        return this.finishSubtask(subtask, entry, {
+        return settle({
           state: "failed",
           outcome: null,
           error: `Could not provision a sub-worktree: ${describe(error)}`,
@@ -281,54 +514,65 @@ export class Delegator {
         signal: controller.signal,
       });
 
-      if (result.failure !== null) {
+      // An abort is a cancellation, never a failure: the human asked for it, and
+      // recording `failed` would misreport what happened.
+      if (this.isCancelled(subtask) || controller.signal.aborted) {
         await this.reclaim(subWorktree);
-        return this.finishSubtask(subtask, entry, {
-          state: "failed",
+        return settle({
+          state: "cancelled",
           outcome: null,
-          error: result.failure,
+          error: CANCELLED_WHILE_RUNNING,
         });
       }
 
-      let commit: string | null = null;
-      if (subWorktree !== null) {
-        commit = await this.deps.worktrees
-          .checkpointCommit(
-            subWorktree.worktreePath,
-            `chore(kuro): sub-task ${subtask.id}`,
-          )
-          .catch(() => null);
-        const target = thread.worktreePath;
-        if (target !== null) {
-          const merged = await this.deps.worktrees.mergeSubWorktree({
-            threadWorktreePath: target,
-            subBranch: subWorktree.branch,
-            subWorktreePath: subWorktree.worktreePath,
-          });
-          subWorktree = null;
-          if (!merged.merged) {
-            return this.finishSubtask(subtask, entry, {
-              state: "failed",
-              outcome: null,
-              error: `Merge conflict in ${merged.conflictFiles.join(", ") || "the sub-checkout"}`,
-            });
-          }
-        }
+      if (result.failure !== null) {
+        await this.reclaim(subWorktree);
+        return settle({ state: "failed", outcome: null, error: result.failure });
       }
 
+      const commit =
+        subWorktree === null
+          ? null
+          : await this.deps.worktrees
+              .checkpointCommit(
+                subWorktree.worktreePath,
+                `chore(kuro): sub-task ${subtask.id}`,
+              )
+              .catch(() => null);
       const outcome = parseSubtaskOutcome(result.output, commit);
-      return this.finishSubtask(subtask, entry, {
-        state: "done",
+
+      if (subWorktree !== null) {
+        // The merge is OWED, not performed here: it belongs to the serial phase.
+        return {
+          entry,
+          subtask: this.deps.threads.getSubtask(subtask.id) ?? subtask,
+          subWorktree,
+          commit,
+          outcome,
+        };
+      }
+
+      return {
+        entry,
+        subtask: this.finishSubtask(subtask, {
+          state: "done",
+          outcome,
+          error: null,
+        }),
+        subWorktree: null,
+        commit,
         outcome,
-        error: null,
-      });
+      };
     } catch (error) {
       await this.reclaim(subWorktree);
-      return this.finishSubtask(subtask, entry, {
-        state: "failed",
-        outcome: null,
-        error: describe(error),
-      });
+      if (this.isCancelled(subtask) || controller.signal.aborted) {
+        return settle({
+          state: "cancelled",
+          outcome: null,
+          error: CANCELLED_WHILE_RUNNING,
+        });
+      }
+      return settle({ state: "failed", outcome: null, error: describe(error) });
     } finally {
       this.controllers.delete(subtask.id);
     }
@@ -338,7 +582,9 @@ export class Delegator {
     subWorktree: { worktreePath: string } | null,
   ): Promise<void> {
     if (subWorktree === null) return;
-    await this.deps.worktrees.releaseWorktree(subWorktree.worktreePath).catch(() => undefined);
+    await this.deps.worktrees
+      .releaseWorktree(subWorktree.worktreePath)
+      .catch(() => undefined);
   }
 
   private isWritable(entry: QueuedSubtask): boolean {
@@ -348,22 +594,28 @@ export class Delegator {
     );
   }
 
+  /** Whether this sub-task must stop, by batch flag, own flag, or persisted row. */
+  private isCancelled(subtask: SubtaskRecord): boolean {
+    if (this.cancelledSubtasks.has(subtask.id)) return true;
+    if (this.cancelledBatches.has(subtask.batchId)) return true;
+    return this.deps.threads.getSubtask(subtask.id)?.state === "cancelled";
+  }
+
+  /* --------------------------------------------------------------- Persistence */
+
   private markRunning(subtask: SubtaskRecord, entry: QueuedSubtask): void {
-    const updated = this.deps.threads.updateSubtask(subtask.id, { state: "running" });
-    this.updateSubtaskItem(entry.itemId, updated);
-    this.deps.eventLog.append(subtask.threadId, "subtask.updated", {
-      subtaskId: subtask.id,
-      batchId: subtask.batchId,
+    const updated = this.deps.threads.updateSubtask(subtask.id, {
       state: "running",
-      agentLabel: subtask.agentLabel,
     });
+    this.updateSubtaskItem(entry.itemId, updated);
+    this.emitSubtaskUpdated(updated);
   }
 
   private finishSubtask(
     subtask: SubtaskRecord,
-    entry: QueuedSubtask,
-    patch: Pick<SubtaskRecord, "state"> & {
-      outcome: SubtaskRecord["outcome"];
+    patch: {
+      state: SubtaskState;
+      outcome: SubtaskOutcome | null;
       error: string | null;
     },
   ): SubtaskRecord {
@@ -373,34 +625,32 @@ export class Delegator {
       error: patch.error,
       finishedAt: this.now(),
     });
-    this.updateSubtaskItem(entry.itemId, updated);
-    this.deps.eventLog.append(subtask.threadId, "subtask.updated", {
-      subtaskId: updated.id,
-      batchId: updated.batchId,
-      state: updated.state,
-      agentLabel: updated.agentLabel,
-      summary: updated.outcome?.summary ?? null,
-      commit: updated.outcome?.commit ?? null,
-    });
+    this.updateSubtaskItem(this.subtaskItemId(updated), updated);
+    this.emitSubtaskUpdated(updated);
     return updated;
+  }
+
+  /** The Timeline card of one sub-task, from the live batch or the transcript. */
+  private subtaskItemId(subtask: SubtaskRecord): string | null {
+    const entry = this.entries.get(subtask.id);
+    if (entry !== undefined) return entry.itemId;
+    for (const item of this.deps.threads.listItems(subtask.threadId)) {
+      if (item.kind !== "subtask") continue;
+      const payload = item.payload as SubtaskTimelinePayload;
+      if (payload.subtaskId === subtask.id) return item.id;
+    }
+    return null;
   }
 
   private appendSubtaskItem(
     record: SubtaskRecord,
     _permissionMode: AgentPermissionMode,
   ): TimelineItemRecord {
-    const payload: SubtaskTimelinePayload = {
-      subtaskId: record.id,
-      agentLabel: record.agentLabel,
-      harnessId: record.harnessId,
-      objective: record.objective,
-      state: record.state,
-    };
     const item = this.deps.threads.appendItem({
       threadId: record.threadId,
       turnId: null,
       kind: "subtask",
-      payload,
+      payload: subtaskPayload(record),
     });
     this.deps.eventLog.append(record.threadId, "timeline.item_added", {
       itemId: item.id,
@@ -412,18 +662,9 @@ export class Delegator {
     return item;
   }
 
-  private updateSubtaskItem(itemId: string, record: SubtaskRecord): void {
-    const payload: SubtaskTimelinePayload = {
-      subtaskId: record.id,
-      agentLabel: record.agentLabel,
-      harnessId: record.harnessId,
-      objective: record.objective,
-      state: record.state,
-      summary: record.outcome?.summary ?? null,
-      commit: record.outcome?.commit ?? null,
-      error: record.error,
-    };
-    const item = this.deps.threads.updateItem(itemId, payload);
+  private updateSubtaskItem(itemId: string | null, record: SubtaskRecord): void {
+    if (itemId === null) return;
+    const item = this.deps.threads.updateItem(itemId, subtaskPayload(record));
     this.deps.eventLog.append(record.threadId, "timeline.item_updated", {
       itemId: item.id,
       kind: item.kind,
@@ -433,11 +674,73 @@ export class Delegator {
     });
   }
 
+  /**
+   * One `subtask.updated` event carries BOTH the flat fields a reducer patches
+   * with and the whole `SubtaskRecord`, so a live client can render a sub-task
+   * card without a second round trip.
+   */
+  private emitSubtaskUpdated(record: SubtaskRecord): void {
+    this.deps.eventLog.append(record.threadId, "subtask.updated", {
+      subtaskId: record.id,
+      batchId: record.batchId,
+      state: record.state,
+      agentLabel: record.agentLabel,
+      summary: record.outcome?.summary ?? null,
+      commit: record.outcome?.commit ?? null,
+      error: record.error,
+      subtask: record,
+    });
+  }
+
   private emitThreadUpdated(threadId: string): void {
     const thread = this.deps.threads.getThread(threadId);
     if (thread === null) return;
     this.deps.eventLog.append(threadId, "thread.updated", { thread });
   }
+
+  private registerBatch(threadId: string, batchId: string): void {
+    const batches =
+      this.activeBatchesByThread.get(threadId) ?? new Set<string>();
+    batches.add(batchId);
+    this.activeBatchesByThread.set(threadId, batches);
+  }
+
+  /** Forgets one finished batch: no cancel marker outlives the work it stopped. */
+  private endBatch(
+    threadId: string,
+    batchId: string,
+    queued: readonly QueuedSubtask[],
+  ): void {
+    const batches = this.activeBatchesByThread.get(threadId);
+    if (batches !== undefined) {
+      batches.delete(batchId);
+      if (batches.size === 0) this.activeBatchesByThread.delete(threadId);
+    }
+    this.cancelledBatches.delete(batchId);
+    for (const entry of queued) {
+      this.entries.delete(entry.record.id);
+      this.cancelledSubtasks.delete(entry.record.id);
+    }
+  }
+}
+
+/** The Timeline card of one sub-task, including everything it reported. */
+function subtaskPayload(record: SubtaskRecord): SubtaskTimelinePayload {
+  return {
+    subtaskId: record.id,
+    agentLabel: record.agentLabel,
+    harnessId: record.harnessId,
+    objective: record.objective,
+    state: record.state,
+    batchId: record.batchId,
+    writeScope: [...record.writeScope],
+    summary: record.outcome?.summary ?? null,
+    commit: record.outcome?.commit ?? null,
+    artifacts: [...(record.outcome?.artifacts ?? [])],
+    decisions: [...(record.outcome?.decisions ?? [])],
+    verification: record.outcome?.verification ?? null,
+    error: record.error,
+  };
 }
 
 /** Runs `worker` over `items` with at most `limit` in flight, preserving order. */
