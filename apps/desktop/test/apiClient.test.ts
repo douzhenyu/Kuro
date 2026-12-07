@@ -281,3 +281,65 @@ test("without a configured URL the client falls back to the literal loopback def
   const api = createKuroApiClient({ fetchImpl: (async () => new Response(null)) as unknown as typeof fetch });
   assert.equal(api.baseUrl, DEFAULT_DAEMON_URL);
 });
+
+test("the checkout routes mirror the Daemon's files/file/branches paths", async () => {
+  const tree = {
+    root: "/repo/kuro",
+    truncated: false,
+    entries: [
+      { path: "src", name: "src", kind: "dir" },
+      { path: "src/a.ts", name: "a.ts", kind: "file", sizeBytes: 12 },
+    ],
+  };
+  const file = {
+    path: "src/a.ts",
+    content: "const a = 1;\n",
+    sizeBytes: 13,
+    truncated: false,
+    binary: false,
+  };
+  const branches = { current: "main", branches: ["main", "feature/x"] };
+  const { calls, impl } = mockFetch([
+    { body: { tree } },
+    { body: { file } },
+    { body: branches },
+  ]);
+  const api = createKuroApiClient({ baseUrl: "http://127.0.0.1:4444", fetchImpl: impl });
+
+  assert.deepEqual(await api.listThreadFiles("thr 1"), tree);
+  assert.deepEqual(await api.readThreadFile("thr 1", "src/a b.ts"), file);
+  assert.deepEqual(await api.listProjectBranches("prj 1"), branches);
+
+  assert.deepEqual(
+    calls.map((call) => `${call.method} ${call.url.replace("http://127.0.0.1:4444", "")}`),
+    [
+      "GET /api/threads/thr%201/files",
+      "GET /api/threads/thr%201/file?path=src%2Fa%20b.ts",
+      "GET /api/projects/prj%201/branches",
+    ],
+  );
+  assert.ok(calls.every((call) => call.headers["authorization"] === undefined));
+});
+
+test("createThread forwards baseBranch when the caller picked one", async () => {
+  const { calls, impl } = mockFetch([{ status: 201, body: { thread: THREAD } }]);
+  const api = createKuroApiClient({ baseUrl: "http://127.0.0.1:4444", fetchImpl: impl });
+
+  await api.createThread({
+    projectId: "prj_1",
+    workspaceMode: "worktree",
+    permissionMode: "workspace-write",
+    baseBranch: "feature/x",
+    harnessId: "codex",
+    title: "Ship it",
+  });
+
+  assert.deepEqual(calls.at(-1)?.body, {
+    projectId: "prj_1",
+    workspaceMode: "worktree",
+    permissionMode: "workspace-write",
+    baseBranch: "feature/x",
+    harnessId: "codex",
+    title: "Ship it",
+  });
+});

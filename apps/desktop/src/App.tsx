@@ -1,26 +1,30 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { createKuroApiClient, type KuroApiClient } from "./client/api";
 import { resolveHostBridge, type KuroHostBridge } from "./client/hostBridge";
 import { createKuroWsClient, type KuroWsClient } from "./client/wsClient";
+import { CommandPalette } from "./features/command/CommandPalette";
+import { LoadErrorBanner } from "./features/common/LoadErrorBanner";
 import { ShellErrorBanner } from "./features/common/ShellErrorBanner";
+import { ResizeHandle, usePaneSizes } from "./features/common/usePaneSizes";
+import { useWorkbenchShortcuts } from "./features/common/useWorkbenchShortcuts";
 import { InspectorPanel } from "./features/inspector/InspectorPanel";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
+import { NewThreadDialog } from "./features/sidebar/NewThreadDialog";
+import { ProjectSettingsDialog } from "./features/sidebar/ProjectSettingsDialog";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { ThreadView } from "./features/thread/ThreadView";
+import { WorkbenchEmptyState } from "./features/thread/WorkbenchEmptyState";
 import { useWorkbenchActions } from "./features/workbench/useWorkbenchActions";
 import { useWorkbenchSession } from "./features/workbench/useWorkbenchSession";
 
 /**
  * The three-pane Workbench (`control-plane.md` §8.2).
  *
- * Sidebar | (Timeline + Composer + collapsible PTY drawer) | Inspector.
- * Everything flows through two seams: the HTTP client for snapshots/commands
- * and the single `/ws` client for realtime events. State is a pure reducer
- * (`client/store.ts`), so a reconnect with `afterSeq` is all it takes to catch
- * up after a sleep or a reload.
- *
- * The PTY drawer is lazy: it is the only view that pulls in `xterm.js` + its
- * stylesheet, so the first paint never pays for it.
+ * Sidebar | (Timeline + Composer + PTY drawer) | Inspector, with every boundary
+ * drag-resizable and every pane size remembered between sessions. Data flows
+ * through two seams: the HTTP client for snapshots/commands and the single `/ws`
+ * client for realtime events. The PTY drawer is lazy, so the first paint never
+ * pays for `xterm.js`.
  */
 
 const TerminalDrawer = lazy(() => import("./features/terminal/TerminalDrawer"));
@@ -50,38 +54,60 @@ export function App({
 
   const session = useWorkbenchSession(api, ws);
   const actions = useWorkbenchActions(session, api, ws, bridge);
+  const panes = usePaneSizes();
+
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [newThreadProjectId, setNewThreadProjectId] = useState<string | null>(null);
+  const [settingsProjectId, setSettingsProjectId] = useState<string | null>(null);
 
   const { selectedThread, selectedDetail, selectedThreadId, state } = session;
+  const { projects } = state;
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "j") {
-        event.preventDefault();
-        setTerminalOpen((value) => !value);
-        return;
-      }
-      if (
-        event.key === "Escape" &&
-        selectedThreadId !== null &&
-        state.threads[selectedThreadId]?.state === "running"
-      ) {
-        event.preventDefault();
-        void actions.interrupt();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [actions, selectedThreadId, state.threads]);
+  const orderedThreads = useMemo(
+    () =>
+      state.threadOrder
+        .map((id) => state.threads[id])
+        .filter((thread) => thread !== undefined),
+    [state.threadOrder, state.threads],
+  );
+
+  const byId = (projectId: string | null) =>
+    projects.find((project) => project.id === projectId) ?? null;
+  const newThreadProject = byId(newThreadProjectId);
+  const settingsProject = byId(settingsProjectId);
+
+  const openNewThreadFor = useCallback(
+    (projectId: string | null) => {
+      const target = projectId ?? selectedThread?.projectId ?? projects[0]?.id ?? null;
+      if (target !== null) setNewThreadProjectId(target);
+    },
+    [projects, selectedThread?.projectId],
+  );
+
+  useWorkbenchShortcuts({
+    overlayOpen:
+      settingsOpen ||
+      paletteOpen ||
+      newThreadProjectId !== null ||
+      settingsProjectId !== null,
+    canInterrupt: selectedThreadId !== null && state.threads[selectedThreadId]?.state === "running",
+    onInterrupt: () => void actions.interrupt(),
+    onTogglePalette: () => setPaletteOpen((value) => !value),
+    onToggleInspector: () => setInspectorOpen((value) => !value),
+    onToggleTerminal: () => setTerminalOpen((value) => !value),
+    onOpenSettings: () => setSettingsOpen(true),
+    onNewThread: () => openNewThreadFor(null),
+  });
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-white text-[#1D1D1F]">
       {shellError !== null && <ShellErrorBanner message={shellError} />}
 
       <Sidebar
-        projects={state.projects}
+        projects={projects}
         threads={state.threads}
         threadOrder={state.threadOrder}
         selectedThreadId={selectedThreadId}
@@ -89,28 +115,28 @@ export function App({
         connectionStatus={session.status}
         daemonUrl={api.baseUrl.length > 0 ? api.baseUrl : null}
         canPickDirectory={bridge.kind === "electron"}
+        width={panes.sidebarWidth}
         onSelectThread={session.selectThread}
-        onCreateThread={(projectId) => void actions.createThread(projectId)}
+        onCreateThread={(projectId) => setNewThreadProjectId(projectId)}
+        onOpenProjectSettings={(projectId) => setSettingsProjectId(projectId)}
         onAddProject={(path) => void actions.addProject(path)}
         onDeleteThread={(threadId) => void actions.deleteThread(threadId)}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
+      />
+
+      <ResizeHandle
+        axis="x"
+        label="Resize sidebar"
+        onDrag={(delta) => panes.nudge("sidebarWidth", delta)}
       />
 
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         {session.loadError !== null && (
-          <div className="flex items-baseline gap-2 border-b border-[#F3C3C3] bg-[#FFF7F7] px-4 py-1.5 text-[11px] text-[#8A1F1F]">
-            <span className="font-medium">请求失败</span>
-            <span className="min-w-0 flex-1 truncate font-mono">
-              {session.loadError}
-            </span>
-            <button
-              type="button"
-              onClick={() => void session.loadSnapshot()}
-              className="rounded px-1.5 py-0.5 hover:bg-[#F7E3E3]"
-            >
-              重试
-            </button>
-          </div>
+          <LoadErrorBanner
+            message={session.loadError}
+            onRetry={() => void session.loadSnapshot()}
+          />
         )}
 
         {selectedThread !== null && selectedDetail !== null ? (
@@ -129,22 +155,11 @@ export function App({
             onRestoreCheckpoint={actions.restoreCheckpoint}
           />
         ) : (
-          <div className="flex min-h-0 flex-1 items-center justify-center px-6">
-            <div className="max-w-md text-center">
-              <p className="text-[13px] font-medium">Kuro 统一 Agent 控制面</p>
-              <p className="mt-1.5 text-[11.5px] leading-relaxed text-[#9A9AA0]">
-                {state.projects.length === 0
-                  ? "先注册一个本地 Git 仓库，然后在左侧创建 Thread。"
-                  : "从左侧选择一个 Thread，或为项目创建新的 Thread。"}
-              </p>
-              {session.status !== "connected" && (
-                <p className="mt-2 text-[11px] text-[#B45309]">
-                  Daemon 实时连接：{session.status}。可在左下角设置中查看 Harness
-                  与解锁 control token。
-                </p>
-              )}
-            </div>
-          </div>
+          <WorkbenchEmptyState
+            projectCount={projects.length}
+            connectionStatus={session.status}
+            onNewThread={() => openNewThreadFor(null)}
+          />
         )}
 
         {terminalOpen && selectedThread !== null && (
@@ -153,6 +168,8 @@ export function App({
               threadId={selectedThread.id}
               ws={ws}
               status={session.status}
+              height={panes.terminalHeight}
+              onResize={panes.setTerminalHeight}
               onClose={() => setTerminalOpen(false)}
             />
           </Suspense>
@@ -160,17 +177,62 @@ export function App({
       </main>
 
       {inspectorOpen && selectedThread !== null && selectedDetail !== null && (
-        <InspectorPanel
-          api={api}
-          thread={selectedThread}
-          detail={selectedDetail}
-          revision={state.diffRevisionByThread[selectedThread.id] ?? 0}
-          onClose={() => setInspectorOpen(false)}
-          onChanged={() => {
-            void session.loadDetail(selectedThread.id);
-          }}
-        />
+        <>
+          <ResizeHandle
+            axis="x"
+            label="Resize inspector"
+            onDrag={(delta) => panes.nudge("inspectorWidth", -delta)}
+          />
+          <InspectorPanel
+            api={api}
+            bridge={bridge}
+            thread={selectedThread}
+            detail={selectedDetail}
+            revision={state.diffRevisionByThread[selectedThread.id] ?? 0}
+            width={panes.inspectorWidth}
+            onClose={() => setInspectorOpen(false)}
+            onChanged={() => {
+              void session.loadDetail(selectedThread.id);
+            }}
+          />
+        </>
       )}
+
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        projects={projects}
+        threads={orderedThreads}
+        onSelectThread={session.selectThread}
+        onNewThread={(projectId) => setNewThreadProjectId(projectId)}
+        onToggleInspector={() => setInspectorOpen((value) => !value)}
+        onToggleTerminal={() => setTerminalOpen((value) => !value)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onAddProject={() => void actions.addProject(null)}
+      />
+
+      <NewThreadDialog
+        open={newThreadProjectId !== null}
+        project={newThreadProject}
+        harnesses={session.harnesses}
+        api={api}
+        onOpenChange={(open) => {
+          if (!open) setNewThreadProjectId(null);
+        }}
+        onSubmit={(input) => void actions.createThread(input)}
+      />
+
+      <ProjectSettingsDialog
+        project={settingsProject}
+        harnesses={session.harnesses}
+        canOpenPath={bridge.kind === "electron"}
+        onOpenChange={(open) => {
+          if (!open) setSettingsProjectId(null);
+        }}
+        onUpdate={(projectId, input) => void actions.updateProject(projectId, input)}
+        onDelete={(projectId) => void actions.deleteProject(projectId)}
+        onOpenPath={(path) => void bridge.openPath(path)}
+      />
 
       <SettingsDialog
         open={settingsOpen}

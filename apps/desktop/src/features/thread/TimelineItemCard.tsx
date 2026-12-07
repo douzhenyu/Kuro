@@ -9,6 +9,7 @@ import type {
   UserMessagePayload,
 } from "@kuro/core";
 import { Bot } from "lucide-react";
+import { MarkdownText } from "./MarkdownText";
 import { CheckpointCard } from "./timeline/CheckpointCard";
 import { PermissionCard } from "./timeline/PermissionCard";
 import { SubtaskCard } from "./timeline/SubtaskCard";
@@ -46,12 +47,9 @@ function AssistantTextCard({ payload }: { payload: AssistantTextPayload }) {
           </span>
         )}
       </Label>
-      <p className="whitespace-pre-wrap text-[12.5px] text-[#242428]">
-        {payload.text}
-        {payload.streaming && (
-          <span className="ml-0.5 inline-block h-3 w-[2px] animate-pulse bg-[#1D1D1F] align-middle" />
-        )}
-      </p>
+      <div className="text-[12.5px] text-[#242428]">
+        <MarkdownText text={payload.text} cursor={payload.streaming} />
+      </div>
     </Card>
   );
 }

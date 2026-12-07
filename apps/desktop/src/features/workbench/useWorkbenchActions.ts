@@ -1,5 +1,9 @@
 import { useCallback, useMemo } from "react";
-import type { DeliveryStrategy } from "@kuro/core";
+import type {
+  CreateThreadInput,
+  DeliveryStrategy,
+  UpdateProjectInput,
+} from "@kuro/core";
 import type { KuroApiClient } from "../../client/api";
 import type { KuroHostBridge } from "../../client/hostBridge";
 import { hydrateProjectsAndThreads } from "../../client/store";
@@ -16,7 +20,9 @@ import type { WorkbenchSession } from "./useWorkbenchSession";
  */
 export interface WorkbenchActions {
   addProject(chosenPath: string | null): Promise<void>;
-  createThread(projectId: string): Promise<void>;
+  updateProject(projectId: string, input: UpdateProjectInput): Promise<void>;
+  deleteProject(projectId: string): Promise<void>;
+  createThread(input: CreateThreadInput): Promise<void>;
   deleteThread(threadId: string): Promise<void>;
   send(input: ComposerSendInput): Promise<void>;
   interrupt(): Promise<void>;
@@ -74,13 +80,9 @@ export function useWorkbenchActions(
   );
 
   const createThread = useCallback(
-    async (projectId: string) => {
+    async (input: CreateThreadInput) => {
       try {
-        const thread = await api.createThread({
-          projectId,
-          workspaceMode: "worktree",
-          permissionMode: "workspace-write",
-        });
+        const thread = await api.createThread(input);
         setState((current) =>
           hydrateProjectsAndThreads(current, current.projects, [
             ...Object.values(current.threads),
@@ -93,6 +95,65 @@ export function useWorkbenchActions(
       }
     },
     [api, selectThread, setLoadError, setState],
+  );
+
+  const updateProject = useCallback(
+    async (projectId: string, input: UpdateProjectInput) => {
+      try {
+        const project = await api.updateProject(projectId, input);
+        setState((current) =>
+          hydrateProjectsAndThreads(
+            current,
+            current.projects.map((entry) =>
+              entry.id === project.id ? project : entry,
+            ),
+            Object.values(current.threads),
+          ),
+        );
+        setLoadError(null);
+      } catch (error) {
+        setLoadError(describe(error));
+      }
+    },
+    [api, setLoadError, setState],
+  );
+
+  const deleteProject = useCallback(
+    async (projectId: string) => {
+      try {
+        await api.deleteProject(projectId);
+        const remaining = Object.values(session.state.threads).filter(
+          (thread) => thread.projectId === projectId,
+        );
+        if (
+          selectedThreadId !== null &&
+          remaining.some((thread) => thread.id === selectedThreadId)
+        ) {
+          clearSelection();
+        }
+        setState((current) =>
+          hydrateProjectsAndThreads(
+            current,
+            current.projects.filter((project) => project.id !== projectId),
+            Object.values(current.threads).filter(
+              (thread) => thread.projectId !== projectId,
+            ),
+          ),
+        );
+        await loadSnapshot();
+      } catch (error) {
+        setLoadError(describe(error));
+      }
+    },
+    [
+      api,
+      clearSelection,
+      loadSnapshot,
+      selectedThreadId,
+      session.state.threads,
+      setLoadError,
+      setState,
+    ],
   );
 
   const deleteThread = useCallback(
@@ -198,6 +259,8 @@ export function useWorkbenchActions(
   return useMemo(
     () => ({
       addProject,
+      updateProject,
+      deleteProject,
       createThread,
       deleteThread,
       send,
@@ -209,6 +272,8 @@ export function useWorkbenchActions(
     }),
     [
       addProject,
+      updateProject,
+      deleteProject,
       createThread,
       deleteThread,
       send,

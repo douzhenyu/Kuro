@@ -90,7 +90,7 @@ export function ChangesTab({
                   <Undo2 size={11} />
                 </button>
               </div>
-              {open && <PatchView patch={file.patch} />}
+              {open && <PatchView patch={file.patch} filePath={file.path} />}
             </div>
           );
         })}

@@ -1,33 +1,48 @@
 import { useCallback, useEffect, useState } from "react";
-import type { DeliveryStrategy, ThreadDetail, ThreadRecord, WorkspaceDiff } from "@kuro/core";
-import { RefreshCw, X } from "lucide-react";
+import type {
+  DeliveryStrategy,
+  ThreadDetail,
+  ThreadRecord,
+  WorkspaceDiff,
+} from "@kuro/core";
+import { FolderOpen, RefreshCw, X } from "lucide-react";
 import type { KuroApiClient } from "../../client/api";
+import type { KuroHostBridge } from "../../client/hostBridge";
 import { cn } from "../../lib/cn";
 import { ChangesTab } from "./ChangesTab";
 import { CheckpointsTab } from "./CheckpointsTab";
+import { FilesTab } from "./FilesTab";
 
 /**
- * The right pane: live Changes and Turn Checkpoints (`control-plane.md` §8.2).
+ * The right pane: live Changes, the checkout's Files, and Turn Checkpoints
+ * (`control-plane.md` §8.2).
  *
  * The Daemon never pushes whole diffs over `/ws`; it appends
  * `workspace.diff_changed` / `workspace.checkpoint_created`, which the store
  * turns into a revision bump. This panel refetches on that bump, so the
  * Inspector stays live without streaming large patches.
  */
+export type InspectorTab = "changes" | "files" | "checkpoints";
+
 export interface InspectorPanelProps {
   api: KuroApiClient;
+  bridge: KuroHostBridge;
   thread: ThreadRecord;
   detail: ThreadDetail;
   /** Incremented by the store on `workspace.*` events. */
   revision: number;
+  /** Drag-resized width in pixels; the caller owns the default. */
+  width?: number;
   onClose(): void;
   /** Called after any write so the caller can refresh the Thread detail. */
   onChanged(): void;
 }
 
+const TABS: InspectorTab[] = ["changes", "files", "checkpoints"];
+
 export function InspectorPanel(props: InspectorPanelProps) {
-  const { thread, detail } = props;
-  const [tab, setTab] = useState<"changes" | "checkpoints">("changes");
+  const { thread, detail, bridge } = props;
+  const [tab, setTab] = useState<InspectorTab>("changes");
   const [diff, setDiff] = useState<WorkspaceDiff | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -79,15 +94,28 @@ export function InspectorPanel(props: InspectorPanelProps) {
     });
 
   const fileCount = diff?.files.length ?? 0;
+  const checkoutPath = thread.worktreePath ?? null;
+
+  const badge = (value: InspectorTab): string => {
+    if (value === "changes" && fileCount > 0) return ` (${fileCount})`;
+    if (value === "checkpoints" && detail.checkpoints.length > 0) {
+      return ` (${detail.checkpoints.length})`;
+    }
+    return "";
+  };
 
   return (
-    <aside className="flex h-full w-[382px] shrink-0 flex-col border-l border-[#E7E7EA] bg-[#FCFCFD]">
+    <aside
+      className="flex h-full shrink-0 flex-col border-l border-[#E7E7EA] bg-[#FCFCFD]"
+      style={{ width: props.width ?? 382 }}
+    >
       <div className="flex items-center gap-1 border-b border-[#E7E7EA] px-3 py-2">
-        {(["changes", "checkpoints"] as const).map((value) => (
+        {TABS.map((value) => (
           <button
             key={value}
             type="button"
             onClick={() => setTab(value)}
+            aria-pressed={tab === value}
             className={cn(
               "rounded-md px-2 py-1 text-[11.5px] capitalize",
               tab === value
@@ -96,25 +124,36 @@ export function InspectorPanel(props: InspectorPanelProps) {
             )}
           >
             {value}
-            {value === "changes" && fileCount > 0 ? ` (${fileCount})` : ""}
-            {value === "checkpoints" && detail.checkpoints.length > 0
-              ? ` (${detail.checkpoints.length})`
-              : ""}
+            {badge(value)}
           </button>
         ))}
+        {checkoutPath !== null && bridge.kind === "electron" && (
+          <button
+            type="button"
+            onClick={() => void bridge.openPath(checkoutPath)}
+            title="Open checkout in OS"
+            aria-label="Open checkout in OS"
+            className="ml-auto flex h-6 w-6 items-center justify-center rounded-md text-[#9A9AA0] hover:bg-[#F2F2F4] hover:text-[#1D1D1F]"
+          >
+            <FolderOpen size={12} />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setRefreshToken((value) => value + 1)}
-          title="Refresh diff"
-          aria-label="Refresh diff"
-          className="ml-auto flex h-6 w-6 items-center justify-center rounded-md text-[#9A9AA0] hover:bg-[#F2F2F4] hover:text-[#1D1D1F]"
+          title="Refresh"
+          aria-label="Refresh"
+          className={cn(
+            "flex h-6 w-6 items-center justify-center rounded-md text-[#9A9AA0] hover:bg-[#F2F2F4] hover:text-[#1D1D1F]",
+            checkoutPath === null || bridge.kind !== "electron" ? "ml-auto" : "",
+          )}
         >
           <RefreshCw size={12} />
         </button>
         <button
           type="button"
           onClick={props.onClose}
-          title="Close inspector"
+          title="Close inspector (Cmd+B)"
           aria-label="Close inspector"
           className="flex h-6 w-6 items-center justify-center rounded-md text-[#9A9AA0] hover:bg-[#F2F2F4] hover:text-[#1D1D1F]"
         >
@@ -128,8 +167,8 @@ export function InspectorPanel(props: InspectorPanelProps) {
         </p>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
-        {tab === "changes" ? (
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 py-2">
+        {tab === "changes" && (
           <ChangesTab
             thread={thread}
             diff={diff}
@@ -137,7 +176,17 @@ export function InspectorPanel(props: InspectorPanelProps) {
             onRevert={(filePath) => void revert(filePath)}
             onAccept={(strategy) => void accept(strategy)}
           />
-        ) : (
+        )}
+        {tab === "files" && (
+          <FilesTab
+            api={props.api}
+            thread={thread}
+            revision={props.revision}
+            refreshToken={refreshToken}
+            bridge={bridge}
+          />
+        )}
+        {tab === "checkpoints" && (
           <CheckpointsTab
             checkpoints={detail.checkpoints}
             busy={busy}

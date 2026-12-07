@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ProjectRecord, ThreadRecord } from "@kuro/core";
-import { ChevronRight, FolderGit2, Plus, Trash2 } from "lucide-react";
+import { ChevronRight, FolderGit2, Plus, Settings, Trash2 } from "lucide-react";
 import { cn } from "../../lib/cn";
 
 const STATE_DOT: Record<ThreadRecord["state"], string> = {
@@ -17,6 +17,7 @@ export interface ProjectSectionProps {
   pendingByThread: Record<string, number>;
   onSelectThread(threadId: string): void;
   onCreateThread(projectId: string): void;
+  onOpenProjectSettings(projectId: string): void;
   onDeleteThread(threadId: string): void;
 }
 
@@ -43,6 +44,15 @@ export function ProjectSection(props: ProjectSectionProps) {
           />
           <FolderGit2 size={12} className="shrink-0 text-[#6F6F76]" />
           <span className="truncate text-[12px] font-medium">{project.name}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => props.onOpenProjectSettings(project.id)}
+          title={`${project.name} settings`}
+          aria-label={`${project.name} settings`}
+          className="flex h-5 w-5 items-center justify-center rounded text-[#9A9AA0] opacity-0 hover:bg-[#E7E7EA] hover:text-[#1D1D1F] group-hover:opacity-100"
+        >
+          <Settings size={11} />
         </button>
         <button
           type="button"

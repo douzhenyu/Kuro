@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { ProjectRecord, ThreadRecord } from "@kuro/core";
-import { Plus, Settings } from "lucide-react";
+import { Plus, Search, Settings } from "lucide-react";
 import type { RealtimeConnectionStatus } from "../../client/wsClient";
 import { cn } from "../../lib/cn";
 import { AddProjectForm, ProjectSection } from "./ProjectSection";
@@ -24,11 +24,15 @@ export interface SidebarProps {
   connectionStatus: RealtimeConnectionStatus;
   daemonUrl: string | null;
   canPickDirectory: boolean;
+  /** Drag-resized width in pixels; the caller owns the default. */
+  width?: number;
   onSelectThread(threadId: string): void;
   onCreateThread(projectId: string): void;
+  onOpenProjectSettings(projectId: string): void;
   onAddProject(path: string | null): void;
   onDeleteThread(threadId: string): void;
   onOpenSettings(): void;
+  onOpenCommandPalette(): void;
 }
 
 const STATUS_LABEL: Record<RealtimeConnectionStatus, string> = {
@@ -62,7 +66,10 @@ export function Sidebar(props: SidebarProps) {
   };
 
   return (
-    <aside className="flex h-full w-[252px] shrink-0 flex-col border-r border-[#E7E7EA] bg-[#FAFAFB]">
+    <aside
+      className="flex h-full shrink-0 flex-col border-r border-[#E7E7EA] bg-[#FAFAFB]"
+      style={{ width: props.width ?? 252 }}
+    >
       <div className="flex items-center justify-between px-4 pb-2 pt-4">
         <div className="flex items-baseline gap-2">
           <span className="text-[13px] font-semibold tracking-[-0.01em]">Kuro</span>
@@ -70,15 +77,27 @@ export function Sidebar(props: SidebarProps) {
             workbench
           </span>
         </div>
-        <button
-          type="button"
-          onClick={startAddProject}
-          title="Add project"
-          aria-label="Add project"
-          className="flex h-6 w-6 items-center justify-center rounded-md text-[#6F6F76] hover:bg-[#EFEFF2] hover:text-[#1D1D1F]"
-        >
-          <Plus size={14} strokeWidth={2} />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={props.onOpenCommandPalette}
+            title="Command palette (Cmd+K)"
+            aria-label="Open command palette"
+            className="flex h-6 items-center gap-1 rounded-md px-1.5 text-[#9A9AA0] hover:bg-[#EFEFF2] hover:text-[#1D1D1F]"
+          >
+            <Search size={11} />
+            <span className="font-mono text-[9.5px]">⌘K</span>
+          </button>
+          <button
+            type="button"
+            onClick={startAddProject}
+            title="Add project"
+            aria-label="Add project"
+            className="flex h-6 w-6 items-center justify-center rounded-md text-[#6F6F76] hover:bg-[#EFEFF2] hover:text-[#1D1D1F]"
+          >
+            <Plus size={14} strokeWidth={2} />
+          </button>
+        </div>
       </div>
 
       {addingProject && (
@@ -106,6 +125,7 @@ export function Sidebar(props: SidebarProps) {
             pendingByThread={props.pendingByThread}
             onSelectThread={props.onSelectThread}
             onCreateThread={props.onCreateThread}
+            onOpenProjectSettings={props.onOpenProjectSettings}
             onDeleteThread={props.onDeleteThread}
           />
         ))}

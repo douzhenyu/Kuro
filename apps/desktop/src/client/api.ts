@@ -12,7 +12,10 @@ import type {
   ThreadRecord,
   UpdateProjectInput,
   UpdateThreadConfigInput,
+  WorkspaceBranchInfo,
   WorkspaceDiff,
+  WorkspaceFileContent,
+  WorkspaceFileTree,
 } from "@kuro/core";
 
 /**
@@ -20,8 +23,9 @@ import type {
  * (`control-plane.md` §6.1).
  *
  * Every path, method, and response envelope mirrors
- * `apps/daemon/src/transport/http/*` verbatim: `/api/projects`, `/api/threads`,
- * `/api/threads/:id/{diff,revert-file,messages,interrupt,accept,config}`,
+ * `apps/daemon/src/transport/http/*` verbatim: `/api/projects`,
+ * `/api/projects/:id/branches`, `/api/threads`,
+ * `/api/threads/:id/{files,file,diff,revert-file,messages,interrupt,accept,config}`,
  * `/api/threads/:id/checkpoints/:checkpointId/restore`, `/api/permissions`, and
  * `/health`. The human control token lives in this closure only — never in
  * storage, a URL, or a log — and is attached only where the Daemon demands it.
@@ -103,6 +107,10 @@ export interface KuroApiClient {
   sendMessage(threadId: string, input: SendMessageInput): Promise<ThreadRecord>;
   interruptThread(threadId: string): Promise<ThreadRecord>;
   acceptThread(threadId: string, input: AcceptThreadInput): Promise<ThreadRecord>;
+
+  listThreadFiles(threadId: string): Promise<WorkspaceFileTree>;
+  readThreadFile(threadId: string, filePath: string): Promise<WorkspaceFileContent>;
+  listProjectBranches(projectId: string): Promise<WorkspaceBranchInfo>;
 
   getThreadDiff(threadId: string): Promise<WorkspaceDiff>;
   revertThreadFile(threadId: string, filePath: string): Promise<WorkspaceDiff>;
@@ -223,6 +231,8 @@ export function createKuroApiClient(
     async deleteProject(projectId) {
       await request<null>(`/api/projects/${encode(projectId)}`, { method: "DELETE" });
     },
+    listProjectBranches: (projectId) =>
+      request<WorkspaceBranchInfo>(`/api/projects/${encode(projectId)}/branches`),
 
     async listThreads(projectId) {
       const query = projectId === undefined ? "" : `?projectId=${encode(projectId)}`;
@@ -267,6 +277,19 @@ export function createKuroApiClient(
         { method: "POST", body: input, control: true },
       );
       return body.thread;
+    },
+
+    async listThreadFiles(threadId) {
+      const body = await request<{ tree: WorkspaceFileTree }>(
+        `${threadPath(threadId)}/files`,
+      );
+      return body.tree;
+    },
+    async readThreadFile(threadId, filePath) {
+      const body = await request<{ file: WorkspaceFileContent }>(
+        `${threadPath(threadId)}/file?path=${encode(filePath)}`,
+      );
+      return body.file;
     },
 
     async getThreadDiff(threadId) {

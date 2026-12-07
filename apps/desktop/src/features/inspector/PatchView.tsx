@@ -1,26 +1,204 @@
+import { useEffect, useRef, useState } from "react";
+import { Check, Copy } from "lucide-react";
 import { cn } from "../../lib/cn";
+import {
+  parseUnifiedPatch,
+  toSplitRows,
+  type DiffHunk,
+  type DiffRow,
+} from "./diffParser";
 
-/** A coloured, scrollable unified diff for one file. */
-export function PatchView({ patch }: { patch: string }) {
-  if (patch.trim().length === 0) {
-    return <p className="px-2 py-1 text-[10.5px] text-[#9A9AA0]">(binary or empty)</p>;
-  }
+/**
+ * The Inspector's diff renderer (`control-plane.md` §8.2).
+ *
+ * A compact toolbar switches between the classic Unified patch and a two-column
+ * Split view where a removed line sits directly opposite the line that replaced
+ * it. Both modes share one parser (`diffParser.ts`) and one set of gutters, so
+ * the line numbers can never disagree between them.
+ */
+export type PatchViewMode = "unified" | "split";
+
+export interface PatchViewProps {
+  patch: string;
+  /** Shows a Copy Path affordance in the toolbar when present. */
+  filePath?: string;
+}
+
+const ROW_BG: Record<DiffRow["kind"], string> = {
+  ctx: "bg-transparent",
+  add: "bg-[#EDF9F1]",
+  del: "bg-[#FDEEEE]",
+};
+
+const ROW_TEXT: Record<DiffRow["kind"], string> = {
+  ctx: "text-[#4A4A50]",
+  add: "text-[#22643F]",
+  del: "text-[#8A1F1F]",
+};
+
+const MARKER: Record<DiffRow["kind"], string> = {
+  ctx: " ",
+  add: "+",
+  del: "-",
+};
+
+function Gutter({ value }: { value: number | null }) {
   return (
-    <pre className="max-h-72 overflow-auto bg-[#FAFAFB] px-2 py-1 font-mono text-[10.5px] leading-[1.5]">
-      {patch.split("\n").map((line, index) => (
+    <span className="w-8 shrink-0 select-none pr-1.5 text-right text-[#B0B0B6]">
+      {value === null ? "" : value}
+    </span>
+  );
+}
+
+function CopyPathButton({ filePath }: { filePath: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timer.current !== null) clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  return (
+    <button
+      type="button"
+      title="Copy file path"
+      aria-label="Copy file path"
+      onClick={() => {
+        try {
+          void navigator.clipboard?.writeText(filePath);
+          setCopied(true);
+          if (timer.current !== null) clearTimeout(timer.current);
+          timer.current = setTimeout(() => setCopied(false), 1_500);
+        } catch {
+          // No clipboard outside a secure context; the path stays readable.
+        }
+      }}
+      className={cn(
+        "flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]",
+        copied
+          ? "text-[#2E7D4F]"
+          : "text-[#9A9AA0] hover:bg-[#EFEFF2] hover:text-[#1D1D1F]",
+      )}
+    >
+      {copied ? <Check size={10} /> : <Copy size={10} />}
+      {copied ? "Copied" : "Path"}
+    </button>
+  );
+}
+
+function UnifiedHunk({ hunk }: { hunk: DiffHunk }) {
+  return (
+    <div>
+      <div className="whitespace-pre px-2 py-0.5 text-[#5A4FCF]">{hunk.header}</div>
+      {hunk.rows.map((row, index) => (
         <div
-          key={`${index}-${line.slice(0, 24)}`}
-          className={cn(
-            "whitespace-pre",
-            line.startsWith("+") && "bg-[#EDF9F1] text-[#22643F]",
-            line.startsWith("-") && "bg-[#FDEEEE] text-[#8A1F1F]",
-            line.startsWith("@@") && "text-[#5A4FCF]",
-            !/^[+\-@]/.test(line) && "text-[#4A4A50]",
-          )}
+          key={index}
+          className={cn("flex whitespace-pre", ROW_BG[row.kind], ROW_TEXT[row.kind])}
         >
-          {line.length === 0 ? " " : line}
+          <Gutter value={row.oldLine} />
+          <Gutter value={row.newLine} />
+          <span className="w-3 shrink-0 select-none text-[#B0B0B6]">
+            {MARKER[row.kind]}
+          </span>
+          <span className="pr-2">{row.text.length === 0 ? " " : row.text}</span>
         </div>
       ))}
-    </pre>
+    </div>
+  );
+}
+
+function SplitCell({ row }: { row: DiffRow | null }) {
+  if (row === null) {
+    return (
+      <div className="flex min-w-0 flex-1 bg-[#F7F7F9]">
+        <Gutter value={null} />
+        <span className="w-3 shrink-0" />
+      </div>
+    );
+  }
+  return (
+    <div
+      className={cn(
+        "flex min-w-0 flex-1 whitespace-pre",
+        ROW_BG[row.kind],
+        ROW_TEXT[row.kind],
+      )}
+    >
+      <Gutter value={row.kind === "add" ? row.newLine : row.oldLine} />
+      <span className="w-3 shrink-0 select-none text-[#B0B0B6]">
+        {MARKER[row.kind]}
+      </span>
+      <span className="min-w-0 flex-1 overflow-hidden text-ellipsis pr-2">
+        {row.text.length === 0 ? " " : row.text}
+      </span>
+    </div>
+  );
+}
+
+function SplitHunk({ hunk }: { hunk: DiffHunk }) {
+  const rows = toSplitRows(hunk);
+  return (
+    <div>
+      <div className="whitespace-pre px-2 py-0.5 text-[#5A4FCF]">{hunk.header}</div>
+      {rows.map((row, index) => (
+        <div key={index} className="flex">
+          <SplitCell row={row.left} />
+          <span className="w-px shrink-0 bg-[#E7E7EA]" />
+          <SplitCell row={row.right} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function PatchView({ patch, filePath }: PatchViewProps) {
+  const [mode, setMode] = useState<PatchViewMode>("unified");
+  const hunks = parseUnifiedPatch(patch);
+
+  if (patch.trim().length === 0 || hunks.length === 0) {
+    return (
+      <p className="px-2 py-1 font-mono text-[10.5px] text-[#9A9AA0]">
+        (binary or empty)
+      </p>
+    );
+  }
+
+  return (
+    <div className="overflow-hidden rounded-md border border-[#EFEFF2] bg-[#FAFAFB]">
+      <div className="flex items-center gap-1 border-b border-[#EFEFF2] bg-[#F4F4F6] px-1.5 py-0.5">
+        {(["unified", "split"] as const).map((value) => (
+          <button
+            key={value}
+            type="button"
+            onClick={() => setMode(value)}
+            aria-pressed={mode === value}
+            className={cn(
+              "rounded px-1.5 py-0.5 text-[10px] capitalize",
+              mode === value
+                ? "bg-white font-medium text-[#1D1D1F] shadow-[0_1px_2px_rgba(29,29,31,0.08)]"
+                : "text-[#9A9AA0] hover:text-[#1D1D1F]",
+            )}
+          >
+            {value}
+          </button>
+        ))}
+        <span className="ml-auto font-mono text-[9.5px] text-[#B0B0B6]">
+          {hunks.length} hunk{hunks.length === 1 ? "" : "s"}
+        </span>
+        {filePath !== undefined && <CopyPathButton filePath={filePath} />}
+      </div>
+      <div className="max-h-72 overflow-auto font-mono text-[10.5px] leading-[1.5]">
+        {hunks.map((hunk, index) =>
+          mode === "unified" ? (
+            <UnifiedHunk key={index} hunk={hunk} />
+          ) : (
+            <SplitHunk key={index} hunk={hunk} />
+          ),
+        )}
+      </div>
+    </div>
   );
 }
