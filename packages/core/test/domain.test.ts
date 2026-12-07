@@ -7,6 +7,8 @@ import {
   createThreadInputSchema,
   parseSubtaskOutcome,
   subtaskOutcomeSchema,
+  subtaskTimelinePayloadSchema,
+  timelineItemPayloadSchema,
   workspaceBranchInfoSchema,
   workspaceFileContentSchema,
   workspaceFileTreeSchema,
@@ -196,4 +198,73 @@ test("assertAgentArgsSafe enforces the per-Harness tuning allowlist", () => {
   assert.throws(() => assertAgentArgsSafe("codex", ["--color", "rainbow"]), /must be one of/);
   assert.throws(() => assertAgentArgsSafe("claude", ["--max-turns", "-1"]), /requires a value/);
   assert.throws(() => assertAgentArgsSafe("pi", ["--thinking"]), /requires a value/);
+});
+
+test("subtaskTimelinePayloadSchema accepts the enriched fields and every legacy row", () => {
+  // A payload persisted by an older build: the enriched fields are absent, so the
+  // Desktop replays it exactly as it was written.
+  const legacy = {
+    subtaskId: "subtask-1",
+    agentLabel: "Researcher",
+    harnessId: "claude",
+    objective: "Investigate",
+    state: "running",
+  };
+  assert.equal(subtaskTimelinePayloadSchema.safeParse(legacy).success, true);
+
+  const enriched = {
+    ...legacy,
+    summary: "Found it",
+    commit: "abc1234",
+    error: null,
+    batchId: "batch-1",
+    writeScope: ["src/a.ts"],
+    artifacts: ["docs/a.md", "src/a.ts"],
+    decisions: ["Kept the schema"],
+    verification: "pnpm test",
+  };
+  const parsed = subtaskTimelinePayloadSchema.parse(enriched);
+  assert.equal(parsed.batchId, "batch-1");
+  assert.deepEqual(parsed.writeScope, ["src/a.ts"]);
+  assert.deepEqual(parsed.artifacts, ["docs/a.md", "src/a.ts"]);
+  assert.deepEqual(parsed.decisions, ["Kept the schema"]);
+  assert.equal(parsed.verification, "pnpm test");
+
+  // Every optional field stays nullish-tolerant.
+  const nullable = subtaskTimelinePayloadSchema.safeParse({
+    ...legacy,
+    summary: null,
+    commit: null,
+    error: null,
+    verification: null,
+  });
+  assert.equal(nullable.success, true);
+  assert.equal(nullable.data?.verification, null);
+
+  // A blank batch id or a non-string artifact is still refused.
+  assert.equal(
+    subtaskTimelinePayloadSchema.safeParse({ ...legacy, batchId: "" }).success,
+    false,
+  );
+  assert.equal(
+    subtaskTimelinePayloadSchema.safeParse({ ...legacy, artifacts: [1] }).success,
+    false,
+  );
+});
+
+test("the subtask timeline payload is reachable through the per-kind schema lookup", () => {
+  const schema = timelineItemPayloadSchema("subtask");
+  const parsed = schema.parse({
+    subtaskId: "subtask-1",
+    agentLabel: "Verifier",
+    harnessId: "codex",
+    objective: "Check",
+    state: "done",
+    batchId: "batch-1",
+    decisions: [],
+  });
+  assert.deepEqual(
+    (parsed as { decisions: string[] }).decisions,
+    [],
+  );
 });

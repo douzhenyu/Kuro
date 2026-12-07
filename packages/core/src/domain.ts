@@ -292,8 +292,22 @@ export interface SubtaskTimelinePayload {
   summary?: string | null;
   commit?: string | null;
   error?: string | null;
+  /** The `delegate` batch this sub-task belongs to. */
+  batchId?: string;
+  /** Project-relative POSIX paths the sub-agent may write. */
+  writeScope?: string[];
+  /** What the sub-agent reported producing. */
+  artifacts?: string[];
+  /** Decisions the sub-agent recorded. */
+  decisions?: string[];
+  /** How the sub-agent verified its work, when it said. */
+  verification?: string | null;
 }
 
+/**
+ * Every enriched field is OPTIONAL: a payload persisted by an older build keeps
+ * validating byte for byte, so the Desktop can replay old rows unchanged.
+ */
 export const subtaskTimelinePayloadSchema = z.object({
   subtaskId: z.string().min(1),
   agentLabel: z.string().min(1),
@@ -303,6 +317,11 @@ export const subtaskTimelinePayloadSchema = z.object({
   summary: z.string().nullable().optional(),
   commit: z.string().min(1).nullable().optional(),
   error: z.string().nullable().optional(),
+  batchId: z.string().min(1).optional(),
+  writeScope: z.array(z.string()).optional(),
+  artifacts: z.array(z.string()).optional(),
+  decisions: z.array(z.string()).optional(),
+  verification: z.string().nullable().optional(),
 });
 
 /** A revertible Turn-end code snapshot marker. */
