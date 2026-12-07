@@ -7,8 +7,22 @@ import type {
   MessageDeliveryMode,
   ThreadRecord,
 } from "@kuro/core";
-import { GitMerge, GitPullRequest, Loader2, Send, Square, Upload } from "lucide-react";
+import { Loader2, Send, Square } from "lucide-react";
 import { cn } from "../../lib/cn";
+import {
+  AcceptanceNotice,
+  HandoffNotice,
+  WaitingNotice,
+} from "./composer/ComposerNotices";
+import {
+  DEFAULT_PLACEHOLDER,
+  REPLY_PLACEHOLDER,
+  awaitingReply,
+  handoffNotice,
+  harnessIsWritable,
+  permissionModeFor,
+  readOnlyOnlyReason,
+} from "./composer/rules";
 
 /**
  * The Composer (`control-plane.md` §8.2).
@@ -17,6 +31,11 @@ import { cn } from "../../lib/cn";
  * the delivery banner for a Worktree that finished with changes to hand off.
  * While a Turn runs the same input either queues the follow-up or interrupts
  * and sends — the Daemon owns that decision, this only states the intent.
+ *
+ * Three guards live here: a Harness without a real sandbox can never be asked
+ * for `workspace-write`, a Harness switch on a Thread with history warns that
+ * the send hands off context, and a Thread waiting on `ask_human` turns the
+ * input into an answer box.
  */
 export interface ComposerSendInput {
   message: string;
@@ -29,16 +48,12 @@ export interface ComposerSendInput {
 export interface ComposerProps {
   thread: ThreadRecord;
   harnesses: HarnessDescriptor[];
+  /** `detail.items.length > 0`: a switch from here is a context hand-off. */
+  hasHistory: boolean;
   onSend(input: ComposerSendInput): Promise<void>;
   onInterrupt(): Promise<void>;
   onAccept(strategy: DeliveryStrategy): Promise<void>;
 }
-
-const DELIVERY: { strategy: DeliveryStrategy; label: string; icon: typeof GitMerge }[] = [
-  { strategy: "merge", label: "Merge", icon: GitMerge },
-  { strategy: "keep_branch", label: "Keep branch", icon: Upload },
-  { strategy: "pr_handoff", label: "PR handoff", icon: GitPullRequest },
-];
 
 export function Composer(props: ComposerProps) {
   const { thread } = props;
@@ -56,11 +71,14 @@ export function Composer(props: ComposerProps) {
   useEffect(() => {
     setHarnessId(thread.harnessId);
     setModel(thread.model ?? "");
-    setPermissionMode(thread.permissionMode);
+    setPermissionMode(permissionModeFor(thread.harnessId, thread.permissionMode));
   }, [thread.id, thread.harnessId, thread.model, thread.permissionMode]);
 
   const selectedHarness = props.harnesses.find((entry) => entry.id === harnessId);
   const harnessReady = selectedHarness === undefined || selectedHarness.installed;
+  const writable = harnessIsWritable(harnessId);
+  const handoff = handoffNotice(thread.harnessId, harnessId, props.hasHistory);
+  const replying = awaitingReply(thread.state, thread.waitingReason);
 
   const submit = async () => {
     const text = message.trim();
@@ -72,7 +90,7 @@ export function Composer(props: ComposerProps) {
         mode,
         harnessId,
         model: model.trim().length > 0 ? model.trim() : null,
-        permissionMode,
+        permissionMode: permissionModeFor(harnessId, permissionMode),
       });
       setMessage("");
     } finally {
@@ -83,29 +101,9 @@ export function Composer(props: ComposerProps) {
   return (
     <div className="border-t border-[#E7E7EA] bg-white px-4 pb-3 pt-2.5">
       {thread.state === "waiting" && thread.waitingReason === "acceptance" && (
-        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[#CBE6D6] bg-[#F6FCF8] px-3 py-2">
-          <span className="text-[11.5px] text-[#2E7D4F]">
-            Worktree 有可交付改动
-            {thread.waitingPrompt ? ` · ${thread.waitingPrompt}` : ""}
-          </span>
-          <div className="ml-auto flex gap-1.5">
-            {DELIVERY.map(({ strategy, label, icon: Icon }) => (
-              <button
-                key={strategy}
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  setBusy(true);
-                  void props.onAccept(strategy).finally(() => setBusy(false));
-                }}
-                className="flex items-center gap-1 rounded-md border border-[#BFDCCB] bg-white px-2 py-1 text-[11px] text-[#2E7D4F] hover:bg-[#EDF8F1] disabled:opacity-50"
-              >
-                <Icon size={11} /> {label}
-              </button>
-            ))}
-          </div>
-        </div>
+        <AcceptanceNotice thread={thread} busy={busy} onAccept={props.onAccept} />
       )}
+      {replying && <WaitingNotice prompt={thread.waitingPrompt} />}
 
       <div className="rounded-xl border border-[#E1E1E5] bg-white focus-within:border-[#1D1D1F]">
         <textarea
@@ -117,14 +115,23 @@ export function Composer(props: ComposerProps) {
             void submit();
           }}
           rows={3}
-          placeholder="给这个 Thread 发消息…（Enter 发送，Shift+Enter 换行）"
+          placeholder={replying ? REPLY_PLACEHOLDER : DEFAULT_PLACEHOLDER}
           aria-label="Message"
           className="block max-h-56 w-full resize-none bg-transparent px-3 py-2 text-[12.5px] leading-relaxed outline-none placeholder:text-[#B0B0B6]"
         />
+        {handoff !== null && (
+          <div className="px-2">
+            <HandoffNotice notice={handoff} />
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-1.5 border-t border-[#F0F0F2] px-2 py-1.5">
           <select
             value={harnessId}
-            onChange={(event) => setHarnessId(event.target.value as HarnessId)}
+            onChange={(event) => {
+              const next = event.target.value as HarnessId;
+              setHarnessId(next);
+              setPermissionMode((current) => permissionModeFor(next, current));
+            }}
             aria-label="Harness"
             className="rounded-md border border-transparent bg-[#F5F5F7] px-1.5 py-1 text-[11px] outline-none hover:border-[#E1E1E5]"
           >
@@ -147,21 +154,31 @@ export function Composer(props: ComposerProps) {
           />
           <div className="flex overflow-hidden rounded-md border border-[#E7E7EA]">
             {(["workspace-write", "read-only"] as AgentPermissionMode[]).map(
-              (value) => (
-                <button
-                  key={value}
-                  type="button"
-                  onClick={() => setPermissionMode(value)}
-                  className={cn(
-                    "px-1.5 py-1 text-[10.5px]",
-                    permissionMode === value
-                      ? "bg-[#1D1D1F] text-white"
-                      : "bg-white text-[#6F6F76] hover:bg-[#F5F5F7]",
-                  )}
-                >
-                  {value}
-                </button>
-              ),
+              (value) => {
+                const blocked = value === "workspace-write" && !writable;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    disabled={blocked}
+                    title={
+                      blocked
+                        ? readOnlyOnlyReason(selectedHarness?.name ?? harnessId)
+                        : undefined
+                    }
+                    onClick={() => setPermissionMode(value)}
+                    className={cn(
+                      "px-1.5 py-1 text-[10.5px]",
+                      permissionMode === value
+                        ? "bg-[#1D1D1F] text-white"
+                        : "bg-white text-[#6F6F76] hover:bg-[#F5F5F7]",
+                      blocked && "cursor-not-allowed text-[#C4C4CA] hover:bg-white",
+                    )}
+                  >
+                    {value}
+                  </button>
+                );
+              },
             )}
           </div>
 

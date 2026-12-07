@@ -1,2 +1,5 @@
 # Electron main/preload bundles, the staged Daemon sidecar, and Vite output.
 dist-electron/
+
+# electron-builder output
+release/

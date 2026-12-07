@@ -21,8 +21,9 @@ import { Card, Label } from "./timeline/parts";
  * Renders all 7 `TimelineItemKind` cards (`control-plane.md` §3.3).
  *
  * Every timeline element is a structured `TimelineItem`, not HTML: the Daemon
- * decides what happened, this decides how it looks. Approval and Checkpoint
- * restore are the only two affordances that reach the Daemon.
+ * decides what happened, this decides how it looks. Approval, Checkpoint
+ * restore, and sub-task cancel are the only three affordances that reach the
+ * Daemon.
  */
 export interface TimelineItemCardProps {
   item: TimelineItemRecord;
@@ -32,6 +33,7 @@ export interface TimelineItemCardProps {
     note?: string,
   ): void | Promise<void>;
   onRestoreCheckpoint(checkpointId: string): void | Promise<void>;
+  onCancelSubtask?(subtaskId: string): void | Promise<void>;
 }
 
 function AssistantTextCard({ payload }: { payload: AssistantTextPayload }) {
@@ -78,7 +80,14 @@ export function TimelineItemCard(props: TimelineItemCardProps) {
         />
       );
     case "subtask":
-      return <SubtaskCard payload={item.payload as SubtaskTimelinePayload} />;
+      return (
+        <SubtaskCard
+          payload={item.payload as SubtaskTimelinePayload}
+          {...(props.onCancelSubtask === undefined
+            ? {}
+            : { onCancelSubtask: props.onCancelSubtask })}
+        />
+      );
     case "checkpoint":
       return (
         <CheckpointCard

@@ -8,6 +8,7 @@ import type {
   PermissionRequestView,
   ProjectRecord,
   SendMessageInput,
+  SubtaskRecord,
   ThreadDetail,
   ThreadRecord,
   UpdateProjectInput,
@@ -26,6 +27,7 @@ import type {
  * `apps/daemon/src/transport/http/*` verbatim: `/api/projects`,
  * `/api/projects/:id/branches`, `/api/threads`,
  * `/api/threads/:id/{files,file,diff,revert-file,messages,interrupt,accept,config}`,
+ * `/api/threads/:id/subtasks/:subtaskId/cancel`,
  * `/api/threads/:id/checkpoints/:checkpointId/restore`, `/api/permissions`, and
  * `/health`. The human control token lives in this closure only — never in
  * storage, a URL, or a log — and is attached only where the Daemon demands it.
@@ -106,6 +108,8 @@ export interface KuroApiClient {
   deleteThread(threadId: string): Promise<void>;
   sendMessage(threadId: string, input: SendMessageInput): Promise<ThreadRecord>;
   interruptThread(threadId: string): Promise<ThreadRecord>;
+  /** Cancels ONE `delegate` sub-task; the rest of its batch keeps running. */
+  cancelSubtask(threadId: string, subtaskId: string): Promise<SubtaskRecord>;
   acceptThread(threadId: string, input: AcceptThreadInput): Promise<ThreadRecord>;
 
   listThreadFiles(threadId: string): Promise<WorkspaceFileTree>;
@@ -270,6 +274,13 @@ export function createKuroApiClient(
         { method: "POST" },
       );
       return body.thread;
+    },
+    async cancelSubtask(threadId, subtaskId) {
+      const body = await request<{ subtask: SubtaskRecord }>(
+        `${threadPath(threadId)}/subtasks/${encode(subtaskId)}/cancel`,
+        { method: "POST" },
+      );
+      return body.subtask;
     },
     async acceptThread(threadId, input) {
       const body = await request<{ thread: ThreadRecord }>(

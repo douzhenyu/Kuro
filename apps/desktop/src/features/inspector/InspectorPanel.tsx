@@ -12,17 +12,19 @@ import { cn } from "../../lib/cn";
 import { ChangesTab } from "./ChangesTab";
 import { CheckpointsTab } from "./CheckpointsTab";
 import { FilesTab } from "./FilesTab";
+import { SubtasksTab } from "./SubtasksTab";
+import { countActiveSubtasks } from "./subtaskGroups";
 
 /**
- * The right pane: live Changes, the checkout's Files, and Turn Checkpoints
- * (`control-plane.md` §8.2).
+ * The right pane: live Changes, the checkout's Files, delegated Subtasks, and
+ * Turn Checkpoints (`control-plane.md` §8.2).
  *
  * The Daemon never pushes whole diffs over `/ws`; it appends
  * `workspace.diff_changed` / `workspace.checkpoint_created`, which the store
  * turns into a revision bump. This panel refetches on that bump, so the
  * Inspector stays live without streaming large patches.
  */
-export type InspectorTab = "changes" | "files" | "checkpoints";
+export type InspectorTab = "changes" | "files" | "subtasks" | "checkpoints";
 
 export interface InspectorPanelProps {
   api: KuroApiClient;
@@ -38,7 +40,7 @@ export interface InspectorPanelProps {
   onChanged(): void;
 }
 
-const TABS: InspectorTab[] = ["changes", "files", "checkpoints"];
+const TABS: InspectorTab[] = ["changes", "files", "subtasks", "checkpoints"];
 
 export function InspectorPanel(props: InspectorPanelProps) {
   const { thread, detail, bridge } = props;
@@ -93,11 +95,21 @@ export function InspectorPanel(props: InspectorPanelProps) {
       await loadDiff();
     });
 
+  const cancelSubtask = (subtaskId: string) =>
+    run(async () => {
+      await props.api.cancelSubtask(thread.id, subtaskId);
+      props.onChanged();
+    });
+
   const fileCount = diff?.files.length ?? 0;
   const checkoutPath = thread.worktreePath ?? null;
+  const activeSubtasks = countActiveSubtasks(detail.subtasks);
 
   const badge = (value: InspectorTab): string => {
     if (value === "changes" && fileCount > 0) return ` (${fileCount})`;
+    if (value === "subtasks" && detail.subtasks.length > 0) {
+      return ` (${detail.subtasks.length})`;
+    }
     if (value === "checkpoints" && detail.checkpoints.length > 0) {
       return ` (${detail.checkpoints.length})`;
     }
@@ -125,6 +137,12 @@ export function InspectorPanel(props: InspectorPanelProps) {
           >
             {value}
             {badge(value)}
+            {value === "subtasks" && activeSubtasks > 0 && (
+              <span
+                title={`${activeSubtasks} sub-task(s) still running`}
+                className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-[#5A5AC0] align-middle"
+              />
+            )}
           </button>
         ))}
         {checkoutPath !== null && bridge.kind === "electron" && (
@@ -184,6 +202,12 @@ export function InspectorPanel(props: InspectorPanelProps) {
             revision={props.revision}
             refreshToken={refreshToken}
             bridge={bridge}
+          />
+        )}
+        {tab === "subtasks" && (
+          <SubtasksTab
+            subtasks={detail.subtasks}
+            onCancelSubtask={(subtaskId) => void cancelSubtask(subtaskId)}
           />
         )}
         {tab === "checkpoints" && (

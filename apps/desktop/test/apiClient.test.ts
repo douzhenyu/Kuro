@@ -219,6 +219,45 @@ test("every REST write uses the exact method, path, and JSON body", async () => 
   assert.equal(authed[0]?.headers["authorization"], "Bearer human-token");
 });
 
+test("cancelSubtask posts to the one sub-task cancel route and unwraps the record", async () => {
+  const subtask = {
+    id: "sub 1",
+    batchId: "batch_1",
+    threadId: "thr 1",
+    idempotencyKey: null,
+    agentLabel: "explorer",
+    harnessId: "claude",
+    objective: "find the bug",
+    writeScope: [],
+    runVerify: false,
+    state: "cancelled",
+    outcome: null,
+    error: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    finishedAt: "2026-01-01T00:00:09.000Z",
+  };
+  const { calls, impl } = mockFetch([{ body: { subtask } }]);
+  const api = createKuroApiClient({ baseUrl: "http://127.0.0.1:4444", fetchImpl: impl });
+
+  assert.deepEqual(await api.cancelSubtask("thr 1", "sub 1"), subtask);
+  assert.deepEqual(
+    calls.map((call) => ({
+      method: call.method,
+      path: call.url.replace("http://127.0.0.1:4444", ""),
+      body: call.body,
+    })),
+    [
+      {
+        method: "POST",
+        path: "/api/threads/thr%201/subtasks/sub%201/cancel",
+        body: undefined,
+      },
+    ],
+  );
+  // Cancelling one sub-task is not a human-authority (delivery) action.
+  assert.equal(calls[0]?.headers["authorization"], undefined);
+});
+
 test("the control token is held in memory, exposed, and clearable", () => {
   const api = createKuroApiClient({
     baseUrl: "http://127.0.0.1:4444",

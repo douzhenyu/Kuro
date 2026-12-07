@@ -1,0 +1,42 @@
+# Kuro Workbench packaging (ADR-0014, `control-plane.md` §8.1).
+#
+# The renderer and the Electron Main/preload bundles are produced by `pnpm build`
+# (`vite build` -> `dist/`, `scripts/build-electron.mjs` -> `dist-electron/`), and
+# `scripts/stage-daemon.mjs` stages the dependency-free Daemon at
+# `dist-electron/daemon/main.mjs`. That directory is the ONE thing that cannot
+# live inside `app.asar`: a packaged app spawns it as a separate process with
+# `ELECTRON_RUN_AS_NODE=1`, and a plain Node child has no asar support. Hence
+# `asarUnpack` — `electron/supervisor.ts` rewrites the path to
+# `app.asar.unpacked` before spawning.
+#
+#   pnpm package:dir   # unpacked build, for a local smoke test
+#   npx electron-builder --config electron-builder.yml
+appId: dev.kuro.workbench
+productName: Kuro
+
+files:
+  - dist/**
+  - dist-electron/**
+  - package.json
+
+asar: true
+asarUnpack:
+  - dist-electron/daemon/**
+
+directories:
+  output: release
+
+mac:
+  target:
+    - dmg
+    - zip
+  category: public.app-category.developer-tools
+
+linux:
+  target:
+    - AppImage
+  category: Development
+
+win:
+  target:
+    - nsis

@@ -5,8 +5,9 @@ import type {
   ThreadDetail,
   ThreadRecord,
 } from "@kuro/core";
-import { GitBranch, PanelRight, SquareTerminal } from "lucide-react";
+import { GitBranch, Loader2, PanelRight, SquareTerminal } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { countActiveSubtasks } from "../inspector/subtaskGroups";
 import { Composer, type ComposerSendInput } from "./Composer";
 import { TimelineItemCard } from "./TimelineItemCard";
 
@@ -35,6 +36,7 @@ export interface ThreadViewProps {
     note?: string,
   ): Promise<void>;
   onRestoreCheckpoint(checkpointId: string): Promise<void>;
+  onCancelSubtask(subtaskId: string): Promise<void>;
 }
 
 const STATE_STYLE: Record<ThreadRecord["state"], string> = {
@@ -59,6 +61,7 @@ export function ThreadView(props: ThreadViewProps) {
   }, [scrollKey, thread.id]);
 
   const tokens = thread.inputTokens + thread.outputTokens;
+  const activeSubtasks = countActiveSubtasks(detail.subtasks);
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-white">
@@ -88,6 +91,15 @@ export function ThreadView(props: ThreadViewProps) {
             {detail.pendingPermissions.length > 0 && (
               <span className="rounded bg-[#FFF1DC] px-1.5 py-0.5 text-[10px] font-medium text-[#B45309]">
                 {detail.pendingPermissions.length} pending
+              </span>
+            )}
+            {activeSubtasks > 0 && (
+              <span
+                title="delegate sub-tasks still working"
+                className="flex items-center gap-1 rounded bg-[#F6F7FF] px-1.5 py-0.5 text-[10px] font-medium text-[#353B7D]"
+              >
+                <Loader2 size={9} className="animate-spin" />
+                {activeSubtasks} subtask(s) running
               </span>
             )}
           </div>
@@ -141,6 +153,7 @@ export function ThreadView(props: ThreadViewProps) {
               item={item}
               onDecidePermission={props.onDecidePermission}
               onRestoreCheckpoint={props.onRestoreCheckpoint}
+              onCancelSubtask={props.onCancelSubtask}
             />
           ))}
         </div>
@@ -154,6 +167,7 @@ export function ThreadView(props: ThreadViewProps) {
       <Composer
         thread={thread}
         harnesses={props.harnesses}
+        hasHistory={detail.items.length > 0}
         onSend={props.onSend}
         onInterrupt={props.onInterrupt}
         onAccept={props.onAccept}

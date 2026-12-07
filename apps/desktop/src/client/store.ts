@@ -1,5 +1,7 @@
+import { HARNESS_IDS, SUBTASK_STATES } from "@kuro/core";
 import type {
   CheckpointRecord,
+  HarnessId,
   PermissionRequestView,
   ProjectRecord,
   RealtimeEventType,
@@ -324,6 +326,168 @@ function applyPermissionEvent(
   }));
 }
 
+const SUBTASK_STATE_SET: ReadonlySet<string> = new Set<string>(SUBTASK_STATES);
+const HARNESS_ID_SET: ReadonlySet<string> = new Set<string>(HARNESS_IDS);
+
+/** Terminal states: the Daemon stamps `finishedAt` the moment one is reached. */
+function isTerminalSubtask(state: SubtaskRecord["state"]): boolean {
+  return state === "done" || state === "failed" || state === "cancelled";
+}
+
+function stringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const items: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") return null;
+    items.push(entry);
+  }
+  return items;
+}
+
+function outcomeFrom(value: unknown): SubtaskOutcome | null | undefined {
+  if (value === null || value === undefined) return null;
+  const record = asRecord(value);
+  if (record === null) return undefined;
+  const summary = record["summary"];
+  const artifacts = stringArray(record["artifacts"]);
+  const decisions = stringArray(record["decisions"]);
+  const rejected = stringArray(record["rejected"]);
+  const commit = record["commit"];
+  const verification = record["verification"];
+  if (
+    typeof summary !== "string" ||
+    artifacts === null ||
+    decisions === null ||
+    rejected === null ||
+    !(typeof commit === "string" || commit === null) ||
+    !(typeof verification === "string" || verification === null || verification === undefined)
+  ) {
+    return undefined;
+  }
+  return {
+    summary,
+    artifacts,
+    decisions,
+    rejected,
+    verification: typeof verification === "string" ? verification : null,
+    commit,
+  };
+}
+
+/**
+ * Reads the whole `SubtaskRecord` a `subtask.updated` event carries alongside
+ * its flat patch fields (`delegator.ts`). Anything short of a complete record
+ * returns `null`, so the caller falls back to the flat-field fold below and an
+ * older Daemon keeps working byte for byte.
+ */
+function fullSubtaskFrom(event: RealtimeEventInput): SubtaskRecord | null {
+  const record = asRecord(event.payload["subtask"]);
+  if (record === null) return null;
+  const id = asString(record["id"]);
+  const batchId = asString(record["batchId"]);
+  const subtaskThreadId = asString(record["threadId"]);
+  const agentLabel = asString(record["agentLabel"]);
+  const harnessId = asString(record["harnessId"]);
+  const objective = record["objective"];
+  const createdAt = asString(record["createdAt"]);
+  const writeScope = stringArray(record["writeScope"]);
+  const state = asString(record["state"]);
+  const outcome = outcomeFrom(record["outcome"]);
+  const idempotencyKey = record["idempotencyKey"];
+  const error = record["error"];
+  const finishedAt = record["finishedAt"];
+  if (
+    id === null ||
+    batchId === null ||
+    subtaskThreadId === null ||
+    agentLabel === null ||
+    harnessId === null ||
+    !HARNESS_ID_SET.has(harnessId) ||
+    typeof objective !== "string" ||
+    createdAt === null ||
+    writeScope === null ||
+    state === null ||
+    !SUBTASK_STATE_SET.has(state) ||
+    outcome === undefined ||
+    typeof record["runVerify"] !== "boolean" ||
+    !(typeof error === "string" || error === null) ||
+    !(typeof finishedAt === "string" || finishedAt === null) ||
+    !(typeof idempotencyKey === "string" || idempotencyKey === null || idempotencyKey === undefined)
+  ) {
+    return null;
+  }
+  return {
+    id,
+    batchId,
+    threadId: subtaskThreadId,
+    idempotencyKey: typeof idempotencyKey === "string" ? idempotencyKey : null,
+    agentLabel,
+    harnessId: harnessId as HarnessId,
+    objective,
+    writeScope,
+    runVerify: record["runVerify"] as boolean,
+    state: state as SubtaskRecord["state"],
+    outcome,
+    error,
+    createdAt,
+    finishedAt,
+  };
+}
+
+/**
+ * Folds the flat fields a `subtask.updated` event carries over the record the
+ * store already knows. Used when the event predates (or loses) the embedded
+ * `subtask`, so a partial payload still moves the card forward.
+ */
+function partialSubtaskFrom(
+  event: RealtimeEventInput,
+  threadId: string,
+  subtaskId: string,
+  existing: SubtaskRecord | undefined,
+): SubtaskRecord {
+  const summary = asString(event.payload["summary"]);
+  const commit = asString(event.payload["commit"]);
+  const outcome: SubtaskOutcome | null =
+    summary === null && commit === null
+      ? (existing?.outcome ?? null)
+      : {
+          summary: summary ?? existing?.outcome?.summary ?? "",
+          artifacts: existing?.outcome?.artifacts ?? [],
+          decisions: existing?.outcome?.decisions ?? [],
+          rejected: existing?.outcome?.rejected ?? [],
+          commit,
+        };
+  const reportedState = asString(event.payload["state"]);
+  const state: SubtaskRecord["state"] =
+    reportedState !== null && SUBTASK_STATE_SET.has(reportedState)
+      ? (reportedState as SubtaskRecord["state"])
+      : (existing?.state ?? "running");
+  const reportedError = asString(event.payload["error"]);
+  return {
+    id: subtaskId,
+    batchId: asString(event.payload["batchId"]) ?? existing?.batchId ?? "",
+    threadId,
+    idempotencyKey: existing?.idempotencyKey ?? null,
+    agentLabel:
+      asString(event.payload["agentLabel"]) ?? existing?.agentLabel ?? "sub-agent",
+    harnessId: existing?.harnessId ?? "claude",
+    objective: existing?.objective ?? "",
+    writeScope: existing?.writeScope ?? [],
+    runVerify: existing?.runVerify ?? false,
+    state,
+    outcome,
+    // A successful run clears a stale error; a failure or cancel keeps the last
+    // one so the card can still explain why it stopped.
+    error: reportedError ?? (state === "done" ? null : (existing?.error ?? null)),
+    createdAt: existing?.createdAt ?? event.createdAt,
+    finishedAt:
+      asString(event.payload["finishedAt"]) ??
+      (isTerminalSubtask(state)
+        ? (existing?.finishedAt ?? event.createdAt)
+        : (existing?.finishedAt ?? null)),
+  };
+}
+
 function applySubtaskUpdated(
   state: WorkbenchState,
   event: RealtimeEventInput,
@@ -333,43 +497,16 @@ function applySubtaskUpdated(
   if (subtaskId === null) return state;
   return withDetail(state, threadId, (detail) => {
     const existing = detail.subtasks.find((entry) => entry.id === subtaskId);
-    const summary = asString(event.payload["summary"]);
-    const commit = asString(event.payload["commit"]);
-    const outcome: SubtaskOutcome | null =
-      summary === null && commit === null
-        ? (existing?.outcome ?? null)
-        : {
-            summary: summary ?? existing?.outcome?.summary ?? "",
-            artifacts: existing?.outcome?.artifacts ?? [],
-            decisions: existing?.outcome?.decisions ?? [],
-            rejected: existing?.outcome?.rejected ?? [],
-            commit,
-          };
-    const updated: SubtaskRecord = {
-      id: subtaskId,
-      batchId: asString(event.payload["batchId"]) ?? existing?.batchId ?? "",
-      threadId,
-      idempotencyKey: existing?.idempotencyKey ?? null,
-      agentLabel:
-        asString(event.payload["agentLabel"]) ?? existing?.agentLabel ?? "sub-agent",
-      harnessId: existing?.harnessId ?? "claude",
-      objective: existing?.objective ?? "",
-      writeScope: existing?.writeScope ?? [],
-      runVerify: existing?.runVerify ?? false,
-      state:
-        (asString(event.payload["state"]) as SubtaskRecord["state"] | null) ??
-        existing?.state ??
-        "running",
-      outcome,
-      error: asString(event.payload["error"]) ?? existing?.error ?? null,
-      createdAt: existing?.createdAt ?? event.createdAt,
-      finishedAt: existing?.finishedAt ?? null,
-    };
+    const full = fullSubtaskFrom(event);
+    const updated: SubtaskRecord =
+      full !== null && full.id === subtaskId
+        ? full
+        : partialSubtaskFrom(event, threadId, subtaskId, existing);
     return {
       ...detail,
-      subtasks: existing === undefined
-        ? [...detail.subtasks, updated]
-        : detail.subtasks.map((entry) => (entry.id === subtaskId ? updated : entry)),
+      subtasks: detail.subtasks.some((entry) => entry.id === subtaskId)
+        ? detail.subtasks.map((entry) => (entry.id === subtaskId ? updated : entry))
+        : [...detail.subtasks, updated],
     };
   });
 }

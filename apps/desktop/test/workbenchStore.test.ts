@@ -418,6 +418,172 @@ test("subtask.updated upserts a subtask and then folds in its outcome", () => {
   assert.equal(subtask?.outcome?.commit, "abc1234");
 });
 
+test("subtask.updated folds the whole SubtaskRecord losslessly when it is present", () => {
+  const record = {
+    id: "sub_9",
+    batchId: "batch_7",
+    threadId: "thr_1",
+    idempotencyKey: "idem_9",
+    agentLabel: "verifier",
+    harnessId: "codex",
+    objective: "prove the fix",
+    writeScope: ["packages/core/src/domain.ts", "apps/desktop/src/App.tsx"],
+    runVerify: true,
+    state: "done",
+    outcome: {
+      summary: "the reducer folds subtasks",
+      artifacts: ["packages/core/src/domain.ts"],
+      decisions: ["keep the flat payload for older daemons"],
+      rejected: ["a second subtask table"],
+      verification: "pnpm --filter @kuro/core test",
+      commit: "abc1234def",
+    },
+    error: null,
+    createdAt: "2026-01-01T00:00:03.000Z",
+    finishedAt: "2026-01-01T00:00:09.000Z",
+  };
+
+  const next = applyRealtimeEvent(
+    hydrated(),
+    event(
+      "subtask.updated",
+      {
+        subtaskId: "sub_9",
+        batchId: "batch_7",
+        state: "done",
+        agentLabel: "verifier",
+        summary: "the reducer folds subtasks",
+        commit: "abc1234def",
+        error: null,
+        subtask: record,
+      },
+      { seq: 2 },
+    ),
+  );
+
+  assert.deepEqual(next.details["thr_1"]?.subtasks, [record]);
+  const folded = next.details["thr_1"]?.subtasks[0];
+  assert.equal(folded?.harnessId, "codex");
+  assert.equal(folded?.runVerify, true);
+  assert.deepEqual(folded?.writeScope, [
+    "packages/core/src/domain.ts",
+    "apps/desktop/src/App.tsx",
+  ]);
+  assert.deepEqual(folded?.outcome?.artifacts, ["packages/core/src/domain.ts"]);
+  assert.deepEqual(folded?.outcome?.decisions, [
+    "keep the flat payload for older daemons",
+  ]);
+  assert.equal(folded?.outcome?.verification, "pnpm --filter @kuro/core test");
+  assert.equal(folded?.finishedAt, "2026-01-01T00:00:09.000Z");
+});
+
+test("a cancel lands with its finishedAt and error, and the second fold updates in place", () => {
+  const started = applyRealtimeEvent(
+    hydrated(),
+    event("subtask.updated", {
+      subtaskId: "sub_2",
+      batchId: "batch_1",
+      state: "running",
+      agentLabel: "explorer",
+    }),
+  );
+  assert.equal(started.details["thr_1"]?.subtasks[0]?.finishedAt, null);
+
+  const cancelled = applyRealtimeEvent(
+    started,
+    event(
+      "subtask.updated",
+      {
+        subtaskId: "sub_2",
+        batchId: "batch_1",
+        state: "cancelled",
+        agentLabel: "explorer",
+        error: "cancelled by the human",
+        subtask: {
+          id: "sub_2",
+          batchId: "batch_1",
+          threadId: "thr_1",
+          idempotencyKey: null,
+          agentLabel: "explorer",
+          harnessId: "claude",
+          objective: "",
+          writeScope: [],
+          runVerify: false,
+          state: "cancelled",
+          outcome: null,
+          error: "cancelled by the human",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          finishedAt: "2026-01-01T00:00:04.000Z",
+        },
+      },
+      { seq: 2 },
+    ),
+  );
+
+  const subtask = cancelled.details["thr_1"]?.subtasks[0];
+  assert.equal(cancelled.details["thr_1"]?.subtasks.length, 1);
+  assert.equal(subtask?.state, "cancelled");
+  assert.equal(subtask?.error, "cancelled by the human");
+  assert.equal(subtask?.finishedAt, "2026-01-01T00:00:04.000Z");
+});
+
+test("a partial terminal payload still stamps finishedAt and clears a stale error on success", () => {
+  const failed = applyRealtimeEvent(
+    hydrated(),
+    event("subtask.updated", {
+      subtaskId: "sub_3",
+      batchId: "batch_1",
+      state: "failed",
+      agentLabel: "explorer",
+      error: "boom",
+    }),
+  );
+  // No embedded record: the event's own createdAt is the best finish time.
+  assert.equal(failed.details["thr_1"]?.subtasks[0]?.finishedAt, "2026-01-01T00:00:02.000Z");
+  assert.equal(failed.details["thr_1"]?.subtasks[0]?.error, "boom");
+
+  const retried = applyRealtimeEvent(
+    failed,
+    event(
+      "subtask.updated",
+      { subtaskId: "sub_3", state: "done", summary: "fixed" },
+      { seq: 2 },
+    ),
+  );
+  const subtask = retried.details["thr_1"]?.subtasks[0];
+  assert.equal(subtask?.state, "done");
+  assert.equal(subtask?.error, null);
+  assert.equal(subtask?.outcome?.summary, "fixed");
+  // An unknown state never downgrades a known one.
+  const bogus = applyRealtimeEvent(
+    retried,
+    event("subtask.updated", { subtaskId: "sub_3", state: "exploded" }, { seq: 3 }),
+  );
+  assert.equal(bogus.details["thr_1"]?.subtasks[0]?.state, "done");
+});
+
+test("an incomplete embedded subtask falls back to the flat fields", () => {
+  const next = applyRealtimeEvent(
+    hydrated(),
+    event(
+      "subtask.updated",
+      {
+        subtaskId: "sub_4",
+        batchId: "batch_1",
+        state: "running",
+        agentLabel: "explorer",
+        subtask: { id: "sub_4", state: "running" },
+      },
+      { seq: 2 },
+    ),
+  );
+  const subtask = next.details["thr_1"]?.subtasks[0];
+  assert.equal(subtask?.state, "running");
+  assert.equal(subtask?.batchId, "batch_1");
+  assert.equal(subtask?.agentLabel, "explorer");
+  assert.equal(subtask?.finishedAt, null);
+});
+
 test("events for an un-hydrated thread still advance the cursor", () => {
   const base = createInitialWorkbenchState();
   const next = applyRealtimeEvent(

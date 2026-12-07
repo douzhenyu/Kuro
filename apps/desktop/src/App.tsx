@@ -153,6 +153,7 @@ export function App({
             onAccept={actions.accept}
             onDecidePermission={actions.decidePermission}
             onRestoreCheckpoint={actions.restoreCheckpoint}
+            onCancelSubtask={actions.cancelSubtask}
           />
         ) : (
           <WorkbenchEmptyState

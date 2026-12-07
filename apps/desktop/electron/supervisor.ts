@@ -71,15 +71,42 @@ const currentDir = (): string =>
   path.dirname(fileURLToPath(import.meta.url));
 
 /**
+ * Rewrites a path inside `app.asar` to its `app.asar.unpacked` twin.
+ *
+ * `asarUnpack` (`electron-builder.yml`) keeps `dist-electron/daemon/**` OUTSIDE
+ * the archive, and it mirrors that tree at `app.asar.unpacked/<same relative
+ * path>`. Electron's own `fs` reads asar transparently, but the Daemon is
+ * spawned as a plain Node child (`ELECTRON_RUN_AS_NODE=1`), and a child process
+ * has no asar support: it would fail with ENOENT on the archive path. Rewriting
+ * the one separator makes the staged Daemon executable in a packaged app.
+ *
+ * A path that is not inside `app.asar` is returned untouched, so dev runs and
+ * unit tests see exactly what they passed in.
+ */
+export function unpackedAsarPath(candidate: string): string {
+  const marker = `${path.sep}app.asar${path.sep}`;
+  if (candidate.includes(marker)) {
+    return candidate.split(marker).join(`${path.sep}app.asar.unpacked${path.sep}`);
+  }
+  // A Windows build may hand over forward slashes; both separators are legal.
+  return candidate.replace(/[\\/]app\.asar[\\/]/g, (match) =>
+    match.replace("app.asar", "app.asar.unpacked"),
+  );
+}
+
+/**
  * Resolves the Daemon entry point.
  *
  * - A built/packaged shell ships `dist-electron/daemon/main.mjs` (staged by
- *   `scripts/stage-daemon.mjs`).
+ *   `scripts/stage-daemon.mjs`), and prefers its `app.asar.unpacked` twin when
+ *   the app is packaged.
  * - A workspace dev run falls back to `apps/daemon/src/main.ts` so a developer
  *   can iterate on the Daemon without re-staging.
  */
 export function resolveDaemonEntry(dir = currentDir()): string {
   const bundled = path.join(dir, "daemon", "main.mjs");
+  const unpacked = unpackedAsarPath(bundled);
+  if (unpacked !== bundled && existsSync(unpacked)) return unpacked;
   if (existsSync(bundled)) return bundled;
   const workspaceEntry = path.resolve(dir, "..", "..", "daemon", "src", "main.ts");
   if (existsSync(workspaceEntry)) return workspaceEntry;
@@ -185,7 +212,7 @@ export class DaemonSupervisor {
   private async launch(): Promise<DaemonConnection> {
     this.error = null;
     this.stderrTail = [];
-    const entry = this.options.entry ?? resolveDaemonEntry();
+    const entry = unpackedAsarPath(this.options.entry ?? resolveDaemonEntry());
     if (!existsSync(entry)) {
       const message = `Kuro Daemon entry not found: ${entry}`;
       this.error = `${message} (run \`pnpm stage:daemon\`)`;

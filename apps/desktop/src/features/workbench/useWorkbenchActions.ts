@@ -26,6 +26,7 @@ export interface WorkbenchActions {
   deleteThread(threadId: string): Promise<void>;
   send(input: ComposerSendInput): Promise<void>;
   interrupt(): Promise<void>;
+  cancelSubtask(subtaskId: string): Promise<void>;
   accept(strategy: DeliveryStrategy): Promise<void>;
   decidePermission(
     requestId: string,
@@ -219,6 +220,20 @@ export function useWorkbenchActions(
     [api, loadDetail, selectedThreadId, setLoadError],
   );
 
+  /** Stops ONE `delegate` sub-task; its batch keeps running. */
+  const cancelSubtask = useCallback(
+    async (subtaskId: string) => {
+      if (selectedThreadId === null) return;
+      try {
+        await api.cancelSubtask(selectedThreadId, subtaskId);
+        await loadDetail(selectedThreadId);
+      } catch (error) {
+        setLoadError(describe(error));
+      }
+    },
+    [api, loadDetail, selectedThreadId, setLoadError],
+  );
+
   const decidePermission = useCallback(
     async (requestId: string, decision: "allow" | "deny", note?: string) => {
       try {
@@ -265,6 +280,7 @@ export function useWorkbenchActions(
       deleteThread,
       send,
       interrupt,
+      cancelSubtask,
       accept,
       decidePermission,
       restoreCheckpoint,
@@ -278,6 +294,7 @@ export function useWorkbenchActions(
       deleteThread,
       send,
       interrupt,
+      cancelSubtask,
       accept,
       decidePermission,
       restoreCheckpoint,

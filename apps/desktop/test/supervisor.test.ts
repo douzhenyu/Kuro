@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   DaemonSupervisor,
   resolveDaemonEntry,
+  unpackedAsarPath,
 } from "../electron/supervisor.ts";
 
 /**
@@ -33,6 +34,49 @@ test("the workspace dev entry resolves to apps/daemon/src/main.ts", () => {
   const entry = resolveDaemonEntry();
   assert.match(entry, /apps\/daemon\/src\/main\.ts$/);
   assert.ok(existsSync(entry));
+});
+
+test("a packaged app spawns the Daemon from app.asar.unpacked, not app.asar", () => {
+  const posix = path.posix;
+  assert.equal(
+    unpackedAsarPath(
+      posix.join("/Applications/Kuro.app/Contents/Resources/app.asar/dist-electron/daemon/main.mjs"),
+    ),
+    "/Applications/Kuro.app/Contents/Resources/app.asar.unpacked/dist-electron/daemon/main.mjs",
+  );
+  // Windows hands over backslashes (and sometimes forward slashes).
+  assert.equal(
+    unpackedAsarPath(
+      "C:\\Program Files\\Kuro\\resources\\app.asar\\dist-electron\\daemon\\main.mjs",
+    ),
+    "C:\\Program Files\\Kuro\\resources\\app.asar.unpacked\\dist-electron\\daemon\\main.mjs",
+  );
+  assert.equal(
+    unpackedAsarPath("C:/Kuro/resources/app.asar/dist-electron/daemon/main.mjs"),
+    "C:/Kuro/resources/app.asar.unpacked/dist-electron/daemon/main.mjs",
+  );
+  // Anything outside a package is untouched, so dev runs are unchanged.
+  assert.equal(
+    unpackedAsarPath("/repo/kuro/apps/daemon/src/main.ts"),
+    "/repo/kuro/apps/daemon/src/main.ts",
+  );
+});
+
+test("a packaged app prefers the unpacked Daemon entry over the asar twin", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "kuro-asar-"));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const asarDist = path.join(root, "app.asar", "dist-electron");
+  const unpackedDist = path.join(root, "app.asar.unpacked", "dist-electron");
+  await mkdir(path.join(asarDist, "daemon"), { recursive: true });
+  await mkdir(path.join(unpackedDist, "daemon"), { recursive: true });
+  for (const dir of [asarDist, unpackedDist]) {
+    await writeFile(path.join(dir, "daemon", "main.mjs"), "", "utf8");
+  }
+
+  assert.equal(
+    resolveDaemonEntry(asarDist),
+    path.join(unpackedDist, "daemon", "main.mjs"),
+  );
 });
 
 test("the supervisor spawns, handshakes, reads the token, and stops cleanly", async (t) => {
