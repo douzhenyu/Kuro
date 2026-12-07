@@ -1,0 +1,130 @@
+import { lstat, readFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  HARNESS_CAPABILITY_MATRIX,
+  buildTurnContext,
+  type BuiltTurnContext,
+  type ContextTurn,
+  type HarnessId,
+  type ThreadRecord,
+} from "@kuro/core";
+import { canonicalPath, isPathInside } from "../kernel/paths.ts";
+
+/**
+ * Lightweight external-context assembly and cross-Harness handoff
+ * (`control-plane.md` §4 `runtime/contextBuilder.ts`).
+ *
+ * The Daemon — never the Harness — decides how continuity reaches a Turn, and
+ * the pure `buildTurnContext` in `@kuro/core` owns the prompt shape. This module
+ * only supplies the two things core cannot: the Project's own `AGENTS.md` from
+ * disk, and the Thread's recent turn tail from SQLite.
+ */
+
+/** A Project's instruction file is trusted up to this size, then cut. */
+export const MAX_PROJECT_INSTRUCTIONS_BYTES = 32 * 1024;
+
+/**
+ * Reads `<projectPath>/AGENTS.md`.
+ *
+ * The read is defensive on purpose: a symlinked `AGENTS.md` that points outside
+ * the Project would let a Thread pull an arbitrary host file into an Agent's
+ * prompt, so the resolved real path must stay inside the Project. Anything
+ * absent, unreadable, or escaping is reported as "no project instructions".
+ */
+export async function readProjectInstructions(
+  projectPath: string,
+): Promise<string | null> {
+  const candidate = path.join(projectPath, "AGENTS.md");
+  try {
+    const info = await lstat(candidate);
+    if (info.isSymbolicLink()) {
+      const resolved = canonicalPath(candidate);
+      if (!isPathInside(resolved, canonicalPath(projectPath))) return null;
+    } else if (!info.isFile()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  try {
+    const content = await readFile(candidate, "utf8");
+    const bytes = Buffer.from(content, "utf8");
+    if (bytes.length <= MAX_PROJECT_INSTRUCTIONS_BYTES) return content;
+    return bytes
+      .subarray(0, MAX_PROJECT_INSTRUCTIONS_BYTES)
+      .toString("utf8")
+      .replace(/\uFFFD+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+export interface AssembleTurnContextInput {
+  projectPath: string;
+  thread: ThreadRecord;
+  /** The Thread's bounded turn tail, oldest first. */
+  recentTurns: readonly ContextTurn[];
+  currentRequest: string;
+  /** The Harness that executed the previous Turn, or `null` for a first Turn. */
+  previousHarnessId: HarnessId | null;
+  /** Forces a `handoff` (a failed native resume, for example). */
+  forceHandoffReason?: string | null;
+  agentRole?: string;
+  agentInstructions?: string;
+}
+
+export interface AssembledTurnContext {
+  mode: "fresh" | "native_resume" | "handoff";
+  built: BuiltTurnContext;
+}
+
+/**
+ * Decides the continuity mode and compiles the prompt for exactly one Turn.
+ *
+ * Order matters: a forced handoff always wins, then a Harness switch, and only
+ * then a native resume — so a Thread that moved to another Harness can never
+ * resume a session id that belongs to the previous one.
+ */
+export async function assembleTurnContext(
+  input: AssembleTurnContextInput,
+): Promise<AssembledTurnContext> {
+  const capability = HARNESS_CAPABILITY_MATRIX[input.thread.harnessId];
+  const switched =
+    input.previousHarnessId !== null &&
+    input.previousHarnessId !== input.thread.harnessId;
+
+  const forced = input.forceHandoffReason ?? null;
+  let mode: AssembledTurnContext["mode"];
+  let handoffNote: string | null = null;
+  if (forced !== null || switched) {
+    mode = "handoff";
+    handoffNote = [
+      switched
+        ? `This Thread ran its previous turn on ${input.previousHarnessId} and continues on ${input.thread.harnessId}.`
+        : null,
+      forced,
+      "Continue the Thread from the transcript below instead of assuming repository-only context.",
+    ]
+      .filter((line): line is string => line !== null && line.trim().length > 0)
+      .join(" ");
+  } else if (input.thread.nativeSessionId !== null && capability.sessionResume) {
+    mode = "native_resume";
+  } else {
+    mode = "fresh";
+  }
+
+  const projectInstructions = await readProjectInstructions(input.projectPath);
+  const built = buildTurnContext({
+    mode,
+    currentRequest: input.currentRequest,
+    recentTurns: input.recentTurns,
+    projectInstructions,
+    ...(input.agentRole !== undefined ? { agentRole: input.agentRole } : {}),
+    ...(input.agentInstructions !== undefined
+      ? { agentInstructions: input.agentInstructions }
+      : {}),
+    ...(handoffNote !== null ? { handoffNote } : {}),
+  });
+
+  return { mode, built };
+}

@@ -3,43 +3,68 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DomainError } from "@kuro/core";
 import {
+  DEFAULT_ALLOWED_ORIGINS,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
+  DEFAULT_HARNESS_DISCOVERY_MODE,
+  HarnessDiscoveryModeError,
+  RuntimeStoreIsolationError,
+  assertValidPort,
   canonicalPath,
   defaultControlTokenPath,
   deniedHarnessReadPaths,
   isPathInside,
   resolveDaemonPaths,
-} from "../src/paths.ts";
+  resolveHarnessDiscoveryMode,
+} from "../src/kernel/paths.ts";
 
-test("default Daemon paths separate the Home Repo from the local runtime store", () => {
+test("default Daemon paths resolve to the single runtime store", () => {
   const paths = resolveDaemonPaths({});
-  assert.equal(paths.homeRepoPath, path.join(homedir(), "kuro-home"));
   assert.equal(paths.stateDbPath, path.join(homedir(), ".kuro", "state.db"));
   assert.equal(paths.host, DEFAULT_DAEMON_HOST);
   assert.equal(paths.port, DEFAULT_DAEMON_PORT);
-  assert.deepEqual(paths.externalSkillsDirs, [
-    path.join(homedir(), ".agents", "skills"),
-  ]);
-  assert.equal(isPathInside(paths.stateDbPath, paths.homeRepoPath), false);
+  assert.equal(
+    paths.controlTokenPath,
+    defaultControlTokenPath(paths.stateDbPath),
+    "the control token always lives beside the store",
+  );
+  // The obsolete Home Repo / external Skill roots are gone for good.
+  for (const gone of ["homeRepoPath", "externalSkillsDirs", "contextCapTokens"]) {
+    assert.equal(
+      Object.hasOwn(paths, gone),
+      false,
+      `${gone} must not survive the rebuild`,
+    );
+  }
 });
 
 test("Daemon paths honor environment overrides", () => {
   const paths = resolveDaemonPaths({
-    KURO_HOME_REPO: "/tmp/custom-home",
     KURO_STATE_DB: "/tmp/custom-state/state.db",
     KURO_HOST: "127.0.0.2",
     KURO_PORT: "0",
-    KURO_EXTERNAL_SKILLS_DIRS: "/tmp/one-skills:/tmp/two-skills",
+    KURO_CONTROL_TOKEN: "forced-token",
+    KURO_ALLOWED_ORIGINS: "http://localhost:3000, http://127.0.0.1:3000/",
   });
-  assert.equal(paths.homeRepoPath, "/tmp/custom-home");
   assert.equal(paths.stateDbPath, "/tmp/custom-state/state.db");
   assert.equal(paths.host, "127.0.0.2");
   assert.equal(paths.port, 0);
-  assert.deepEqual(paths.externalSkillsDirs, [
-    "/tmp/one-skills",
-    "/tmp/two-skills",
+  assert.equal(paths.controlToken, "forced-token");
+  assert.deepEqual(paths.allowedOrigins, [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+  ]);
+});
+
+test("the trusted origins cover the Vite dev server and the Electron shell only", () => {
+  assert.deepEqual([...DEFAULT_ALLOWED_ORIGINS], [
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+    "http://[::1]:1420",
+    "app://kuro",
+    "file://",
   ]);
 });
 
@@ -53,6 +78,29 @@ test("a partially numeric port is rejected instead of being truncated", () => {
   // never named is worse than failing fast.
   assert.throws(() => resolveDaemonPaths({ KURO_PORT: "1.5" }), /Invalid KURO_PORT/);
   assert.throws(() => resolveDaemonPaths({ KURO_PORT: "12abc" }), /Invalid KURO_PORT/);
+  // An ephemeral port is valid; a fractional or negative one never is.
+  assert.equal(assertValidPort(0), 0);
+  assert.equal(assertValidPort(65535), 65535);
+  assert.throws(() => assertValidPort(65536), /Invalid Daemon port/);
+  assert.throws(() => assertValidPort(-1), /Invalid Daemon port/);
+  assert.throws(() => assertValidPort(1.5), /Invalid Daemon port/);
+});
+
+test("Harness discovery defaults to the host PATH and can be switched off deterministically", () => {
+  assert.equal(resolveHarnessDiscoveryMode({}), DEFAULT_HARNESS_DISCOVERY_MODE);
+  assert.equal(resolveHarnessDiscoveryMode({ KURO_HARNESS_DISCOVERY: "LOCAL" }), "local");
+  assert.equal(resolveHarnessDiscoveryMode({ KURO_HARNESS_DISCOVERY: "none" }), "none");
+  assert.equal(resolveHarnessDiscoveryMode({ KURO_SKIP_HARNESS_DISCOVERY: "1" }), "none");
+  assert.equal(
+    resolveHarnessDiscoveryMode({ KURO_SKIP_HARNESS_DISCOVERY: "no" }),
+    DEFAULT_HARNESS_DISCOVERY_MODE,
+  );
+  // A typo must fail loudly: silently probing the host would run real CLIs in a
+  // test that asked for none.
+  assert.throws(
+    () => resolveHarnessDiscoveryMode({ KURO_HARNESS_DISCOVERY: "sometimes" }),
+    HarnessDiscoveryModeError,
+  );
 });
 
 test("isPathInside rejects sibling-prefix paths", () => {
@@ -72,30 +120,27 @@ test("isPathInside canonicalizes real symlinks pointing into the parent", async 
   const root = await mkdtemp(path.join(tmpdir(), "kuro-paths-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const homeRepo = path.join(root, "kuro-home");
-  await mkdir(path.join(homeRepo, ".kuro"), { recursive: true });
-  await writeFile(path.join(homeRepo, ".kuro", "state.db"), "", "utf8");
+  const store = path.join(root, "state");
+  await mkdir(path.join(store, ".kuro"), { recursive: true });
+  await writeFile(path.join(store, ".kuro", "state.db"), "", "utf8");
 
   const aliasDir = path.join(root, "state-alias");
-  await symlink(path.join(homeRepo, ".kuro"), aliasDir, "dir");
+  await symlink(path.join(store, ".kuro"), aliasDir, "dir");
 
   const aliasFile = path.join(root, "state-db-link");
-  await symlink(path.join(homeRepo, ".kuro", "state.db"), aliasFile, "file");
+  await symlink(path.join(store, ".kuro", "state.db"), aliasFile, "file");
 
   const outside = path.join(root, "outside");
   await mkdir(outside);
 
-  assert.equal(isPathInside(aliasDir, homeRepo), true);
-  assert.equal(isPathInside(aliasFile, homeRepo), true);
-  assert.equal(
-    isPathInside(path.join(aliasDir, "state.db"), homeRepo),
-    true,
-  );
+  assert.equal(isPathInside(aliasDir, store), true);
+  assert.equal(isPathInside(aliasFile, store), true);
+  assert.equal(isPathInside(path.join(aliasDir, "state.db"), store), true);
   assert.equal(
     canonicalPath(aliasDir),
-    canonicalPath(path.join(homeRepo, ".kuro")),
+    canonicalPath(path.join(store, ".kuro")),
   );
-  assert.equal(isPathInside(outside, homeRepo), false);
+  assert.equal(isPathInside(outside, store), false);
 });
 
 test("canonicalPath resolves existing symlinks and preserves missing suffixes", async (t) => {
@@ -120,8 +165,7 @@ test("Harness read denial always covers the control token and store, and the sta
   const controlTokenPath = defaultControlTokenPath(stateDbPath);
 
   // The default layout puts the worktrees root INSIDE the state directory: denying
-  // that directory would deny a Worker Run's own checkout, so only the files are
-  // denied.
+  // that directory would deny a run's own checkout, so only the files are denied.
   const nested = deniedHarnessReadPaths({
     stateDbPath,
     controlTokenPath,
@@ -147,61 +191,11 @@ test("Harness read denial always covers the control token and store, and the sta
   assert.ok(external.includes(stateDirectory));
 });
 
-test("an IPv6 bind host is published as a bracketed loopback URL", async () => {
-  const { formatDaemonUrl } = await import("../src/daemon.ts");
-  // A bare IPv6 literal needs brackets to be a valid URL authority — the desktop
-  // shell only accepts the bracketed loopback form.
-  assert.equal(formatDaemonUrl("::1", 4317), "http://[::1]:4317");
-  assert.equal(formatDaemonUrl("::1", 0), "http://[::1]:0");
-  // Already-bracketed input is not double-bracketed.
-  assert.equal(formatDaemonUrl("[::1]", 4317), "http://[::1]:4317");
-  // IPv4 and hostnames are untouched.
-  assert.equal(formatDaemonUrl("127.0.0.1", 4317), "http://127.0.0.1:4317");
-  assert.equal(formatDaemonUrl("localhost", 4317), "http://localhost:4317");
-  // The result really parses as a URL with the expected host.
-  assert.equal(new URL(formatDaemonUrl("::1", 1)).hostname, "[::1]");
-});
-
-test("an explicit state path never inherits a live KURO_CONTROL_TOKEN_FILE", async () => {
-  // A developer shell (or CI job) may export KURO_CONTROL_TOKEN_FILE pointing at
-  // a LIVE Daemon's token. An in-process Daemon with its own state path must not
-  // write to — or delete — that file on shutdown.
-  const { mkdtemp, writeFile, readFile, rm, stat } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const path = await import("node:path");
-  const { createDaemon } = await import("../src/daemon.ts");
-  const { FakeHarnessAdapter } = await import("../src/harness/fakeAdapter.ts");
-
-  const root = await mkdtemp(path.join(tmpdir(), "kuro-token-file-"));
-  const sentinel = path.join(root, "live-control.token");
-  await writeFile(sentinel, "live-daemon-token", "utf8");
-  const saved = process.env.KURO_CONTROL_TOKEN_FILE;
-  process.env.KURO_CONTROL_TOKEN_FILE = sentinel;
-  try {
-    const stateDbPath = path.join(root, "state", "state.db");
-    const daemon = await createDaemon({
-      homeRepoPath: path.join(root, "home"),
-      stateDbPath,
-      port: 0,
-      externalSkillsDirs: [],
-      evolutionReflection: false,
-      adapters: [new FakeHarnessAdapter()],
-    });
-    assert.equal(
-      daemon.paths.controlTokenPath,
-      path.join(root, "state", "control.token"),
-      "the token file must be derived from the explicit state path",
-    );
-    await daemon.start();
-    assert.equal(await readFile(sentinel, "utf8"), "live-daemon-token");
-    await daemon.stop();
-    // The live token was never written and never deleted.
-    assert.equal(await readFile(sentinel, "utf8"), "live-daemon-token");
-    await stat(sentinel);
-    await assert.rejects(stat(daemon.paths.controlTokenPath), "its own token is removed on stop");
-  } finally {
-    if (saved === undefined) delete process.env.KURO_CONTROL_TOKEN_FILE;
-    else process.env.KURO_CONTROL_TOKEN_FILE = saved;
-    await rm(root, { recursive: true, force: true });
-  }
+test("runtime store isolation is a typed DomainError a route can render", () => {
+  const error = new RuntimeStoreIsolationError("/tmp/p/state.db", "/tmp/p");
+  assert.ok(error instanceof DomainError);
+  assert.equal(error.status, 400);
+  assert.equal(error.code, "runtime_store_isolation");
+  assert.equal(error.stateDbPath, "/tmp/p/state.db");
+  assert.equal(error.containerPath, "/tmp/p");
 });

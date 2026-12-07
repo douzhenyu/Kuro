@@ -15,7 +15,7 @@ import {
   removeReadyHandshake,
   type DaemonReadyHandshake,
   type SupervisionOptions,
-} from "../src/supervision.ts";
+} from "../src/kernel/supervision.ts";
 import { makeTempDir, removeDir, waitFor } from "./helpers.ts";
 
 const OPT_OUT: SupervisionOptions = {
@@ -201,7 +201,6 @@ test("the ready handshake is published atomically, removed, and never carries th
     url: "http://127.0.0.1:4321",
     host: "127.0.0.1",
     port: 4321,
-    homeRepoPath: path.join(root, "home"),
     stateDbPath: path.join(root, "state.db"),
     controlTokenPath: path.join(root, "control.token"),
   };

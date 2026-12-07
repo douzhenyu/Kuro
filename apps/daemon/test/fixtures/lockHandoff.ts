@@ -4,7 +4,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { RuntimeStore } from "../../src/store.ts";
+import { RuntimeStore } from "../../src/kernel/db.ts";
 
 /**
  * Child-process fixture: repeatedly tries to acquire the runtime store, proves

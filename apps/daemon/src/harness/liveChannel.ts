@@ -109,36 +109,36 @@ export class LiveInterjectionChannel {
 }
 
 /**
- * The Mission's live Leader Session pipe. A Squad Mission has at most one active
- * Leader turn; a notice reaches it only while it is running and its Harness
- * declared `liveInterjection`. Otherwise the notice stays durable in the Mission
- * Brief and transcript for the next turn's compiled context.
+ * The live interjection pipes, one per Thread. A Thread has at most one active
+ * Turn; a notice reaches it only while it is running and its Harness declared
+ * `liveInterjection`. Otherwise the notice stays durable in the transcript for
+ * the next turn's compiled context.
  */
 export class LeaderInterjectionChannels {
   private readonly channels = new Map<string, LiveInterjectionChannel>();
 
   /**
-   * Opens the pipe for one Leader turn. A previous turn of the same Mission that
+   * Opens the pipe for one Thread turn. A previous turn of the same Thread that
    * somehow never closed is superseded so a stale consumer cannot receive the
    * next turn's notice.
    */
-  open(missionId: string): LiveInterjectionChannel {
-    this.channels.get(missionId)?.close();
+  open(threadId: string): LiveInterjectionChannel {
+    this.channels.get(threadId)?.close();
     const channel = new LiveInterjectionChannel();
-    this.channels.set(missionId, channel);
+    this.channels.set(threadId, channel);
     return channel;
   }
 
-  /** True when the notice reached an active Leader Session live. */
-  deliver(missionId: string, interjection: HarnessInterjection): boolean {
-    return this.channels.get(missionId)?.push(interjection) ?? false;
+  /** True when the notice reached an active turn live. */
+  deliver(threadId: string, interjection: HarnessInterjection): boolean {
+    return this.channels.get(threadId)?.push(interjection) ?? false;
   }
 
-  close(missionId: string): void {
-    const channel = this.channels.get(missionId);
+  close(threadId: string): void {
+    const channel = this.channels.get(threadId);
     if (!channel) return;
     channel.close();
-    this.channels.delete(missionId);
+    this.channels.delete(threadId);
   }
 
   closeAll(): void {

@@ -3,7 +3,7 @@ import { accessSync, constants, existsSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { HarnessDescriptor } from "@kuro/core";
-import { HARNESS_SPECS, descriptorFor } from "./specs.ts";
+import { HARNESS_SPECS, descriptorFor } from "./specs/index.ts";
 
 const execFileAsync = promisify(execFile);
 

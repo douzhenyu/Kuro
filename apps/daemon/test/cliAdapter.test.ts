@@ -13,7 +13,7 @@ import type {
 } from "@kuro/core";
 import { CONTROL_TOOL_NAMES } from "@kuro/core";
 import { CliHarnessAdapter } from "../src/harness/cliAdapter.ts";
-import { descriptorFor, specFor } from "../src/harness/specs.ts";
+import { descriptorFor, specFor } from "../src/harness/specs/index.ts";
 
 const INSTRUCTIONS =
   "You are a pragmatic senior engineer. Never modify the target repository.";
@@ -149,9 +149,9 @@ function adapterFor(
 
 function requestFor(id: HarnessId): HarnessRunRequest {
   return {
-    missionId: "mission-1",
-    taskId: "task-1",
-    workerRunId: "worker-run-1",
+    threadId: "thread-1",
+    turnId: "turn-1",
+    subtaskId: "subtask-1",
     projectId: "project-1",
     projectPath: PROJECT_PATH,
     agentId: "solo-engineer",
@@ -1147,13 +1147,13 @@ test("no Harness is ever spawned with an open stdin pipe", async () => {
   }
 });
 
-test("a Claude Leader Session receives an authenticated control-plane --mcp-config and pre-approved tools", async () => {
+test("a Claude turn receives an authenticated control-plane --mcp-config and pre-approved tools", async () => {
   const fake = fakeSpawn({
     stdout: lines({ type: "result", subtype: "success", is_error: false, result: "delegated" }),
   });
   const server = {
     name: "kuro-control",
-    url: "http://127.0.0.1:4317/mcp/v2/control/mission-1",
+    url: "http://127.0.0.1:4317/mcp/control/thread-1",
     headers: { Authorization: "Bearer abc123" },
   };
   const events = await collect(adapterFor("claude", fake.spawnImpl), {

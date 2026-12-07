@@ -7,7 +7,7 @@ import {
   removeReadyHandshake,
   type ParentWatchdog,
   type SupervisionOptions,
-} from "./supervision.ts";
+} from "./kernel/supervision.ts";
 
 export interface DaemonMainOptions {
   /** Overrides how the Daemon is built (`main.ts` uses the real boot). */
@@ -53,8 +53,7 @@ export async function runDaemonMain(
   const address = await daemon.start();
 
   // Declared before the signal handlers so a signal that arrives the instant
-  // they are installed can always call `stop()` (a later `let` would be in its
-  // temporal dead zone and turn a graceful shutdown into a crash).
+  // they are installed can always call `stop()`.
   let watchdog: ParentWatchdog = {
     armed: false,
     stop: () => {
@@ -70,8 +69,7 @@ export async function runDaemonMain(
     watchdog.stop();
     console.log(`\n${reason}; stopping Kuro Daemon…`);
     // Retract the handshake BEFORE the listener goes away, so a shell that reads
-    // it can never be pointed at a Daemon that is already decommissioned. A
-    // retraction failure is reported but must never skip the Daemon teardown.
+    // it can never be pointed at a Daemon that is already decommissioned.
     if (supervision.readyFile !== null) {
       await removeReadyHandshake(supervision.readyFile).catch((error: unknown) => {
         console.warn(
@@ -81,41 +79,37 @@ export async function runDaemonMain(
         );
       });
     }
-    // `daemon.stop()` aborts and drains every Leader turn, Worker Run, and child
-    // Harness process group, then releases the runtime store. Exiting without it
-    // would leave Harness children running under a re-parented process.
+    // `daemon.stop()` aborts and drains every Turn, Subtask, and child Harness
+    // process group, then releases the runtime store.
     await daemon.stop();
     process.exit(0);
   };
 
-  // The signal handlers are installed BEFORE the ready handshake is published:
-  // the handshake is the shell's cue that the Daemon is fully managed, so a
-  // signal arriving the instant it appears must already run graceful teardown
-  // instead of falling back to the OS default and orphaning Harness children.
+  // The handlers are installed BEFORE the ready handshake is published: the
+  // handshake is the shell's cue that the Daemon is fully managed.
   process.on("SIGINT", () => void shutdown("Received SIGINT"));
   process.on("SIGTERM", () => void shutdown("Received SIGTERM"));
-  // A closing terminal (or a shell that hangs up) must tear down child Harnesses
-  // just like an explicit signal does.
   process.on("SIGHUP", () => void shutdown("Received SIGHUP"));
 
-  // The startup banner is written BEFORE the ready handshake is published, so any
-  // process that waits for the handshake to appear can rely on the banner
-  // already being in its stdout pipe. Publishing first made a test (or a shell)
-  // that reads stdout immediately after readiness race an empty buffer.
+  // The banner is written BEFORE the handshake so any process that waits for
+  // readiness can rely on the banner already being in its stdout pipe.
   console.log(
     [
       `Kuro Daemon listening on ${address.url}`,
-      `Home Repo: ${daemon.paths.homeRepoPath}`,
       `Runtime store: ${daemon.paths.stateDbPath}`,
-      // Only the FILE is printed: the token itself must never reach stdout logs.
+      // Only the FILE is printed: the token itself must never reach logs.
       `Control token file: ${daemon.paths.controlTokenPath}`,
       `Harnesses: ${daemon.descriptors
         .map(
           (descriptor) =>
-            `${descriptor.id}${descriptor.installed ? `@${descriptor.version ?? "unknown"}` : " (not installed)"}`,
+            `${descriptor.id}${
+              descriptor.installed
+                ? `@${descriptor.version ?? "unknown"}`
+                : " (not installed)"
+            }`,
         )
         .join(", ")}`,
-      `Recovered in-flight state: ${daemon.recovery.missions} mission(s), ${daemon.recovery.tasks} task(s), ${daemon.recovery.workerRuns} Worker Run(s)`,
+      `Recovered in-flight state: ${daemon.recovery.threads} Thread(s), ${daemon.recovery.turns} Turn(s), ${daemon.recovery.subtasks} Subtask(s), ${daemon.recovery.permissions} Permission request(s)`,
       `Daemon pid: ${process.pid}`,
     ].join("\n"),
   );
@@ -128,7 +122,6 @@ export async function runDaemonMain(
         url: address.url,
         host: address.host,
         port: address.port,
-        homeRepoPath: daemon.paths.homeRepoPath,
         stateDbPath: daemon.paths.stateDbPath,
         // The FILE, never the token: the shell reads it as a trusted local client.
         controlTokenPath: daemon.paths.controlTokenPath,
@@ -158,5 +151,4 @@ export async function runDaemonMain(
   // The probes armed above may have fired synchronously on an already-closed
   // stdin; in that case the shutdown above is already draining this Daemon.
   if (shuttingDown) watchdog.stop();
-
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { gitRevert } from "../src/git.ts";
+import { gitRevert } from "../src/kernel/git/index.ts";
 import {
   makeTempDir,
   removeDir,
@@ -11,9 +11,9 @@ import {
 } from "./helpers.ts";
 
 /**
- * The Evolution rollback plumbing (ADR-0003, ADR-0009): a revert must only ever
- * commit the reverted document and must never touch the user's staged state —
- * not on success, not on conflict, and not when the commit step fails.
+ * The revert plumbing: a revert must only ever commit the reverted document and
+ * must never touch the user's staged state — not on success, not on conflict, and
+ * not when the commit step fails.
  */
 async function repo(t: { after: (fn: () => Promise<void>) => void }) {
   const root = await makeTempDir("git-revert");

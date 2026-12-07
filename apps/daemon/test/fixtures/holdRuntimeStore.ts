@@ -1,5 +1,5 @@
 import { writeFileSync } from "node:fs";
-import { RuntimeStore } from "../../src/store.ts";
+import { RuntimeStore } from "../../src/kernel/db.ts";
 
 /**
  * Child-process fixture: owns the runtime store until the parent SIGKILLs it.

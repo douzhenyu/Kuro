@@ -3,57 +3,108 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { serve, type ServerType } from "@hono/node-server";
 import type { Hono } from "hono";
-import type { HarnessAdapter, HarnessDescriptor, InterruptedRecoverySummary } from "@kuro/core";
-import { BriefStoreV2 } from "./brainV2/briefStore.ts";
-import { ControlMcpEndpointV2, ControlSessionAuthV2 } from "./brainV2/controlApi.ts";
-import { EvolutionEventBus, MissionEventBus } from "./eventBus.ts";
-import { EvolutionService } from "./evolution.ts";
-import { gitEnclosingRepository, gitShowFile } from "./git.ts";
-import { HistoryScanService } from "./historyScan.ts";
+import type { HarnessAdapter, HarnessDescriptor } from "@kuro/core";
 import { CliHarnessAdapter } from "./harness/cliAdapter.ts";
 import { LocalHarnessDiscovery } from "./harness/discovery.ts";
 import { HarnessAdapterRegistry } from "./harness/registry.ts";
-import { HARNESS_SPECS, descriptorFor } from "./harness/specs.ts";
-import { assertExternalSkillRootsSafe } from "./home/skills.ts";
-import { HomeStoreV2 } from "./home/store.ts";
-import { createHttpApp } from "./http.ts";
-import { IntakeServiceV2 } from "./orchestration/intake.ts";
-import { MissionControllerV2 } from "./orchestration/missionController.ts";
-import { PermissionGateServiceV2 } from "./orchestration/permissions.ts";
-import { WorktreeManagerV2, defaultWorktreesRoot } from "./orchestration/worktree.ts";
+import { HARNESS_SPECS, descriptorFor } from "./harness/specs/index.ts";
+import { ControlSessionAuth } from "./kernel/auth.ts";
+import { DaemonAlreadyRunningError, RuntimeStore } from "./kernel/db.ts";
+import { EventLog } from "./kernel/eventLog.ts";
+import { gitEnclosingRepository } from "./kernel/git/index.ts";
 import {
-  assertValidContextCapTokens, assertValidPort, canonicalPath, defaultControlTokenPath,
-  deniedHarnessReadPaths, isPathInside, resolveDaemonPaths, resolveHarnessDiscoveryMode,
-  type DaemonPaths, type HarnessDiscoveryMode, RuntimeStoreIsolationError,
-} from "./paths.ts";
-import { isKuroHomeMarker } from "./starter.ts";
-import { DaemonAlreadyRunningError, RuntimeStore } from "./store.ts";
-import type { ExternalLauncher } from "./externalLauncher.ts";
+  RuntimeStoreIsolationError,
+  assertValidPort,
+  canonicalPath,
+  defaultControlTokenPath,
+  deniedHarnessReadPaths,
+  resolveDaemonPaths,
+  resolveHarnessDiscoveryMode,
+  type DaemonPaths,
+  type HarnessDiscoveryMode,
+} from "./kernel/paths.ts";
+import { CheckpointService } from "./workspace/checkpointService.ts";
+import { ProjectStore } from "./workspace/projectStore.ts";
+import { TerminalService } from "./workspace/terminalService.ts";
+import {
+  WorktreeManager,
+  defaultWorktreesRoot,
+} from "./workspace/worktreeManager.ts";
+import { Delegator } from "./runtime/delegator.ts";
+import { PermissionGateService } from "./runtime/permissionGate.ts";
+import { ThreadStore } from "./runtime/threadStore.ts";
+import { TurnRunner } from "./runtime/turnRunner.ts";
+import { createHttpApp } from "./transport/http/app.ts";
+import { ControlMcpServer, type ControlSurface } from "./transport/mcp/server.ts";
+import { RealtimeWsGateway } from "./transport/ws/server.ts";
+
 export { DaemonAlreadyRunningError, RuntimeStoreIsolationError };
+
+/** How the Daemon learns which Harnesses are installed. */
 export interface HarnessDiscovery {
   discover(): Promise<HarnessDescriptor[]>;
 }
-export interface CreateDaemonOptions {
-  homeRepoPath?: string; stateDbPath?: string; host?: string; port?: number;
-  adapters?: readonly HarnessAdapter[]; discovery?: HarnessDiscovery; harnessDiscovery?: HarnessDiscoveryMode;
-  contextCapTokens?: number; externalSkillsDirs?: readonly string[]; allowedOrigins?: readonly string[];
-  worktreesRoot?: string; evolutionReflection?: boolean; reflectionTimeoutMs?: number; evolutionDailyLimit?: number;
-  historyScan?: boolean; historyClaudeRoot?: string; historyCodexRoot?: string;
-  controlToken?: string; controlTokenPath?: string; externalLauncher?: ExternalLauncher;
-  now?: () => Date; idFactory?: () => string;
-}
-export interface DaemonAddress { host: string; port: number; url: string }
 
+export interface CreateDaemonOptions {
+  stateDbPath?: string;
+  host?: string;
+  port?: number;
+  /** Injected adapters (tests); discovery is skipped when present. */
+  adapters?: readonly HarnessAdapter[];
+  discovery?: HarnessDiscovery;
+  harnessDiscovery?: HarnessDiscoveryMode;
+  allowedOrigins?: readonly string[];
+  worktreesRoot?: string;
+  controlToken?: string;
+  controlTokenPath?: string;
+  now?: () => string;
+  idFactory?: () => string;
+}
+
+export interface DaemonAddress {
+  host: string;
+  port: number;
+  url: string;
+}
+
+/** What the startup sweep cleared, for the banner and the shell. */
+export interface InterruptedRecoverySummary {
+  threads: number;
+  turns: number;
+  subtasks: number;
+  permissions: number;
+}
+
+/**
+ * The Composition Root (`control-plane.md` §4).
+ *
+ * This is the ONLY file that knows all five modules exist: it instantiates every
+ * service in dependency order, hands the transport layer a narrow dependency
+ * object, and mounts the REST app and the WebSocket upgrade on one port. Nothing
+ * below it ever imports it back.
+ */
 export class KuroDaemon {
-  readonly homeStoreV2!: HomeStoreV2;
-  readonly store!: RuntimeStore; readonly bus!: MissionEventBus; readonly evolutionBus!: EvolutionEventBus;
-  readonly evolution!: EvolutionService; readonly onboarding!: HistoryScanService;
-  readonly briefStoreV2!: BriefStoreV2; readonly controlAuthV2!: ControlSessionAuthV2;
-  readonly controlMcpV2!: ControlMcpEndpointV2; readonly permissionsV2!: PermissionGateServiceV2;
-  readonly worktreesV2!: WorktreeManagerV2; readonly missions!: MissionControllerV2;
-  readonly intakes!: IntakeServiceV2; readonly app!: Hono;
-  readonly descriptors!: readonly HarnessDescriptor[]; readonly adapters!: HarnessAdapterRegistry;
-  readonly paths!: DaemonPaths; readonly recovery!: InterruptedRecoverySummary; readonly controlToken!: string;
+  readonly paths!: DaemonPaths;
+  readonly store!: RuntimeStore;
+  readonly eventLog!: EventLog;
+  readonly auth!: ControlSessionAuth;
+  readonly projects!: ProjectStore;
+  readonly worktrees!: WorktreeManager;
+  readonly checkpoints!: CheckpointService;
+  readonly terminals!: TerminalService;
+  readonly threads!: ThreadStore;
+  readonly permissions!: PermissionGateService;
+  readonly delegator!: Delegator;
+  readonly turnRunner!: TurnRunner;
+  readonly mcp!: ControlMcpServer;
+  readonly surface!: ControlSurface;
+  readonly app!: Hono;
+  readonly wsGateway!: RealtimeWsGateway;
+  readonly adapters!: HarnessAdapterRegistry;
+  readonly descriptors!: readonly HarnessDescriptor[];
+  readonly recovery!: InterruptedRecoverySummary;
+  readonly controlToken!: string;
+
   private server: ServerType | null = null;
   private address: DaemonAddress | null = null;
   private starting: Promise<DaemonAddress> | null = null;
@@ -61,17 +112,31 @@ export class KuroDaemon {
   private stopped = false;
 
   constructor(params: {
-    paths: DaemonPaths; homeStoreV2: HomeStoreV2; store: RuntimeStore; bus: MissionEventBus;
-    evolutionBus: EvolutionEventBus; evolution: EvolutionService; onboarding: HistoryScanService;
-    briefStoreV2: BriefStoreV2; controlAuthV2: ControlSessionAuthV2; controlMcpV2: ControlMcpEndpointV2;
-    permissionsV2: PermissionGateServiceV2; worktreesV2: WorktreeManagerV2; missions: MissionControllerV2;
-    intakes: IntakeServiceV2; adapters: HarnessAdapterRegistry; descriptors: readonly HarnessDescriptor[];
-    recovery: InterruptedRecoverySummary; controlToken: string; app: Hono;
+    paths: DaemonPaths;
+    store: RuntimeStore;
+    eventLog: EventLog;
+    auth: ControlSessionAuth;
+    projects: ProjectStore;
+    worktrees: WorktreeManager;
+    checkpoints: CheckpointService;
+    terminals: TerminalService;
+    threads: ThreadStore;
+    permissions: PermissionGateService;
+    delegator: Delegator;
+    turnRunner: TurnRunner;
+    mcp: ControlMcpServer;
+    surface: ControlSurface;
+    app: Hono;
+    wsGateway: RealtimeWsGateway;
+    adapters: HarnessAdapterRegistry;
+    descriptors: readonly HarnessDescriptor[];
+    recovery: InterruptedRecoverySummary;
+    controlToken: string;
   }) {
     Object.assign(this, params);
   }
 
-    async start(): Promise<DaemonAddress> {
+  async start(): Promise<DaemonAddress> {
     if (this.stopped) throw new DaemonShuttingDownError();
     if (this.starting !== null) return this.starting;
     if (this.address !== null) return this.address;
@@ -84,43 +149,8 @@ export class KuroDaemon {
     }
   }
 
-  private async bind(): Promise<DaemonAddress> {
-    try {
-      const server = serve({ fetch: this.app.fetch, hostname: this.paths.host, port: this.paths.port });
-      this.server = server;
-      await new Promise<void>((resolve, reject) => {
-        const cleanup = (): void => {
-          server.off("listening", onListening);
-          server.off("error", onError);
-          server.off("close", onClose);
-        };
-        const onListening = (): void => { cleanup(); resolve(); };
-        const onError = (error: Error): void => { cleanup(); reject(error); };
-        const onClose = (): void => { cleanup(); reject(new DaemonShuttingDownError()); };
-        server.once("listening", onListening);
-        server.once("error", onError);
-        server.once("close", onClose);
-      });
-      if (this.stopped) throw new DaemonShuttingDownError();
-      const bound = server.address();
-      if (!bound || typeof bound === "string") throw new Error("Daemon HTTP server did not expose a TCP address");
-      this.address = { host: this.paths.host, port: bound.port, url: formatDaemonUrl(this.paths.host, bound.port) };
-      await this.publishControlToken();
-      return this.address;
-    } catch (error) {
-      await this.stop().catch(() => {
-      });
-      throw error;
-    }
-  }
-
-  private async publishControlToken(): Promise<void> {
-    await mkdir(path.dirname(this.paths.controlTokenPath), { recursive: true, mode: 0o700 });
-    await writeFile(this.paths.controlTokenPath, this.controlToken, { mode: 0o600 });
-    await chmod(this.paths.controlTokenPath, 0o600);
-  }
-
-    url(): string | null {
+  /** The listening URL, or `null` before the socket is bound. */
+  url(): string | null {
     return this.address?.url ?? null;
   }
 
@@ -131,21 +161,59 @@ export class KuroDaemon {
     return this.stopping;
   }
 
-    private async teardown(): Promise<void> {
-    this.missions.shutdown();
-    this.evolution.shutdown();
-    this.permissionsV2.shutdown();
+  private async bind(): Promise<DaemonAddress> {
+    try {
+      const server = serve({
+        fetch: this.app.fetch,
+        hostname: this.paths.host,
+        port: this.paths.port,
+      });
+      this.server = server;
+      await waitForListening(server);
+      if (this.stopped) throw new DaemonShuttingDownError();
+
+      const bound = server.address();
+      if (bound === null || typeof bound === "string") {
+        throw new Error("Daemon HTTP server did not expose a TCP address");
+      }
+      this.address = {
+        host: this.paths.host,
+        port: bound.port,
+        url: formatDaemonUrl(this.paths.host, bound.port),
+      };
+      this.wsGateway.attach(server);
+      await this.publishControlToken();
+      return this.address;
+    } catch (error) {
+      await this.stop().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async publishControlToken(): Promise<void> {
+    await mkdir(path.dirname(this.paths.controlTokenPath), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(this.paths.controlTokenPath, this.controlToken, { mode: 0o600 });
+    await chmod(this.paths.controlTokenPath, 0o600);
+  }
+
+  private async teardown(): Promise<void> {
+    this.turnRunner.shutdown();
+    this.delegator.shutdown();
+    this.permissions.shutdown();
+    this.terminals.closeAll();
+    await this.wsGateway.close().catch(() => undefined);
+
     const server = this.server;
     this.server = null;
     await Promise.allSettled([
       server === null ? Promise.resolve() : closeServer(server),
-      this.missions.settledAll(),
-      this.evolution.settledAll(),
+      this.turnRunner.settledAll(),
+      this.delegator.settledAll(),
     ]);
-    this.bus.clear();
-    this.evolutionBus.clear();
-    await rm(this.paths.controlTokenPath, { force: true }).catch(() => {
-    });
+    await rm(this.paths.controlTokenPath, { force: true }).catch(() => undefined);
     this.store.close();
   }
 }
@@ -157,139 +225,185 @@ export class DaemonShuttingDownError extends Error {
   }
 }
 
-export async function createDaemon(options: CreateDaemonOptions = {}): Promise<KuroDaemon> {
+export async function createDaemon(
+  options: CreateDaemonOptions = {},
+): Promise<KuroDaemon> {
   const envPaths = resolveDaemonPaths();
-  const contextCapTokens = options.contextCapTokens ?? envPaths.contextCapTokens;
-  if (contextCapTokens !== undefined) assertValidContextCapTokens(contextCapTokens);
+  const stateDbPath = path.resolve(options.stateDbPath ?? envPaths.stateDbPath);
   const paths: DaemonPaths = {
-    homeRepoPath: path.resolve(options.homeRepoPath ?? envPaths.homeRepoPath),
-    stateDbPath: path.resolve(options.stateDbPath ?? envPaths.stateDbPath),
+    stateDbPath,
     host: options.host ?? envPaths.host,
     port: options.port ?? envPaths.port,
-    externalSkillsDirs: options.externalSkillsDirs !== undefined
-      ? options.externalSkillsDirs.map((directory) => path.resolve(directory))
-      : envPaths.externalSkillsDirs,
-    allowedOrigins: options.allowedOrigins !== undefined
-      ? options.allowedOrigins.map((origin) => origin.trim()).filter((origin) => origin.length > 0)
-      : envPaths.allowedOrigins,
+    allowedOrigins:
+      options.allowedOrigins !== undefined
+        ? options.allowedOrigins
+            .map((origin) => origin.trim())
+            .filter((origin) => origin.length > 0)
+        : envPaths.allowedOrigins,
     controlTokenPath: path.resolve(
-      options.controlTokenPath ??
-        (options.stateDbPath === undefined && process.env.KURO_CONTROL_TOKEN_FILE?.trim()
-          ? envPaths.controlTokenPath
-          : defaultControlTokenPath(path.resolve(options.stateDbPath ?? envPaths.stateDbPath))),
+      options.controlTokenPath ?? defaultControlTokenPath(stateDbPath),
     ),
-    ...(contextCapTokens !== undefined ? { contextCapTokens } : {}),
-    ...(envPaths.controlToken !== undefined ? { controlToken: envPaths.controlToken } : {}),
+    ...(envPaths.controlToken !== undefined
+      ? { controlToken: envPaths.controlToken }
+      : {}),
   };
 
   assertValidPort(paths.port);
-  assertRuntimeStoreOutside(paths.stateDbPath, paths.homeRepoPath, "the Home Repo");
-  assertRuntimeStoreOutside(paths.controlTokenPath, paths.homeRepoPath, "the Home Repo");
   await assertRuntimeStoreOutsideRepositories(paths.stateDbPath);
   await assertRuntimeStoreOutsideRepositories(paths.controlTokenPath);
 
-  const worktreesRoot = options.worktreesRoot ?? defaultWorktreesRoot(paths.stateDbPath);
-  assertExternalSkillRootsSafe({
-    externalSkillsDirs: paths.externalSkillsDirs,
-    homeRepoPath: paths.homeRepoPath,
-    stateDbPath: paths.stateDbPath,
-    worktreesRoot,
-  });
-
-  const harnessDiscovery = options.harnessDiscovery ?? resolveHarnessDiscoveryMode(process.env);
+  const worktreesRoot = options.worktreesRoot ?? defaultWorktreesRoot(stateDbPath);
+  const harnessDiscovery =
+    options.harnessDiscovery ?? resolveHarnessDiscoveryMode(process.env);
   const descriptors = await resolveDescriptors(options, harnessDiscovery);
-  const injectedAdapters = options.adapters;
   const deniedReadPaths = deniedHarnessReadPaths({
-    stateDbPath: paths.stateDbPath,
+    stateDbPath,
     controlTokenPath: paths.controlTokenPath,
     worktreesRoot,
   });
   const adapters = new HarnessAdapterRegistry(
-    injectedAdapters ??
-      descriptors.filter((descriptor) => descriptor.installed)
+    options.adapters ??
+      descriptors
+        .filter((descriptor) => descriptor.installed)
         .map((descriptor) => new CliHarnessAdapter(descriptor, { deniedReadPaths })),
   );
 
-  await assertAdoptableHomeRepo(paths.homeRepoPath);
-  const store = new RuntimeStore({ path: paths.stateDbPath, now: options.now });
+  const nowIso = options.now ?? (() => new Date().toISOString());
+  const idFactory = options.idFactory;
+  const store = new RuntimeStore({
+    path: stateDbPath,
+    now: () => new Date(nowIso()),
+  });
+
   try {
-    const homeStoreV2 = new HomeStoreV2({
-      homeRepoPath: paths.homeRepoPath,
-      externalSkillsDirs: paths.externalSkillsDirs,
+    const db = store.rawDb();
+    const eventLog = new EventLog(db, { now: nowIso });
+    const auth = new ControlSessionAuth();
+    const projects = new ProjectStore(db, {
+      stateDbPath,
+      now: nowIso,
+      ...(idFactory !== undefined ? { idFactory } : {}),
     });
-    await homeStoreV2.ensureInitialized();
-    const briefStoreV2 = new BriefStoreV2(store.rawDb());
-    const controlAuthV2 = new ControlSessionAuthV2();
-    const bus = new MissionEventBus();
-    const evolutionBus = new EvolutionEventBus();
+    const worktrees = new WorktreeManager({ root: worktreesRoot });
+    const checkpoints = new CheckpointService(db, {
+      now: nowIso,
+      ...(idFactory !== undefined ? { idFactory } : {}),
+    });
+    const terminals = new TerminalService();
+    const threads = new ThreadStore(db, {
+      now: nowIso,
+      ...(idFactory !== undefined ? { idFactory } : {}),
+    });
+
+    let runner: TurnRunner | null = null;
+    const permissions = new PermissionGateService({
+      db,
+      eventLog,
+      now: nowIso,
+      ...(idFactory !== undefined ? { idFactory } : {}),
+      onRequested: (request) => runner?.recordPermissionRequested(request),
+      onDecided: (request) => runner?.recordPermissionDecided(request),
+    });
+
     let daemon: KuroDaemon | null = null;
-    const controlToken = options.controlToken ?? paths.controlToken ?? randomBytes(32).toString("hex");
-    const nowIso = (): string => (options.now ?? (() => new Date()))().toISOString();
-    const worktreesV2 = new WorktreeManagerV2({ root: worktreesRoot });
-    const permissionsV2 = new PermissionGateServiceV2({ db: store.rawDb(), bus, now: nowIso });
     const apiBaseUrl = (): string | null => daemon?.url() ?? null;
     const runtime = {
-      adapters, permissions: permissionsV2, auth: controlAuthV2, bus, apiBaseUrl,
-      binDir: path.resolve(import.meta.dirname, "bin"),
+      adapters,
+      permissions,
+      auth,
+      apiBaseUrl,
+      binDir: path.resolve(import.meta.dirname, "transport", "bin"),
     };
-    const missions = new MissionControllerV2({
-      db: store.rawDb(), homeStore: homeStoreV2, briefStore: briefStoreV2, worktrees: worktreesV2,
-      auth: controlAuthV2, bus, runtime, now: nowIso,
-      ...(options.idFactory ? { idFactory: options.idFactory } : {}),
+
+    const delegator = new Delegator({
+      threads,
+      projects,
+      worktrees,
+      eventLog,
+      auth,
+      runtime,
+      now: nowIso,
+      ...(idFactory !== undefined ? { idFactory } : {}),
+      onBatchComplete: (threadId, summary) => runner?.wakeFromSubtasks(threadId, summary),
     });
-    const intakes = new IntakeServiceV2({
-      db: store.rawDb(), homeStore: homeStoreV2, briefStore: briefStoreV2, auth: controlAuthV2, runtime, missions,
-      now: nowIso, ...(options.idFactory ? { idFactory: options.idFactory } : {}),
+
+    const turnRunner = new TurnRunner({
+      projects,
+      threads,
+      worktrees,
+      checkpoints,
+      permissions,
+      delegator,
+      terminals,
+      eventLog,
+      auth,
+      runtime,
+      now: nowIso,
+      ...(idFactory !== undefined ? { idFactory } : {}),
     });
-    const controlMcpV2 = new ControlMcpEndpointV2({
-      auth: controlAuthV2,
-      homeStore: homeStoreV2,
-      briefStore: briefStoreV2,
-      orchestration: {
-        proposeLaunch: (session, input) => intakes.proposeLaunch(session, input),
-        delegate: (session, input) => missions.handleDelegate(session, input),
-        askHuman: (session, input) => missions.handleAskHuman(session, input),
-      },
-    });
-    const recovered = missions.recoverInterrupted();
+    runner = turnRunner;
+
+    const surface: ControlSurface = {
+      delegate: (session, input) => delegator.handleDelegate(session, input),
+      askHuman: (session, input) => turnRunner.handleAskHuman(session, input),
+    };
+    const mcp = new ControlMcpServer({ auth, threads, projects, surface });
+
+    const recovered = turnRunner.recoverInterrupted();
+    const permissionsExpired = permissions.recoverPending();
     const recovery: InterruptedRecoverySummary = {
-      missions: recovered.missions, tasks: recovered.tasks, workerRuns: 0,
+      threads: recovered.threads,
+      turns: recovered.turns,
+      subtasks: recovered.subtasks,
+      permissions: permissionsExpired,
     };
-    const evolution = new EvolutionService({
-      db: store.rawDb(), homeStore: homeStoreV2, briefStore: briefStoreV2, missions, adapters,
-      missionBus: bus, bus: evolutionBus,
-      ...(options.idFactory ? { idFactory: options.idFactory } : {}),
-      ...(options.now ? { now: options.now } : {}),
-      ...(options.evolutionReflection !== undefined ? { enabled: options.evolutionReflection } : {}),
-      ...(options.reflectionTimeoutMs !== undefined ? { reflectionTimeoutMs: options.reflectionTimeoutMs } : {}),
-      ...(options.evolutionDailyLimit !== undefined ? { dailyLimit: options.evolutionDailyLimit } : {}),
-    });
-    evolution.start();
-    const onboarding = new HistoryScanService({
-      evolutionStore: evolution.store, homeStore: homeStoreV2, bus: evolutionBus,
-      ...(options.historyClaudeRoot !== undefined ? { claudeRoot: options.historyClaudeRoot } : {}),
-      ...(options.historyCodexRoot !== undefined ? { codexRoot: options.historyCodexRoot } : {}),
-      ...(options.historyScan !== undefined ? { enabled: options.historyScan } : {}),
-      ...(options.now ? { now: options.now } : {}),
-      ...(options.idFactory ? { idFactory: options.idFactory } : {}),
+
+    const controlToken =
+      options.controlToken ?? paths.controlToken ?? randomBytes(32).toString("hex");
+    const wsGateway = new RealtimeWsGateway({
+      eventLog,
+      terminals,
+      turnRunner,
+      controlToken,
+      allowedOrigins: paths.allowedOrigins,
     });
     const app = createHttpApp({
-      homeStore: homeStoreV2, store, evolution, evolutionBus, onboarding, descriptors, bus,
-      stateDbPath: paths.stateDbPath, controlToken, allowedOrigins: paths.allowedOrigins,
-      permissions: permissionsV2,
-      controlV2: {
-        auth: controlAuthV2, homeStore: homeStoreV2, briefStore: briefStoreV2, mcp: controlMcpV2,
-        orchestration: {
-          proposeLaunch: (session, input) => intakes.proposeLaunch(session, input),
-          delegate: (session, input) => missions.handleDelegate(session, input),
-          askHuman: (session, input) => missions.handleAskHuman(session, input),
-        },
-      },
-      missions, intakes,
+      stateDbPath,
+      controlToken,
+      allowedOrigins: paths.allowedOrigins,
+      descriptors,
+      eventLog,
+      auth,
+      projects,
+      threads,
+      checkpoints,
+      permissions,
+      turnRunner,
+      mcp,
+      surface,
     });
+
     daemon = new KuroDaemon({
-      paths, homeStoreV2, store, bus, evolutionBus, evolution, onboarding, briefStoreV2, controlAuthV2,
-      controlMcpV2, permissionsV2, worktreesV2, missions, intakes, adapters, descriptors, recovery, controlToken, app,
+      paths,
+      store,
+      eventLog,
+      auth,
+      projects,
+      worktrees,
+      checkpoints,
+      terminals,
+      threads,
+      permissions,
+      delegator,
+      turnRunner,
+      mcp,
+      surface,
+      app,
+      wsGateway,
+      adapters,
+      descriptors,
+      recovery,
+      controlToken,
     });
     return daemon;
   } catch (error) {
@@ -298,31 +412,47 @@ export async function createDaemon(options: CreateDaemonOptions = {}): Promise<K
   }
 }
 
-async function assertRuntimeStoreOutsideRepositories(stateDbPath: string): Promise<void> {
+export function formatDaemonUrl(host: string, port: number): string {
+  const normalized = host.trim();
+  const authority =
+    !normalized.startsWith("[") && normalized.includes(":")
+      ? `[${normalized}]`
+      : normalized;
+  return `http://${authority}:${port}`;
+}
+
+async function assertRuntimeStoreOutsideRepositories(
+  stateDbPath: string,
+): Promise<void> {
   const enclosing = await gitEnclosingRepository(canonicalPath(stateDbPath));
   if (enclosing === null) return;
   throw new RuntimeStoreIsolationError(stateDbPath, enclosing.root, "a Git repository");
 }
 
-function assertRuntimeStoreOutside(stateDbPath: string, containerPath: string, description: string): void {
-  if (canonicalPath(stateDbPath) === canonicalPath(containerPath) || isPathInside(stateDbPath, containerPath))
-    throw new RuntimeStoreIsolationError(stateDbPath, containerPath, description);
-}
-
-async function assertAdoptableHomeRepo(homeRepoPath: string): Promise<void> {
-  const enclosing = await gitEnclosingRepository(homeRepoPath).catch(() => null);
-  if (enclosing === null) return;
-  if (canonicalPath(enclosing.root) !== canonicalPath(homeRepoPath))
-    throw new RuntimeStoreIsolationError(homeRepoPath, enclosing.root, "nested inside a Git repository");
-  const marker = await gitShowFile(homeRepoPath, "HEAD:kuro-home.yaml").catch(() => null);
-  if (marker !== null && !isKuroHomeMarker(marker))
-    throw new RuntimeStoreIsolationError(homeRepoPath, "kuro-home.yaml", "not a Kuro Home Repo marker");
-}
-
-export function formatDaemonUrl(host: string, port: number): string {
-  const normalized = host.trim();
-  const authority = !normalized.startsWith("[") && normalized.includes(":") ? `[${normalized}]` : normalized;
-  return `http://${authority}:${port}`;
+async function waitForListening(server: ServerType): Promise<void> {
+  if (server.listening) return;
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      server.off("listening", onListening);
+      server.off("error", onError);
+      server.off("close", onClose);
+    };
+    const onListening = (): void => {
+      cleanup();
+      resolve();
+    };
+    const onError = (error: Error): void => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = (): void => {
+      cleanup();
+      reject(new DaemonShuttingDownError());
+    };
+    server.once("listening", onListening);
+    server.once("error", onError);
+    server.once("close", onClose);
+  });
 }
 
 async function closeServer(server: ServerType): Promise<void> {
@@ -332,12 +462,17 @@ async function closeServer(server: ServerType): Promise<void> {
   });
 }
 
-async function resolveDescriptors(options: CreateDaemonOptions, mode: HarnessDiscoveryMode): Promise<HarnessDescriptor[]> {
-  const missing = (spec: (typeof HARNESS_SPECS)[number]) =>
+async function resolveDescriptors(
+  options: CreateDaemonOptions,
+  mode: HarnessDiscoveryMode,
+): Promise<HarnessDescriptor[]> {
+  const missing = (spec: (typeof HARNESS_SPECS)[number]): HarnessDescriptor =>
     descriptorFor(spec, { installed: false, version: null, binaryPath: null });
   if (options.discovery) return options.discovery.discover();
   if (options.adapters) {
-    const injected = new Map(options.adapters.map((adapter) => [adapter.descriptor.id, adapter.descriptor]));
+    const injected = new Map(
+      options.adapters.map((adapter) => [adapter.descriptor.id, adapter.descriptor]),
+    );
     return HARNESS_SPECS.map((spec) => injected.get(spec.id) ?? missing(spec));
   }
   if (mode === "none") return HARNESS_SPECS.map(missing);

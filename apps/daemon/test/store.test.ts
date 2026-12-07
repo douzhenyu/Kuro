@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { waitFor } from "./helpers.ts";
-import { DaemonAlreadyRunningError, RuntimeStore } from "../src/store.ts";
+import { DaemonAlreadyRunningError, RuntimeStore } from "../src/kernel/db.ts";
 
 function withTempDir(fn: (root: string) => Promise<void> | void): Promise<void> {
   const root = mkdtempSync(path.join(tmpdir(), "kuro-store-"));

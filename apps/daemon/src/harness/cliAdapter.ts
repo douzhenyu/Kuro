@@ -6,10 +6,10 @@ import type {
   HarnessStreamEvent,
 } from "@kuro/core";
 import { PERMISSION_PROMPT_TOOL_NAME } from "@kuro/core";
-import { sanitizeGitEnv } from "../git.ts";
-import { createProcessGroupController } from "../processGroup.ts";
+import { sanitizeGitEnv } from "../kernel/git/index.ts";
+import { createProcessGroupController } from "../kernel/processGroup.ts";
 import { JsonlLineBuffer, parseHarnessLine } from "./events.ts";
-import { cliInvocationFor } from "./specs.ts";
+import { cliInvocationFor } from "./specs/index.ts";
 
 export interface CliHarnessAdapterOptions {
   spawn?: typeof spawn;
@@ -60,10 +60,10 @@ interface ChildOutcome {
 /**
  * Single-turn non-interactive execution for an installed coding CLI.
  *
- * Ticket #2 pins every Harness to a read-only mode so a real Solo Mission can
- * never silently modify the target business repository. Isolated worktrees and
- * interactive approval gates arrive in later tickets; resume, interjection, and
- * MCP tools are therefore not attempted here.
+ * The adapter owns exactly one concern: the child process lifecycle (spawn,
+ * stream, cancel, reap) plus the permission gate handshake. What flags a Harness
+ * gets is `specs/`'s decision, and what a run is allowed to touch belongs to the
+ * Daemon's gate — neither is negotiated here.
  */
 export class CliHarnessAdapter implements HarnessAdapter {
   readonly descriptor: HarnessDescriptor;
@@ -111,7 +111,6 @@ export class CliHarnessAdapter implements HarnessAdapter {
         permissionMode: request.permissionMode,
         model: request.model,
         args: request.args,
-        worktreePreference: request.worktreePreference,
         mcpServers: request.mcpServers,
         ...(this.deniedReadPaths.length > 0
           ? { deniedReadPaths: this.deniedReadPaths }

@@ -13,12 +13,10 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import assert from "node:assert/strict";
-import type { MissionEvent } from "@kuro/core";
 
 const execFileAsync = promisify(execFile);
 
-/** Real temporary directory used for Home Repos and business repositories. */
+/** Real temporary directory used for Project repositories and Daemon state. */
 export async function makeTempDir(prefix: string): Promise<string> {
   return mkdtemp(path.join(tmpdir(), `kuro-${prefix}-`));
 }
@@ -86,8 +84,8 @@ export async function makeGitRepository(
   await gitCommit(repo, "chore: initial commit");
   // Every test repository REQUIRES an explicit identity. `user.useConfigOnly`
   // disables Git's GECOS fallback, so a Kuro Git write that forgets to supply one
-  // fails here exactly as it does on a Linux CI runner (whose `runner` user has
-  // no GECOS name) instead of silently passing on macOS.
+  // fails here exactly as it does on a Linux CI runner whose user has no GECOS
+  // name instead of silently passing on macOS.
   await runGit(repo, ["config", "user.useConfigOnly", "true"]);
   return repo;
 }
@@ -138,9 +136,9 @@ export async function gitCommit(cwd: string, message: string): Promise<void> {
 
 /**
  * Repository fingerprint proving Kuro wrote nothing into the target repo. It
- * covers entry type, symlink target, POSIX mode, and content hashes (not just
- * names) so a rewritten ignored file such as `.env`, a retargeted symlink, a
- * `chmod`, or a leaked worktree cannot hide behind an identical file listing.
+ * covers entry type, symlink target, POSIX mode, and content hashes so a
+ * rewritten ignored file such as `.env`, a retargeted symlink, a `chmod`, or a
+ * leaked worktree cannot hide behind an identical file listing.
  */
 export async function repositoryFingerprint(repo: string): Promise<{
   head: string;
@@ -181,8 +179,6 @@ export async function repositoryFingerprint(repo: string): Promise<{
   for (const line of ignored.split("\n")) {
     if (!line.startsWith("!! ")) continue;
     const relative = line.slice(3).replace(/\/$/, "");
-    // Symlinks and POSIX modes are first-class evidence: an ignored file that
-    // only changes its mode or symlink target must still register as drift.
     ignoredHashes[relative] = entries[relative] ?? "not-a-regular-file";
   }
   return {
@@ -235,74 +231,25 @@ export async function postJson<T>(
   return { status: response.status, body: (await response.json()) as T };
 }
 
-export interface SseResult {
-  status: number;
-  contentType: string | null;
-  events: MissionEvent[];
+export async function patchJson<T>(
+  url: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; body: T }> {
+  const response = await fetch(url, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: (await response.json()) as T };
 }
 
-/**
- * Consumes a real local SSE response until the Daemon closes the stream after a
- * terminal Mission event (or the timeout aborts a hung connection).
- */
-export async function readMissionSse(
+export async function deleteRequest(
   url: string,
-  timeoutMs = 15_000,
-): Promise<SseResult> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { signal: controller.signal });
-    if (!response.ok || !response.body) {
-      return {
-        status: response.status,
-        contentType: response.headers.get("content-type"),
-        events: [],
-      };
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    const events: MissionEvent[] = [];
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let boundary = buffer.indexOf("\n\n");
-      while (boundary >= 0) {
-        const frame = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        const lines = frame.split("\n");
-        const eventName = lines
-          .find((line) => line.startsWith("event:"))
-          ?.slice("event:".length)
-          .trim();
-        // The Daemon also emits a non-Mission `mission-stream-end` marker on a
-        // clean close; only real Mission events belong in this list.
-        if (eventName !== undefined && eventName !== "mission-event") {
-          boundary = buffer.indexOf("\n\n");
-          continue;
-        }
-        const data = lines
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice("data:".length).trimStart())
-          .join("\n");
-        if (data) events.push(JSON.parse(data) as MissionEvent);
-        boundary = buffer.indexOf("\n\n");
-      }
-    }
-
-    return {
-      status: response.status,
-      contentType: response.headers.get("content-type"),
-      events,
-    };
-  } finally {
-    clearTimeout(timeout);
-    controller.abort();
-  }
+  headers: Record<string, string> = {},
+): Promise<{ status: number; text: string }> {
+  const response = await fetch(url, { method: "DELETE", headers });
+  return { status: response.status, text: await response.text() };
 }
 
 export async function waitFor<T>(
@@ -316,27 +263,4 @@ export async function waitFor<T>(
     await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 10));
   }
   throw new Error(`Timed out waiting for ${options.label}`);
-}
-
-export function assertMissionSequence(events: MissionEvent[]): void {
-  let previous = 0;
-  for (const event of events) {
-    assert.ok(
-      event.sequence > previous,
-      `event sequences must increase: ${event.sequence} after ${previous}`,
-    );
-    previous = event.sequence;
-  }
-}
-
-export async function putJson<T>(
-  url: string,
-  body: unknown,
-): Promise<{ status: number; body: T }> {
-  const response = await fetch(url, {
-    method: "PUT",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return { status: response.status, body: (await response.json()) as T };
 }

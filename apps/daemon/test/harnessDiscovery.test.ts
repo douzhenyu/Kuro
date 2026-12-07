@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { HARNESS_IDS, type HarnessDescriptor } from "@kuro/core";
 import { LocalHarnessDiscovery, parseVersion } from "../src/harness/discovery.ts";
-import { HARNESS_SPECS } from "../src/harness/specs.ts";
+import { HARNESS_SPECS } from "../src/harness/specs/index.ts";
 
 const CAPABILITY_KEYS = [
   "streaming",

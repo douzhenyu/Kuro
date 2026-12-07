@@ -1,0 +1,862 @@
+import { randomUUID } from "node:crypto";
+import {
+  HARNESS_CAPABILITY_MATRIX,
+  DomainError,
+  type AcceptThreadInput,
+  type AskHumanInput,
+  type CheckpointRecord,
+  type ControlToolName,
+  type CreateThreadInput,
+  type HarnessStreamEvent,
+  type PermissionRequestView,
+  type ThreadDetail,
+  type ThreadRecord,
+  type ThreadState,
+  type TimelineItemRecord,
+  type UpdateThreadConfigInput,
+  type WaitingReason,
+  type WorkspaceDiff,
+} from "@kuro/core";
+import type { ControlSession, ControlSessionAuth } from "../kernel/auth.ts";
+import { gitHead, gitWorkspaceState } from "../kernel/git/index.ts";
+import type { EventLog } from "../kernel/eventLog.ts";
+import type { ProjectStore } from "../workspace/projectStore.ts";
+import type { WorktreeManager } from "../workspace/worktreeManager.ts";
+import type { CheckpointService } from "../workspace/checkpointService.ts";
+import type { TerminalService } from "../workspace/terminalService.ts";
+import {
+  computeWorkspaceDiff,
+  revertWorkspaceFile,
+} from "../workspace/diffService.ts";
+import { assembleTurnContext } from "./contextBuilder.ts";
+import type { Delegator } from "./delegator.ts";
+import type { PermissionGateService } from "./permissionGate.ts";
+import { runAgent, type RunAgentResult, type RunAgentDeps } from "./runAgent.ts";
+import { ThreadNotFoundError, ThreadStateError, type ThreadStore } from "./threadStore.ts";
+
+/**
+ * The Thread and Turn controller (`control-plane.md` §3.2, §4 `turnRunner.ts`).
+ *
+ * One Thread runs at most ONE Turn at a time: every new message is serialized
+ * behind the active one, an `interrupt` aborts it and still queues the message,
+ * and a `delegate` batch keeps the Thread `running` until its follow-up Turn
+ * lands. Continuity (fresh / native_resume / handoff) and Checkpoint capture are
+ * decided here — never by a Harness and never by the transport layer.
+ */
+
+export interface TurnRunnerDeps {
+  projects: ProjectStore;
+  threads: ThreadStore;
+  worktrees: WorktreeManager;
+  checkpoints: CheckpointService;
+  permissions: PermissionGateService;
+  delegator: Delegator;
+  terminals: TerminalService;
+  eventLog: EventLog;
+  auth: ControlSessionAuth;
+  runtime: RunAgentDeps;
+  now?: () => string;
+  idFactory?: () => string;
+}
+
+interface TurnJob {
+  userPrompt: string;
+  /** The timeline `seq` of the item that carries this request. */
+  requestSeq?: number;
+}
+
+/** The freshest turn tail a `fresh`/`handoff` prompt carries into a session. */
+const RECENT_CONTEXT_TURNS = 6;
+
+export class TurnRunner {
+  private readonly deps: TurnRunnerDeps;
+  private readonly now: () => string;
+  private readonly idFactory: () => string;
+  private readonly activeTurns = new Map<
+    string,
+    { turnId: string; controller: AbortController }
+  >();
+  private readonly queues = new Map<string, Promise<void>>();
+  private readonly pending = new Set<Promise<void>>();
+  private readonly permissionItems = new Map<string, string>();
+  private shuttingDown = false;
+
+  constructor(deps: TurnRunnerDeps) {
+    this.deps = deps;
+    this.now = deps.now ?? (() => new Date().toISOString());
+    this.idFactory = deps.idFactory ?? (() => randomUUID());
+  }
+
+  /* -------------------------------------------------------------- Threads */
+
+  async createThread(input: CreateThreadInput): Promise<ThreadRecord> {
+    const project = this.deps.projects.require(input.projectId);
+    const harnessId = input.harnessId ?? project.defaultHarness;
+    const permissionMode = input.permissionMode;
+    if (
+      permissionMode === "workspace-write" &&
+      !HARNESS_CAPABILITY_MATRIX[harnessId].writable
+    ) {
+      throw new DomainError(
+        400,
+        "harness_not_writable",
+        `Harness ${harnessId} cannot run a workspace-write Thread`,
+      );
+    }
+
+    const threadId = this.idFactory();
+    let worktreePath: string | null = null;
+    let branch: string | null = null;
+    let baseCommit: string | null = null;
+    if (input.workspaceMode === "worktree") {
+      const provisioned = await this.deps.worktrees.provisionThreadWorktree({
+        threadId,
+        projectPath: project.path,
+        ...(project.sharedDirectories.length > 0
+          ? { sharedDirectories: project.sharedDirectories }
+          : {}),
+        ...(project.setupHook !== null && project.setupHook.length > 0
+          ? { setupHook: project.setupHook }
+          : {}),
+      });
+      worktreePath = provisioned.worktreePath;
+      branch = provisioned.branch;
+      baseCommit = provisioned.baseCommit;
+    } else {
+      baseCommit = await gitHead(project.path);
+      branch = (await gitWorkspaceState(project.path)).branch;
+    }
+
+    const thread = this.deps.threads.createThread({
+      id: threadId,
+      projectId: project.id,
+      title: input.title ?? `Thread in ${project.name}`,
+      workspaceMode: input.workspaceMode,
+      worktreePath,
+      branch,
+      baseCommit,
+      harnessId,
+      model: input.model ?? null,
+      permissionMode,
+    });
+    this.deps.eventLog.append(thread.id, "thread.created", { thread });
+    return thread;
+  }
+
+  listThreads(projectId?: string): ThreadRecord[] {
+    return this.deps.threads.listThreads(projectId);
+  }
+
+  getThread(threadId: string): ThreadRecord | null {
+    return this.deps.threads.getThread(threadId);
+  }
+
+  getThreadDetail(threadId: string): ThreadDetail | null {
+    const thread = this.deps.threads.getThread(threadId);
+    if (thread === null) return null;
+    return {
+      thread,
+      items: this.deps.threads.listItems(threadId),
+      subtasks: this.deps.threads.listSubtasks(threadId),
+      checkpoints: this.deps.checkpoints.list(threadId),
+      pendingPermissions: this.deps.permissions.listPending(threadId),
+    };
+  }
+
+  /**
+   * Reconfigures one Thread. A Harness switch clears the native session handle
+   * (so the next Turn cannot resume a session the new Harness never had) and
+   * leaves a `system_note` explaining the handoff.
+   */
+  updateThreadConfig(
+    threadId: string,
+    input: UpdateThreadConfigInput,
+  ): ThreadRecord {
+    const current = this.deps.threads.requireThread(threadId);
+    const harnessId = input.harnessId ?? current.harnessId;
+    const permissionMode = input.permissionMode ?? current.permissionMode;
+    const switched = harnessId !== current.harnessId;
+    if (
+      permissionMode === "workspace-write" &&
+      !HARNESS_CAPABILITY_MATRIX[harnessId].writable
+    ) {
+      throw new DomainError(
+        400,
+        "harness_not_writable",
+        `Harness ${harnessId} cannot run a workspace-write Thread`,
+      );
+    }
+
+    const thread = this.deps.threads.updateThread(threadId, {
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      harnessId,
+      permissionMode,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(switched ? { nativeSessionId: null } : {}),
+    });
+
+    if (switched) {
+      const note = this.deps.threads.appendItem({
+        threadId,
+        turnId: null,
+        kind: "system_note",
+        payload: {
+          level: "info",
+          message: `Switched Harness from ${current.harnessId} to ${harnessId}; next turn will hand off context`,
+        },
+      });
+      this.emitItemAdded(note);
+    }
+    this.deps.eventLog.append(threadId, "thread.updated", { thread });
+    return thread;
+  }
+
+  async deleteThread(threadId: string): Promise<void> {
+    const thread = this.deps.threads.requireThread(threadId);
+    this.abortActiveTurn(threadId);
+    this.deps.delegator.cancelForThread(threadId);
+    this.deps.terminals.closeForThread(threadId);
+    if (thread.worktreePath !== null) {
+      await this.deps.worktrees
+        .releaseWorktree(thread.worktreePath)
+        .catch(() => undefined);
+    }
+    this.deps.threads.deleteThread(threadId);
+    this.deps.eventLog.append(threadId, "thread.deleted", { threadId });
+  }
+
+  /* ------------------------------------------------------------ Messaging */
+
+  async sendMessage(
+    threadId: string,
+    input: { message: string; mode: "queue" | "interrupt" },
+  ): Promise<ThreadRecord> {
+    this.deps.threads.requireThread(threadId);
+    const item = this.deps.threads.appendItem({
+      threadId,
+      turnId: null,
+      kind: "user_message",
+      payload: { text: input.message },
+    });
+    this.emitItemAdded(item);
+    this.deps.threads.updateThread(threadId, {
+      waitingReason: null,
+      waitingPrompt: null,
+      lastError: null,
+    });
+
+    if (input.mode === "interrupt") this.abortActiveTurn(threadId);
+    this.scheduleTurn(threadId, {
+      userPrompt: input.message,
+      requestSeq: item.seq,
+    });
+    return this.deps.threads.requireThread(threadId);
+  }
+
+  interruptThread(threadId: string): ThreadRecord {
+    this.deps.threads.requireThread(threadId);
+    this.abortActiveTurn(threadId);
+    return this.deps.threads.requireThread(threadId);
+  }
+
+  /** Delivers a worktree Thread's branch to the Project checkout. */
+  async acceptThread(
+    threadId: string,
+    input: AcceptThreadInput,
+  ): Promise<ThreadRecord> {
+    const thread = this.deps.threads.requireThread(threadId);
+    if (
+      thread.workspaceMode !== "worktree" ||
+      thread.worktreePath === null ||
+      thread.branch === null
+    ) {
+      throw new ThreadStateError(
+        threadId,
+        `Thread ${threadId} has no worktree to accept`,
+      );
+    }
+    const project = this.deps.projects.require(thread.projectId);
+    await this.deps.worktrees.acceptWorktree({
+      threadWorktreePath: thread.worktreePath,
+      projectPath: project.path,
+      branch: thread.branch,
+      strategy: input.strategy,
+    });
+
+    // The checkout is reclaimed by every strategy, so the Thread falls back to
+    // the Project path and a clean baseline: nothing is left "waiting".
+    const updated = this.deps.threads.updateThread(threadId, {
+      state: "idle",
+      waitingReason: null,
+      waitingPrompt: null,
+      worktreePath: null,
+      branch: null,
+      baseCommit: null,
+    });
+    this.deps.eventLog.append(threadId, "thread.updated", { thread: updated });
+    this.deps.eventLog.append(threadId, "workspace.diff_changed", { threadId });
+    return updated;
+  }
+
+  /** `ask_human`: the Thread pauses on a question the Agent wrote. */
+  async handleAskHuman(
+    session: ControlSession,
+    input: AskHumanInput,
+  ): Promise<{ status: "waiting_for_human" }> {
+    this.deps.threads.requireThread(session.threadId);
+    this.deps.auth.fence(session.token);
+
+    const item = this.deps.threads.appendItem({
+      threadId: session.threadId,
+      turnId: session.turnId,
+      kind: "assistant_text",
+      payload: {
+        text: input.question,
+        streaming: false,
+        harnessId: this.deps.threads.requireThread(session.threadId).harnessId,
+        model: null,
+      },
+    });
+    this.emitItemAdded(item);
+
+    const thread = this.deps.threads.updateThread(session.threadId, {
+      state: "waiting",
+      waitingReason: "input",
+      waitingPrompt: input.question,
+    });
+    this.deps.eventLog.append(session.threadId, "thread.updated", { thread });
+    return { status: "waiting_for_human" };
+  }
+
+  /* ------------------------------------------------------------- Workspace */
+
+  async getThreadDiff(threadId: string): Promise<WorkspaceDiff> {
+    const thread = this.deps.threads.requireThread(threadId);
+    return computeWorkspaceDiff({
+      cwd: this.resolveThreadCwd(threadId),
+      baseCommit: thread.baseCommit,
+    });
+  }
+
+  async revertThreadFile(
+    threadId: string,
+    relativePath: string,
+  ): Promise<WorkspaceDiff> {
+    this.deps.threads.requireThread(threadId);
+    await revertWorkspaceFile(this.resolveThreadCwd(threadId), relativePath);
+    this.deps.eventLog.append(threadId, "workspace.diff_changed", { threadId });
+    return this.getThreadDiff(threadId);
+  }
+
+  async restoreCheckpoint(
+    threadId: string,
+    checkpointId: string,
+  ): Promise<{ checkpoint: CheckpointRecord; diff: WorkspaceDiff }> {
+    this.deps.threads.requireThread(threadId);
+    const cwd = this.resolveThreadCwd(threadId);
+    const checkpoint = await this.deps.checkpoints.restore({
+      threadId,
+      checkpointId,
+      cwd,
+    });
+    const note = this.deps.threads.appendItem({
+      threadId,
+      turnId: checkpoint.turnId,
+      kind: "system_note",
+      payload: {
+        level: "info",
+        message: `Restored checkpoint ${checkpoint.id} (${checkpoint.baseCommit.slice(0, 7)}..${checkpoint.headCommit.slice(0, 7)})`,
+      },
+    });
+    this.emitItemAdded(note);
+    this.deps.eventLog.append(threadId, "workspace.diff_changed", { threadId });
+    this.deps.eventLog.append(threadId, "thread.updated", {
+      thread: this.deps.threads.requireThread(threadId),
+    });
+    return { checkpoint, diff: await this.getThreadDiff(threadId) };
+  }
+
+  /** The one answer to "which directory does this Thread work in". */
+  resolveThreadCwd(threadId: string): string {
+    const thread = this.deps.threads.requireThread(threadId);
+    if (thread.worktreePath !== null) return thread.worktreePath;
+    return this.deps.projects.require(thread.projectId).path;
+  }
+
+  /* -------------------------------------------------------------- Runtime */
+
+  /**
+   * Queues the follow-up Turn a finished `delegate` batch earns: the Agent is
+   * woken with the batch summary instead of the Thread silently going idle.
+   */
+  wakeFromSubtasks(threadId: string, summary: string): void {
+    if (this.deps.threads.getThread(threadId) === null) return;
+    const note = this.deps.threads.appendItem({
+      threadId,
+      turnId: null,
+      kind: "system_note",
+      payload: { level: "info", message: summary },
+    });
+    this.emitItemAdded(note);
+    this.scheduleTurn(threadId, {
+      userPrompt: summary,
+      requestSeq: note.seq,
+    });
+  }
+
+  /** Startup recovery: nothing may be left `running` from a dead process. */
+  recoverInterrupted(): { threads: number; turns: number; subtasks: number } {
+    return this.deps.threads.recoverInterrupted();
+  }
+
+  async settledAll(): Promise<void> {
+    while (this.pending.size > 0) {
+      await Promise.allSettled([...this.pending]);
+    }
+  }
+
+  shutdown(): void {
+    this.shuttingDown = true;
+    for (const [threadId] of [...this.activeTurns]) {
+      this.abortActiveTurn(threadId);
+    }
+  }
+
+  /* --------------------------------------------------- Permission timeline */
+
+  /** Mirrors a paused authorization request into the Thread's timeline. */
+  recordPermissionRequested(request: PermissionRequestView): void {
+    const item = this.deps.threads.appendItem({
+      threadId: request.threadId,
+      turnId: request.turnId,
+      kind: "permission",
+      payload: {
+        requestId: request.id,
+        actionKind: request.kind,
+        action: request.action,
+        reason: request.reason,
+        state: request.state,
+        decisionNote: request.decisionNote,
+      },
+    });
+    this.permissionItems.set(request.id, item.id);
+    this.emitItemAdded(item);
+  }
+
+  recordPermissionDecided(request: PermissionRequestView): void {
+    const itemId = this.permissionItems.get(request.id);
+    if (itemId === undefined) return;
+    const item = this.deps.threads.getItem(itemId);
+    if (item === null) {
+      this.permissionItems.delete(request.id);
+      return;
+    }
+    const updated = this.deps.threads.updateItem(itemId, {
+      requestId: request.id,
+      actionKind: request.kind,
+      action: request.action,
+      reason: request.reason,
+      state: request.state,
+      decisionNote: request.decisionNote,
+    });
+    this.emitItemUpdated(updated);
+    if (request.state !== "pending") this.permissionItems.delete(request.id);
+  }
+
+  /* --------------------------------------------------------------- Turns */
+
+  private scheduleTurn(threadId: string, job: TurnJob): void {
+    const previous = this.queues.get(threadId) ?? Promise.resolve();
+    const task = previous
+      .then(
+        () => this.executeTurn(threadId, job),
+        () => this.executeTurn(threadId, job),
+      )
+      .catch(() => undefined)
+      .finally(() => {
+        this.pending.delete(task);
+        if (this.queues.get(threadId) === task) this.queues.delete(threadId);
+      });
+    this.queues.set(threadId, task);
+    this.pending.add(task);
+  }
+
+  private abortActiveTurn(threadId: string): void {
+    this.activeTurns.get(threadId)?.controller.abort();
+  }
+
+  private async executeTurn(threadId: string, job: TurnJob): Promise<void> {
+    const thread = this.deps.threads.getThread(threadId);
+    if (thread === null || this.shuttingDown) return;
+    const project = this.deps.projects.require(thread.projectId);
+    const cwd = thread.worktreePath ?? project.path;
+
+    // The controller is registered BEFORE the Thread is published as `running`,
+    // so an interrupt that observes the new state can always abort this turn.
+    const controller = new AbortController();
+    this.activeTurns.set(threadId, { turnId: "", controller });
+
+    this.deps.threads.updateThread(threadId, {
+      state: "running",
+      waitingReason: null,
+      waitingPrompt: null,
+    });
+    this.emitThreadUpdated(threadId);
+
+    const baseCommit = await gitHead(cwd).catch(() => null);
+    const turn = this.deps.threads.createTurn({
+      threadId,
+      harnessId: thread.harnessId,
+      model: thread.model,
+      userPrompt: job.userPrompt,
+      baseCommit,
+    });
+    this.activeTurns.set(threadId, { turnId: turn.id, controller });
+
+    let result: RunAgentResult | null = null;
+    let thrown: string | null = null;
+    try {
+      const priorTurns = this.deps.threads
+        .listTurns(threadId)
+        .filter((candidate) => candidate.id !== turn.id);
+      const previous = priorTurns[priorTurns.length - 1];
+      const previousHarnessId = previous?.harnessId ?? null;
+      const recentTurns = this.deps.threads.recentContextTurns(
+        threadId,
+        RECENT_CONTEXT_TURNS,
+        job.requestSeq,
+      );
+
+      const assembled = await assembleTurnContext({
+        projectPath: project.path,
+        thread,
+        recentTurns,
+        currentRequest: job.userPrompt,
+        previousHarnessId,
+      });
+
+      result = await this.runTurn(thread, turn.id, cwd, assembled.built.prompt, controller.signal);
+
+      if (result.resumeFailed && assembled.mode === "native_resume") {
+        this.deps.threads.updateThread(threadId, { nativeSessionId: null });
+        const retryThread = this.deps.threads.requireThread(threadId);
+        const retried = await assembleTurnContext({
+          projectPath: project.path,
+          thread: retryThread,
+          recentTurns,
+          currentRequest: job.userPrompt,
+          previousHarnessId,
+          forceHandoffReason:
+            "Native session resume failed; handed off context to a fresh session",
+        });
+        result = await this.runTurn(
+          retryThread,
+          turn.id,
+          cwd,
+          retried.built.prompt,
+          controller.signal,
+        );
+      }
+    } catch (error) {
+      thrown = describe(error);
+    } finally {
+      if (this.activeTurns.get(threadId)?.turnId === turn.id) {
+        this.activeTurns.delete(threadId);
+      }
+    }
+
+    const headCommit = await gitHead(cwd).catch(() => null);
+    const interrupted = controller.signal.aborted;
+
+    try {
+      if (interrupted) {
+        this.deps.threads.finishTurn(turn.id, { state: "interrupted", headCommit });
+        this.appendNote(threadId, turn.id, "info", "Turn interrupted");
+        this.deps.threads.updateThread(threadId, {
+          state: "idle",
+          waitingReason: null,
+          waitingPrompt: null,
+        });
+        this.emitThreadUpdated(threadId);
+        return;
+      }
+
+      const failure = thrown ?? result?.failure ?? null;
+      if (result !== null) {
+        this.deps.threads.addTokens(
+          threadId,
+          result.inputTokens,
+          result.outputTokens,
+        );
+      }
+      if (failure !== null) {
+        this.deps.threads.finishTurn(turn.id, { state: "failed", headCommit });
+        this.appendNote(threadId, turn.id, "error", failure);
+        this.deps.threads.updateThread(threadId, {
+          state: "error",
+          lastError: failure,
+          waitingReason: null,
+          waitingPrompt: null,
+        });
+        this.emitThreadUpdated(threadId);
+        return;
+      }
+
+      const settled = result;
+      if (settled === null) return;
+      if (settled.sessionId !== null) {
+        this.deps.threads.updateThread(threadId, {
+          nativeSessionId: settled.sessionId,
+        });
+      }
+      this.deps.threads.finishTurn(turn.id, { state: "completed", headCommit });
+
+      if (settled.fenced) {
+        // `delegate` / `ask_human` own the next Turn. A waiting Thread keeps its
+        // waiting state; otherwise `running` lasts until the batch settles.
+        const current = this.deps.threads.requireThread(threadId);
+        if (current.state === "running") {
+          this.deps.threads.updateThread(threadId, {
+            state: this.deps.threads.activeSubtaskCount(threadId) > 0 ? "running" : "idle",
+          });
+          this.emitThreadUpdated(threadId);
+        }
+        return;
+      }
+
+      await this.captureCheckpoint(thread, turn.id, cwd, turn.baseCommit);
+      const nextState = await this.nextThreadState(thread, turn.baseCommit);
+      this.deps.threads.updateThread(threadId, {
+        state: nextState.state,
+        waitingReason: nextState.waitingReason,
+        waitingPrompt: null,
+      });
+      this.emitThreadUpdated(threadId);
+    } finally {
+      if (this.activeTurns.get(threadId)?.turnId === turn.id) {
+        this.activeTurns.delete(threadId);
+      }
+    }
+  }
+
+  private async runTurn(
+    thread: ThreadRecord,
+    turnId: string,
+    cwd: string,
+    prompt: string,
+    signal: AbortSignal,
+  ): Promise<RunAgentResult> {
+    let assistant: TimelineItemRecord | null = null;
+    let assistantText = "";
+    const toolItems = new Map<string, TimelineItemRecord>();
+
+    const onEvent = (event: HarnessStreamEvent): void => {
+      if (event.type === "output") {
+        if (assistant === null) {
+          assistant = this.deps.threads.appendItem({
+            threadId: thread.id,
+            turnId,
+            kind: "assistant_text",
+            payload: {
+              text: "",
+              streaming: true,
+              harnessId: thread.harnessId,
+              model: thread.model,
+            },
+          });
+          this.emitItemAdded(assistant);
+        }
+        assistantText += event.text;
+        this.deps.eventLog.append(thread.id, "timeline.item_delta", {
+          itemId: assistant.id,
+          seq: assistant.seq,
+          delta: event.text,
+        });
+        return;
+      }
+      if (event.type === "tool") {
+        const key = `${event.tool}\u0000${event.label}`;
+        const existing = toolItems.get(key);
+        if (existing === undefined) {
+          const item = this.deps.threads.appendItem({
+            threadId: thread.id,
+            turnId,
+            kind: "tool_call",
+            payload: {
+              tool: event.tool,
+              label: event.label,
+              status: event.status,
+              detail: null,
+            },
+          });
+          toolItems.set(key, item);
+          this.emitItemAdded(item);
+          return;
+        }
+        const updated = this.deps.threads.updateItem(existing.id, {
+          tool: event.tool,
+          label: event.label,
+          status: event.status,
+          detail: null,
+        });
+        toolItems.set(key, updated);
+        this.emitItemUpdated(updated);
+      }
+    };
+
+    const result = await runAgent(this.deps.runtime, {
+      threadId: thread.id,
+      turnId,
+      subtaskId: null,
+      projectId: thread.projectId,
+      worktreePath: cwd,
+      runId: `turn-${turnId}`,
+      agentId: `thread-${thread.id}`,
+      agentRole: "Thread Agent",
+      agentInstructions:
+        "You are the Agent of one Kuro Thread. Work inside the Thread's checkout and report what you changed.",
+      harnessId: thread.harnessId,
+      permissionMode: thread.permissionMode,
+      objective: prompt,
+      prompt,
+      nativeSessionId: thread.nativeSessionId,
+      allowedTools: this.allowedToolsFor(thread),
+      ...(thread.model !== null ? { model: thread.model } : {}),
+      signal,
+      onEvent,
+    });
+
+    if (assistant !== null) {
+      const item: TimelineItemRecord = assistant;
+      const finalised = this.deps.threads.updateItem(item.id, {
+        text: assistantText,
+        streaming: false,
+        harnessId: thread.harnessId,
+        model: thread.model,
+      });
+      this.emitItemUpdated(finalised);
+    }
+    return result;
+  }
+
+  /**
+   * The control tools this Thread's Agent may call. A read-only Thread may not
+   * spawn work (`delegate`) or block a human (`ask_human`).
+   */
+  private allowedToolsFor(thread: ThreadRecord): readonly ControlToolName[] {
+    if (thread.permissionMode === "read-only") {
+      return ["read_context", "search_threads"];
+    }
+    return ["read_context", "search_threads", "delegate", "ask_human"];
+  }
+
+  private async captureCheckpoint(
+    thread: ThreadRecord,
+    turnId: string,
+    cwd: string,
+    baseCommit: string | null,
+  ): Promise<void> {
+    if (
+      thread.workspaceMode !== "worktree" ||
+      thread.worktreePath === null ||
+      baseCommit === null
+    ) {
+      return;
+    }
+    const checkpoint = await this.deps.checkpoints.capture({
+      threadId: thread.id,
+      turnId,
+      cwd,
+      baseCommit,
+      worktrees: this.deps.worktrees,
+    });
+    if (checkpoint === null) return;
+
+    const item = this.deps.threads.appendItem({
+      threadId: thread.id,
+      turnId,
+      kind: "checkpoint",
+      payload: {
+        checkpointId: checkpoint.id,
+        turnId: checkpoint.turnId,
+        baseCommit: checkpoint.baseCommit,
+        headCommit: checkpoint.headCommit,
+        filesChanged: checkpoint.filesChanged,
+      },
+    });
+    this.emitItemAdded(item);
+    this.deps.eventLog.append(thread.id, "workspace.checkpoint_created", {
+      checkpoint,
+    });
+    this.deps.eventLog.append(thread.id, "workspace.diff_changed", {
+      threadId: thread.id,
+    });
+  }
+
+  private async nextThreadState(
+    thread: ThreadRecord,
+    baseCommit: string | null,
+  ): Promise<{ state: ThreadState; waitingReason: WaitingReason | null }> {
+    if (thread.workspaceMode !== "worktree" || thread.worktreePath === null) {
+      return { state: "idle", waitingReason: null };
+    }
+    const baseline = baseCommit ?? thread.baseCommit;
+    if (baseline === null) return { state: "idle", waitingReason: null };
+    const diff = await this.deps.worktrees
+      .diffFromBase(thread.worktreePath, baseline)
+      .catch(() => null);
+    if (diff === null) return { state: "idle", waitingReason: null };
+    if (diff.hasCommits || diff.changedFiles.length > 0) {
+      return { state: "waiting", waitingReason: "acceptance" };
+    }
+    return { state: "idle", waitingReason: null };
+  }
+
+  private appendNote(
+    threadId: string,
+    turnId: string | null,
+    level: "info" | "warn" | "error",
+    message: string,
+  ): void {
+    const item = this.deps.threads.appendItem({
+      threadId,
+      turnId,
+      kind: "system_note",
+      payload: { level, message },
+    });
+    this.emitItemAdded(item);
+  }
+
+  private emitItemAdded(item: TimelineItemRecord): void {
+    this.deps.eventLog.append(item.threadId, "timeline.item_added", {
+      itemId: item.id,
+      kind: item.kind,
+      seq: item.seq,
+      turnId: item.turnId,
+      payload: item.payload,
+    });
+  }
+
+  private emitItemUpdated(item: TimelineItemRecord): void {
+    this.deps.eventLog.append(item.threadId, "timeline.item_updated", {
+      itemId: item.id,
+      kind: item.kind,
+      seq: item.seq,
+      turnId: item.turnId,
+      payload: item.payload,
+    });
+  }
+
+  private emitThreadUpdated(threadId: string): void {
+    const thread = this.deps.threads.getThread(threadId);
+    if (thread === null) return;
+    this.deps.eventLog.append(threadId, "thread.updated", { thread });
+  }
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Re-exported so callers can render a missing Thread without importing core. */
+export { ThreadNotFoundError };

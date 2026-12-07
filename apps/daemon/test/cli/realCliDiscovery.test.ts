@@ -7,7 +7,7 @@ import {
   LocalHarnessDiscovery,
   resolveBinaryPath,
 } from "../../src/harness/discovery.ts";
-import { HARNESS_SPECS } from "../../src/harness/specs.ts";
+import { HARNESS_SPECS } from "../../src/harness/specs/index.ts";
 
 /**
  * Opt-in suite for a developer machine that really has the coding CLIs

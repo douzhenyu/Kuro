@@ -6,7 +6,7 @@ import type {
   HarnessRunRequest,
   HarnessStreamEvent,
 } from "@kuro/core";
-import { descriptorFor, specFor } from "./specs.ts";
+import { descriptorFor, specFor } from "./specs/index.ts";
 
 export interface FakeHarnessAdapterOptions {
   id?: HarnessId;
@@ -22,8 +22,7 @@ export interface FakeHarnessAdapterOptions {
   events?: HarnessStreamEvent[];
   /**
    * Per-request event override. A deterministic test scripts a DIFFERENT answer
-   * for the post-Mission reflection turn (a `taskId`/`workerRunId`-less request)
-   * than for the Mission's own Leader or Worker turn.
+   * for a `delegate` Subtask than for the owning Thread's Turn.
    */
   eventsFor?: (request: HarnessRunRequest) => HarnessStreamEvent[] | undefined;
   /** Simulated latency between structured events, in milliseconds. */
@@ -33,7 +32,7 @@ export interface FakeHarnessAdapterOptions {
   sessionId?: string;
   /**
    * Fails the first native-resume attempt so tests can prove the Daemon falls
-   * back to a Handoff Packet from its own transcript.
+   * back to a `handoff` context built from its own transcript.
    */
   resumeFailureOnce?: boolean;
   /** Custom failure reason used when `resumeFailureOnce` triggers. */
@@ -58,8 +57,8 @@ export const DEFAULT_FAKE_EVENTS: HarnessStreamEvent[] = [
 ];
 
 /**
- * The only mock seam in the control plane (ADR-0007). Tests drive deterministic
- * Mission execution with this adapter; production uses CliHarnessAdapter.
+ * The only mock seam in the control plane. Tests drive deterministic Thread
+ * execution with this adapter; production uses CliHarnessAdapter.
  */
 export class FakeHarnessAdapter implements HarnessAdapter {
   readonly descriptor: HarnessDescriptor;
