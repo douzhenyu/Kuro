@@ -7,6 +7,9 @@ import {
   createThreadInputSchema,
   parseSubtaskOutcome,
   subtaskOutcomeSchema,
+  workspaceBranchInfoSchema,
+  workspaceFileContentSchema,
+  workspaceFileTreeSchema,
 } from "@kuro/core";
 
 test("DomainError carries status, code, message, and its own class name", () => {
@@ -62,6 +65,68 @@ test("createThreadInputSchema defaults to an isolated worktree with a writable T
   assert.equal(createThreadInputSchema.safeParse({ projectId: "" }).success, false);
   assert.equal(
     createThreadInputSchema.safeParse({ projectId: "p", permissionMode: "root" }).success,
+    false,
+  );
+});
+
+test("createThreadInputSchema accepts a base branch but refuses a Git-flag one", () => {
+  const parsed = createThreadInputSchema.parse({
+    projectId: "project-1",
+    baseBranch: "  feature/pricing  ",
+  });
+  assert.equal(parsed.baseBranch, "feature/pricing");
+  assert.equal(createThreadInputSchema.parse({ projectId: "p" }).baseBranch, undefined);
+
+  assert.equal(
+    createThreadInputSchema.safeParse({ projectId: "p", baseBranch: "-force" }).success,
+    false,
+  );
+  assert.equal(
+    createThreadInputSchema.safeParse({ projectId: "p", baseBranch: "   " }).success,
+    false,
+  );
+  assert.equal(
+    createThreadInputSchema.safeParse({ projectId: "p", baseBranch: "x".repeat(201) })
+      .success,
+    false,
+  );
+});
+
+test("workspace browsing schemas describe the file tree, file content, and branches", () => {
+  const tree = {
+    root: "/tmp/checkout",
+    truncated: false,
+    entries: [
+      { path: "src", name: "src", kind: "dir" },
+      { path: "src/index.ts", name: "index.ts", kind: "file", sizeBytes: 12 },
+    ],
+  };
+  assert.equal(workspaceFileTreeSchema.safeParse(tree).success, true);
+  assert.equal(
+    workspaceFileTreeSchema.safeParse({
+      ...tree,
+      entries: [{ path: "a", name: "a", kind: "symlink" }],
+    }).success,
+    false,
+  );
+
+  const content = {
+    path: "README.md",
+    content: "# Kuro\n",
+    sizeBytes: 7,
+    truncated: false,
+    binary: false,
+  };
+  assert.equal(workspaceFileContentSchema.safeParse(content).success, true);
+  assert.equal(
+    workspaceFileContentSchema.safeParse({ ...content, sizeBytes: -1 }).success,
+    false,
+  );
+
+  const branches = { current: "main", branches: ["main", "feature/pricing"] };
+  assert.equal(workspaceBranchInfoSchema.safeParse(branches).success, true);
+  assert.equal(
+    workspaceBranchInfoSchema.safeParse({ current: "", branches: [] }).success,
     false,
   );
 });

@@ -113,6 +113,20 @@ export const createThreadInputSchema = z.object({
   projectId: z.string().trim().min(1),
   title: z.string().trim().min(1).max(200).optional(),
   workspaceMode: workspaceModeSchema.default("worktree"),
+  /**
+   * The branch a worktree Thread starts from instead of the Project's `HEAD`.
+   * A leading `-` would be parsed as a Git option, so it is refused here —
+   * before any Daemon process ever sees the value.
+   */
+  baseBranch: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .refine((v) => !v.startsWith("-"), {
+      message: "Branch name must not start with -",
+    })
+    .optional(),
   harnessId: harnessIdSchema.optional(),
   model: z.string().trim().min(1).max(200).optional(),
   permissionMode: agentPermissionModeSchema.default("workspace-write"),
@@ -597,6 +611,72 @@ export const revertFileInputSchema = z.object({
 });
 
 export type RevertFileInput = z.infer<typeof revertFileInputSchema>;
+
+/* ---------------------------------------------------------------------------
+ * Workspace file browsing & branches (`control-plane.md` §8.2 inspector)
+ * ------------------------------------------------------------------------- */
+
+/** One entry of a Thread checkout's file tree, `path` being checkout-relative. */
+export interface WorkspaceFileEntry {
+  /** POSIX-normalized path relative to the checkout root. */
+  path: string;
+  name: string;
+  kind: "file" | "dir";
+  /** File size in bytes; absent for a directory. */
+  sizeBytes?: number;
+}
+
+export const workspaceFileEntrySchema = z.object({
+  path: z.string().min(1),
+  name: z.string().min(1),
+  kind: z.enum(["file", "dir"]),
+  sizeBytes: z.number().int().min(0).optional(),
+});
+
+/** A (possibly truncated) listing of one Thread checkout. */
+export interface WorkspaceFileTree {
+  /** The canonical checkout root the entries are relative to. */
+  root: string;
+  /** `true` when the listing stopped at the entry cap. */
+  truncated: boolean;
+  entries: WorkspaceFileEntry[];
+}
+
+export const workspaceFileTreeSchema = z.object({
+  root: z.string().min(1),
+  truncated: z.boolean(),
+  entries: z.array(workspaceFileEntrySchema),
+});
+
+/** The text of one checkout file, or its binary/oversize refusal. */
+export interface WorkspaceFileContent {
+  path: string;
+  /** The decoded text; empty for a binary file. */
+  content: string;
+  /** The file's REAL size, even when only a prefix was read. */
+  sizeBytes: number;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export const workspaceFileContentSchema = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+  sizeBytes: z.number().int().min(0),
+  truncated: z.boolean(),
+  binary: z.boolean(),
+});
+
+/** The local branches of a Project repository, current branch first. */
+export interface WorkspaceBranchInfo {
+  current: string;
+  branches: string[];
+}
+
+export const workspaceBranchInfoSchema = z.object({
+  current: z.string().min(1),
+  branches: z.array(z.string().min(1)),
+});
 
 /* ---------------------------------------------------------------------------
  * Permission requests
