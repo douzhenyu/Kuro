@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -27,8 +26,12 @@ import {
   type ControlSession,
   type ControlSessionAuth,
 } from "../../kernel/auth.ts";
-import { canonicalPath, isPathInside } from "../../kernel/paths.ts";
 import type { ProjectStore } from "../../workspace/projectStore.ts";
+import {
+  InvalidWorkspacePathError,
+  WorkspaceFileNotFoundError,
+  readWorkspaceFile,
+} from "../../workspace/fileService.ts";
 import type { ThreadStore } from "../../runtime/threadStore.ts";
 
 /**
@@ -103,25 +106,23 @@ export async function executeReadContext(
 
   const cwd = resolveCwd(session, deps);
   assertSafeRelativeTarget(target);
-  const resolved = path.resolve(cwd, target);
-  const root = canonicalPath(cwd);
-  if (!isPathInside(canonicalPath(resolved), root)) {
-    throw new ControlScopeViolationError(
-      `Context target ${target} escapes the Thread workspace`,
-    );
-  }
-
-  let content: string;
+  // The SAME bounded, symlink-checked, `fstat`-verified reader the workspace
+  // inspector uses. A second ad-hoc `readFile` path here would drift from that
+  // policy (and could follow a link out of the checkout).
   try {
-    content = await readFile(resolved, "utf8");
+    const file = await readWorkspaceFile(cwd, target);
+    return truncateUtf8(target, contextDocumentKind(target), file.content);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "EISDIR" || code === "ENOTDIR") {
+    if (error instanceof WorkspaceFileNotFoundError) {
       throw new ControlTargetNotFoundError(target);
+    }
+    if (error instanceof InvalidWorkspacePathError) {
+      throw new ControlScopeViolationError(
+        `Context target ${target} escapes the Thread workspace`,
+      );
     }
     throw error;
   }
-  return truncateUtf8(target, contextDocumentKind(target), content);
 }
 
 /** `search_threads({ query, limit? })`, always isolated to this Project. */

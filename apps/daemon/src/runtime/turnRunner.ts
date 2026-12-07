@@ -92,6 +92,19 @@ const PLACEHOLDER_THREAD_TITLES: ReadonlySet<string> = new Set([
 
 const AUTO_TITLE_MAX_CHARS = 72;
 
+/**
+ * The abort reason of a Turn whose own Harness fenced the session
+ * (`delegate` / `ask_human`). It is NOT a user interruption: the Daemon owns the
+ * next Turn, so the settlement path must report a clean fence.
+ */
+const FENCED_TURN_STOP: unique symbol = Symbol("kuro.turn-fenced-stop");
+
+/** How long a deletion waits for an active Turn / delegate batch to unwind. */
+const DELETE_SETTLE_TIMEOUT_MS = 5_000;
+
+/** One slice of the wait loop a Turn uses while a delegate batch owns its tree. */
+const DELEGATE_WAIT_SLICE_MS = 250;
+
 /** The Thread title derived from a first message: one clean, short line. */
 function deriveThreadTitle(message: string): string | null {
   for (const rawLine of message.split(/\r?\n/u)) {
@@ -114,6 +127,8 @@ export class TurnRunner {
   private readonly queues = new Map<string, Promise<void>>();
   private readonly pending = new Set<Promise<void>>();
   private readonly permissionItems = new Map<string, string>();
+  /** Threads being deleted: no new Turn may be admitted for them. */
+  private readonly deleting = new Set<string>();
   private shuttingDown = false;
 
   constructor(deps: TurnRunnerDeps) {
@@ -251,16 +266,46 @@ export class TurnRunner {
 
   async deleteThread(threadId: string): Promise<void> {
     const thread = this.deps.threads.requireThread(threadId);
-    this.abortActiveTurn(threadId);
-    this.deps.delegator.cancelForThread(threadId);
-    this.deps.terminals.closeForThread(threadId);
-    if (thread.worktreePath !== null) {
-      await this.deps.worktrees
-        .releaseWorktree(thread.worktreePath)
-        .catch(() => undefined);
+    // Stop admitting new Turns FIRST: a message that arrives while the checkout
+    // is being reclaimed must never start a Turn against a deleted Thread.
+    this.deleting.add(threadId);
+    try {
+      this.abortActiveTurn(threadId);
+      this.deps.delegator.cancelForThread(threadId);
+      this.deps.terminals.closeForThread(threadId);
+      // The active Turn and every delegate worker of this Thread hold the
+      // checkout. Wait (briefly) for them to unwind before reclaiming it, so a
+      // dying worker cannot recreate files in a path that is already gone.
+      await this.waitForThreadSettled(threadId, DELETE_SETTLE_TIMEOUT_MS);
+      if (thread.worktreePath !== null) {
+        await this.deps.worktrees
+          .releaseWorktree(thread.worktreePath)
+          .catch(() => undefined);
+      }
+      this.deps.threads.deleteThread(threadId);
+      this.deps.eventLog.append(threadId, "thread.deleted", { threadId });
+    } finally {
+      this.deleting.delete(threadId);
     }
-    this.deps.threads.deleteThread(threadId);
-    this.deps.eventLog.append(threadId, "thread.deleted", { threadId });
+  }
+
+  /** Waits for this Thread's queued Turn and live delegate batches, bounded. */
+  private async waitForThreadSettled(
+    threadId: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    const waits: Promise<unknown>[] = [
+      this.deps.delegator.settledThread(threadId, timeoutMs),
+    ];
+    const queued = this.queues.get(threadId);
+    if (queued !== undefined) waits.push(queued.catch(() => undefined));
+    await Promise.race([
+      Promise.all(waits),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
   }
 
   /* ------------------------------------------------------------ Messaging */
@@ -269,7 +314,26 @@ export class TurnRunner {
     threadId: string,
     input: { message: string; mode: "queue" | "interrupt" },
   ): Promise<ThreadRecord> {
-    this.deps.threads.requireThread(threadId);
+    const thread = this.deps.threads.requireThread(threadId);
+    if (this.deleting.has(threadId)) {
+      throw new ThreadStateError(
+        threadId,
+        `Thread ${threadId} is being deleted`,
+      );
+    }
+    // A worktree Thread that was already delivered has no checkout of its own:
+    // a later `workspace-write` Turn would silently write into the user's
+    // primary checkout. Refuse it and keep the delivery the user made.
+    if (
+      thread.workspaceMode === "worktree" &&
+      thread.worktreePath === null &&
+      thread.permissionMode === "workspace-write"
+    ) {
+      throw new ThreadStateError(
+        threadId,
+        "This worktree Thread has already been delivered; start a new Thread or switch to read-only mode",
+      );
+    }
     this.autoTitleFromFirstMessage(threadId, input.message);
     const item = this.deps.threads.appendItem({
       threadId,
@@ -284,7 +348,12 @@ export class TurnRunner {
       lastError: null,
     });
 
-    if (input.mode === "interrupt") this.abortActiveTurn(threadId);
+    if (input.mode === "interrupt") {
+      this.abortActiveTurn(threadId);
+      // An interrupt also stops a live delegate batch, so the queued Turn does
+      // not have to wait for work the human just cancelled.
+      this.deps.delegator.cancelForThread(threadId);
+    }
     this.scheduleTurn(threadId, {
       userPrompt: input.message,
       requestSeq: item.seq,
@@ -333,6 +402,22 @@ export class TurnRunner {
     input: AcceptThreadInput,
   ): Promise<ThreadRecord> {
     const thread = this.deps.threads.requireThread(threadId);
+    if (this.deleting.has(threadId)) {
+      throw new ThreadStateError(threadId, `Thread ${threadId} is being deleted`);
+    }
+    // Acceptance removes the checkout. Accepting while a Turn or a delegated
+    // batch is still writing (or a Turn is queued and about to start) would
+    // discard — or race — that work.
+    if (
+      this.activeTurns.has(threadId) ||
+      this.queues.has(threadId) ||
+      this.deps.threads.activeSubtaskCount(threadId) > 0
+    ) {
+      throw new ThreadStateError(
+        threadId,
+        "Cannot accept a worktree while the Thread is running",
+      );
+    }
     if (
       thread.workspaceMode !== "worktree" ||
       thread.worktreePath === null ||
@@ -344,6 +429,13 @@ export class TurnRunner {
       );
     }
     const project = this.deps.projects.require(thread.projectId);
+    // Snapshot whatever the Thread left uncommitted BEFORE the checkout is
+    // reclaimed: `git worktree remove --force` is not a place to lose edits, so
+    // an interrupted Turn's files always become a real commit on the branch.
+    await this.deps.worktrees.checkpointCommit(
+      thread.worktreePath,
+      `chore(kuro): finalize thread ${threadId} before ${input.strategy}`,
+    );
     await this.deps.worktrees.acceptWorktree({
       threadWorktreePath: thread.worktreePath,
       projectPath: project.path,
@@ -393,7 +485,23 @@ export class TurnRunner {
       waitingPrompt: input.question,
     });
     this.deps.eventLog.append(session.threadId, "thread.updated", { thread });
+    // The question is the whole answer to this Turn: stop the Harness that asked
+    // it so it cannot keep writing while the Thread waits for a human.
+    this.fenceActiveTurnStop(session.threadId, session.turnId);
     return { status: "waiting_for_human" };
+  }
+
+  /**
+   * Stops the Harness process of the Turn that just fenced its own session
+   * (`delegate` / `ask_human`). This is a FENCED stop, never a user
+   * interruption: the Daemon owns the next Turn and `executeTurn` settles it as
+   * `fenced` instead of writing "Turn interrupted" into the timeline.
+   */
+  fenceActiveTurnStop(threadId: string, turnId: string | null): void {
+    const active = this.activeTurns.get(threadId);
+    if (active === undefined) return;
+    if (turnId !== null && active.turnId !== turnId) return;
+    active.controller.abort(FENCED_TURN_STOP);
   }
 
   /* ------------------------------------------------------------- Workspace */
@@ -420,12 +528,29 @@ export class TurnRunner {
     threadId: string,
     checkpointId: string,
   ): Promise<{ checkpoint: CheckpointRecord; diff: WorkspaceDiff }> {
-    this.deps.threads.requireThread(threadId);
-    const cwd = this.resolveThreadCwd(threadId);
+    const thread = this.deps.threads.requireThread(threadId);
+    if (
+      this.activeTurns.has(threadId) ||
+      this.deps.threads.activeSubtaskCount(threadId) > 0
+    ) {
+      throw new ThreadStateError(
+        threadId,
+        "Cannot restore checkpoint while the Thread is running",
+      );
+    }
+    // A restore rewrites a checkout with `reset --hard` + `clean -fd`, so it is
+    // ONLY ever allowed inside this Thread's own worktree. Falling back to the
+    // Project path here would destroy the user's primary checkout.
+    if (thread.workspaceMode !== "worktree" || thread.worktreePath === null) {
+      throw new ThreadStateError(
+        threadId,
+        "Cannot restore checkpoint because this Thread's worktree is no longer active",
+      );
+    }
     const checkpoint = await this.deps.checkpoints.restore({
       threadId,
       checkpointId,
-      cwd,
+      cwd: thread.worktreePath,
     });
     const note = this.deps.threads.appendItem({
       threadId,
@@ -593,7 +718,7 @@ export class TurnRunner {
 
   private async executeTurn(threadId: string, job: TurnJob): Promise<void> {
     const thread = this.deps.threads.getThread(threadId);
-    if (thread === null || this.shuttingDown) return;
+    if (thread === null || this.shuttingDown || this.deleting.has(threadId)) return;
     const project = this.deps.projects.require(thread.projectId);
     const cwd = thread.worktreePath ?? project.path;
 
@@ -601,6 +726,21 @@ export class TurnRunner {
     // so an interrupt that observes the new state can always abort this turn.
     const controller = new AbortController();
     this.activeTurns.set(threadId, { turnId: "", controller });
+
+    // A live delegate batch owns this checkout. Waiting here (and letting an
+    // `interrupt` cancel the batch first) is what keeps a user Turn and a
+    // delegate worker from writing to the same tree at the same time.
+    const admitted = await this.waitForDelegation(threadId, controller.signal);
+    if (
+      !admitted ||
+      this.deleting.has(threadId) ||
+      this.deps.threads.getThread(threadId) === null
+    ) {
+      if (this.activeTurns.get(threadId)?.controller === controller) {
+        this.activeTurns.delete(threadId);
+      }
+      return;
+    }
 
     this.deps.threads.updateThread(threadId, {
       state: "running",
@@ -660,9 +800,21 @@ export class TurnRunner {
         previousHarnessId,
       });
 
-      result = await this.runTurn(thread, turn.id, cwd, assembled.built.prompt, controller.signal);
+      // A user interrupt (or a shutdown) that landed while the prompt was being
+      // assembled must not start a Harness at all.
+      result =
+        controller.signal.aborted === false
+          ? await this.runTurn(
+              thread,
+              turn.id,
+              cwd,
+              assembled.built.prompt,
+              controller.signal,
+              1,
+            )
+          : null;
 
-      if (result.resumeFailed && assembled.mode === "native_resume") {
+      if (result !== null && result.resumeFailed && assembled.mode === "native_resume") {
         // The Harness lost the session it was asked to resume. The human must
         // see why the next prompt is a full handoff, not another bare request.
         this.appendNote(
@@ -685,13 +837,18 @@ export class TurnRunner {
           forceHandoffReason:
             "Native session resume failed; handed off context to a fresh session",
         });
-        result = await this.runTurn(
-          retryThread,
-          turn.id,
-          cwd,
-          retried.built.prompt,
-          controller.signal,
-        );
+        if (controller.signal.aborted === false) {
+          // A NEW runId per attempt: the retry gets a fresh permission gate
+          // instead of reusing the one the failed resume already released.
+          result = await this.runTurn(
+            retryThread,
+            turn.id,
+            cwd,
+            retried.built.prompt,
+            controller.signal,
+            2,
+          );
+        }
       }
     } catch (error) {
       thrown = describe(error);
@@ -702,7 +859,11 @@ export class TurnRunner {
     }
 
     const headCommit = await gitHead(cwd).catch(() => null);
-    const interrupted = controller.signal.aborted;
+    const fencedStop =
+      controller.signal.aborted && controller.signal.reason === FENCED_TURN_STOP;
+    // A fenced stop stops the Harness on purpose: it is the fence that settles
+    // the Turn, not a human interruption.
+    const interrupted = controller.signal.aborted && !fencedStop;
 
     try {
       if (interrupted) {
@@ -717,7 +878,7 @@ export class TurnRunner {
         return;
       }
 
-      const failure = thrown ?? result?.failure ?? null;
+      const failure = thrown ?? (fencedStop ? null : (result?.failure ?? null));
       if (result !== null) {
         this.deps.threads.addTokens(
           threadId,
@@ -739,7 +900,12 @@ export class TurnRunner {
       }
 
       const settled = result;
-      if (settled === null) return;
+      if (settled === null) {
+        if (!fencedStop) return;
+        this.deps.threads.finishTurn(turn.id, { state: "completed", headCommit });
+        this.settleFencedThreadState(threadId);
+        return;
+      }
       if (settled.sessionId !== null) {
         this.deps.threads.updateThread(threadId, {
           nativeSessionId: settled.sessionId,
@@ -747,16 +913,10 @@ export class TurnRunner {
       }
       this.deps.threads.finishTurn(turn.id, { state: "completed", headCommit });
 
-      if (settled.fenced) {
+      if (settled.fenced || fencedStop) {
         // `delegate` / `ask_human` own the next Turn. A waiting Thread keeps its
         // waiting state; otherwise `running` lasts until the batch settles.
-        const current = this.deps.threads.requireThread(threadId);
-        if (current.state === "running") {
-          this.deps.threads.updateThread(threadId, {
-            state: this.deps.threads.activeSubtaskCount(threadId) > 0 ? "running" : "idle",
-          });
-          this.emitThreadUpdated(threadId);
-        }
+        this.settleFencedThreadState(threadId);
         return;
       }
 
@@ -781,6 +941,7 @@ export class TurnRunner {
     cwd: string,
     prompt: string,
     signal: AbortSignal,
+    attempt: number,
   ): Promise<RunAgentResult> {
     let assistant: TimelineItemRecord | null = null;
     let assistantText = "";
@@ -846,7 +1007,7 @@ export class TurnRunner {
       subtaskId: null,
       projectId: thread.projectId,
       worktreePath: cwd,
-      runId: `turn-${turnId}`,
+      runId: `turn-${turnId}-a${attempt}`,
       agentId: `thread-${thread.id}`,
       agentRole: "Thread Agent",
       agentInstructions:
@@ -873,6 +1034,38 @@ export class TurnRunner {
       this.emitItemUpdated(finalised);
     }
     return result;
+  }
+
+  /**
+   * Waits until no delegate batch is writing this Thread's checkout. Returns
+   * false when the Turn was interrupted (or the Thread vanished) while waiting.
+   */
+  private async waitForDelegation(
+    threadId: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    while (this.deps.threads.activeSubtaskCount(threadId) > 0) {
+      if (signal.aborted) return false;
+      // No live batch owns those rows (a crash leftover): nothing will settle
+      // them here, so waiting would hang this Turn forever.
+      if (!this.deps.delegator.hasActiveBatch(threadId)) return !signal.aborted;
+      await this.deps.delegator.settledThread(threadId, DELEGATE_WAIT_SLICE_MS);
+    }
+    return !signal.aborted;
+  }
+
+  /**
+   * The state a fenced Turn leaves behind: a waiting Thread keeps waiting (the
+   * question IS the pause), and a running Thread stays running while its batch
+   * is live, otherwise it becomes idle.
+   */
+  private settleFencedThreadState(threadId: string): void {
+    const current = this.deps.threads.getThread(threadId);
+    if (current === null || current.state !== "running") return;
+    this.deps.threads.updateThread(threadId, {
+      state: this.deps.threads.activeSubtaskCount(threadId) > 0 ? "running" : "idle",
+    });
+    this.emitThreadUpdated(threadId);
   }
 
   /**

@@ -16,6 +16,9 @@ export interface TerminalBridgeInput {
   send: (frame: WsServerFrame) => void;
 }
 
+/** A single socket may multiplex at most this many PTYs. */
+export const MAX_TERMINALS_PER_SOCKET = 16;
+
 export class TerminalBridge {
   private readonly terminals: TerminalService;
   private readonly turnRunner: TurnRunner;
@@ -35,12 +38,17 @@ export class TerminalBridge {
         this.open(frame);
         return;
       case "terminal.input":
+        // A socket may only drive a terminal IT opened: otherwise any connection
+        // could type into (or resize) another client's shell.
+        if (!this.assertOwned(frame.terminalId, "terminal.input")) return;
         this.terminals.write(frame.terminalId, frame.data);
         return;
       case "terminal.resize":
+        if (!this.assertOwned(frame.terminalId, "terminal.resize")) return;
         this.terminals.resize(frame.terminalId, frame.cols, frame.rows);
         return;
       case "terminal.close":
+        if (!this.assertOwned(frame.terminalId, "terminal.close")) return;
         this.terminals.close(frame.terminalId);
         this.owned.delete(frame.terminalId);
         return;
@@ -57,7 +65,37 @@ export class TerminalBridge {
     this.owned.clear();
   }
 
+  /** Whether this connection owns the terminal; emits an error frame if not. */
+  private assertOwned(terminalId: string, action: string): boolean {
+    if (this.owned.has(terminalId)) return true;
+    this.send({
+      type: "error",
+      code: "terminal_not_owned",
+      message: `This connection does not own terminal ${terminalId} (${action})`,
+    });
+    return false;
+  }
+
   private open(frame: Extract<WsClientFrame, { type: "terminal.open" }>): void {
+    const alreadyOwned = this.owned.has(frame.terminalId);
+    // A terminal id is global in the TerminalService: a second socket opening it
+    // would silently close the first socket's shell. Refuse instead.
+    if (!alreadyOwned && this.terminals.has(frame.terminalId)) {
+      this.send({
+        type: "error",
+        code: "terminal_already_open",
+        message: `Terminal ${frame.terminalId} is already open on another connection`,
+      });
+      return;
+    }
+    if (!alreadyOwned && this.owned.size >= MAX_TERMINALS_PER_SOCKET) {
+      this.send({
+        type: "error",
+        code: "terminal_limit_reached",
+        message: `This connection already owns ${MAX_TERMINALS_PER_SOCKET} terminals`,
+      });
+      return;
+    }
     let cwd: string;
     try {
       cwd = this.turnRunner.resolveThreadCwd(frame.threadId);
@@ -84,7 +122,9 @@ export class TerminalBridge {
             this.send({ type: "terminal.output", terminalId, data });
           },
           onExit: (terminalId, exitCode) => {
-            this.owned.delete(terminalId);
+            // A reopened terminal under the same id still exists: only drop
+            // ownership when the service really holds nothing under it.
+            if (!this.terminals.has(terminalId)) this.owned.delete(terminalId);
             this.send({ type: "terminal.exited", terminalId, exitCode });
           },
         },

@@ -98,7 +98,9 @@ export async function runDaemonMain(
       `Kuro Daemon listening on ${address.url}`,
       `Runtime store: ${daemon.paths.stateDbPath}`,
       // Only the FILE is printed: the token itself must never reach logs.
-      `Control token file: ${daemon.paths.controlTokenPath}`,
+      daemon.publishesControlToken
+        ? `Control token file: ${daemon.paths.controlTokenPath}`
+        : "Control token: in-memory (owned by the supervising shell)",
       `Harnesses: ${daemon.descriptors
         .map(
           (descriptor) =>
@@ -123,8 +125,11 @@ export async function runDaemonMain(
         host: address.host,
         port: address.port,
         stateDbPath: daemon.paths.stateDbPath,
-        // The FILE, never the token: the shell reads it as a trusted local client.
-        controlTokenPath: daemon.paths.controlTokenPath,
+        // The FILE, never the token: the shell reads it as a trusted local
+        // client. An ephemeral token has no file, so the handshake says so.
+        controlTokenPath: daemon.publishesControlToken
+          ? daemon.paths.controlTokenPath
+          : null,
       });
     } catch (error) {
       // A shell that never receives the handshake cannot connect, so a failed

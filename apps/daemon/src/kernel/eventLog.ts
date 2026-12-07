@@ -22,6 +22,13 @@ import type { RealtimeEventRecord, RealtimeEventType } from "@kuro/core";
 /** How many rows `replay()` returns when the caller does not ask for a bound. */
 export const DEFAULT_REPLAY_LIMIT = 500;
 
+/**
+ * The largest reconnect backlog the WebSocket gateway replays inline. A client
+ * that missed more than this receives an explicit `replay_gap` and refreshes
+ * over HTTP instead of silently losing the events beyond a 500-row page.
+ */
+export const MAX_REPLAY_BACKLOG = 2_000;
+
 export interface EventLogOptions {
   /** Injectable clock, so a deterministic test can pin `createdAt`. */
   now?: () => string;

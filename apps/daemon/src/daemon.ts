@@ -14,12 +14,14 @@ import { EventLog } from "./kernel/eventLog.ts";
 import { gitEnclosingRepository } from "./kernel/git/index.ts";
 import {
   RuntimeStoreIsolationError,
+  assertLoopbackBindHost,
   assertValidPort,
   canonicalPath,
   defaultControlTokenPath,
   deniedHarnessReadPaths,
   resolveDaemonPaths,
   resolveHarnessDiscoveryMode,
+  resolvePublishControlToken,
   type DaemonPaths,
   type HarnessDiscoveryMode,
 } from "./kernel/paths.ts";
@@ -57,6 +59,14 @@ export interface CreateDaemonOptions {
   worktreesRoot?: string;
   controlToken?: string;
   controlTokenPath?: string;
+  /**
+   * `false` (or `KURO_EPHEMERAL_TOKEN=1`) keeps the human control token in
+   * memory only: the supervising shell owns it and no `control.token` file is
+   * written. Headless runs keep the default `0600` publication.
+   */
+  publishControlToken?: boolean;
+  /** Test-only override for the WebSocket replay backlog cap. */
+  replayBacklogLimit?: number;
   now?: () => string;
   idFactory?: () => string;
 }
@@ -104,6 +114,8 @@ export class KuroDaemon {
   readonly descriptors!: readonly HarnessDescriptor[];
   readonly recovery!: InterruptedRecoverySummary;
   readonly controlToken!: string;
+  /** `false` when a supervising shell already owns the token (no file is written). */
+  readonly publishesControlToken!: boolean;
 
   private server: ServerType | null = null;
   private address: DaemonAddress | null = null;
@@ -132,6 +144,7 @@ export class KuroDaemon {
     descriptors: readonly HarnessDescriptor[];
     recovery: InterruptedRecoverySummary;
     controlToken: string;
+    publishesControlToken: boolean;
   }) {
     Object.assign(this, params);
   }
@@ -191,6 +204,7 @@ export class KuroDaemon {
   }
 
   private async publishControlToken(): Promise<void> {
+    if (!this.publishesControlToken) return;
     await mkdir(path.dirname(this.paths.controlTokenPath), {
       recursive: true,
       mode: 0o700,
@@ -213,7 +227,9 @@ export class KuroDaemon {
       this.turnRunner.settledAll(),
       this.delegator.settledAll(),
     ]);
-    await rm(this.paths.controlTokenPath, { force: true }).catch(() => undefined);
+    if (this.publishesControlToken) {
+      await rm(this.paths.controlTokenPath, { force: true }).catch(() => undefined);
+    }
     this.store.close();
   }
 }
@@ -230,9 +246,12 @@ export async function createDaemon(
 ): Promise<KuroDaemon> {
   const envPaths = resolveDaemonPaths();
   const stateDbPath = path.resolve(options.stateDbPath ?? envPaths.stateDbPath);
+  // Reject every non-loopback bind BEFORE SQLite, the token file, or a listener
+  // exists: the control plane must never be reachable from another interface.
+  const host = assertLoopbackBindHost(options.host ?? envPaths.host);
   const paths: DaemonPaths = {
     stateDbPath,
-    host: options.host ?? envPaths.host,
+    host,
     port: options.port ?? envPaths.port,
     allowedOrigins:
       options.allowedOrigins !== undefined
@@ -252,6 +271,8 @@ export async function createDaemon(
   await assertRuntimeStoreOutsideRepositories(paths.stateDbPath);
   await assertRuntimeStoreOutsideRepositories(paths.controlTokenPath);
 
+  const publishesControlToken =
+    options.publishControlToken ?? resolvePublishControlToken(process.env);
   const worktreesRoot = options.worktreesRoot ?? defaultWorktreesRoot(stateDbPath);
   const harnessDiscovery =
     options.harnessDiscovery ?? resolveHarnessDiscoveryMode(process.env);
@@ -344,7 +365,14 @@ export async function createDaemon(
     runner = turnRunner;
 
     const surface: ControlSurface = {
-      delegate: (session, input) => delegator.handleDelegate(session, input),
+      delegate: async (session, input) => {
+        // `delegate` fences the caller's Turn: the batch owns the checkout from
+        // now on, so the parent Harness must stop writing instead of running on
+        // while its sub-tasks merge serially into the same tree.
+        const result = await delegator.handleDelegate(session, input);
+        turnRunner.fenceActiveTurnStop(session.threadId, session.turnId);
+        return result;
+      },
       askHuman: (session, input) => turnRunner.handleAskHuman(session, input),
     };
     const mcp = new ControlMcpServer({ auth, threads, projects, surface });
@@ -366,6 +394,9 @@ export async function createDaemon(
       turnRunner,
       controlToken,
       allowedOrigins: paths.allowedOrigins,
+      ...(options.replayBacklogLimit !== undefined
+        ? { replayBacklogLimit: options.replayBacklogLimit }
+        : {}),
     });
     const app = createHttpApp({
       stateDbPath,
@@ -404,6 +435,7 @@ export async function createDaemon(
       descriptors,
       recovery,
       controlToken,
+      publishesControlToken,
     });
     return daemon;
   } catch (error) {

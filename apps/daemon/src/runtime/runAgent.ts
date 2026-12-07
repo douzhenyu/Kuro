@@ -95,6 +95,23 @@ export async function runAgent(
   const adapter = deps.adapters.find(input.harnessId);
   if (adapter === null) throw new HarnessUnavailableError(input.harnessId);
 
+  // An already-aborted Run must never mint a session, open a permission gate,
+  // or spawn a Harness process: the caller cancelled before anything started,
+  // so "interrupted" is the whole outcome.
+  if (input.signal?.aborted === true) {
+    return {
+      output: "",
+      summary: undefined,
+      sessionId: null,
+      failure: null,
+      resumeFailed: false,
+      fenced: false,
+      tools: [],
+      inputTokens: 0,
+      outputTokens: 0,
+    };
+  }
+
   const session = deps.auth.mint({
     threadId: input.threadId,
     projectId: input.projectId,
@@ -135,6 +152,10 @@ export async function runAgent(
     KURO_THREAD_ID: input.threadId,
     ...(input.turnId !== null ? { KURO_TURN_ID: input.turnId } : {}),
     KURO_RUN_ID: input.runId,
+    // The packaged `kuro-ctl` launcher runs the staged bundle with this runtime
+    // (Electron-as-Node in the Desktop app), so a machine without system Node
+    // still has a working control CLI.
+    KURO_NODE_EXEC: process.execPath,
     PATH: [deps.binDir, process.env.PATH ?? ""].filter(Boolean).join(path.delimiter),
   };
 

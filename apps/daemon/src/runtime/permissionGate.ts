@@ -56,6 +56,29 @@ const PERMISSION_REQUESTS_DDL = `
     ON permission_requests (thread_id, created_at);
 `;
 
+/**
+ * Preserves a pre-ADR-0016 `permission_requests` table (keyed by `mission_id`
+ * instead of `thread_id`) under a legacy name so upgrading an existing
+ * `~/.kuro/state.db` never crashes on the new index or drops historical rows.
+ */
+function migrateLegacyPermissionRequestsTable(db: DatabaseSync): void {
+  const columns = db
+    .prepare("PRAGMA table_info(permission_requests)")
+    .all() as { name?: string }[];
+  if (columns.length === 0) return;
+  if (columns.some((column) => column.name === "thread_id")) return;
+  const legacyExists =
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'permission_requests_legacy'",
+      )
+      .get() !== undefined;
+  const target = legacyExists
+    ? `permission_requests_legacy_${Date.now()}`
+    : "permission_requests_legacy";
+  db.exec(`ALTER TABLE permission_requests RENAME TO ${target}`);
+}
+
 /** How long a paused Run waits for a human before it expires. */
 const DEFAULT_DECISION_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -114,8 +137,6 @@ export class PermissionGateService {
   private readonly now: () => string;
   private readonly timeoutMs: number;
   private readonly pending = new Map<string, PendingRequest>();
-  /** Runs whose gate is released: every later authorize answers "deny". */
-  private readonly releasedRuns = new Set<string>();
 
   constructor(options: PermissionGateServiceOptions) {
     this.db = options.db;
@@ -125,22 +146,47 @@ export class PermissionGateService {
     this.idFactory = options.idFactory ?? (() => randomUUID());
     this.now = options.now ?? (() => new Date().toISOString());
     this.timeoutMs = options.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS;
-    this.db.exec(PERMISSION_REQUESTS_DDL);
+    this.initializeSchema();
   }
 
-  /** The per-Run gate an adapter asks before a non-routine action. */
+  /**
+   * The legacy rename and the current DDL commit together: a crash between
+   * them would otherwise leave the store with a renamed table and no usable
+   * `permission_requests`, losing every request on the next boot.
+   */
+  private initializeSchema(): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      migrateLegacyPermissionRequestsTable(this.db);
+      this.db.exec(PERMISSION_REQUESTS_DDL);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite may already have rolled the transaction back.
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * The per-Run gate an adapter asks before a non-routine action.
+   *
+   * The release state is scoped to THIS gate instance, never to a process-wide
+   * set keyed by `runId`: a native-resume retry of one Turn runs a SECOND time
+   * with its own `runId`, and an unbounded `releasedRuns` set would (a) deny the
+   * retry's fresh gate and (b) grow for the whole Daemon lifetime.
+   */
   createGate(input: CreateGateInput): HarnessPermissionGate {
     let released = false;
     return {
       authorize: (request: HarnessPermissionRequest): Promise<HarnessPermissionOutcome> => {
-        if (released || this.releasedRuns.has(input.runId)) {
-          return Promise.resolve(deny("The Run has already finished"));
-        }
+        if (released) return Promise.resolve(deny("The Run has already finished"));
         return this.request(input, request);
       },
       release: (): void => {
         released = true;
-        this.releasedRuns.add(input.runId);
         this.expireRun(input.runId, "The Run finished before the user answered");
       },
     };
@@ -309,18 +355,24 @@ export class PermissionGateService {
     return record;
   }
 
+  /**
+   * Settles one request durably BEFORE the waiting Promise resolves.
+   *
+   * The SQLite row and the `permission.decided` event are written first, so a
+   * caller that observes the resolved decision (or a client that reconnects) can
+   * never see a decision the store does not know about. Only then is the pending
+   * entry dropped and the caller's resolver released by `decide`/`shutdown`.
+   */
   private settle(
     requestId: string,
     state: "allowed" | "denied" | "expired",
     note: string | null,
   ): PermissionRequestView | null {
-    const entry = this.pending.get(requestId);
-    if (entry !== undefined) {
-      clearTimeout(entry.timer);
-      this.pending.delete(requestId);
-    }
     const current = this.get(requestId);
-    if (current === null || current.state !== "pending") return current;
+    if (current === null || current.state !== "pending") {
+      this.releasePendingEntry(requestId);
+      return current;
+    }
 
     const decidedAt = this.now();
     this.db
@@ -343,7 +395,17 @@ export class PermissionGateService {
       note: record.decisionNote,
     });
     this.notifyDecided(record);
+    // Durable state is committed: the in-memory waiter is now released.
+    this.releasePendingEntry(requestId);
     return record;
+  }
+
+  /** Drops one in-memory waiter (idempotent), leaving the durable row alone. */
+  private releasePendingEntry(requestId: string): void {
+    const entry = this.pending.get(requestId);
+    if (entry === undefined) return;
+    clearTimeout(entry.timer);
+    this.pending.delete(requestId);
   }
 
   /**

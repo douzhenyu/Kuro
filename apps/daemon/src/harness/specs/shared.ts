@@ -73,6 +73,12 @@ export interface CliInvocation {
   args: string[];
   /** Environment overrides merged over the Daemon's process environment. */
   env: Record<string, string>;
+  /**
+   * A macOS Seatbelt profile the adapter must apply with
+   * `/usr/bin/sandbox-exec -p <profile> <binary> ...`. Pi is the only Harness
+   * that needs its own profile (the other CLIs expose their own sandbox flags).
+   */
+  sandboxProfile?: string;
 }
 
 /** JSON `--mcp-config` payload exposing exactly the given MCP servers. */

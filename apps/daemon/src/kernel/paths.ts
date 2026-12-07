@@ -249,6 +249,47 @@ function canonicalize(resolved: string, depth: number): string {
 }
 
 /**
+ * The Daemon may only ever bind a LITERAL loopback address
+ * (`127.0.0.0/8` or IPv6 `::1`). A hostname (`localhost`) resolves through the
+ * name resolver and can be pointed off-machine, while `0.0.0.0`/`::` listen on
+ * every interface — either would expose the human control token to the network.
+ *
+ * Returns the normalized bind host (`[::1]` becomes `::1`, which is what the
+ * HTTP listener expects) and throws before anything binds or opens SQLite.
+ */
+export function assertLoopbackBindHost(host: string): string {
+  const raw = host.trim();
+  const unbracketed =
+    raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  const normalized = unbracketed.toLowerCase();
+  if (normalized === "::1") return "::1";
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(
+    normalized,
+  );
+  if (match !== null) {
+    const octets = match.slice(1).map((octet) => Number.parseInt(octet ?? "", 10));
+    if (octets.every((octet) => octet >= 0 && octet <= 255) && octets[0] === 127) {
+      return normalized;
+    }
+  }
+  throw new Error(
+    `Refusing to bind the Daemon to non-loopback host ${host || "(empty)"}: ` +
+      `use 127.0.0.1, another 127.x.x.x address, or ::1`,
+  );
+}
+
+/**
+ * `KURO_EPHEMERAL_TOKEN=1` tells the Daemon a supervising shell already owns
+ * the human control token, so no `control.token` file is ever written to disk.
+ */
+export function resolvePublishControlToken(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const value = env.KURO_EPHEMERAL_TOKEN?.trim().toLowerCase();
+  return !["1", "true", "yes", "on"].includes(value ?? "");
+}
+
+/**
  * Validates a resolved listening port before anything binds. `0` asks the OS
  * for an ephemeral local port; any other non-integer or out-of-range value could
  * never bind, so it must fail before the runtime store claims SQLite ownership.

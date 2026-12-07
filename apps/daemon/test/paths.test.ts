@@ -11,6 +11,7 @@ import {
   DEFAULT_HARNESS_DISCOVERY_MODE,
   HarnessDiscoveryModeError,
   RuntimeStoreIsolationError,
+  assertLoopbackBindHost,
   assertValidPort,
   canonicalPath,
   defaultControlTokenPath,
@@ -18,6 +19,7 @@ import {
   isPathInside,
   resolveDaemonPaths,
   resolveHarnessDiscoveryMode,
+  resolvePublishControlToken,
 } from "../src/kernel/paths.ts";
 
 test("default Daemon paths resolve to the single runtime store", () => {
@@ -198,4 +200,36 @@ test("runtime store isolation is a typed DomainError a route can render", () => 
   assert.equal(error.code, "runtime_store_isolation");
   assert.equal(error.stateDbPath, "/tmp/p/state.db");
   assert.equal(error.containerPath, "/tmp/p");
+});
+
+test("the bind host must be a LITERAL loopback address", () => {
+  // Every 127.0.0.0/8 address and IPv6 ::1 is accepted; `[::1]` is normalized
+  // to the form the HTTP listener expects.
+  assert.equal(assertLoopbackBindHost("127.0.0.1"), "127.0.0.1");
+  assert.equal(assertLoopbackBindHost("127.10.20.30"), "127.10.20.30");
+  assert.equal(assertLoopbackBindHost(" ::1 "), "::1");
+  assert.equal(assertLoopbackBindHost("[::1]"), "::1");
+
+  // A wildcard, an external address, and a hostname all reach interfaces the
+  // human control token must never be exposed on.
+  for (const host of ["0.0.0.0", "::", "10.0.0.1", "192.168.1.2", "localhost", "evil.example.com", ""]) {
+    assert.throws(
+      () => assertLoopbackBindHost(host),
+      /non-loopback/,
+      `${host || "(empty)"} must be refused`,
+    );
+  }
+});
+
+test("an ephemeral token is only published when the shell does not own it", () => {
+  assert.equal(resolvePublishControlToken({}), true);
+  for (const value of ["1", "true", "YES", "on", " 1 "]) {
+    assert.equal(
+      resolvePublishControlToken({ KURO_EPHEMERAL_TOKEN: value }),
+      false,
+      `${value} must mean the supervisor owns the token`,
+    );
+  }
+  assert.equal(resolvePublishControlToken({ KURO_EPHEMERAL_TOKEN: "0" }), true);
+  assert.equal(resolvePublishControlToken({ KURO_EPHEMERAL_TOKEN: "no" }), true);
 });

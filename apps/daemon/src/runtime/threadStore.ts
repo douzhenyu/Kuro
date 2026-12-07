@@ -393,13 +393,42 @@ export class ThreadStore {
       .run(Math.max(0, inputTokens), Math.max(0, outputTokens), this.now(), threadId);
   }
 
-  /** Removes a Thread and every row that describes it. */
+  /**
+   * Removes a Thread and every row that describes it.
+   *
+   * All six tables are deleted in ONE SQLite transaction: a crash between the
+   * statements could otherwise leave a Thread that still owns orphaned turns,
+   * timeline cards, checkpoints, or permission rows — invisible in the UI but
+   * still visible to a recovery sweep.
+   */
   deleteThread(threadId: string): void {
     this.requireThread(threadId);
-    this.db.prepare("DELETE FROM timeline_items WHERE thread_id = ?").run(threadId);
-    this.db.prepare("DELETE FROM turns WHERE thread_id = ?").run(threadId);
-    this.db.prepare("DELETE FROM subtasks WHERE thread_id = ?").run(threadId);
-    this.db.prepare("DELETE FROM threads WHERE id = ?").run(threadId);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const table of [
+        "timeline_items",
+        "turns",
+        "subtasks",
+        "checkpoints",
+        "permission_requests",
+      ]) {
+        // `checkpoints` and `permission_requests` belong to sibling services; a
+        // store constructed on its own (a unit test, a fresh DB) may not have
+        // them yet, and deleting from a missing table would abort the whole
+        // transaction.
+        if (!tableExists(this.db, table)) continue;
+        this.db.prepare(`DELETE FROM ${table} WHERE thread_id = ?`).run(threadId);
+      }
+      this.db.prepare("DELETE FROM threads WHERE id = ?").run(threadId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite may already have rolled the transaction back.
+      }
+      throw error;
+    }
   }
 
   /* ---------------------------------------------------------------- Turns */
@@ -629,8 +658,26 @@ export class ThreadStore {
 
   /* ------------------------------------------------------------- Subtasks */
 
+  /**
+   * One atomic batch insert: a crash half-way through `delegate` must never
+   * leave a partially persisted idempotency batch that a replay would treat as
+   * complete while some sub-tasks are missing.
+   */
   createSubtasks(inputs: readonly CreateSubtaskInput[]): SubtaskRecord[] {
-    return inputs.map((input) => this.createSubtask(input));
+    if (inputs.length === 0) return [];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const created = inputs.map((input) => this.createSubtask(input));
+      this.db.exec("COMMIT");
+      return created;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite may already have rolled the transaction back.
+      }
+      throw error;
+    }
   }
 
   private createSubtask(input: CreateSubtaskInput): SubtaskRecord {
@@ -856,6 +903,46 @@ export class ThreadStore {
         .run(this.now(), thread.id);
     }
 
+    // The Timeline is a projection of the same sub-task rows: marking the rows
+    // cancelled without the cards would leave the UI showing a `running`
+    // sub-task card for a worker that no longer exists after the restart.
+    const staleSubtasks = this.db
+      .prepare("SELECT id FROM subtasks WHERE state IN ('queued', 'running')")
+      .all() as unknown as { id: string }[];
+    if (staleSubtasks.length > 0) {
+      const stale = new Set(staleSubtasks.map((row) => row.id));
+      const items = this.db
+        .prepare("SELECT id, payload_json FROM timeline_items WHERE kind = 'subtask'")
+        .all() as unknown as { id: string; payload_json: string }[];
+      for (const item of items) {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(item.payload_json);
+        } catch {
+          continue;
+        }
+        if (typeof payload !== "object" || payload === null) continue;
+        const record = payload as Record<string, unknown>;
+        const subtaskId = record["subtaskId"];
+        if (typeof subtaskId !== "string" || !stale.has(subtaskId)) continue;
+        this.db
+          .prepare(
+            "UPDATE timeline_items SET payload_json = ?, updated_at = ? WHERE id = ?",
+          )
+          .run(
+            JSON.stringify({
+              ...record,
+              state: "cancelled",
+              error:
+                record["error"] ??
+                "The Daemon restarted before this sub-task finished",
+            }),
+            this.now(),
+            item.id,
+          );
+      }
+    }
+
     const turns = this.db
       .prepare("UPDATE turns SET state = 'interrupted', finished_at = ? WHERE state = 'running'")
       .run(this.now());
@@ -873,6 +960,15 @@ export class ThreadStore {
 
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, (character) => `\\${character}`);
+}
+
+/** Whether a store opened a sibling service's table yet. */
+function tableExists(db: DatabaseSync, name: string): boolean {
+  return (
+    db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(name) !== undefined
+  );
 }
 
 function textOf(payload: TimelineItemPayload): string {

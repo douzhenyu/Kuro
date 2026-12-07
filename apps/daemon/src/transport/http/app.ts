@@ -6,7 +6,7 @@ import { registerControlRoutes } from "./control.ts";
 import { registerHarnessRoutes } from "./harnesses.ts";
 import { registerPermissionRoutes } from "./permissions.ts";
 import { registerProjectRoutes } from "./projects.ts";
-import { jsonError } from "./support.ts";
+import { jsonError, requireControlToken } from "./support.ts";
 import { registerThreadRoutes } from "./threads.ts";
 import { registerWorkspaceRoutes } from "./workspace.ts";
 
@@ -62,6 +62,15 @@ export function createHttpApp(deps: TransportDeps): Hono {
       c.header("Access-Control-Max-Age", "600");
     }
     if (c.req.method.toUpperCase() === "OPTIONS") return c.body(null, 204);
+    return next();
+  });
+
+  // EVERY `/api/*` call carries human authority, so one middleware enforces it
+  // after CORS/OPTIONS: `/health` stays an unauthenticated liveness probe and
+  // `/control/*` + `/mcp/*` keep their own scoped session-token auth.
+  app.use("/api/*", async (c, next) => {
+    const unauthorized = requireControlToken(c, deps.controlToken);
+    if (unauthorized !== null) return unauthorized;
     return next();
   });
 

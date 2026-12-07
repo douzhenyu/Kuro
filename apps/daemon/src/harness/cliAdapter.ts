@@ -10,6 +10,7 @@ import { sanitizeGitEnv } from "../kernel/git/index.ts";
 import { createProcessGroupController } from "../kernel/processGroup.ts";
 import { JsonlLineBuffer, parseHarnessLine } from "./events.ts";
 import { cliInvocationFor } from "./specs/index.ts";
+import { PI_SANDBOX_EXEC } from "./specs/pi.ts";
 
 export interface CliHarnessAdapterOptions {
   spawn?: typeof spawn;
@@ -33,6 +34,7 @@ const DEFAULT_ABORT_ESCALATION_MS = 3_000;
 const CHILD_ENV_SECRETS = [
   "KURO_CONTROL_TOKEN",
   "KURO_CONTROL_TOKEN_FILE",
+  "KURO_EPHEMERAL_TOKEN",
 ] as const;
 
 /** A copy of `env` with every human-authority variable removed. */
@@ -130,11 +132,19 @@ export class CliHarnessAdapter implements HarnessAdapter {
       this.env,
     );
     const executable = this.descriptor.binaryPath ?? this.descriptor.command;
+    // Pi has no workspace sandbox of its own. On macOS the adapter wraps its
+    // spawn in Seatbelt so the Daemon's own store and control token are denied
+    // reads even if Pi follows a symlink out of its checkout.
+    const sandboxed = invocation.sandboxProfile !== undefined;
+    const spawnExecutable = sandboxed ? PI_SANDBOX_EXEC : executable;
+    const spawnArgs = sandboxed
+      ? ["-p", invocation.sandboxProfile as string, executable, ...invocation.args]
+      : invocation.args;
     // The CLI owns its own process group on POSIX so a tool it spawns cannot
     // outlive a cancelled Worker Run, and every inherited `GIT_*` locator is
     // stripped so the child can never resolve Git against an enclosing repo.
     const detached = process.platform !== "win32";
-    const child = this.spawnImpl(executable, invocation.args, {
+    const child = this.spawnImpl(spawnExecutable, spawnArgs, {
       cwd: request.projectPath,
       env: sanitizeGitEnv(
         withoutHumanAuthority({ ...this.env, ...invocation.env }),

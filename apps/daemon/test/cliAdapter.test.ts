@@ -14,6 +14,12 @@ import type {
 import { CONTROL_TOOL_NAMES } from "@kuro/core";
 import { CliHarnessAdapter } from "../src/harness/cliAdapter.ts";
 import { descriptorFor, specFor } from "../src/harness/specs/index.ts";
+import {
+  PI_SANDBOX_EXEC,
+  buildPiSeatbeltProfile,
+  piInvocation,
+  piSandboxProfile,
+} from "../src/harness/specs/pi.ts";
 
 const INSTRUCTIONS =
   "You are a pragmatic senior engineer. Never modify the target repository.";
@@ -1209,6 +1215,7 @@ test("a Harness child process never inherits Git repository locators and owns it
         KURO_KEEP_ME: "yes",
         KURO_CONTROL_TOKEN: "human-authority-token",
         KURO_CONTROL_TOKEN_FILE: "/tmp/control.token",
+        KURO_EPHEMERAL_TOKEN: "1",
       },
     },
   );
@@ -1224,6 +1231,7 @@ test("a Harness child process never inherits Git repository locators and owns it
   // authenticate a human to the permission/message endpoints.
   assert.equal(call.options.env?.KURO_CONTROL_TOKEN, undefined);
   assert.equal(call.options.env?.KURO_CONTROL_TOKEN_FILE, undefined);
+  assert.equal(call.options.env?.KURO_EPHEMERAL_TOKEN, undefined);
   if (process.platform !== "win32") {
     assert.equal(
       call.options.detached,
@@ -1389,4 +1397,64 @@ test("a CLI that exits with an error still reaps its surviving process-group des
     true,
     "a descendant spawned by a failing CLI must be reaped before the run finishes",
   );
+});
+
+test("a Pi run on macOS denies the runtime store and control token with Seatbelt", async () => {
+  const stateDir = path.join(tmpdir(), "kuro-seatbelt-state");
+  const stateDbPath = path.join(stateDir, "state.db");
+  const controlTokenPath = path.join(stateDir, "control.token");
+
+  // The generated profile is pure data: no `sandbox-exec` is executed here.
+  const profile = buildPiSeatbeltProfile([stateDbPath, controlTokenPath]);
+  assert.match(profile, /^\(version 1\)$/m);
+  assert.match(profile, /^\(allow default\)$/m);
+  assert.match(profile, /^\(deny file-read\*$/m);
+  for (const denied of [stateDbPath, controlTokenPath]) {
+    assert.ok(
+      profile.includes(`(literal ${JSON.stringify(denied)})`),
+      `the profile must deny the literal ${denied}`,
+    );
+    assert.ok(
+      profile.includes(`(subpath ${JSON.stringify(denied)})`),
+      `the profile must deny the subtree ${denied}`,
+    );
+  }
+
+  const invocation = piInvocation({
+    objective: OBJECTIVE,
+    agentRole: "Solo Engineer",
+    agentInstructions: INSTRUCTIONS,
+    deniedReadPaths: [stateDbPath, controlTokenPath],
+  });
+  // Actual wrapping requires `sandbox-exec`, which only macOS ships. The test
+  // suite must stay deterministic on Linux CI, so assert the wiring only where
+  // the platform can really support it.
+  if (piSandboxProfile([stateDbPath, controlTokenPath]) === null) {
+    assert.equal(invocation.sandboxProfile, undefined);
+    return;
+  }
+  assert.equal(typeof invocation.sandboxProfile, "string");
+  assert.ok(invocation.sandboxProfile?.includes(controlTokenPath));
+
+  const fake = fakeSpawn({ stdout: lines({ type: "agent_settled", aborted: false }) });
+  const adapter = new CliHarnessAdapter(
+    descriptorFor(specFor("pi"), {
+      installed: true,
+      version: "1.0.0",
+      binaryPath: "/fake/pi",
+    }),
+    {
+      spawn: fake.spawnImpl,
+      deniedReadPaths: [stateDbPath, controlTokenPath],
+    },
+  );
+  await collect(adapter, requestFor("pi"));
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.equal(call.command, PI_SANDBOX_EXEC);
+  assert.deepEqual(call.args.slice(0, 1), ["-p"]);
+  assert.match(call.args[1] ?? "", /\(deny file-read\*/);
+  assert.ok((call.args[1] ?? "").includes(controlTokenPath));
+  assert.equal(call.args[2], "/fake/pi");
 });

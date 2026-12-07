@@ -1,0 +1,4 @@
+#!/bin/sh
+# Dev-mode shim so Harnesses invoking `kuro-ctl` from PATH find the CLI during
+# `pnpm dev:daemon` (Node 24 executes TypeScript natively).
+exec "${KURO_NODE_EXEC:-node}" "$(dirname "$0")/kuro-ctl.ts" "$@"

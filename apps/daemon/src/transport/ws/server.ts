@@ -12,7 +12,10 @@ import {
   isLoopbackHost,
   normalizeOrigin,
 } from "../../kernel/auth.ts";
-import type { EventLog } from "../../kernel/eventLog.ts";
+import {
+  MAX_REPLAY_BACKLOG,
+  type EventLog,
+} from "../../kernel/eventLog.ts";
 import type { TerminalService } from "../../workspace/terminalService.ts";
 import type { TurnRunner } from "../../runtime/turnRunner.ts";
 import { extractBearerToken } from "../http/support.ts";
@@ -35,6 +38,8 @@ export interface RealtimeWsGatewayOptions {
   turnRunner: TurnRunner;
   controlToken: string;
   allowedOrigins: readonly string[];
+  /** Test-only override for the inline replay backlog cap. */
+  replayBacklogLimit?: number;
 }
 
 export class RealtimeWsGateway {
@@ -86,13 +91,21 @@ export class RealtimeWsGateway {
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const host = req.headers.host;
-    const requestUrl = new URL(req.url ?? "/", `http://${host ?? "127.0.0.1"}`);
-    if (requestUrl.pathname !== WS_PATH) {
-      rejectUpgrade(socket, 404, "Not Found");
-      return;
-    }
+    // The Host header is validated BEFORE the URL is parsed: an attacker must
+    // never be able to crash the listener with a malformed authority.
     if (!isLoopbackHost(host)) {
       rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
+    let requestUrl: URL;
+    try {
+      requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (requestUrl.pathname !== WS_PATH) {
+      rejectUpgrade(socket, 404, "Not Found");
       return;
     }
     const origin = req.headers.origin;
@@ -171,26 +184,77 @@ export class RealtimeWsGateway {
         case "subscribe": {
           // A re-subscribe replaces the previous listener: one cursor per socket.
           unsubscribe?.();
-          const replay = this.options.eventLog.replay(value.afterSeq ?? 0);
-          if (replay.kind === "gap") {
-            send({
-              type: "replay_gap",
-              oldestSeq: replay.oldestSeq,
-              latestSeq: replay.latestSeq,
-            });
-            lastSentSeq = replay.latestSeq;
-          } else {
-            for (const event of replay.events) {
-              if (event.seq <= lastSentSeq) continue;
-              lastSentSeq = event.seq;
-              send(toEventFrame(event));
-            }
-          }
-          unsubscribe = this.options.eventLog.subscribe((event) => {
+          unsubscribe = null;
+          const requestedAfter = value.afterSeq ?? 0;
+          const buffered: RealtimeEventRecord[] = [];
+          let replaying = true;
+          const deliver = (event: RealtimeEventRecord): void => {
             if (event.seq <= lastSentSeq) return;
             lastSentSeq = event.seq;
             send(toEventFrame(event));
+          };
+          // Subscribe BEFORE replaying: an event appended concurrently is
+          // buffered here and flushed after the replay, so the client can never
+          // observe a live event before the older events it must apply first.
+          const liveUnsubscribe = this.options.eventLog.subscribe((event) => {
+            if (replaying) buffered.push(event);
+            else deliver(event);
           });
+          const finishReplay = (): void => {
+            replaying = false;
+            for (const event of buffered.sort((left, right) => left.seq - right.seq)) {
+              deliver(event);
+            }
+            buffered.length = 0;
+            unsubscribe = liveUnsubscribe;
+          };
+          const sendGap = (oldestSeq: number, latestSeq: number): void => {
+            send({ type: "replay_gap", oldestSeq, latestSeq });
+            // A gap means the client refreshes over HTTP; live events that
+            // arrive from now on are still forwarded in order.
+            lastSentSeq = Math.max(lastSentSeq, latestSeq);
+          };
+
+          const replayCap = Math.max(
+            1,
+            Math.trunc(
+              this.options.replayBacklogLimit ?? MAX_REPLAY_BACKLOG,
+            ),
+          );
+          const oldestSeq = this.options.eventLog.oldestSeq();
+          const latestSeq = this.options.eventLog.latestSeq();
+
+          // A cursor older than the pruned window, or a backlog larger than the
+          // inline cap, is an explicit gap instead of a silent truncation.
+          if (requestedAfter > 0 && requestedAfter + 1 < oldestSeq) {
+            sendGap(oldestSeq, latestSeq);
+            finishReplay();
+            return;
+          }
+          if (latestSeq - requestedAfter > replayCap) {
+            sendGap(Math.max(1, requestedAfter + 1), latestSeq);
+            finishReplay();
+            return;
+          }
+
+          // Replay in pages: a >500-event reconnect now delivers every event
+          // instead of silently stopping at the first page.
+          const pageSize = Math.min(replayCap, 500);
+          let cursor = requestedAfter;
+          for (;;) {
+            const replay = this.options.eventLog.replay(cursor, pageSize);
+            if (replay.kind === "gap") {
+              // Pruning raced the replay; the live cursor still works.
+              sendGap(replay.oldestSeq, replay.latestSeq);
+              break;
+            }
+            for (const event of replay.events) {
+              cursor = event.seq;
+              deliver(event);
+            }
+            if (replay.events.length < pageSize) break;
+          }
+          finishReplay();
           return;
         }
         case "ping":

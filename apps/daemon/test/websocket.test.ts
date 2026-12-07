@@ -10,6 +10,7 @@ import {
   makeGitRepository,
   makeTempDir,
   postJson,
+  registerControlToken,
   removeDir,
   waitFor,
 } from "./helpers.ts";
@@ -108,9 +109,12 @@ interface Harness {
   projectId: string;
 }
 
-async function startHarness(t: {
-  after: (fn: () => Promise<void> | void) => void;
-}): Promise<Harness> {
+async function startHarness(
+  t: {
+    after: (fn: () => Promise<void> | void) => void;
+  },
+  options: { replayBacklogLimit?: number } = {},
+): Promise<Harness> {
   const root = await makeTempDir("control-plane-ws");
   const repo = await makeGitRepository(root, "business-repo");
   const daemon = await createDaemon({
@@ -119,8 +123,12 @@ async function startHarness(t: {
     port: 0,
     allowedOrigins: ["http://127.0.0.1:1420"],
     adapters: [new FakeHarnessAdapter()],
+    ...(options.replayBacklogLimit !== undefined
+      ? { replayBacklogLimit: options.replayBacklogLimit }
+      : {}),
   });
   const address = await daemon.start();
+  registerControlToken(address.url, daemon.controlToken);
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
     await removeDir(root);
@@ -299,6 +307,69 @@ test("reconnecting with afterSeq replays only what the client missed", async (t)
       ),
     true,
   );
+});
+
+test("a backlog larger than one 500-row page is replayed with zero dropped events", async (t) => {
+  const harness = await startHarness(t);
+  const start = harness.daemon.eventLog.latestSeq();
+  const count = 750;
+  for (let index = 0; index < count; index += 1) {
+    harness.daemon.eventLog.append(null, "thread.updated", { marker: index });
+  }
+
+  const { socket, frames } = await openSocket(
+    `${harness.wsUrl}?token=${harness.daemon.controlToken}`,
+  );
+  t.after(() => {
+    socket.close();
+  });
+  await frames.take("hello", "the hello frame");
+  send(socket, { type: "subscribe", afterSeq: start });
+
+  await waitFor(
+    async () =>
+      frames.received.filter((frame) => frame.type === "event").length >= count
+        ? true
+        : null,
+    { label: `all ${count} replayed events`, timeoutMs: 30_000 },
+  );
+
+  const seqs = frames.received
+    .filter((frame) => frame.type === "event")
+    .map((frame) => frame.seq as number);
+  assert.equal(seqs.length, count, "every missed event must arrive");
+  assert.equal(seqs[0], start + 1);
+  assert.equal(seqs.at(-1), start + count);
+  for (let index = 0; index < seqs.length; index += 1) {
+    assert.equal(seqs[index], start + index + 1, "the replay is gapless and ordered");
+  }
+  // A complete replay needs no explicit gap: the client state is whole.
+  assert.equal(
+    frames.received.some((frame) => frame.type === "replay_gap"),
+    false,
+  );
+});
+
+test("a backlog beyond the configured replay cap answers replay_gap instead of truncating silently", async (t) => {
+  const harness = await startHarness(t, { replayBacklogLimit: 100 });
+  const start = harness.daemon.eventLog.latestSeq();
+  for (let index = 0; index < 250; index += 1) {
+    harness.daemon.eventLog.append(null, "thread.updated", { marker: index });
+  }
+  const latest = harness.daemon.eventLog.latestSeq();
+
+  const { socket, frames } = await openSocket(
+    `${harness.wsUrl}?token=${harness.daemon.controlToken}`,
+  );
+  t.after(() => {
+    socket.close();
+  });
+  await frames.take("hello", "the hello frame");
+  send(socket, { type: "subscribe", afterSeq: start });
+
+  const gap = await frames.take("replay_gap", "the replay_gap frame");
+  assert.equal(gap.oldestSeq, start + 1);
+  assert.equal(gap.latestSeq, latest);
 });
 
 test("a cursor older than the pruned window answers replay_gap", async (t) => {

@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { DomainError } from "@kuro/core";
@@ -225,17 +226,41 @@ export async function readWorkspaceFile(
     throw new InvalidWorkspacePathError(relativePath);
   }
 
-  const info = await stat(target).catch(() => null);
-  if (info === null || info.isDirectory()) {
+  // Resolve the REAL file and re-check containment on it: opening the lexical
+  // path would let a link created between the check and the open escape.
+  const real = await realpath(target).catch(() => null);
+  if (real === null) throw new WorkspaceFileNotFoundError(relativePath);
+  const canonicalReal = canonicalPath(real);
+  if (!isPathInside(canonicalReal, root)) {
+    throw new InvalidWorkspacePathError(relativePath);
+  }
+  const info = await stat(canonicalReal).catch(() => null);
+  if (info === null || !info.isFile()) {
     throw new WorkspaceFileNotFoundError(relativePath);
   }
 
   const maxBytes = Math.max(1, options.maxBytes ?? DEFAULT_MAX_BYTES);
   const buffer = Buffer.alloc(maxBytes + 1);
   let bytesRead = 0;
-  const handle = await open(target, "r");
+  const handle = await open(
+    canonicalReal,
+    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+  );
   try {
-    ({ bytesRead } = await handle.read(buffer, 0, maxBytes + 1, 0));
+    // `fstat` on the OPEN handle, not the earlier `stat`: only a regular file is
+    // readable here, so a device/FIFO swapped in after the check cannot hang.
+    const opened = await handle.stat();
+    if (!opened.isFile()) throw new WorkspaceFileNotFoundError(relativePath);
+    while (bytesRead < buffer.length) {
+      const chunk = await handle.read(
+        buffer,
+        bytesRead,
+        buffer.length - bytesRead,
+        bytesRead,
+      );
+      if (chunk.bytesRead === 0) break;
+      bytesRead += chunk.bytesRead;
+    }
   } finally {
     await handle.close();
   }

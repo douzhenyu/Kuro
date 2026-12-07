@@ -70,6 +70,11 @@ export function cliInvocationFor(
   return {
     args: base.args,
     env: { ...base.env, ...(input.controlEnv ?? {}) },
+    // A Harness that needs an OS sandbox wrapper (Pi/Seatbelt) must keep it:
+    // dropping the profile would silently run the CLI unprotected.
+    ...(base.sandboxProfile !== undefined
+      ? { sandboxProfile: base.sandboxProfile }
+      : {}),
   };
 }
 

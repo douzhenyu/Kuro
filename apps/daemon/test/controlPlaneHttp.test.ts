@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -23,6 +24,7 @@ import {
   makeTempDir,
   patchJson,
   postJson,
+  registerControlToken,
   removeDir,
   runGit,
   waitFor,
@@ -61,6 +63,7 @@ async function startHarness(
     adapters: options.adapters ?? [new FakeHarnessAdapter()],
   });
   const address = await daemon.start();
+  registerControlToken(address.url, daemon.controlToken);
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
     await removeDir(root);
@@ -178,6 +181,106 @@ test("health and harness discovery answer the published shape", async (t) => {
     harnesses.body.harnesses.map((descriptor) => descriptor.id),
     ["claude", "codex", "opencode", "pi"],
   );
+});
+
+test("a non-loopback bind host is refused before any store or token exists", async () => {
+  const root = await makeTempDir("control-plane-bind");
+  try {
+    await assert.rejects(
+      () =>
+        createDaemon({
+          stateDbPath: path.join(root, "state", "state.db"),
+          worktreesRoot: path.join(root, "worktrees"),
+          host: "0.0.0.0",
+          port: 0,
+          harnessDiscovery: "none",
+        }),
+      /non-loopback/i,
+    );
+    // The failure happens BEFORE SQLite is opened: no store, no lock sidecar,
+    // and no control-token file may be left behind.
+    assert.equal(existsSync(path.join(root, "state", "state.db")), false);
+    assert.equal(existsSync(path.join(root, "state", "state.db.kuro-lock")), false);
+    assert.equal(existsSync(path.join(root, "state", "control.token")), false);
+  } finally {
+    await removeDir(root);
+  }
+});
+
+test("a supervised Daemon keeps its token in memory and writes no control.token", async (t) => {
+  const root = await makeTempDir("control-plane-ephemeral");
+  const stateDbPath = path.join(root, "state", "state.db");
+  const daemon = await createDaemon({
+    stateDbPath,
+    worktreesRoot: path.join(root, "worktrees"),
+    port: 0,
+    harnessDiscovery: "none",
+    controlToken: "supervisor-owned-token",
+    publishControlToken: false,
+  });
+  t.after(async () => {
+    await daemon.stop().catch(() => undefined);
+    await removeDir(root);
+  });
+  const address = await daemon.start();
+  registerControlToken(address.url, daemon.controlToken);
+
+  assert.equal(daemon.publishesControlToken, false);
+  assert.equal(
+    existsSync(path.join(path.dirname(stateDbPath), "control.token")),
+    false,
+    "the supervisor already owns the token: nothing may be published",
+  );
+
+  // The in-memory token still authenticates the control plane.
+  const projects = await getJson<{ projects: unknown[] }>(
+    `${address.url}/api/projects`,
+  );
+  assert.equal(projects.status, 200);
+  assert.deepEqual(projects.body.projects, []);
+
+  const denied = await getJson<{ error: { code: string } }>(
+    `${address.url}/api/projects`,
+    { authorization: "Bearer not-the-token" },
+  );
+  assert.equal(denied.status, 401);
+});
+
+test("every /api route requires the control token while /health stays open", async (t) => {
+  const harness = await startHarness(t);
+
+  // Reads and writes alike are refused without the human control token.
+  const projects = await getJson<{ error: { code: string } }>(
+    `${harness.url}/api/projects`,
+    { authorization: "" },
+  );
+  assert.equal(projects.status, 401);
+  assert.equal(projects.body.error.code, "unauthorized");
+
+  const threads = await postJson<{ error: { code: string } }>(
+    `${harness.url}/api/threads`,
+    {
+      projectId: harness.projectId,
+      workspaceMode: "worktree",
+      permissionMode: "workspace-write",
+    },
+    { authorization: "" },
+  );
+  assert.equal(threads.status, 401);
+  assert.equal(threads.body.error.code, "unauthorized");
+
+  const wrong = await getJson<{ error: { code: string } }>(
+    `${harness.url}/api/projects`,
+    { authorization: "Bearer not-the-token" },
+  );
+  assert.equal(wrong.status, 401);
+
+  // Liveness stays unauthenticated so a shell can probe a locked Daemon.
+  const health = await getJson<{ status: string }>(`${harness.url}/health`, {
+    authorization: "",
+  });
+  assert.equal(health.status, 200);
+  assert.equal(health.body.status, "ok");
 });
 
 test("Projects are created, listed, patched, and deleted; a duplicate or non-repo path is refused", async (t) => {
@@ -554,9 +657,12 @@ test("accepting a worktree Thread merges it, and requires the control token", as
     "the turn to await acceptance",
   );
 
+  // An explicit empty header opts this request out of the harness's automatic
+  // control token: delivery must fail without human authority.
   const unauthorized = await postJson<{ error: { code: string } }>(
     `${harness.url}/api/threads/${threadId}/accept`,
     { strategy: "merge" },
+    { authorization: "" },
   );
   assert.equal(unauthorized.status, 401);
   assert.equal(unauthorized.body.error.code, "unauthorized");

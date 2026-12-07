@@ -1,4 +1,5 @@
-import { readFile, unlink } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, readlink, unlink } from "node:fs/promises";
 import path from "node:path";
 import { DomainError } from "@kuro/core";
 import type { DiffFileEntry, DiffFileStatus, WorkspaceDiff } from "@kuro/core";
@@ -56,9 +57,10 @@ export async function computeWorkspaceDiff(
   const head = await gitHead(cwd);
   const hasCommits = baseCommit !== null && head !== null && head !== baseCommit;
 
+  const configArgs = await safeReadConfigArgs(cwd);
   const statusOutput = await git(
     cwd,
-    ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    [...configArgs, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
     { trim: false },
   ).catch(() => "");
   const porcelain = parseGitPorcelainZ(statusOutput);
@@ -244,19 +246,83 @@ async function untrackedEntries(
   return result;
 }
 
+/**
+ * One untracked entry.
+ *
+ * A symlink is NEVER followed: `readFile` would copy whatever it points at, which
+ * may be a file outside the checkout (a host secret, a device, or a FIFO that
+ * never ends). It is rendered as a one-line link diff instead. A regular file is
+ * contained to the checkout's canonical root and read with a BOUNDED `read()` on
+ * an open handle, so a multi-GB file is never pulled into memory.
+ */
 async function untrackedEntry(
   cwd: string,
   relativePath: string,
 ): Promise<DiffFileEntry> {
-  let buffer: Buffer;
+  const empty: DiffFileEntry = {
+    path: relativePath,
+    status: "untracked",
+    additions: 0,
+    deletions: 0,
+    patch: "",
+  };
+  const absolute = path.join(cwd, relativePath);
+  const info = await lstat(absolute).catch(() => null);
+  if (info === null) return empty;
+
+  if (info.isSymbolicLink()) {
+    // The link TARGET is reported, never its content.
+    const target = await readlink(absolute).catch(() => null);
+    if (target === null) return empty;
+    return {
+      path: relativePath,
+      status: "untracked",
+      additions: 1,
+      deletions: 0,
+      patch: [
+        "--- /dev/null",
+        `+++ b/${relativePath}`,
+        "@@ -0,0 +1 @@",
+        `+symlink -> ${target}`,
+      ].join("\n") + "\n",
+    };
+  }
+  if (!info.isFile()) return empty;
+
+  // A regular file can still sit behind a symlinked PARENT directory.
+  const root = canonicalPath(cwd);
+  const canonicalTarget = canonicalPath(absolute);
+  if (!isPathInside(canonicalTarget, root)) return empty;
+
+  const buffer = Buffer.alloc(MAX_UNTRACKED_PATCH_BYTES + 1);
+  let bytesRead = 0;
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
-    buffer = await readFile(path.join(cwd, relativePath));
+    // Canonical path + `O_NOFOLLOW` closes the lstat/open race.
+    handle = await open(
+      canonicalTarget,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+    );
+    const opened = await handle.stat();
+    if (!opened.isFile()) return empty;
+    while (bytesRead < buffer.length) {
+      const chunk = await handle.read(
+        buffer,
+        bytesRead,
+        buffer.length - bytesRead,
+        bytesRead,
+      );
+      if (chunk.bytesRead === 0) break;
+      bytesRead += chunk.bytesRead;
+    }
   } catch {
-    return { path: relativePath, status: "untracked", additions: 0, deletions: 0, patch: "" };
+    return empty;
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 
-  const truncated = buffer.length > MAX_UNTRACKED_PATCH_BYTES;
-  const slice = truncated ? buffer.subarray(0, MAX_UNTRACKED_PATCH_BYTES) : buffer;
+  const truncated = bytesRead > MAX_UNTRACKED_PATCH_BYTES;
+  const slice = buffer.subarray(0, Math.min(bytesRead, MAX_UNTRACKED_PATCH_BYTES));
   if (slice.includes(0)) {
     // Binary content has no meaningful unified diff.
     return {

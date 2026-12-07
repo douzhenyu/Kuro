@@ -92,7 +92,43 @@ def _resize(fd, rows, cols):
     except OSError:
         pass
 
-def _reap(pid):
+def _write_all(fd, data):
+    """A pty/pipe write may be SHORT: loop until every byte was accepted."""
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except OSError:
+            return False
+        if written <= 0:
+            return False
+        view = view[written:]
+    return True
+
+def _signal_session(pid, master, signum):
+    """Signal the pty's foreground group first, then the shell itself.
+
+    The shell lives in its OWN session, so a process-group signal sent from the
+    Daemon (which is in another group) can never reach it; the foreground group
+    of the pty is the only handle that covers the job the user is looking at.
+    """
+    pgid = None
+    try:
+        pgid = os.tcgetpgrp(master)
+    except OSError:
+        pgid = None
+    if pgid is not None and pgid > 0:
+        try:
+            os.killpg(pgid, signum)
+            return
+        except OSError:
+            pass
+    try:
+        os.kill(pid, signum)
+    except OSError:
+        pass
+
+def _reap(pid, master):
     deadline = time.time() + 2.0
     while time.time() < deadline:
         try:
@@ -102,10 +138,7 @@ def _reap(pid):
         if done == pid:
             return status
         time.sleep(0.02)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
+    _signal_session(pid, master, signal.SIGKILL)
     try:
         return os.waitpid(pid, 0)[1]
     except (ChildProcessError, OSError):
@@ -117,6 +150,13 @@ def main():
     rows = int(sys.argv[3])
     pid, master = pty.fork()
     if pid == 0:
+        # fd 3 is the parent-only resize control pipe. An inherited copy in the
+        # shell would keep the pipe open after the Daemon closes it, so the
+        # bridge would never see EOF and the shell could outlive the terminal.
+        try:
+            os.close(3)
+        except OSError:
+            pass
         _resize(0, rows, cols)
         try:
             os.execvp(shell, [shell, "-i"])
@@ -128,10 +168,7 @@ def main():
     _resize(master, rows, cols)
 
     def forward(signum, frame):
-        try:
-            os.kill(pid, signum)
-        except OSError:
-            pass
+        _signal_session(pid, master, signum)
         raise SystemExit(128 + signum)
 
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -161,9 +198,7 @@ def main():
                     break
                 if not chunk:
                     break
-                try:
-                    os.write(1, chunk)
-                except OSError:
+                if not _write_all(1, chunk):
                     break
             if 0 in readable:
                 try:
@@ -171,14 +206,9 @@ def main():
                 except OSError:
                     data = b""
                 if not data:
-                    try:
-                        os.kill(pid, signal.SIGHUP)
-                    except OSError:
-                        pass
+                    _signal_session(pid, master, signal.SIGHUP)
                     break
-                try:
-                    os.write(master, data)
-                except OSError:
+                if not _write_all(master, data):
                     break
             if 3 in readable:
                 try:
@@ -204,11 +234,14 @@ def main():
                     except OSError:
                         pass
     finally:
+        # Keep the master fd open until _reap finishes so SIGKILL escalation
+        # can still resolve tcgetpgrp(master) and terminate the foreground group.
+        _signal_session(pid, master, signal.SIGHUP)
+        status = _reap(pid, master)
         try:
             os.close(master)
         except OSError:
             pass
-        status = _reap(pid)
 
     if os.WIFEXITED(status):
         sys.exit(os.WEXITSTATUS(status))
@@ -259,9 +292,15 @@ export class TerminalService {
   private readonly ptyMode: TerminalPtyMode;
 
   constructor(options: TerminalServiceOptions = {}) {
-    this.shell = options.shell ?? process.env.SHELL ?? "/bin/sh";
-    this.escalationMs = options.escalationMs ?? DEFAULT_ESCALATION_MS;
     this.env = options.env ?? process.env;
+    // On Windows there is no `/bin/sh`: `COMSPEC` is the real default shell, and
+    // `powershell.exe` is the fallback when the environment does not name one.
+    this.shell =
+      options.shell ??
+      (process.platform === "win32"
+        ? (this.env.COMSPEC ?? "powershell.exe")
+        : (this.env.SHELL ?? "/bin/sh"));
+    this.escalationMs = options.escalationMs ?? DEFAULT_ESCALATION_MS;
     this.ptyMode = options.ptyMode ?? "auto";
   }
 
@@ -400,6 +439,12 @@ export class TerminalService {
     } catch {
       return false;
     }
+  }
+
+  /** Whether this service still holds a live session under that id. */
+  has(terminalId: string): boolean {
+    const session = this.sessions.get(terminalId);
+    return session !== undefined && !session.closed;
   }
 
   /**

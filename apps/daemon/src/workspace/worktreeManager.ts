@@ -1,22 +1,25 @@
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
-import { appendFile, lstat, mkdir, rm, symlink } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { appendFile, lstat, mkdir, readFile, rm, symlink } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import { DomainError } from "@kuro/core";
 import type { DeliveryStrategy } from "@kuro/core";
 import {
+  DISABLED_HOOKS_PATH,
   git,
   gitCommitStaged,
   gitHead,
+  gitProbe,
+  safeReadConfigArgs,
   writeIdentityArgs,
 } from "../kernel/git/index.ts";
-import { canonicalPath } from "../kernel/paths.ts";
+import { canonicalPath, isPathInside } from "../kernel/paths.ts";
+import { createProcessGroupController } from "../kernel/processGroup.ts";
 
-const execFileAsync = promisify(execFile);
 /** A repository's own checkout hook must never run inside a Kuro worktree. */
-const SUPPRESS_HOOKS = "core.hooksPath=/dev/null";
-const SETUP_HOOK_TIMEOUT_MS = 120_000;
+const SUPPRESS_HOOKS = DISABLED_HOOKS_PATH;
+const DEFAULT_SETUP_HOOK_TIMEOUT_MS = 120_000;
+const SETUP_HOOK_ESCALATION_MS = 2_000;
 
 /** The primary checkout has uncommitted work: a merge would destroy it. */
 export class PrimaryCheckoutDirtyError extends DomainError {
@@ -26,6 +29,20 @@ export class PrimaryCheckoutDirtyError extends DomainError {
       "primary_checkout_dirty",
       `The primary checkout ${projectPath} has uncommitted changes; commit or stash them before accepting a merge`,
     );
+  }
+}
+
+/** A shared directory would be linked THROUGH a symlink outside the checkout. */
+export class UnsafeSharedDirectoryError extends DomainError {
+  readonly relativePath: string;
+
+  constructor(relativePath: string, reason: string) {
+    super(
+      400,
+      "invalid_shared_directory",
+      `Shared directory ${JSON.stringify(relativePath)} is not safe to link: ${reason}`,
+    );
+    this.relativePath = relativePath;
   }
 }
 
@@ -154,6 +171,67 @@ function refComponent(value: string): string {
 }
 
 /**
+ * A Project-configured shared directory as a clean POSIX relative path, or
+ * `null` for anything that cannot name a directory INSIDE an checkout: an
+ * absolute/drive path, a NUL byte, `..`, or Git's own state.
+ */
+function normalizeSharedDirectory(name: string): string | null {
+  const trimmed = name.trim().replace(/^\.\/+/, "").replace(/\/+$/, "");
+  if (trimmed.length === 0 || trimmed.includes("\0")) return null;
+  if (path.isAbsolute(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) return null;
+  const segments = trimmed
+    .split(/[\\/]+/)
+    .filter((segment) => segment.length > 0 && segment !== ".");
+  if (segments.length === 0 || segments.includes("..")) return null;
+  if (segments.some((segment) => segment.toLowerCase() === ".git")) return null;
+  return segments.join("/");
+}
+
+/**
+ * Resolves `relative` under `root`, rejecting any EXISTING ancestor that is a
+ * symlink (or not a directory). A missing ancestor ends the walk: nothing below a
+ * path that does not exist can be a symlink yet, and `mkdir` creates it inside
+ * the checkout.
+ */
+async function resolveWithoutSymlinkedAncestors(
+  root: string,
+  relative: string,
+): Promise<string> {
+  const segments = relative.split("/");
+  let current = root;
+  for (const [index, segment] of segments.entries()) {
+    if (segment.length === 0 || segment === "." || segment === "..") {
+      throw new UnsafeSharedDirectoryError(relative, "it contains a traversal segment");
+    }
+    const next = path.join(current, segment);
+    if (!isPathInside(next, root)) {
+      throw new UnsafeSharedDirectoryError(relative, "it escapes the checkout");
+    }
+    if (index === segments.length - 1) return next;
+    const info = await lstat(next).catch(() => null);
+    if (info === null) return next;
+    const ancestor = segments.slice(0, index + 1).join("/");
+    if (info.isSymbolicLink()) {
+      throw new UnsafeSharedDirectoryError(relative, `its ancestor ${ancestor} is a symlink`);
+    }
+    if (!info.isDirectory()) {
+      throw new UnsafeSharedDirectoryError(relative, `its ancestor ${ancestor} is not a directory`);
+    }
+    current = next;
+  }
+  return current;
+}
+
+/** Whether Git already excludes one checkout-relative path. */
+async function isGitIgnored(worktreePath: string, relative: string): Promise<boolean> {
+  const probe = await gitProbe(
+    worktreePath,
+    ["check-ignore", "-q", "--no-index", "--", relative],
+  ).catch(() => null);
+  return probe !== null && probe.code === 0;
+}
+
+/**
  * The worktree strategy: 1 Thread = 1 isolated checkout, never the user's tree.
  *
  * Every mutation runs through the kernel's hermetic Git wrapper, so no inherited
@@ -162,9 +240,14 @@ function refComponent(value: string): string {
  */
 export class WorktreeManager {
   readonly root: string;
+  private readonly setupHookTimeoutMs: number;
 
-  constructor(input: { root: string }) {
+  constructor(input: { root: string; setupHookTimeoutMs?: number }) {
     this.root = path.resolve(input.root);
+    this.setupHookTimeoutMs = Math.max(
+      1,
+      input.setupHookTimeoutMs ?? DEFAULT_SETUP_HOOK_TIMEOUT_MS,
+    );
   }
 
   threadBranch(threadId: string): string {
@@ -188,20 +271,86 @@ export class WorktreeManager {
     const worktreePath = this.threadPath(input.threadId);
     const branch = this.threadBranch(input.threadId);
     await this.addWorktree(input.projectPath, worktreePath, branch, baseCommit);
-    await this.linkSharedDirectories(
-      input.projectPath,
-      worktreePath,
-      input.sharedDirectories ?? [],
-    );
-    if (input.setupHook !== undefined && input.setupHook.trim().length > 0) {
-      await execFileAsync("sh", ["-c", input.setupHook], {
-        cwd: worktreePath,
-        timeout: SETUP_HOOK_TIMEOUT_MS,
-        killSignal: "SIGKILL",
-        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: worktreePath },
-      });
+    try {
+      await this.linkSharedDirectories(
+        input.projectPath,
+        worktreePath,
+        input.sharedDirectories ?? [],
+      );
+      if (input.setupHook !== undefined && input.setupHook.trim().length > 0) {
+        await this.runSetupHook(worktreePath, input.setupHook);
+      }
+    } catch (error) {
+      // A half-provisioned checkout is never left behind: the worktree AND its
+      // branch are reclaimed before the real failure reaches the caller.
+      await this.releaseWorktree(worktreePath).catch(() => undefined);
+      await this.deleteBranch(input.projectPath, branch);
+      throw error;
     }
     return { worktreePath, branch, baseCommit };
+  }
+
+  /**
+   * Runs one Project's setup hook inside a fresh checkout.
+   *
+   * The hook gets its OWN process group, so a timeout kills the whole group it
+   * spawned (a `pnpm install` leaves children behind otherwise) and the group is
+   * reaped before the hook is reported as settled.
+   */
+  private async runSetupHook(worktreePath: string, hook: string): Promise<void> {
+    const detached = process.platform !== "win32";
+    const child: ChildProcess = spawn("sh", ["-c", hook], {
+      cwd: worktreePath,
+      detached,
+      stdio: ["ignore", "ignore", "pipe"],
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: worktreePath },
+    });
+    const group = createProcessGroupController(child, {
+      detached,
+      escalationMs: SETUP_HOOK_ESCALATION_MS,
+    });
+    let stderr = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr = `${stderr}${chunk}`.slice(-4000);
+    });
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      group.terminate();
+    }, this.setupHookTimeoutMs);
+    timer.unref?.();
+
+    let spawnError: Error | null = null;
+    try {
+      const outcome = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolve) => {
+          child.once("error", (error) => {
+            spawnError = error;
+            resolve({ code: null, signal: null });
+          });
+          child.once("exit", (code, signal) => resolve({ code, signal }));
+        },
+      );
+      // A descendant that inherited the stderr pipe must not keep the hook
+      // "open": the exit event above is the authoritative outcome.
+      child.stderr?.destroy();
+      await group.reap().catch(() => undefined);
+      if (spawnError !== null) throw spawnError;
+      if (timedOut) {
+        throw new Error(
+          `Worktree setup hook timed out after ${this.setupHookTimeoutMs} ms: ${hook}`,
+        );
+      }
+      if (outcome.code !== 0) {
+        throw new Error(
+          `Worktree setup hook failed (${outcome.code === null ? `signal ${outcome.signal ?? "unknown"}` : `exit ${outcome.code}`})${stderr.trim().length > 0 ? `: ${stderr.trim()}` : ""}`,
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** `null` means the checkout is already clean: nothing to deliver. */
@@ -223,11 +372,19 @@ export class WorktreeManager {
     // and a directory of refs with the same name.
     const branch = `kuro/sub/${refComponent(input.threadId)}/${refComponent(input.subtaskId)}`;
     await this.addWorktree(input.projectPath, worktreePath, branch, input.baseCommit);
-    await this.linkSharedDirectories(
-      input.projectPath,
-      worktreePath,
-      input.sharedDirectories ?? [],
-    );
+    try {
+      await this.linkSharedDirectories(
+        input.projectPath,
+        worktreePath,
+        input.sharedDirectories ?? [],
+      );
+    } catch (error) {
+      // Same rule as a Thread checkout: a half-provisioned sub-worktree is
+      // reclaimed instead of leaking a checkout and a ref.
+      await this.releaseWorktree(worktreePath).catch(() => undefined);
+      await this.deleteBranch(input.projectPath, branch);
+      throw error;
+    }
     return { worktreePath, branch, baseCommit: input.baseCommit };
   }
 
@@ -289,15 +446,30 @@ export class WorktreeManager {
   }): Promise<AcceptWorktreeResult> {
     const baseBranch = await git(input.projectPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
     if (input.strategy === "merge") {
-      const status = await git(input.projectPath, ["status", "--porcelain", "-z"], {
-        trim: false,
-      }).catch(() => "");
+      // Fail CLOSED: a status that cannot be read is not "clean". The same
+      // hermetic read config as every other read is applied, and every untracked
+      // file counts — an untracked collision would make the merge fail halfway.
+      const configArgs = await safeReadConfigArgs(input.projectPath);
+      const status = await git(
+        input.projectPath,
+        [...configArgs, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        { trim: false },
+      );
       if (status.length > 0) throw new PrimaryCheckoutDirtyError(input.projectPath);
       const identity = await writeIdentityArgs(input.projectPath);
-      await git(input.projectPath, [
-        ...identity, "-c", SUPPRESS_HOOKS, "merge", "--no-ff",
-        "-m", `feat(kuro): accept ${input.branch}`, input.branch,
-      ]);
+      try {
+        await git(input.projectPath, [
+          ...identity, "-c", SUPPRESS_HOOKS, "merge", "--no-ff",
+          "-m", `feat(kuro): accept ${input.branch}`, input.branch,
+        ]);
+      } catch (error) {
+        // A conflicted merge into the USER's checkout is never left half-merged:
+        // abort it with hooks disabled so the tree is exactly as they left it.
+        await git(input.projectPath, ["-c", DISABLED_HOOKS_PATH, "merge", "--abort"], {
+          allowedExitCodes: [1, 128, 129],
+        }).catch(() => undefined);
+        throw error;
+      }
       await this.releaseWorktree(input.threadWorktreePath);
       await this.deleteBranch(input.projectPath, input.branch);
       return { headBranch: baseBranch, baseBranch };
@@ -352,8 +524,19 @@ export class WorktreeManager {
 
   /**
    * Orca-style acceleration: a shared dependency directory is linked into the
-   * Thread checkout and recorded in the checkout's OWN `info/exclude`, so the
-   * business repository gains no tracked file and no staged change.
+   * Thread checkout and recorded in the checkout's exclude list, so the business
+   * repository gains no tracked file and no staged change.
+   *
+   * Two hard rules protect the filesystem:
+   *
+   * - every path component is checked with `lstat` first. A symlink in the middle
+   *   of `a/b` would make `mkdir`/`symlink` write THROUGH it, so such a path is
+   *   refused instead of linked.
+   * - a destination Git already ignores (the common case, `node_modules`) is not
+   *   added to an exclude list at all. Git only reads ONE `info/exclude` per
+   *   repository — the common one, shared by every worktree — so writing to it
+   *   for a path that is already ignored would pollute the user's repository for
+   *   no benefit.
    */
   private async linkSharedDirectories(
     projectPath: string,
@@ -361,30 +544,53 @@ export class WorktreeManager {
     sharedDirectories: readonly string[],
   ): Promise<void> {
     if (sharedDirectories.length === 0) return;
+    const projectRoot = canonicalPath(projectPath);
+    const worktreeRoot = canonicalPath(worktreePath);
     const excluded: string[] = [];
     for (const name of sharedDirectories) {
-      const relative = name.trim().replace(/^\.\/+/, "").replace(/\/+$/, "");
-      if (relative.length === 0 || relative.startsWith("/") || relative.includes("..")) continue;
-      const source = path.join(projectPath, relative);
-      const destination = path.join(worktreePath, relative);
+      const relative = normalizeSharedDirectory(name);
+      if (relative === null) continue;
+      const source = await resolveWithoutSymlinkedAncestors(projectRoot, relative);
+      const destination = await resolveWithoutSymlinkedAncestors(worktreeRoot, relative);
       if ((await lstat(source).catch(() => null)) === null) continue;
       if ((await lstat(destination).catch(() => null)) !== null) continue;
       await mkdir(path.dirname(destination), { recursive: true });
       await symlink(source, destination, process.platform === "win32" ? "junction" : "dir");
+      if (await isGitIgnored(worktreePath, relative)) continue;
       excluded.push(`/${relative}`);
     }
     if (excluded.length === 0) return;
-    const commonDir = await git(worktreePath, [
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-common-dir",
-    ]);
-    const excludeFile = path.join(commonDir, "info", "exclude");
+    const excludeFile = await this.excludeFilePath(worktreePath);
+    const existing = await readFile(excludeFile, "utf8").catch(() => "");
+    const existingEntries = new Set(
+      existing.split("\n").map((line) => line.trim()),
+    );
+    const missing = excluded.filter((entry) => !existingEntries.has(entry));
+    if (missing.length === 0) return;
     await mkdir(path.dirname(excludeFile), { recursive: true });
     await appendFile(
       excludeFile,
-      `\n# Kuro shared directories (never tracked)\n${excluded.join("\n")}\n`,
+      `\n# Kuro shared directories for ${path.basename(worktreePath)} (never tracked)\n${missing.join("\n")}\n`,
       "utf8",
     );
+  }
+
+  /**
+   * The exclude file Git really reads for this checkout.
+   *
+   * `git rev-parse --git-path info/exclude` answers the COMMON
+   * `.git/info/exclude` for a linked worktree: the same file the primary checkout
+   * uses. That is documented here rather than pretended away — the writer above
+   * de-duplicates per worktree and skips already-ignored paths so the shared list
+   * only ever gains the entries a repository genuinely needs.
+   */
+  private async excludeFilePath(worktreePath: string): Promise<string> {
+    const resolved = await git(worktreePath, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "info/exclude",
+    ]);
+    return path.resolve(worktreePath, resolved);
   }
 }

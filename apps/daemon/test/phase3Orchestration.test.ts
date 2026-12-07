@@ -18,6 +18,7 @@ import {
   makeTempDir,
   patchJson,
   postJson,
+  registerControlToken,
   removeDir,
   waitFor,
 } from "./helpers.ts";
@@ -53,6 +54,7 @@ async function startHarness(
     adapters,
   });
   const address = await daemon.start();
+  registerControlToken(address.url, daemon.controlToken);
   t.after(async () => {
     await daemon.stop().catch(() => undefined);
     await removeDir(root);
@@ -325,6 +327,13 @@ test("a failed native resume emits a note and retries with a full handoff", asyn
   assert.ok(resumeAttempt !== undefined && retry !== undefined);
   assert.equal(resumeAttempt.continuity?.mode, "native_resume");
   assert.equal(retry.continuity, undefined);
+  // Each attempt owns a DISTINCT runId, so the retry gets a fresh permission
+  // gate instead of reusing the one the failed resume already released.
+  const resumeRunId = resumeAttempt.controlEnv?.["KURO_RUN_ID"];
+  const retryRunId = retry.controlEnv?.["KURO_RUN_ID"];
+  assert.match(String(resumeRunId), /-a1$/);
+  assert.match(String(retryRunId), /-a2$/);
+  assert.notEqual(resumeRunId, retryRunId);
   assert.match(retry.contextPrompt ?? "", /# Handoff/);
   assert.match(retry.contextPrompt ?? "", /First request/);
   assert.match(retry.contextPrompt ?? "", /# Current request\nSecond request/);
@@ -523,16 +532,19 @@ test("parallel writable sub-tasks branch from the Thread head and merge serially
   assert.deepEqual(doneRecord.outcome?.decisions, ["kept it small"]);
 
   // The batch wakes the Thread with a follow-up Turn instead of going silent.
+  // `wakeFromSubtasks` appends the summary note before `executeTurn` creates
+  // Turn 2 (after `await gitHead(cwd)`), so wait for both the note and Turn 2.
   await waitFor(
     async () => {
       const current = await detail(harness, threadId);
-      return notes(current).some((message) =>
+      const hasNote = notes(current).some((message) =>
         message.includes(`Batch ${batch.batchId} finished`),
-      )
+      );
+      return hasNote && harness.daemon.threads.listTurns(threadId).length >= 2
         ? current
         : null;
     },
-    { label: "the batch summary note", timeoutMs: 20_000, intervalMs: 25 },
+    { label: "the batch summary note and follow-up Turn", timeoutMs: 20_000, intervalMs: 25 },
   );
   assert.equal(harness.daemon.threads.listTurns(threadId).length >= 2, true);
 });

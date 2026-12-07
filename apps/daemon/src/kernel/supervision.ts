@@ -58,8 +58,11 @@ export interface DaemonReadyHandshake {
   host: string;
   port: number;
   stateDbPath: string;
-  /** Where the trusted local client reads the human control token (0600). */
-  controlTokenPath: string;
+  /**
+   * Where the trusted local client reads the human control token (0600), or
+   * `null` when a supervising shell minted the token and owns it in memory.
+   */
+  controlTokenPath: string | null;
 }
 
 const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);

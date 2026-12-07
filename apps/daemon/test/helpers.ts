@@ -210,11 +210,38 @@ async function describeEntry(absolute: string): Promise<string> {
   return `file:sha256:${digest}:mode:${mode}`;
 }
 
+/**
+ * The human control token each booted Daemon published, keyed by origin.
+ *
+ * Test files run in separate processes and Node's top-level tests run serially,
+ * but keying by origin keeps two Daemons in one test isolated. Explicit
+ * `authorization` (even an empty string) always wins, so an auth-refusal test
+ * can opt out of the automatic header.
+ */
+const controlTokens = new Map<string, string>();
+
+export function registerControlToken(baseUrl: string, token: string): void {
+  controlTokens.set(new URL(baseUrl).origin, token.trim());
+}
+
+function authHeaders(
+  url: string,
+  headers: Record<string, string>,
+): Record<string, string> {
+  if (Object.hasOwn(headers, "authorization") || Object.hasOwn(headers, "Authorization")) {
+    return headers;
+  }
+  const token = controlTokens.get(new URL(url).origin);
+  return token === undefined || token.length === 0
+    ? headers
+    : { ...headers, authorization: `Bearer ${token}` };
+}
+
 export async function getJson<T>(
   url: string,
   headers: Record<string, string> = {},
 ): Promise<{ status: number; body: T }> {
-  const response = await fetch(url, { headers });
+  const response = await fetch(url, { headers: authHeaders(url, headers) });
   return { status: response.status, body: (await response.json()) as T };
 }
 
@@ -225,7 +252,7 @@ export async function postJson<T>(
 ): Promise<{ status: number; body: T }> {
   const response = await fetch(url, {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: authHeaders(url, { "content-type": "application/json", ...headers }),
     body: JSON.stringify(body),
   });
   return { status: response.status, body: (await response.json()) as T };
@@ -238,7 +265,7 @@ export async function patchJson<T>(
 ): Promise<{ status: number; body: T }> {
   const response = await fetch(url, {
     method: "PATCH",
-    headers: { "content-type": "application/json", ...headers },
+    headers: authHeaders(url, { "content-type": "application/json", ...headers }),
     body: JSON.stringify(body),
   });
   return { status: response.status, body: (await response.json()) as T };
@@ -248,7 +275,10 @@ export async function deleteRequest(
   url: string,
   headers: Record<string, string> = {},
 ): Promise<{ status: number; text: string }> {
-  const response = await fetch(url, { method: "DELETE", headers });
+  const response = await fetch(url, {
+    method: "DELETE",
+    headers: authHeaders(url, headers),
+  });
   return { status: response.status, text: await response.text() };
 }
 

@@ -15,6 +15,7 @@ import {
   makeGitRepository,
   makeTempDir,
   postJson,
+  registerControlToken,
   removeDir,
   waitFor,
 } from "./helpers.ts";
@@ -150,6 +151,12 @@ async function spawnDaemon(options: {
     }),
   ]);
 
+  if (ready.controlTokenPath !== null) {
+    registerControlToken(
+      ready.url,
+      (await readFile(ready.controlTokenPath, "utf8")).trim(),
+    );
+  }
   return {
     child,
     url: ready.url,
