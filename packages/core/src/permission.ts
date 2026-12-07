@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { AgentPermissionMode, HarnessMcpServer } from "./harness.ts";
+import type { AgentPermissionMode, HarnessMcpServer } from "./primitives.ts";
 
 /**
  * Explicit permission gating and live Worker Run interjection (ADR-0007).
