@@ -407,16 +407,31 @@ export interface TimelineItemRecord {
   updatedAt: string;
 }
 
-export const timelineItemRecordSchema = z.object({
-  id: z.string().min(1),
-  threadId: z.string().min(1),
-  turnId: z.string().min(1).nullable(),
-  seq: z.number().int().min(0),
-  kind: timelineItemKindSchema,
-  payload: z.record(z.string(), z.unknown()),
-  createdAt: z.string().min(1),
-  updatedAt: z.string().min(1),
-});
+export const timelineItemRecordSchema = z
+  .object({
+    id: z.string().min(1),
+    threadId: z.string().min(1),
+    turnId: z.string().min(1).nullable(),
+    seq: z.number().int().min(0),
+    kind: timelineItemKindSchema,
+    payload: z.record(z.string(), z.unknown()),
+    createdAt: z.string().min(1),
+    updatedAt: z.string().min(1),
+  })
+  // `kind` fixes the payload shape: validating them independently would let a
+  // persisted `checkpoint` row carry a `user_message` payload and crash a
+  // renderer that trusted the discriminant.
+  .superRefine((value, ctx) => {
+    const parsed = timelineItemPayloadSchema(value.kind).safeParse(value.payload);
+    if (parsed.success) return;
+    for (const issue of parsed.error.issues) {
+      ctx.addIssue({
+        code: "custom",
+        message: `payload does not match kind ${value.kind}: ${issue.message}`,
+        path: ["payload", ...issue.path],
+      });
+    }
+  });
 
 /* ---------------------------------------------------------------------------
  * Subtasks (`delegate`)

@@ -9,6 +9,7 @@ import {
   subtaskOutcomeSchema,
   subtaskTimelinePayloadSchema,
   timelineItemPayloadSchema,
+  timelineItemRecordSchema,
   workspaceBranchInfoSchema,
   workspaceFileContentSchema,
   workspaceFileTreeSchema,
@@ -266,5 +267,46 @@ test("the subtask timeline payload is reachable through the per-kind schema look
   assert.deepEqual(
     (parsed as { decisions: string[] }).decisions,
     [],
+  );
+});
+
+test("a timeline record's payload must match its kind", () => {
+  const record = {
+    id: "item-1",
+    threadId: "thread-1",
+    turnId: "turn-1",
+    seq: 3,
+    kind: "checkpoint",
+    payload: {
+      checkpointId: "cp-1",
+      turnId: "turn-1",
+      baseCommit: "a".repeat(40),
+      headCommit: "b".repeat(40),
+      filesChanged: 2,
+    },
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  assert.equal(timelineItemRecordSchema.safeParse(record).success, true);
+
+  // The same payload under a different kind is a persistence corruption the
+  // renderer must never be handed.
+  const mismatched = timelineItemRecordSchema.safeParse({
+    ...record,
+    kind: "user_message",
+  });
+  assert.equal(mismatched.success, false);
+  assert.match(
+    JSON.stringify(mismatched.error?.issues ?? []),
+    /payload does not match kind user_message/,
+  );
+
+  // A `checkpoint` row carrying a text payload is refused too.
+  assert.equal(
+    timelineItemRecordSchema.safeParse({
+      ...record,
+      payload: { text: "looks fine, wrong kind" },
+    }).success,
+    false,
   );
 });
