@@ -16,6 +16,12 @@ import { jsonError, readJson } from "./support.ts";
 export function registerProjectRoutes(app: Hono, deps: TransportDeps): void {
   app.get("/api/projects", (c) => c.json({ projects: deps.projects.list() }));
 
+  // The local branches a new Thread may start from (the new-Thread form's
+  // `baseBranch` picker). The Project itself is resolved by the runtime layer.
+  app.get("/api/projects/:projectId/branches", async (c) =>
+    c.json(await deps.turnRunner.listProjectBranches(c.req.param("projectId"))),
+  );
+
   app.post("/api/projects", async (c) => {
     const parsed = await readJson(c, createProjectInputSchema);
     if (!parsed.ok) return parsed.response;

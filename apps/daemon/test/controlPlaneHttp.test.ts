@@ -9,6 +9,8 @@ import type {
   ThreadDetail,
   TimelineItemRecord,
   WorkspaceDiff,
+  WorkspaceFileContent,
+  WorkspaceFileTree,
 } from "@kuro/core";
 import { createDaemon, type KuroDaemon } from "../src/daemon.ts";
 import { FakeHarnessAdapter } from "../src/harness/fakeAdapter.ts";
@@ -16,6 +18,7 @@ import type { HarnessAdapter } from "@kuro/core";
 import {
   deleteRequest,
   getJson,
+  gitCommit,
   makeGitRepository,
   makeTempDir,
   patchJson,
@@ -943,4 +946,171 @@ test("deleting a Thread removes its timeline and releases its worktree", async (
     false,
     "the worktree directory is gone",
   );
+});
+
+test("a Project reports its branches and a Thread can start from one", async (t) => {
+  const harness = await startHarness(t);
+
+  const listed = await getJson<{ current: string; branches: string[] }>(
+    `${harness.url}/api/projects/${harness.projectId}/branches`,
+  );
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.current, "main");
+  assert.deepEqual(listed.body.branches, ["main"]);
+
+  // A branch whose commit main does not have, so the base is observable.
+  await runGit(harness.repo, ["checkout", "-b", "feature/pricing"]);
+  await writeFile(
+    path.join(harness.repo, "pricing.ts"),
+    "export const price = 99;\n",
+    "utf8",
+  );
+  await runGit(harness.repo, ["add", "--all"]);
+  await gitCommit(harness.repo, "feat: pricing");
+  const featureCommit = await runGit(harness.repo, ["rev-parse", "HEAD"]);
+  await runGit(harness.repo, ["checkout", "main"]);
+
+  const after = await getJson<{ current: string; branches: string[] }>(
+    `${harness.url}/api/projects/${harness.projectId}/branches`,
+  );
+  assert.equal(after.body.current, "main");
+  assert.deepEqual(after.body.branches, ["main", "feature/pricing"]);
+
+  const threadId = await createThread(harness, {
+    title: "From a feature branch",
+    baseBranch: "feature/pricing",
+  });
+  const created = await detail(harness, threadId);
+  assert.equal(created.thread.baseCommit, featureCommit);
+  assert.ok(created.thread.worktreePath !== null);
+  assert.equal(
+    await readFile(path.join(created.thread.worktreePath, "pricing.ts"), "utf8"),
+    "export const price = 99;\n",
+    "the checkout starts from the requested branch",
+  );
+
+  // A branch that does not exist, and a Git-flag value, both fail before any
+  // checkout is created.
+  const unknown = await postJson<{ error: { code: string } }>(
+    `${harness.url}/api/threads`,
+    { projectId: harness.projectId, baseBranch: "nope/missing" },
+  );
+  assert.equal(unknown.status, 400);
+  assert.equal(unknown.body.error.code, "invalid_branch");
+
+  const flagged = await postJson<{ error: { code: string } }>(
+    `${harness.url}/api/threads`,
+    { projectId: harness.projectId, baseBranch: "-force" },
+  );
+  assert.equal(flagged.status, 400);
+  assert.equal(flagged.body.error.code, "validation_error");
+});
+
+test("the first message titles a placeholder Thread only once", async (t) => {
+  const harness = await startHarness(t);
+
+  const threadId = await createThread(harness, { title: "Thread" });
+  const sent = await postJson<{ thread: { title: string } }>(
+    `${harness.url}/api/threads/${threadId}/messages`,
+    { message: "  Refactor   the billing engine\nand add tests  " },
+  );
+  assert.equal(sent.status, 200);
+  assert.equal(sent.body.thread.title, "Refactor the billing engine");
+
+  // A later message never renames the Thread.
+  const second = await postJson<{ thread: { title: string } }>(
+    `${harness.url}/api/threads/${threadId}/messages`,
+    { message: "Also rename everything" },
+  );
+  assert.equal(second.body.thread.title, "Refactor the billing engine");
+
+  // A title the human chose is never overwritten.
+  const named = await createThread(harness, { title: "Chosen name" });
+  const namedSend = await postJson<{ thread: { title: string } }>(
+    `${harness.url}/api/threads/${named}/messages`,
+    { message: "This must not become the title" },
+  );
+  assert.equal(namedSend.body.thread.title, "Chosen name");
+
+  // A long first line is truncated to a single readable line.
+  const longThread = await createThread(harness, { title: "Untitled thread" });
+  const longMessage = "x".repeat(120);
+  const longSend = await postJson<{ thread: { title: string } }>(
+    `${harness.url}/api/threads/${longThread}/messages`,
+    { message: longMessage },
+  );
+  assert.equal(longSend.body.thread.title.length, 72);
+  assert.equal(longSend.body.thread.title.endsWith("\u2026"), true);
+
+  await waitForThread(
+    harness,
+    threadId,
+    (current) => current.thread.state !== "running",
+    "the auto-titled turn to settle",
+  );
+});
+
+test("the HTTP inspector browses and reads one Thread checkout", async (t) => {
+  const harness = await startHarness(t);
+  const threadId = await createThread(harness, { title: "Browsable" });
+  const created = await detail(harness, threadId);
+  assert.ok(created.thread.worktreePath !== null);
+  await writeFile(
+    path.join(created.thread.worktreePath, "node_modules-marker.txt"),
+    "kept\n",
+    "utf8",
+  );
+
+  const tree = await getJson<{ tree: WorkspaceFileTree }>(
+    `${harness.url}/api/threads/${threadId}/files`,
+  );
+  assert.equal(tree.status, 200);
+  assert.equal(tree.body.tree.truncated, false);
+  const paths = tree.body.tree.entries.map((entry) => entry.path);
+  assert.equal(paths.includes("README.md"), true);
+  assert.equal(paths.includes("src.ts"), true);
+  assert.equal(paths.includes("node_modules-marker.txt"), true);
+  assert.equal(
+    paths.some((entry) => entry === ".git" || entry.startsWith(".git/")),
+    false,
+    "Git state is never browsable",
+  );
+
+  const read = await getJson<{ file: WorkspaceFileContent }>(
+    `${harness.url}/api/threads/${threadId}/file?path=${encodeURIComponent("README.md")}`,
+  );
+  assert.equal(read.status, 200);
+  assert.equal(read.body.file.path, "README.md");
+  assert.equal(read.body.file.content, "# Business repo\n");
+  assert.equal(read.body.file.binary, false);
+
+  const missingQuery = await getJson<{ error: { code: string } }>(
+    `${harness.url}/api/threads/${threadId}/file`,
+  );
+  assert.equal(missingQuery.status, 400);
+  assert.equal(missingQuery.body.error.code, "validation_error");
+
+  const escape = await getJson<{ error: { code: string } }>(
+    `${harness.url}/api/threads/${threadId}/file?path=${encodeURIComponent("../secret")}`,
+  );
+  assert.equal(escape.status, 400);
+  assert.equal(escape.body.error.code, "invalid_workspace_path");
+
+  const gitConfig = await getJson<{ error: { code: string } }>(
+    `${harness.url}/api/threads/${threadId}/file?path=${encodeURIComponent(".git/config")}`,
+  );
+  assert.equal(gitConfig.status, 400);
+  assert.equal(gitConfig.body.error.code, "invalid_workspace_path");
+
+  const missingFile = await getJson<{ error: { code: string } }>(
+    `${harness.url}/api/threads/${threadId}/file?path=${encodeURIComponent("nope.txt")}`,
+  );
+  assert.equal(missingFile.status, 404);
+  assert.equal(missingFile.body.error.code, "workspace_file_not_found");
+
+  const unknownThread = await getJson<{ error: { code: string } }>(
+    `${harness.url}/api/threads/thread-that-does-not-exist/files`,
+  );
+  assert.equal(unknownThread.status, 404);
+  assert.equal(unknownThread.body.error.code, "thread_not_found");
 });

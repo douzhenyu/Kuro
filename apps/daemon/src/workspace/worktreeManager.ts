@@ -39,6 +39,12 @@ export interface ThreadWorktree {
 export interface ProvisionThreadWorktreeInput {
   threadId: string;
   projectPath: string;
+  /**
+   * The local branch the new checkout starts from instead of the Project's
+   * current `HEAD`. Everything the Thread builds on is resolved to that branch's
+   * commit, so the user's checkout is never required to be on it.
+   */
+  baseBranch?: string;
   /** Relative directories symlinked in instead of copied (Orca-style). */
   sharedDirectories?: readonly string[];
   /** A one-shot shell command run inside the new checkout, or omitted. */
@@ -86,6 +92,56 @@ export function defaultWorktreesRoot(stateDbPath: string): string {
   return path.join(path.dirname(canonicalDb), "worktrees", `worktrees-${storeName}-${digest}`);
 }
 
+/** A branch a caller named is not a usable Git ref. */
+export class InvalidBranchError extends DomainError {
+  constructor(branch: string, reason: string) {
+    super(
+      400,
+      "invalid_branch",
+      `Not a usable Git branch ${JSON.stringify(branch)}: ${reason}`,
+    );
+  }
+}
+
+/**
+ * Validates a caller-named branch before Git ever parses it: a leading `-` would
+ * be read as an option, and whitespace or a control character cannot appear in a
+ * ref name at all.
+ */
+function assertBranchName(branch: string): string {
+  if (branch.trim().length === 0) throw new InvalidBranchError(branch, "it is blank");
+  if (branch.startsWith("-")) {
+    throw new InvalidBranchError(branch, "it must not start with -");
+  }
+  // Whitespace and control characters can never appear in a Git ref name.
+  if (/[\s\u0000-\u001f\u007f]/.test(branch)) {
+    throw new InvalidBranchError(branch, "it contains whitespace or a control character");
+  }
+  return branch;
+}
+
+/** The commit a Thread checkout starts from when the caller picked a branch. */
+async function resolveBaseBranchCommit(
+  projectPath: string,
+  baseBranch: string,
+): Promise<string> {
+  const branch = assertBranchName(baseBranch);
+  try {
+    const commit = await git(projectPath, [
+      "rev-parse",
+      "--verify",
+      `${branch}^{commit}`,
+    ]);
+    if (commit.length === 0) {
+      throw new InvalidBranchError(branch, "it has no commit");
+    }
+    return commit;
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    throw new InvalidBranchError(branch, "no such branch in this repository");
+  }
+}
+
 /** A branch component must be a valid, shell-safe Git ref segment. */
 function refComponent(value: string): string {
   return (
@@ -122,7 +178,10 @@ export class WorktreeManager {
   async provisionThreadWorktree(
     input: ProvisionThreadWorktreeInput,
   ): Promise<ThreadWorktree> {
-    const baseCommit = await gitHead(input.projectPath);
+    const baseCommit =
+      input.baseBranch === undefined
+        ? await gitHead(input.projectPath)
+        : await resolveBaseBranchCommit(input.projectPath, input.baseBranch);
     if (baseCommit === null) {
       throw new Error(`Project repository has no HEAD commit: ${input.projectPath}`);
     }

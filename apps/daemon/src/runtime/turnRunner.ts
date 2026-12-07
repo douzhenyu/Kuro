@@ -15,7 +15,10 @@ import {
   type TimelineItemRecord,
   type UpdateThreadConfigInput,
   type WaitingReason,
+  type WorkspaceBranchInfo,
   type WorkspaceDiff,
+  type WorkspaceFileContent,
+  type WorkspaceFileTree,
 } from "@kuro/core";
 import type { ControlSession, ControlSessionAuth } from "../kernel/auth.ts";
 import { gitHead, gitWorkspaceState } from "../kernel/git/index.ts";
@@ -28,6 +31,11 @@ import {
   computeWorkspaceDiff,
   revertWorkspaceFile,
 } from "../workspace/diffService.ts";
+import {
+  listWorkspaceBranches,
+  listWorkspaceFiles,
+  readWorkspaceFile,
+} from "../workspace/fileService.ts";
 import { assembleTurnContext } from "./contextBuilder.ts";
 import type { Delegator } from "./delegator.ts";
 import type { PermissionGateService } from "./permissionGate.ts";
@@ -67,6 +75,31 @@ interface TurnJob {
 
 /** The freshest turn tail a `fresh`/`handoff` prompt carries into a session. */
 const RECENT_CONTEXT_TURNS = 6;
+
+/**
+ * Titles a Thread is created with before the user said anything. The first real
+ * message replaces one of these, and only one of these: a title the user (or the
+ * Agent) chose is never overwritten.
+ */
+const PLACEHOLDER_THREAD_TITLES: ReadonlySet<string> = new Set([
+  "",
+  "new thread",
+  "untitled thread",
+  "thread",
+]);
+
+const AUTO_TITLE_MAX_CHARS = 72;
+
+/** The Thread title derived from a first message: one clean, short line. */
+function deriveThreadTitle(message: string): string | null {
+  for (const rawLine of message.split(/\r?\n/u)) {
+    const line = rawLine.replace(/\s+/gu, " ").trim();
+    if (line.length === 0) continue;
+    if (line.length <= AUTO_TITLE_MAX_CHARS) return line;
+    return `${line.slice(0, AUTO_TITLE_MAX_CHARS - 1).trimEnd()}…`;
+  }
+  return null;
+}
 
 export class TurnRunner {
   private readonly deps: TurnRunnerDeps;
@@ -112,6 +145,7 @@ export class TurnRunner {
       const provisioned = await this.deps.worktrees.provisionThreadWorktree({
         threadId,
         projectPath: project.path,
+        ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
         ...(project.sharedDirectories.length > 0
           ? { sharedDirectories: project.sharedDirectories }
           : {}),
@@ -232,6 +266,7 @@ export class TurnRunner {
     input: { message: string; mode: "queue" | "interrupt" },
   ): Promise<ThreadRecord> {
     this.deps.threads.requireThread(threadId);
+    this.autoTitleFromFirstMessage(threadId, input.message);
     const item = this.deps.threads.appendItem({
       threadId,
       turnId: null,
@@ -383,6 +418,24 @@ export class TurnRunner {
     return this.deps.projects.require(thread.projectId).path;
   }
 
+  /** The checkout-relative file tree of one Thread (dependencies excluded). */
+  async listThreadFiles(threadId: string): Promise<WorkspaceFileTree> {
+    return listWorkspaceFiles(this.resolveThreadCwd(threadId));
+  }
+
+  /** One file of a Thread's checkout, bounded and symlink-checked. */
+  async readThreadFile(
+    threadId: string,
+    relativePath: string,
+  ): Promise<WorkspaceFileContent> {
+    return readWorkspaceFile(this.resolveThreadCwd(threadId), relativePath);
+  }
+
+  /** The local branches a Project repository can base a Thread on. */
+  async listProjectBranches(projectId: string): Promise<WorkspaceBranchInfo> {
+    return listWorkspaceBranches(this.deps.projects.require(projectId).path);
+  }
+
   /* -------------------------------------------------------------- Runtime */
 
   /**
@@ -483,6 +536,26 @@ export class TurnRunner {
 
   private abortActiveTurn(threadId: string): void {
     this.activeTurns.get(threadId)?.controller.abort();
+  }
+
+  /**
+   * Names a fresh Thread after the first thing the user actually asked for.
+   *
+   * Only a placeholder title and a Thread with NO earlier `user_message` item
+   * qualify, so a rename or a later follow-up can never rewrite the title.
+   */
+  private autoTitleFromFirstMessage(threadId: string, message: string): void {
+    const thread = this.deps.threads.getThread(threadId);
+    if (thread === null) return;
+    if (!PLACEHOLDER_THREAD_TITLES.has(thread.title.trim().toLowerCase())) return;
+    const alreadyAsked = this.deps.threads
+      .listItems(threadId)
+      .some((item) => item.kind === "user_message");
+    if (alreadyAsked) return;
+    const title = deriveThreadTitle(message);
+    if (title === null) return;
+    this.deps.threads.updateThread(threadId, { title });
+    this.emitThreadUpdated(threadId);
   }
 
   private async executeTurn(threadId: string, job: TurnJob): Promise<void> {
