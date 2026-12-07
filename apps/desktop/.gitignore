@@ -1,3 +1,2 @@
-# `pnpm stage:daemon` bundle (packaged Daemon resources)
-src-tauri/resources/daemon/*
-!src-tauri/resources/daemon/.gitkeep
+# Electron main/preload bundles, the staged Daemon sidecar, and Vite output.
+dist-electron/

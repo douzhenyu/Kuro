@@ -2,33 +2,38 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
 import { App } from "./App";
-import { createKuroApiClient, resolveDaemonBaseUrl } from "./lib/api";
-import { bootstrapKuroApi } from "./lib/bootstrap";
+import { bootstrapKuroClient, type KuroBootstrapResult } from "./client/bootstrap";
 
 /**
- * The one place the app learns where its Daemon lives. A Tauri shell hands over
- * the supervised Daemon's URL and in-memory control token; a plain browser gets
- * the default local URL and behaves exactly as it did before the native shell
- * existed (ADR-0014).
+ * The one place the app learns where its Daemon lives
+ * (`control-plane.md` §8.1). Electron hands over the supervised Daemon's URL
+ * and in-memory control token; a plain browser gets the default local URL and
+ * behaves exactly as before the native shell existed.
  *
- * A failure here must never render a blank window: the app falls back to the
- * default URL and shows the shell's own error, so the user can act on it.
+ * A failure here must never render a blank window: the app still mounts and
+ * shows the shell's own error, so the user can act on it.
  */
 async function mount(): Promise<void> {
-  let shellError: string | null = null;
-  let api = null as ReturnType<typeof createKuroApiClient> | null;
+  let bootstrapped: KuroBootstrapResult | null = null;
+  let startupError: string | null = null;
   try {
-    const bootstrapped = await bootstrapKuroApi();
-    api = bootstrapped.api;
-    shellError = bootstrapped.shellError;
+    bootstrapped = await bootstrapKuroClient();
   } catch (error) {
-    shellError = error instanceof Error ? error.message : String(error);
+    startupError = error instanceof Error ? error.message : String(error);
   }
-  const client =
-    api ?? createKuroApiClient({ baseUrl: resolveDaemonBaseUrl() });
+
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
-      <App api={client} shellError={shellError} />
+      <App
+        {...(bootstrapped === null
+          ? {}
+          : {
+              api: bootstrapped.api,
+              ws: bootstrapped.ws,
+              bridge: bootstrapped.bridge,
+            })}
+        shellError={bootstrapped?.shellError ?? startupError}
+      />
     </StrictMode>,
   );
 }

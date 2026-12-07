@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -13,16 +14,27 @@ import {
 /**
  * The packaged Daemon bundle (ADR-0014).
  *
- * A built `.app` has no `apps/daemon` source tree and no workspace
- * `node_modules`, so the shell ships ONE dependency-free ES module under
- * `Resources/daemon/main.mjs`. This test stages that exact bundle with the exact
- * script `tauri.conf.json` runs, boots it with Node, and talks to its real HTTP
- * API — if the bundle is ever missing a dependency, or the shell would have
- * nothing to launch, this fails instead of shipping a broken desktop app.
+ * A packaged Electron app has no `apps/daemon` source tree and no workspace
+ * `node_modules`, so the shell ships ONE dependency-free ES module at
+ * `dist-electron/daemon/main.mjs`, launched with `ELECTRON_RUN_AS_NODE=1`. This
+ * test stages that exact bundle with the exact script `pnpm build` runs, boots
+ * it with Node, and talks to its real HTTP API — if the bundle is ever missing a
+ * dependency, or the shell would have nothing to launch, this fails instead of
+ * shipping a broken desktop app.
  */
 
 const DESKTOP_DIR = path.resolve(import.meta.dirname, "..");
 const STAGE_SCRIPT = path.join(DESKTOP_DIR, "scripts", "stage-daemon.mjs");
+
+test("the default staging destination is the Electron sidecar directory", () => {
+  const source = readFileSync(STAGE_SCRIPT, "utf8");
+  assert.match(
+    source,
+    /const defaultOutDir = path\.join\(DESKTOP_DIR, "dist-electron", "daemon"\);/,
+  );
+  // Nothing in the staging script may still point at the removed Tauri shell.
+  assert.doesNotMatch(source, /src-tauri/);
+});
 
 interface StagedBundle {
   directory: string;
@@ -233,8 +245,8 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
   const readyFile = path.join(root, "ready.json");
   child = spawn(
     process.execPath,
-    // The exact supervision flags the Rust shell uses; closing the parent pipe
-    // is what stops this Daemon.
+    // The exact supervision flags `electron/supervisor.ts` uses; closing the
+    // parent pipe is what stops this Daemon.
     [bundle.entry, "--exit-on-stdin-eof", "--ready-file", readyFile],
     {
     // A piped stdin is held open for the run: it is the shell's liveness signal,
@@ -287,7 +299,7 @@ test("the staged Daemon bundle is self-contained and boots a real Daemon", async
   assert.equal(body.status, "ok");
   assert.equal(body.stateDbPath, path.join(root, ".kuro", "state.db"));
 
-  // Closing the parent pipe is the same signal the Tauri shell gives on quit.
+  // Closing the parent pipe is the same signal the Electron shell gives on quit.
   child.stdin?.end();
   const [code] = await exited;
   assert.equal(code, 0, `the bundled Daemon must stop cleanly: ${stderr}`);

@@ -3,6 +3,9 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
+  // Relative asset URLs: the packaged Electron shell loads the built renderer
+  // from `file://` via `window.loadFile("../dist/index.html")`.
+  base: "./",
   plugins: [react(), tailwindcss()],
   clearScreen: false,
   build: {
@@ -25,7 +28,7 @@ export default defineConfig({
         manualChunks: {
           react: ["react", "react-dom"],
           icons: ["lucide-react"],
-          core: ["@kuro/core"],
+          xterm: ["@xterm/xterm", "@xterm/addon-fit"],
         },
       },
     },
@@ -42,6 +45,12 @@ export default defineConfig({
         target: "http://127.0.0.1:4317",
         changeOrigin: false,
       },
+      // One WebSocket carries both the event stream and the PTY frames.
+      "/ws": {
+        target: "http://127.0.0.1:4317",
+        ws: true,
+        changeOrigin: false,
+      },
     },
   },
   // `vite preview` must speak to the local Daemon out of the box. Reuse the
@@ -53,6 +62,7 @@ export default defineConfig({
     proxy: {
       "/api": { target: "http://127.0.0.1:4317", changeOrigin: false },
       "/health": { target: "http://127.0.0.1:4317", changeOrigin: false },
+      "/ws": { target: "http://127.0.0.1:4317", ws: true, changeOrigin: false },
     },
   },
 });
